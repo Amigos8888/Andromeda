@@ -1,0 +1,826 @@
+import { useEffect, useState } from "react";
+import {
+  ArrowDownToLine,
+  Check,
+  Copy,
+  Cpu,
+  Globe,
+  Keyboard,
+  Loader2,
+  Mic,
+  RefreshCw,
+  RotateCcw,
+  Shield,
+  User,
+  X,
+} from "lucide-react";
+import {
+  cancelPttKeyCapture,
+  getProcessMemoryMb,
+  optimizeMemory,
+  startPttKeyCapture,
+} from "../services/tauriBridge";
+import { useAppStore } from "../store/useAppStore";
+import { DEFAULT_NOSTR_RELAYS, type ProcessMemoryInfo } from "../types/app";
+import { AVATAR_PALETTE } from "../utils/identity";
+import { audioEngine } from "../webrtc/audioEngine";
+
+type SettingsTab = "audio" | "network" | "profile";
+
+export function SettingsModal() {
+  const open = useAppStore((s) => s.settingsOpen);
+  const profile = useAppStore((s) => s.profile);
+  const audioSettings = useAppStore((s) => s.audioSettings);
+  const networkSettings = useAppStore((s) => s.networkSettings);
+  const relays = useAppStore((s) => s.relays);
+  const capturingPttKey = useAppStore((s) => s.capturingPttKey);
+
+  const setOpen = useAppStore((s) => s.setSettingsOpen);
+  const updateAudioSettings = useAppStore((s) => s.updateAudioSettings);
+  const updateNetworkSettings = useAppStore((s) => s.updateNetworkSettings);
+  const updateProfile = useAppStore((s) => s.updateProfile);
+  const setCapturingPttKey = useAppStore((s) => s.setCapturingPttKey);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const appVersion = useAppStore((s) => s.appVersion);
+  const updateStatus = useAppStore((s) => s.updateStatus);
+  const updateVersion = useAppStore((s) => s.updateVersion);
+  const updateProgress = useAppStore((s) => s.updateProgress);
+  const updateError = useAppStore((s) => s.updateError);
+  const checkForUpdates = useAppStore((s) => s.checkForUpdates);
+  const installAvailableUpdate = useAppStore((s) => s.installAvailableUpdate);
+
+  const [tab, setTab] = useState<SettingsTab>("audio");
+  const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
+  const [outputs, setOutputs] = useState<MediaDeviceInfo[]>([]);
+  const [micLevelDb, setMicLevelDb] = useState(-100);
+
+  // Локальные поля вкладки Релеи и TURN
+  const [relaysText, setRelaysText] = useState(
+    networkSettings.relays.join("\n")
+  );
+  const [turnEnabled, setTurnEnabled] = useState(networkSettings.turnEnabled);
+  const [turnUrls, setTurnUrls] = useState(networkSettings.turnUrls);
+  const [turnUsername, setTurnUsername] = useState(
+    networkSettings.turnUsername
+  );
+  const [turnCredential, setTurnCredential] = useState(
+    networkSettings.turnCredential
+  );
+  const [forceRelay, setForceRelay] = useState(networkSettings.forceRelay);
+
+  // Локальные поля вкладки Профиль / ОЗУ
+  const [nickname, setNickname] = useState(profile?.nickname ?? "");
+  const [avatarColor, setAvatarColor] = useState(
+    profile?.avatarColor ?? "#3b82f6"
+  );
+  const [copiedId, setCopiedId] = useState(false);
+  const [memoryInfo, setMemoryInfo] = useState<ProcessMemoryInfo | null>(null);
+
+  const loadAudioDevices = async () => {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      setInputs(devices.filter((d) => d.kind === "audioinput"));
+      setOutputs(devices.filter((d) => d.kind === "audiooutput"));
+    } catch {
+      // Игнорируем отказ до первого звонка
+    }
+  };
+
+  const refreshMemory = async () => {
+    const info = await getProcessMemoryMb();
+    setMemoryInfo(info);
+  };
+
+  useEffect(() => {
+    if (!open) {
+      if (capturingPttKey) {
+        setCapturingPttKey(false);
+        void cancelPttKeyCapture();
+      }
+      return;
+    }
+
+    setRelaysText(networkSettings.relays.join("\n"));
+    setTurnEnabled(networkSettings.turnEnabled);
+    setTurnUrls(networkSettings.turnUrls);
+    setTurnUsername(networkSettings.turnUsername);
+    setTurnCredential(networkSettings.turnCredential);
+    setForceRelay(networkSettings.forceRelay);
+    setNickname(profile?.nickname ?? "");
+    setAvatarColor(profile?.avatarColor ?? "#3b82f6");
+
+    void loadAudioDevices();
+    void refreshMemory();
+
+    const unsubLevel = audioEngine.onMicLevel((db) => setMicLevelDb(db));
+    return () => {
+      unsubLevel();
+    };
+  }, [open, networkSettings, profile, capturingPttKey, setCapturingPttKey]);
+
+  if (!open) return null;
+
+  const handleSaveNetwork = () => {
+    const parsedRelays = relaysText
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.startsWith("wss://") || s.startsWith("ws://"));
+
+    updateNetworkSettings({
+      relays:
+        parsedRelays.length > 0 ? parsedRelays : [...DEFAULT_NOSTR_RELAYS],
+      turnEnabled,
+      turnUrls: turnUrls.trim(),
+      turnUsername: turnUsername.trim(),
+      turnCredential: turnCredential.trim(),
+      forceRelay,
+    });
+    pushToast("Настройки релеев и TURN сохранены", "success");
+  };
+
+  const handleResetRelays = () => {
+    setRelaysText(DEFAULT_NOSTR_RELAYS.join("\n"));
+    updateNetworkSettings({ relays: [...DEFAULT_NOSTR_RELAYS] });
+    pushToast("Восстановлены стандартные Nostr-релеи", "info");
+  };
+
+  const handleSaveProfile = () => {
+    if (nickname.trim().length < 2) {
+      pushToast("Никнейм должен содержать минимум 2 символа", "error");
+      return;
+    }
+    updateProfile(nickname, avatarColor);
+    pushToast("Профиль обновлен", "success");
+  };
+
+  const handleTogglePttCapture = async () => {
+    if (capturingPttKey) {
+      setCapturingPttKey(false);
+      await cancelPttKeyCapture();
+    } else {
+      setCapturingPttKey(true);
+      await startPttKeyCapture();
+    }
+  };
+
+  const handleOptimizeRam = async () => {
+    await optimizeMemory();
+    await refreshMemory();
+    pushToast("Рабочий набор ОЗУ оптимизирован", "success");
+  };
+
+  const micPercent = Math.max(
+    0,
+    Math.min(100, Math.round(((micLevelDb + 75) / 65) * 100))
+  );
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+      <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#14171c] shadow-2xl">
+        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.06] px-5 py-4">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-zinc-100">
+              Настройки Sparta
+            </h2>
+            <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] font-medium text-zinc-400">
+              v{appVersion}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setOpen(false)}
+            className="rounded-lg p-1 text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="flex shrink-0 gap-1 border-b border-white/[0.06] px-5 pt-2">
+          {(
+            [
+              { id: "audio", label: "Звук и Push-to-Talk", icon: Mic },
+              { id: "network", label: "Релеи Nostr и TURN", icon: Globe },
+              { id: "profile", label: "Профиль и ОЗУ", icon: User },
+            ] as const
+          ).map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setTab(id)}
+              className={`inline-flex items-center gap-2 border-b-2 px-3 py-2.5 text-xs font-medium transition ${
+                tab === id
+                  ? "border-[#3b82f6] text-zinc-100"
+                  : "border-transparent text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5">
+          {tab === "audio" && (
+            <div className="space-y-5">
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <label className="text-xs font-medium text-zinc-300">
+                      Микрофон
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => void loadAudioDevices()}
+                      className="text-[11px] text-zinc-500 transition hover:text-zinc-200"
+                    >
+                      <RefreshCw className="inline h-3 w-3" />
+                    </button>
+                  </div>
+                  <select
+                    value={audioSettings.inputDeviceId}
+                    onChange={(e) =>
+                      void updateAudioSettings(
+                        { inputDeviceId: e.target.value },
+                        true
+                      )
+                    }
+                    className="w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+                  >
+                    <option value="default">По умолчанию (система)</option>
+                    {inputs.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label || `Микрофон (${d.deviceId.slice(0, 6)})`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+                    Наушники / Динамики
+                  </label>
+                  <select
+                    value={audioSettings.outputDeviceId}
+                    onChange={(e) =>
+                      void updateAudioSettings({
+                        outputDeviceId: e.target.value,
+                      })
+                    }
+                    className="w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+                  >
+                    <option value="default">По умолчанию (система)</option>
+                    {outputs.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label || `Выход (${d.deviceId.slice(0, 6)})`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-2 block text-xs font-medium text-zinc-300">
+                  Битрейт голоса (Opus, 48 kHz, 10ms, FEC)
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {([64, 96, 128] as const).map((kbps) => (
+                    <button
+                      key={kbps}
+                      type="button"
+                      onClick={() =>
+                        void updateAudioSettings({ opusBitrateKbps: kbps })
+                      }
+                      className={`rounded-xl border py-2 font-mono text-xs font-medium transition ${
+                        audioSettings.opusBitrateKbps === kbps
+                          ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
+                          : "border-white/[0.06] bg-[#0d0f12] text-zinc-400 hover:border-white/[0.12]"
+                      }`}
+                    >
+                      {kbps} kbps
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
+                <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  Обработка голоса (DSP)
+                </div>
+
+                {(
+                  [
+                    {
+                      key: "noiseSuppression",
+                      label: "Шумоподавление (WebRTC NS)",
+                      restart: true,
+                    },
+                    {
+                      key: "echoCancellation",
+                      label: "Эхоподавление (AEC)",
+                      restart: true,
+                    },
+                    {
+                      key: "autoGainControl",
+                      label: "Авторегулировка усиления (AGC)",
+                      restart: true,
+                    },
+                    {
+                      key: "noiseGateEnabled",
+                      label: "Студийный Noise Gate + High-Pass 80 Hz",
+                      restart: false,
+                    },
+                  ] as const
+                ).map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex cursor-pointer items-center justify-between py-1 text-xs text-zinc-200"
+                  >
+                    <span>{item.label}</span>
+                    <input
+                      type="checkbox"
+                      checked={audioSettings[item.key]}
+                      onChange={(e) =>
+                        void updateAudioSettings(
+                          { [item.key]: e.target.checked },
+                          item.restart
+                        )
+                      }
+                      className="h-4 w-4 accent-[#10b981]"
+                    />
+                  </label>
+                ))}
+
+                {audioSettings.noiseGateEnabled && !audioSettings.pttEnabled && (
+                  <div className="mt-2 border-t border-white/[0.06] pt-3">
+                    <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                      <span className="text-zinc-400">
+                        Порог срабатывания Noise Gate
+                      </span>
+                      <span className="font-mono text-zinc-300">
+                        {audioSettings.noiseGateThresholdDb} dB
+                      </span>
+                    </div>
+                    <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
+                      <div
+                        className="h-full bg-[#10b981] transition-all duration-75"
+                        style={{ width: `${micPercent}%` }}
+                      />
+                    </div>
+                    <input
+                      type="range"
+                      min={-70}
+                      max={-20}
+                      step={1}
+                      value={audioSettings.noiseGateThresholdDb}
+                      onChange={(e) =>
+                        void updateAudioSettings({
+                          noiseGateThresholdDb: Number(e.target.value),
+                        })
+                      }
+                      className="sparta-range w-full"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
+                <label className="flex cursor-pointer items-center justify-between">
+                  <div>
+                    <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
+                      <Keyboard className="h-4 w-4 text-[#3b82f6]" />
+                      Режим Push-to-Talk (нативный Win32-хук поверх игр)
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-zinc-500">
+                      Работает в полноэкранных DirectX/Vulkan играх, поддерживает
+                      Mouse4/Mouse5 и Alt/Ctrl/CapsLock
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={audioSettings.pttEnabled}
+                    onChange={(e) =>
+                      void updateAudioSettings({ pttEnabled: e.target.checked })
+                    }
+                    className="h-4 w-4 accent-[#3b82f6]"
+                  />
+                </label>
+
+                {audioSettings.pttEnabled && (
+                  <div className="mt-3.5 space-y-3 border-t border-white/[0.06] pt-3.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs text-zinc-300">
+                        Клавиша активации
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleTogglePttCapture()}
+                        className={`rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition ${
+                          capturingPttKey
+                            ? "animate-pulse border-[#10b981] bg-[#10b981]/20 text-[#10b981]"
+                            : "border-white/[0.1] bg-[#14171c] text-zinc-100 hover:border-[#3b82f6]"
+                        }`}
+                      >
+                        {capturingPttKey
+                          ? "Нажмите любую клавишу / Mouse4..."
+                          : audioSettings.pttKeyLabel}
+                      </button>
+                    </div>
+
+                    <div>
+                      <div className="mb-1 flex justify-between text-[11px]">
+                        <span className="text-zinc-400">
+                          Задержка отпускания (чтобы не обрезать конец слова)
+                        </span>
+                        <span className="font-mono text-zinc-300">
+                          {audioSettings.pttReleaseDelayMs} мс
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={400}
+                        step={20}
+                        value={audioSettings.pttReleaseDelayMs}
+                        onChange={(e) =>
+                          void updateAudioSettings({
+                            pttReleaseDelayMs: Number(e.target.value),
+                          })
+                        }
+                        className="sparta-range w-full"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {tab === "network" && (
+            <div className="space-y-5">
+              {/* Статус публичных релеев Nostr (работает из коробки) */}
+              <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-xs font-semibold text-zinc-200">
+                      Бессерверный сигналинг Nostr (NIP-44 E2E)
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-zinc-500">
+                      Работает автоматически без своего сервера. Все сигналы
+                      зашифрованы ключами secp256k1.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleResetRelays}
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[11px] text-zinc-300 transition hover:bg-white/[0.07]"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    По умолчанию
+                  </button>
+                </div>
+
+                {/* Живые индикаторы релеев */}
+                <div className="grid grid-cols-2 gap-1.5">
+                  {relays.map((r) => (
+                    <div
+                      key={r.url}
+                      className="flex items-center justify-between rounded-lg border border-white/[0.05] bg-[#14171c] px-2.5 py-1.5 text-[11px]"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${
+                            r.status === "connected"
+                              ? "bg-[#10b981]"
+                              : r.status === "connecting"
+                                ? "animate-pulse bg-amber-400"
+                                : "bg-zinc-600"
+                          }`}
+                        />
+                        <span className="truncate font-mono text-zinc-300">
+                          {r.url.replace("wss://", "")}
+                        </span>
+                      </span>
+                      <span className="ml-2 shrink-0 font-mono text-[10px] text-zinc-500">
+                        {r.latencyMs !== null ? `${r.latencyMs}ms` : "—"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">
+                    Список WebSocket-релеев (по одному на строку, опционально)
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={relaysText}
+                    onChange={(e) => setRelaysText(e.target.value)}
+                    className="w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-[#3b82f6]"
+                  />
+                </div>
+              </div>
+
+              {/* Резервный TURN (Symmetric NAT / мобильный интернет) */}
+              <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
+                <div>
+                  <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+                    <Shield className="h-3.5 w-3.5 text-[#3b82f6]" />
+                    Резервный TURN-сервер (для Symmetric NAT / мобильной сети)
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-zinc-500">
+                    По умолчанию используется прямой P2P через STUN (Google +
+                    Cloudflare). TURN нужен только при жестких роутерах.
+                  </p>
+                </div>
+
+                <label className="flex cursor-pointer items-center justify-between pt-1 text-xs text-zinc-200">
+                  <span>Включить резервный TURN (Metered.ca / Cloudflare TURN)</span>
+                  <input
+                    type="checkbox"
+                    checked={turnEnabled}
+                    onChange={(e) => setTurnEnabled(e.target.checked)}
+                    className="h-4 w-4 accent-[#3b82f6]"
+                  />
+                </label>
+
+                {turnEnabled && (
+                  <div className="space-y-2.5 pt-1">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-400">
+                        TURN URLs (через запятую или с новой строки)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={turnUrls}
+                        onChange={(e) => setTurnUrls(e.target.value)}
+                        placeholder="turn:standard.relay.metered.ca:80, turns:standard.relay.metered.ca:443?transport=tcp"
+                        className="w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 font-mono text-[11px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-[#3b82f6]"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="mb-1 block text-[11px] text-zinc-400">
+                          Username
+                        </label>
+                        <input
+                          type="text"
+                          value={turnUsername}
+                          onChange={(e) => setTurnUsername(e.target.value)}
+                          className="w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-zinc-400">
+                          Credential / Password
+                        </label>
+                        <input
+                          type="password"
+                          value={turnCredential}
+                          onChange={(e) => setTurnCredential(e.target.value)}
+                          className="w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <label className="flex cursor-pointer items-center justify-between border-t border-white/[0.06] pt-2.5 text-xs text-zinc-400">
+                  <span>Принудительный TURN Relay (скрыть IP / тест TURN)</span>
+                  <input
+                    type="checkbox"
+                    checked={forceRelay}
+                    onChange={(e) => setForceRelay(e.target.checked)}
+                    className="h-4 w-4 accent-amber-500"
+                  />
+                </label>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleSaveNetwork}
+                  className="rounded-xl bg-[#3b82f6] px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500"
+                >
+                  Сохранить настройки сети
+                </button>
+              </div>
+            </div>
+          )}
+
+          {tab === "profile" && profile && (
+            <div className="space-y-5">
+              <div className="space-y-4 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-[11px] text-zinc-500">
+                      Ваш постоянный ID (передайте друзьям)
+                    </div>
+                    <div className="mt-0.5 font-mono text-sm font-semibold text-zinc-100">
+                      {profile.userId}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(profile.userId);
+                      setCopiedId(true);
+                      window.setTimeout(() => setCopiedId(false), 1_500);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs text-zinc-200 transition hover:bg-white/[0.08]"
+                  >
+                    {copiedId ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[#10b981]" />
+                        Скопировано
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        Копировать ID
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="rounded-lg bg-[#14171c] px-3 py-2">
+                  <div className="text-[10px] uppercase tracking-wider text-zinc-500">
+                    Публичный ключ шифрования (secp256k1 / NIP-44)
+                  </div>
+                  <div className="mt-0.5 truncate font-mono text-[10px] text-zinc-400">
+                    {profile.nostrPubkey}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-xs text-zinc-400">
+                    Отображаемый никнейм
+                  </label>
+                  <input
+                    type="text"
+                    value={nickname}
+                    maxLength={24}
+                    onChange={(e) => setNickname(e.target.value)}
+                    className="w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-2 block text-xs text-zinc-400">
+                    Цвет аватарки
+                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    {AVATAR_PALETTE.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => setAvatarColor(c)}
+                        className={`h-6 w-6 rounded-full transition ${
+                          avatarColor === c
+                            ? "scale-110 ring-2 ring-white ring-offset-2 ring-offset-[#0d0f12]"
+                            : "opacity-75 hover:opacity-100"
+                        }`}
+                        style={{ backgroundColor: c }}
+                      />
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleSaveProfile}
+                    className="rounded-xl bg-[#3b82f6] px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500"
+                  >
+                    Сохранить профиль
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#10b981]/15 text-[#10b981]">
+                    <Cpu className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <div className="text-xs font-semibold text-zinc-200">
+                      Ядро Rust / Tauri v2
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
+                      {memoryInfo && memoryInfo.workingSetMb > 0
+                        ? `Текущее ОЗУ оболочки: ${memoryInfo.workingSetMb} МБ (пик ${memoryInfo.peakWorkingSetMb} МБ)`
+                        : "Нативная оптимизация памяти активна в .exe"}
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void handleOptimizeRam()}
+                  className="rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
+                >
+                  Очистить ОЗУ
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Нижняя панель версии и автообновления (OTA) */}
+        <div className="shrink-0 border-t border-white/[0.06] bg-[#0d0f12]/80 px-5 py-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white/[0.04] text-zinc-300">
+                {updateStatus === "checking" ||
+                updateStatus === "downloading" ||
+                updateStatus === "installing" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3b82f6]" />
+                ) : updateStatus === "available" ? (
+                  <ArrowDownToLine className="h-3.5 w-3.5 text-[#10b981]" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5 text-zinc-400" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
+                  <span>Sparta</span>
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    v{appVersion}
+                  </span>
+                </div>
+                <div
+                  title={updateError ?? undefined}
+                  className={`truncate text-[11px] ${
+                    updateStatus === "available" ||
+                    updateStatus === "up_to_date"
+                      ? "text-[#10b981]"
+                      : updateStatus === "error"
+                        ? "text-amber-400"
+                        : "text-zinc-500"
+                  }`}
+                >
+                  {updateStatus === "checking"
+                    ? "Проверка обновлений..."
+                    : updateStatus === "up_to_date"
+                      ? "Установлена последняя версия"
+                      : updateStatus === "available" && updateVersion
+                        ? `Доступна новая версия v${updateVersion}`
+                        : updateStatus === "downloading"
+                          ? `Загрузка обновления... ${updateProgress}%`
+                          : updateStatus === "installing"
+                            ? "Установка обновления и перезапуск..."
+                            : updateStatus === "error" && updateError
+                              ? updateError
+                              : "Автоматическая проверка обновлений при запуске"}
+                </div>
+              </div>
+            </div>
+
+            {updateStatus === "available" ? (
+              <button
+                type="button"
+                onClick={() => void installAvailableUpdate()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#3b82f6] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-blue-500"
+              >
+                <ArrowDownToLine className="h-3.5 w-3.5" />
+                Обновить и перезапустить
+              </button>
+            ) : updateStatus === "downloading" ||
+              updateStatus === "installing" ? (
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-2 font-mono text-xs text-zinc-300">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3b82f6]" />
+                {updateStatus === "installing"
+                  ? "Установка..."
+                  : `${updateProgress}%`}
+              </span>
+            ) : (
+              <button
+                type="button"
+                disabled={updateStatus === "checking"}
+                onClick={() => void checkForUpdates(false)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${
+                    updateStatus === "checking" ? "animate-spin" : ""
+                  }`}
+                />
+                Проверить обновления
+              </button>
+            )}
+          </div>
+
+          {(updateStatus === "downloading" ||
+            updateStatus === "installing") && (
+            <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-[#3b82f6] to-[#10b981] transition-all duration-150"
+                style={{ width: `${Math.max(4, updateProgress)}%` }}
+              />
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

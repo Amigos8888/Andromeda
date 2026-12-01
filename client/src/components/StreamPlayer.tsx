@@ -1,0 +1,249 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  Maximize2,
+  Minimize2,
+  Monitor,
+  PictureInPicture2,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
+import { useAppStore } from "../store/useAppStore";
+import type { StreamTelemetry } from "../types/app";
+import { meshManager } from "../webrtc/meshManager";
+
+export function StreamPlayer() {
+  const localScreenStream = useAppStore((s) => s.localScreenStream);
+  const remoteScreens = useAppStore((s) => s.remoteScreens);
+  const focusedStreamPeerId = useAppStore((s) => s.focusedStreamPeerId);
+  const streamVolume = useAppStore((s) => s.streamVolume);
+
+  const setFocusedStreamPeerId = useAppStore((s) => s.setFocusedStreamPeerId);
+  const setStreamVolume = useAppStore((s) => s.setStreamVolume);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isPip, setIsPip] = useState(false);
+  const [telemetry, setTelemetry] = useState<StreamTelemetry | null>(null);
+
+  const remoteList = Object.values(remoteScreens);
+  const activeKey =
+    focusedStreamPeerId &&
+    (focusedStreamPeerId === "__self__"
+      ? Boolean(localScreenStream)
+      : Boolean(remoteScreens[focusedStreamPeerId]))
+      ? focusedStreamPeerId
+      : remoteList[0]?.peerId ?? (localScreenStream ? "__self__" : null);
+
+  const isLocal = activeKey === "__self__";
+  const activeRemote = !isLocal && activeKey ? remoteScreens[activeKey] : null;
+  const activeStream = isLocal
+    ? localScreenStream
+    : activeRemote?.stream ?? null;
+
+  useEffect(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl || !activeStream) return;
+    videoEl.srcObject = activeStream;
+    videoEl.muted = true; // Звук стрима идет через AudioEngine с отдельной громкостью 0–200%
+    videoEl.play().catch(() => {});
+    return () => {
+      videoEl.srcObject = null;
+    };
+  }, [activeStream]);
+
+  useEffect(() => {
+    if (!activeKey) {
+      setTelemetry(null);
+      return;
+    }
+
+    let cancelled = false;
+    const poll = async () => {
+      const stats = await meshManager.getStreamTelemetry(activeKey);
+      if (!cancelled && stats) {
+        setTelemetry(stats);
+      }
+    };
+
+    void poll();
+    const timer = window.setInterval(() => void poll(), 1_500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeKey]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, []);
+
+  if (!activeStream || !activeKey) {
+    return null;
+  }
+
+  const toggleFullscreen = async () => {
+    const el = containerRef.current;
+    if (!el) return;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await el.requestFullscreen();
+      }
+    } catch {
+      // Игнорируем отказ
+    }
+  };
+
+  const togglePip = async () => {
+    const videoEl = videoRef.current;
+    if (!videoEl || !("pictureInPictureEnabled" in document)) return;
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+        setIsPip(false);
+      } else {
+        await videoEl.requestPictureInPicture();
+        setIsPip(true);
+      }
+    } catch {
+      // Игнорируем
+    }
+  };
+
+  const allStreamSources: Array<{ id: string; label: string }> = [
+    ...remoteList.map((r) => ({ id: r.peerId, label: r.peerName })),
+    ...(localScreenStream ? [{ id: "__self__", label: "Ваш экран" }] : []),
+  ];
+
+  return (
+    <div
+      ref={containerRef}
+      className="group relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.06] bg-black"
+    >
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted
+        onDoubleClick={() => void toggleFullscreen()}
+        className="h-full w-full object-contain"
+      />
+
+      {/* Верхняя панель: переключатель стримов и телеметрия */}
+      <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/80 via-black/35 to-transparent p-3 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
+        <div className="pointer-events-auto flex items-center gap-1.5">
+          {allStreamSources.map((src) => (
+            <button
+              key={src.id}
+              type="button"
+              onClick={() => setFocusedStreamPeerId(src.id)}
+              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium backdrop-blur-md transition ${
+                src.id === activeKey
+                  ? "bg-[#3b82f6] text-white"
+                  : "bg-black/60 text-zinc-300 hover:bg-black/80"
+              }`}
+            >
+              <Monitor className="h-3.5 w-3.5" />
+              {src.label}
+            </button>
+          ))}
+        </div>
+
+        {telemetry && telemetry.width > 0 && (
+          <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 font-mono text-[11px] text-zinc-200 backdrop-blur-md">
+            <span>
+              {telemetry.width}×{telemetry.height}
+            </span>
+            <span className="text-zinc-500">•</span>
+            <span className="text-[#10b981]">{telemetry.fps} FPS</span>
+            <span className="text-zinc-500">•</span>
+            <span>{telemetry.bitrateMbps.toFixed(1)} Mbps</span>
+            <span className="text-zinc-500">•</span>
+            <span>{telemetry.codec}</span>
+            {telemetry.rttMs > 0 && (
+              <>
+                <span className="text-zinc-500">•</span>
+                <span>
+                  {telemetry.transportType === "turn" ? "TURN" : "P2P"}{" "}
+                  {telemetry.rttMs}ms
+                </span>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Нижняя панель управления стримом: отдельный ползунок громкости, PiP и Fullscreen */}
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/85 via-black/40 to-transparent p-3 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
+        <div className="pointer-events-auto flex items-center gap-2.5 rounded-xl border border-white/10 bg-black/70 px-3 py-1.5 backdrop-blur-md">
+          {!isLocal ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setStreamVolume(streamVolume > 0 ? 0 : 100)}
+                title="Громкость звука стрима"
+                className="text-zinc-300 transition hover:text-white"
+              >
+                {streamVolume === 0 ? (
+                  <VolumeX className="h-4 w-4 text-red-400" />
+                ) : (
+                  <Volume2 className="h-4 w-4 text-[#10b981]" />
+                )}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={200}
+                step={5}
+                value={streamVolume}
+                onChange={(e) => setStreamVolume(Number(e.target.value))}
+                className="sparta-range w-24"
+              />
+              <span className="w-9 text-right font-mono text-[11px] text-zinc-300">
+                {streamVolume}%
+              </span>
+            </>
+          ) : (
+            <span className="text-xs text-zinc-300">
+              Предпросмотр вашей трансляции
+            </span>
+          )}
+        </div>
+
+        <div className="pointer-events-auto flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void togglePip()}
+            title="Картинка в картинке (PiP)"
+            className={`flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 backdrop-blur-md transition ${
+              isPip
+                ? "bg-[#3b82f6] text-white"
+                : "bg-black/70 text-zinc-200 hover:bg-black/90"
+            }`}
+          >
+            <PictureInPicture2 className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void toggleFullscreen()}
+            title={isFullscreen ? "Выйти из полного экрана" : "На весь экран"}
+            className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-black/70 text-zinc-200 backdrop-blur-md transition hover:bg-black/90"
+          >
+            {isFullscreen ? (
+              <Minimize2 className="h-4 w-4" />
+            ) : (
+              <Maximize2 className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

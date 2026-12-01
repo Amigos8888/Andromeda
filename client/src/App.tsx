@@ -1,0 +1,81 @@
+import { useEffect } from "react";
+import { CallStage } from "./components/CallStage";
+import { ChatPanel } from "./components/ChatPanel";
+import { ControlDock } from "./components/ControlDock";
+import { IncomingCallModal } from "./components/IncomingCallModal";
+import { InviteModal } from "./components/InviteModal";
+import { OnboardingModal } from "./components/OnboardingModal";
+import { SettingsModal } from "./components/SettingsModal";
+import { Sidebar } from "./components/Sidebar";
+import { StreamConfigModal } from "./components/StreamConfigModal";
+import { UpdateToast } from "./components/UpdateToast";
+import { useAppStore } from "./store/useAppStore";
+
+export function App() {
+  const profile = useAppStore((s) => s.profile);
+  const toasts = useAppStore((s) => s.toasts);
+  const initializeApp = useAppStore((s) => s.initializeApp);
+  const dismissToast = useAppStore((s) => s.dismissToast);
+
+  useEffect(() => {
+    initializeApp();
+  }, [initializeApp]);
+
+  if (!profile) {
+    return (
+      <>
+        <OnboardingModal />
+        <UpdateToast />
+      </>
+    );
+  }
+
+  return (
+    <div className="relative flex h-screen w-screen overflow-hidden bg-[#0d0f12] text-zinc-100">
+      {/* Левая панель 240px */}
+      <Sidebar />
+
+      {/* Центральная зона + сворачиваемый чат + нижний док */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <CallStage />
+          <ChatPanel />
+        </div>
+        <ControlDock />
+      </div>
+
+      {/* Модальные окна */}
+      <IncomingCallModal />
+      <StreamConfigModal />
+      <InviteModal />
+      <SettingsModal />
+
+      {/* Уведомление об OTA-обновлении */}
+      <UpdateToast />
+
+      {/* Компактные уведомления (Toasts) */}
+      {toasts.length > 0 && (
+        <div className="pointer-events-none fixed bottom-20 right-5 z-50 flex flex-col gap-2">
+          {toasts.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => dismissToast(t.id)}
+              className={`pointer-events-auto rounded-xl border px-3.5 py-2 text-left text-xs font-medium shadow-xl backdrop-blur-md transition ${
+                t.tone === "success"
+                  ? "border-[#10b981]/30 bg-[#14171c]/95 text-[#10b981]"
+                  : t.tone === "error"
+                    ? "border-red-500/30 bg-[#14171c]/95 text-red-400"
+                    : "border-white/[0.08] bg-[#14171c]/95 text-zinc-200"
+              }`}
+            >
+              {t.text}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

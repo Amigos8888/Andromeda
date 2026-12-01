@@ -1,0 +1,804 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import * as nip44 from "nostr-tools/nip44";
+import {
+  finalizeEvent,
+  verifyEvent,
+  type Event as NostrEvent,
+} from "nostr-tools/pure";
+import { bytesToHex, hexToBytes, utf8Encoder } from "nostr-tools/utils";
+import {
+  DEFAULT_NOSTR_RELAYS,
+  type RelayHealth,
+  type UserProfile,
+} from "../types/app";
+import type {
+  DirectSignalBody,
+  DirectSignalEnvelope,
+  IncomingStatusBeacon,
+  IncomingVerifiedSignal,
+  OnlineStatus,
+  PresenceStatus,
+  RTCIceCandidatePayload,
+  SignalScope,
+  StatusBeaconPayload,
+} from "../types/signaling";
+
+const SPARTA_EVENT_KIND = 24242; // NIP-01 Ephemeral Event (не хранится в БД релеев, мгновенный fan-out)
+const INBOX_SUB_ID = "sparta-inbox";
+const STATUS_SUB_ID = "sparta-status";
+
+const PRESENCE_BEACON_INTERVAL_MS = 25_000;
+const ICE_BATCH_DELAY_MS = 140;
+const ICE_BATCH_MAX_SIZE = 12;
+const EVENT_MAX_AGE_SEC = 75;
+const SEEN_IDS_LIMIT = 1_200;
+
+export type RelayConnectionState = "disconnected" | "connecting" | "connected";
+
+type SignalListener = (signal: IncomingVerifiedSignal) => void;
+type StatusBeaconListener = (beacon: IncomingStatusBeacon) => void;
+type RelayHealthListener = (
+  state: RelayConnectionState,
+  relays: RelayHealth[]
+) => void;
+
+interface ManagedRelaySocket {
+  url: string;
+  ws: WebSocket | null;
+  status: "connecting" | "connected" | "disconnected";
+  latencyMs: number | null;
+  reconnectAttempts: number;
+  reconnectTimer: number | null;
+  connectedAt: number;
+}
+
+interface IceBatchBucket {
+  scope: SignalScope;
+  roomId?: string;
+  targetId: string;
+  candidates: RTCIceCandidatePayload[];
+  timer: number | null;
+}
+
+function normalizeId(userId: string): string {
+  return userId.trim().toLowerCase();
+}
+
+function sha256Bytes(text: string): Uint8Array {
+  return sha256(utf8Encoder.encode(text));
+}
+
+function sha256Hex(text: string): string {
+  return bytesToHex(sha256Bytes(text));
+}
+
+function inboxTagHash(userId: string): string {
+  return sha256Hex(`sparta:v2:inbox:${normalizeId(userId)}`);
+}
+
+function statusTagHash(userId: string): string {
+  return sha256Hex(`sparta:v2:status:${normalizeId(userId)}`);
+}
+
+function bootstrapEncryptionKey(userId: string): Uint8Array {
+  return sha256Bytes(`sparta:v2:bootstrap-key:${normalizeId(userId)}`);
+}
+
+function statusEncryptionKey(userId: string): Uint8Array {
+  return sha256Bytes(`sparta:v2:status-key:${normalizeId(userId)}`);
+}
+
+/**
+ * Бессерверный транспорт сигналинга и онлайн-статусов поверх публичных релеев Nostr.
+ * - Работает «из коробки» сразу после запуска .exe (0 регистраций, 0 серверов, 0 URL)
+ * - Параллельное подключение к 6 проверенным публичным релеям (отказоустойчивость + 50–100 мс доставка)
+ * - Шифрование NIP-44 v2 (авто-апгрейд до ECDH secp256k1 при получении публичного ключа друга)
+ * - Коалесцирование ICE-кандидатов в батчи (0 rate-limit от публичных релеев)
+ */
+export class NostrSignalingTransport {
+  private profile: UserProfile | null = null;
+  private secretKey: Uint8Array | null = null;
+  private selfInboxHash = "";
+  private selfStatusHash = "";
+  private selfStatus: OnlineStatus = "online";
+  private selfRoomId: string | null = null;
+
+  private relayUrls: string[] = [...DEFAULT_NOSTR_RELAYS];
+  private relays = new Map<string, ManagedRelaySocket>();
+  private friendIds = new Map<string, string>(); // normalizedId -> display userId
+  private friendHashToId = new Map<string, string>(); // statusTagHash -> display userId
+  private knownPubkeys = new Map<string, string>(); // normalizedId -> 64-hex pubkey
+
+  private seenEventIds = new Set<string>();
+  private iceBatches = new Map<string, IceBatchBucket>();
+  private beaconTimer: number | null = null;
+  private running = false;
+
+  private signalListeners = new Set<SignalListener>();
+  private statusListeners = new Set<StatusBeaconListener>();
+  private healthListeners = new Set<RelayHealthListener>();
+
+  public onSignal(listener: SignalListener): () => void {
+    this.signalListeners.add(listener);
+    return () => {
+      this.signalListeners.delete(listener);
+    };
+  }
+
+  public onStatusBeacon(listener: StatusBeaconListener): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  public onHealthChange(listener: RelayHealthListener): () => void {
+    this.healthListeners.add(listener);
+    listener(this.computeOverallState(), this.getRelaySnapshot());
+    return () => {
+      this.healthListeners.delete(listener);
+    };
+  }
+
+  public getConnectedCount(): number {
+    let count = 0;
+    for (const r of this.relays.values()) {
+      if (r.status === "connected") count += 1;
+    }
+    return count;
+  }
+
+  public getRelaySnapshot(): RelayHealth[] {
+    return Array.from(this.relays.values()).map((r) => ({
+      url: r.url,
+      status: r.status,
+      latencyMs: r.latencyMs,
+    }));
+  }
+
+  public start(
+    profile: UserProfile,
+    relays: string[],
+    initialFriends: Array<{ userId: string; nostrPubkey?: string }>
+  ): void {
+    this.stop();
+
+    this.profile = profile;
+    this.secretKey = hexToBytes(profile.nostrSecretKeyHex);
+    this.selfInboxHash = inboxTagHash(profile.userId);
+    this.selfStatusHash = statusTagHash(profile.userId);
+    this.running = true;
+
+    const cleanRelays = relays
+      .map((u) => u.trim())
+      .filter((u) => u.startsWith("wss://") || u.startsWith("ws://"));
+    this.relayUrls =
+      cleanRelays.length > 0 ? Array.from(new Set(cleanRelays)) : [...DEFAULT_NOSTR_RELAYS];
+
+    this.syncFriends(initialFriends, false);
+
+    for (const url of this.relayUrls) {
+      const managed: ManagedRelaySocket = {
+        url,
+        ws: null,
+        status: "connecting",
+        latencyMs: null,
+        reconnectAttempts: 0,
+        reconnectTimer: null,
+        connectedAt: 0,
+      };
+      this.relays.set(url, managed);
+      this.connectRelay(managed);
+    }
+
+    this.emitHealth();
+    this.startStatusBeaconLoop();
+  }
+
+  public updateProfile(
+    profile: UserProfile,
+    status: OnlineStatus,
+    roomId: string | null
+  ): void {
+    this.profile = profile;
+    this.secretKey = hexToBytes(profile.nostrSecretKeyHex);
+    this.selfInboxHash = inboxTagHash(profile.userId);
+    this.selfStatusHash = statusTagHash(profile.userId);
+    this.selfStatus = status;
+    this.selfRoomId = roomId;
+    this.publishOwnStatus(status, roomId);
+  }
+
+  public setSelfPresence(status: OnlineStatus, roomId: string | null): void {
+    this.selfStatus = status;
+    this.selfRoomId = roomId;
+    this.publishOwnStatus(status, roomId);
+  }
+
+  public rememberPeerPubkey(userId: string, pubkey?: string): void {
+    if (!pubkey || pubkey.length !== 64) return;
+    this.knownPubkeys.set(normalizeId(userId), pubkey);
+  }
+
+  public syncFriends(
+    friends: Array<{ userId: string; nostrPubkey?: string }>,
+    probeNew = true
+  ): void {
+    const prevSet = new Set(this.friendIds.keys());
+    this.friendIds.clear();
+    this.friendHashToId.clear();
+
+    const newlyAdded: string[] = [];
+
+    for (const f of friends) {
+      const norm = normalizeId(f.userId);
+      this.friendIds.set(norm, f.userId);
+      this.friendHashToId.set(statusTagHash(f.userId), f.userId);
+      if (f.nostrPubkey && f.nostrPubkey.length === 64) {
+        this.knownPubkeys.set(norm, f.nostrPubkey);
+      }
+      if (!prevSet.has(norm)) {
+        newlyAdded.push(f.userId);
+      }
+    }
+
+    // Обновляем подписку на статусы друзей на всех активных релеях
+    for (const managed of this.relays.values()) {
+      if (managed.ws && managed.ws.readyState === WebSocket.OPEN) {
+        this.subscribeFriendStatuses(managed.ws);
+      }
+    }
+
+    if (probeNew && newlyAdded.length > 0) {
+      for (const targetId of newlyAdded) {
+        this.probeFriend(targetId);
+      }
+    }
+  }
+
+  public probeFriend(targetId: string): void {
+    if (!this.profile) return;
+    this.sendDirect(targetId, {
+      type: "presence_probe",
+      from: {
+        userId: this.profile.userId,
+        nickname: this.profile.nickname,
+        avatarColor: this.profile.avatarColor,
+        nostrPubkey: this.profile.nostrPubkey,
+      },
+      status: this.selfStatus,
+      roomId: this.selfRoomId,
+    });
+  }
+
+  public probeAllFriends(): void {
+    for (const userId of this.friendIds.values()) {
+      this.probeFriend(userId);
+    }
+  }
+
+  /**
+   * Отправляет зашифрованный NIP-44 сигнал конкретному пользователю по его ID (Ник#1234).
+   */
+  public sendDirect(
+    targetId: string,
+    body: DirectSignalBody,
+    explicitPubkey?: string
+  ): boolean {
+    if (!this.profile || !this.secretKey || !this.running) return false;
+
+    const normTarget = normalizeId(targetId);
+    if (normTarget === normalizeId(this.profile.userId)) return false;
+
+    const targetPubkey = explicitPubkey ?? this.knownPubkeys.get(normTarget);
+    const envelope: DirectSignalEnvelope = {
+      v: 2,
+      fromId: this.profile.userId,
+      toId: targetId,
+      ts: Date.now(),
+      body,
+    };
+
+    const plaintext = JSON.stringify(envelope);
+    let ciphertext: string;
+    let encMode: "nip44" | "id";
+
+    if (targetPubkey && targetPubkey.length === 64) {
+      const convKey = nip44.getConversationKey(this.secretKey, targetPubkey);
+      ciphertext = nip44.encrypt(plaintext, convKey);
+      encMode = "nip44";
+    } else {
+      const key = bootstrapEncryptionKey(targetId);
+      ciphertext = nip44.encrypt(plaintext, key);
+      encMode = "id";
+    }
+
+    const event = finalizeEvent(
+      {
+        kind: SPARTA_EVENT_KIND,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [
+          ["p", inboxTagHash(targetId)],
+          ["enc", encMode],
+        ],
+        content: ciphertext,
+      },
+      this.secretKey
+    );
+
+    return this.broadcastEvent(event);
+  }
+
+  /**
+   * Батчинг ICE-кандидатов (140 мс окно): вместо 20 событий на пир уходит 1–2,
+   * полностью исключая rate-limit на публичных Nostr-релеях.
+   */
+  public queueIceCandidate(
+    scope: SignalScope,
+    roomId: string | undefined,
+    targetId: string,
+    candidate: RTCIceCandidatePayload
+  ): void {
+    const key = `${scope}:${roomId ?? ""}:${normalizeId(targetId)}`;
+    let bucket = this.iceBatches.get(key);
+    if (!bucket) {
+      bucket = {
+        scope,
+        roomId,
+        targetId,
+        candidates: [],
+        timer: null,
+      };
+      this.iceBatches.set(key, bucket);
+    }
+
+    bucket.candidates.push(candidate);
+
+    if (bucket.candidates.length >= ICE_BATCH_MAX_SIZE) {
+      this.flushIceBucket(key);
+      return;
+    }
+
+    if (bucket.timer === null) {
+      bucket.timer = window.setTimeout(() => {
+        this.flushIceBucket(key);
+      }, ICE_BATCH_DELAY_MS);
+    }
+  }
+
+  public publishOwnStatus(
+    status: PresenceStatus,
+    roomId: string | null = this.selfRoomId
+  ): void {
+    if (!this.profile || !this.secretKey || !this.running) return;
+
+    const payload: StatusBeaconPayload = {
+      kind: "status_beacon",
+      userId: this.profile.userId,
+      nickname: this.profile.nickname,
+      avatarColor: this.profile.avatarColor,
+      status,
+      roomId,
+      ts: Date.now(),
+    };
+
+    const key = statusEncryptionKey(this.profile.userId);
+    const ciphertext = nip44.encrypt(JSON.stringify(payload), key);
+
+    const event = finalizeEvent(
+      {
+        kind: SPARTA_EVENT_KIND,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [
+          ["p", this.selfStatusHash],
+          ["enc", "status"],
+        ],
+        content: ciphertext,
+      },
+      this.secretKey
+    );
+
+    this.broadcastEvent(event);
+  }
+
+  public announceOfflineGracefully(): void {
+    if (!this.running) return;
+    this.publishOwnStatus("offline", null);
+  }
+
+  public stop(): void {
+    this.running = false;
+    if (this.beaconTimer !== null) {
+      window.clearInterval(this.beaconTimer);
+      this.beaconTimer = null;
+    }
+
+    for (const bucket of this.iceBatches.values()) {
+      if (bucket.timer !== null) {
+        window.clearTimeout(bucket.timer);
+      }
+    }
+    this.iceBatches.clear();
+
+    for (const managed of this.relays.values()) {
+      if (managed.reconnectTimer !== null) {
+        window.clearTimeout(managed.reconnectTimer);
+        managed.reconnectTimer = null;
+      }
+      if (managed.ws) {
+        managed.ws.onopen = null;
+        managed.ws.onmessage = null;
+        managed.ws.onerror = null;
+        managed.ws.onclose = null;
+        try {
+          managed.ws.close(1000, "Sparta stop");
+        } catch {
+          // Игнорируем
+        }
+        managed.ws = null;
+      }
+      managed.status = "disconnected";
+    }
+    this.relays.clear();
+    this.emitHealth();
+  }
+
+  private flushIceBucket(key: string): void {
+    const bucket = this.iceBatches.get(key);
+    if (!bucket) return;
+    if (bucket.timer !== null) {
+      window.clearTimeout(bucket.timer);
+      bucket.timer = null;
+    }
+    this.iceBatches.delete(key);
+
+    if (bucket.candidates.length === 0) return;
+
+    this.sendDirect(bucket.targetId, {
+      type: "rtc_ice_batch",
+      scope: bucket.scope,
+      roomId: bucket.roomId,
+      candidates: bucket.candidates,
+    });
+  }
+
+  private connectRelay(managed: ManagedRelaySocket): void {
+    if (!this.running) return;
+
+    const startedAt = performance.now();
+    managed.status = "connecting";
+    this.emitHealth();
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(managed.url);
+    } catch {
+      managed.status = "disconnected";
+      this.scheduleRelayReconnect(managed);
+      return;
+    }
+
+    managed.ws = ws;
+
+    ws.onopen = () => {
+      if (!this.running || managed.ws !== ws) return;
+      const wasFirstConnected = this.getConnectedCount() === 0;
+      managed.status = "connected";
+      managed.latencyMs = Math.round(performance.now() - startedAt);
+      managed.reconnectAttempts = 0;
+      managed.connectedAt = Date.now();
+
+      this.subscribeOwnInbox(ws);
+      this.subscribeFriendStatuses(ws);
+      this.emitHealth();
+
+      // Как только подключился релей — объявляем статус и опрашиваем друзей
+      if (wasFirstConnected) {
+        window.setTimeout(() => {
+          if (!this.running) return;
+          this.publishOwnStatus(this.selfStatus, this.selfRoomId);
+          this.probeAllFriends();
+        }, 250);
+        // Повторный опрос через 2.5 сек, когда подключатся остальные резервные релеи
+        window.setTimeout(() => {
+          if (!this.running) return;
+          this.publishOwnStatus(this.selfStatus, this.selfRoomId);
+          this.probeAllFriends();
+        }, 2_500);
+      } else {
+        this.publishOwnStatus(this.selfStatus, this.selfRoomId);
+      }
+    };
+
+    ws.onmessage = (event) => {
+      if (!this.running || managed.ws !== ws) return;
+      if (typeof event.data !== "string") return;
+      this.handleRelayMessage(event.data);
+    };
+
+    ws.onerror = () => {
+      // Переподключение выполняется в onclose
+    };
+
+    ws.onclose = () => {
+      if (managed.ws !== ws) return;
+      managed.ws = null;
+      managed.status = "disconnected";
+      managed.latencyMs = null;
+      this.emitHealth();
+
+      if (this.running) {
+        this.scheduleRelayReconnect(managed);
+      }
+    };
+  }
+
+  private scheduleRelayReconnect(managed: ManagedRelaySocket): void {
+    if (managed.reconnectTimer !== null) {
+      window.clearTimeout(managed.reconnectTimer);
+    }
+    const delay = Math.min(
+      1_500 * Math.pow(1.7, managed.reconnectAttempts),
+      20_000
+    );
+    managed.reconnectAttempts += 1;
+
+    managed.reconnectTimer = window.setTimeout(() => {
+      managed.reconnectTimer = null;
+      if (this.running) {
+        this.connectRelay(managed);
+      }
+    }, Math.round(delay + Math.random() * 600));
+  }
+
+  private subscribeOwnInbox(ws: WebSocket): void {
+    if (!this.selfInboxHash || ws.readyState !== WebSocket.OPEN) return;
+    const since = Math.floor(Date.now() / 1000) - 10;
+    try {
+      ws.send(
+        JSON.stringify([
+          "REQ",
+          INBOX_SUB_ID,
+          {
+            kinds: [SPARTA_EVENT_KIND],
+            "#p": [this.selfInboxHash],
+            since,
+          },
+        ])
+      );
+    } catch {
+      // Игнорируем
+    }
+  }
+
+  private subscribeFriendStatuses(ws: WebSocket): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const hashes = Array.from(this.friendHashToId.keys());
+    if (hashes.length === 0) {
+      try {
+        ws.send(JSON.stringify(["CLOSE", STATUS_SUB_ID]));
+      } catch {
+        // Игнорируем
+      }
+      return;
+    }
+
+    const since = Math.floor(Date.now() / 1000) - 10;
+    try {
+      ws.send(
+        JSON.stringify([
+          "REQ",
+          STATUS_SUB_ID,
+          {
+            kinds: [SPARTA_EVENT_KIND],
+            "#p": hashes,
+            since,
+          },
+        ])
+      );
+    } catch {
+      // Игнорируем
+    }
+  }
+
+  private broadcastEvent(event: NostrEvent): boolean {
+    const serialized = JSON.stringify(["EVENT", event]);
+    let sentCount = 0;
+
+    for (const managed of this.relays.values()) {
+      if (managed.ws && managed.ws.readyState === WebSocket.OPEN) {
+        try {
+          managed.ws.send(serialized);
+          sentCount += 1;
+        } catch {
+          // Игнорируем ошибку отдельного релея — доставят остальные
+        }
+      }
+    }
+
+    return sentCount > 0;
+  }
+
+  private handleRelayMessage(raw: string): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    if (!Array.isArray(parsed) || parsed[0] !== "EVENT" || parsed.length < 3) {
+      return;
+    }
+
+    const subId = parsed[1];
+    const event = parsed[2] as NostrEvent;
+    if (!event || typeof event.id !== "string" || event.kind !== SPARTA_EVENT_KIND) {
+      return;
+    }
+
+    if (!this.profile || !this.secretKey) return;
+
+    // Отбрасываем собственное эхо и дубликаты с других релеев
+    if (event.pubkey === this.profile.nostrPubkey) return;
+    if (this.seenEventIds.has(event.id)) return;
+    this.rememberSeenEventId(event.id);
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (Math.abs(nowSec - event.created_at) > EVENT_MAX_AGE_SEC) {
+      return;
+    }
+
+    if (!verifyEvent(event)) {
+      return;
+    }
+
+    const encTag = event.tags.find((t) => t[0] === "enc")?.[1];
+
+    if (subId === STATUS_SUB_ID || encTag === "status") {
+      this.handleIncomingStatusEvent(event);
+      return;
+    }
+
+    if (subId === INBOX_SUB_ID || encTag === "nip44" || encTag === "id") {
+      this.handleIncomingDirectEvent(event, encTag === "nip44" ? "nip44" : "id");
+    }
+  }
+
+  private handleIncomingDirectEvent(
+    event: NostrEvent,
+    encMode: "nip44" | "id"
+  ): void {
+    if (!this.profile || !this.secretKey) return;
+
+    let plaintext: string;
+    try {
+      const key =
+        encMode === "nip44"
+          ? nip44.getConversationKey(this.secretKey, event.pubkey)
+          : bootstrapEncryptionKey(this.profile.userId);
+      plaintext = nip44.decrypt(event.content, key);
+    } catch {
+      return;
+    }
+
+    let envelope: DirectSignalEnvelope;
+    try {
+      envelope = JSON.parse(plaintext) as DirectSignalEnvelope;
+    } catch {
+      return;
+    }
+
+    if (
+      envelope.v !== 2 ||
+      typeof envelope.fromId !== "string" ||
+      typeof envelope.toId !== "string" ||
+      normalizeId(envelope.toId) !== normalizeId(this.profile.userId)
+    ) {
+      return;
+    }
+
+    // Сохраняем реальный публичный ключ отправителя для последующего ECDH NIP-44
+    this.knownPubkeys.set(normalizeId(envelope.fromId), event.pubkey);
+
+    const verified: IncomingVerifiedSignal = {
+      fromId: envelope.fromId,
+      fromPubkey: event.pubkey,
+      encryptedMode: encMode,
+      body: envelope.body,
+    };
+
+    for (const listener of this.signalListeners) {
+      listener(verified);
+    }
+  }
+
+  private handleIncomingStatusEvent(event: NostrEvent): void {
+    const pTag = event.tags.find((t) => t[0] === "p")?.[1];
+    if (!pTag) return;
+
+    const friendUserId = this.friendHashToId.get(pTag);
+    if (!friendUserId) return;
+
+    let plaintext: string;
+    try {
+      const key = statusEncryptionKey(friendUserId);
+      plaintext = nip44.decrypt(event.content, key);
+    } catch {
+      return;
+    }
+
+    let payload: StatusBeaconPayload;
+    try {
+      payload = JSON.parse(plaintext) as StatusBeaconPayload;
+    } catch {
+      return;
+    }
+
+    if (
+      payload.kind !== "status_beacon" ||
+      normalizeId(payload.userId) !== normalizeId(friendUserId)
+    ) {
+      return;
+    }
+
+    this.knownPubkeys.set(normalizeId(payload.userId), event.pubkey);
+
+    const beacon: IncomingStatusBeacon = {
+      userId: payload.userId,
+      pubkey: event.pubkey,
+      nickname: payload.nickname,
+      avatarColor: payload.avatarColor,
+      status: payload.status,
+      roomId: payload.roomId,
+      ts: payload.ts,
+    };
+
+    for (const listener of this.statusListeners) {
+      listener(beacon);
+    }
+  }
+
+  private startStatusBeaconLoop(): void {
+    if (this.beaconTimer !== null) {
+      window.clearInterval(this.beaconTimer);
+    }
+    this.beaconTimer = window.setInterval(() => {
+      if (!this.running || this.getConnectedCount() === 0) return;
+      this.publishOwnStatus(this.selfStatus, this.selfRoomId);
+    }, PRESENCE_BEACON_INTERVAL_MS);
+  }
+
+  private rememberSeenEventId(id: string): void {
+    this.seenEventIds.add(id);
+    if (this.seenEventIds.size > SEEN_IDS_LIMIT) {
+      const first = this.seenEventIds.values().next().value;
+      if (first) {
+        this.seenEventIds.delete(first);
+      }
+    }
+  }
+
+  private computeOverallState(): RelayConnectionState {
+    if (!this.running || this.relays.size === 0) return "disconnected";
+    let connected = 0;
+    let connecting = 0;
+    for (const r of this.relays.values()) {
+      if (r.status === "connected") connected += 1;
+      else if (r.status === "connecting") connecting += 1;
+    }
+    if (connected > 0) return "connected";
+    if (connecting > 0) return "connecting";
+    return "disconnected";
+  }
+
+  private emitHealth(): void {
+    const state = this.computeOverallState();
+    const snapshot = this.getRelaySnapshot();
+    for (const listener of this.healthListeners) {
+      listener(state, snapshot);
+    }
+  }
+}
+
+export const nostrSignaling = new NostrSignalingTransport();

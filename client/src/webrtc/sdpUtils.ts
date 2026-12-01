@@ -1,0 +1,282 @@
+export interface SdpTuningOptions {
+  opusBitrateKbps: number;
+  videoMaxBitrateMbps: number;
+  preferHardwareVideoCodecs: boolean;
+}
+
+interface CodecInfo {
+  pt: string;
+  name: string;
+  fmtp: string;
+  rtxPt?: string;
+}
+
+function splitSdpSections(sdp: string): string[] {
+  const normalized = sdp.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const sections: string[][] = [[]];
+
+  for (const line of lines) {
+    if (line.startsWith("m=")) {
+      sections.push([line]);
+    } else {
+      const current = sections[sections.length - 1];
+      if (current) {
+        current.push(line);
+      }
+    }
+  }
+
+  return sections.map((sec) => sec.join("\r\n"));
+}
+
+function tuneAudioSection(
+  section: string,
+  bitrateKbps: number,
+  isGameAudio: boolean
+): string {
+  const lines = section.split("\r\n");
+  let opusPt: string | null = null;
+
+  for (const line of lines) {
+    const match = /^a=rtpmap:(\d+)\s+opus\/48000/i.exec(line);
+    if (match && match[1]) {
+      opusPt = match[1];
+      break;
+    }
+  }
+
+  if (!opusPt) {
+    return section;
+  }
+
+  const targetBps = isGameAudio
+    ? 192_000
+    : Math.max(32_000, Math.min(160_000, Math.round(bitrateKbps * 1_000)));
+
+  const desiredParams: Record<string, string> = {
+    minptime: "10",
+    useinbandfec: "1",
+    usedtx: "0",
+    cbr: "0",
+    stereo: isGameAudio ? "1" : "0",
+    "sprop-stereo": isGameAudio ? "1" : "0",
+    maxaveragebitrate: String(targetBps),
+  };
+
+  const fmtpPrefix = `a=fmtp:${opusPt} `;
+  let foundFmtp = false;
+
+  const updated = lines.map((line) => {
+    if (!line.startsWith(fmtpPrefix)) {
+      return line;
+    }
+    foundFmtp = true;
+    const rawParams = line.slice(fmtpPrefix.length).split(";");
+    const paramMap = new Map<string, string>();
+    for (const pair of rawParams) {
+      const trimmed = pair.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq > 0) {
+        paramMap.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim());
+      }
+    }
+    for (const [k, v] of Object.entries(desiredParams)) {
+      paramMap.set(k, v);
+    }
+    const merged = Array.from(paramMap.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join(";");
+    return `${fmtpPrefix}${merged}`;
+  });
+
+  if (!foundFmtp) {
+    const rtpmapIndex = updated.findIndex((l) =>
+      l.startsWith(`a=rtpmap:${opusPt} `)
+    );
+    const merged = Object.entries(desiredParams)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(";");
+    if (rtpmapIndex >= 0) {
+      updated.splice(rtpmapIndex + 1, 0, `${fmtpPrefix}${merged}`);
+    }
+  }
+
+  return updated.join("\r\n");
+}
+
+function codecHardwarePriority(codec: CodecInfo): number {
+  const upper = codec.name.toUpperCase();
+  // H264 High / Constrained Baseline имеет повсеместный аппаратный NVENC/QSV/AMF encode & decode
+  if (upper === "H264") {
+    if (codec.fmtp.includes("profile-level-id=640")) return 0; // High profile (четкость 2K/4K)
+    if (codec.fmtp.includes("profile-level-id=42e0")) return 1; // Constrained Baseline
+    return 2;
+  }
+  if (upper === "H265" || upper === "HEVC") return 3;
+  if (upper === "AV1" || upper === "AV1X") return 4;
+  if (upper === "VP9") return 5;
+  if (upper === "VP8") return 6;
+  return 50;
+}
+
+function tuneVideoSection(
+  section: string,
+  maxBitrateMbps: number,
+  preferHardwareCodecs: boolean
+): string {
+  const lines = section.split("\r\n");
+  const mLine = lines[0];
+  if (!mLine || !mLine.startsWith("m=video ")) {
+    return section;
+  }
+
+  const mParts = mLine.split(" ");
+  if (mParts.length < 4) {
+    return section;
+  }
+
+  const headerParts = mParts.slice(0, 3);
+  const originalPayloadTypes = mParts.slice(3);
+
+  const rtpmapByPt = new Map<string, string>();
+  const fmtpByPt = new Map<string, string>();
+
+  for (const line of lines) {
+    const rtpMatch = /^a=rtpmap:(\d+)\s+([^/\s]+)/i.exec(line);
+    if (rtpMatch && rtpMatch[1] && rtpMatch[2]) {
+      rtpmapByPt.set(rtpMatch[1], rtpMatch[2]);
+    }
+    const fmtpMatch = /^a=fmtp:(\d+)\s+(.+)$/i.exec(line);
+    if (fmtpMatch && fmtpMatch[1] && fmtpMatch[2]) {
+      fmtpByPt.set(fmtpMatch[1], fmtpMatch[2]);
+    }
+  }
+
+  // Привязываем RTX (retransmission) payload types к их основным видеокодекам
+  const rtxByPrimaryPt = new Map<string, string>();
+  const rtxSet = new Set<string>();
+  for (const [pt, name] of rtpmapByPt.entries()) {
+    if (name.toLowerCase() === "rtx") {
+      const fmtp = fmtpByPt.get(pt) ?? "";
+      const aptMatch = /apt=(\d+)/i.exec(fmtp);
+      if (aptMatch && aptMatch[1]) {
+        rtxByPrimaryPt.set(aptMatch[1], pt);
+        rtxSet.add(pt);
+      }
+    }
+  }
+
+  let orderedPayloadTypes = originalPayloadTypes;
+  let primaryVideoPt: string | null = null;
+
+  if (preferHardwareCodecs) {
+    const primaryCodecs: CodecInfo[] = [];
+    const auxiliaryPts: string[] = [];
+
+    for (const pt of originalPayloadTypes) {
+      if (rtxSet.has(pt)) continue;
+      const name = rtpmapByPt.get(pt) ?? "";
+      const upper = name.toUpperCase();
+      if (
+        upper === "RED" ||
+        upper === "ULPFEC" ||
+        upper === "FLEXFEC-03" ||
+        !name
+      ) {
+        auxiliaryPts.push(pt);
+      } else {
+        primaryCodecs.push({
+          pt,
+          name,
+          fmtp: fmtpByPt.get(pt) ?? "",
+          rtxPt: rtxByPrimaryPt.get(pt),
+        });
+      }
+    }
+
+    primaryCodecs.sort(
+      (a, b) => codecHardwarePriority(a) - codecHardwarePriority(b)
+    );
+
+    const rebuilt: string[] = [];
+    for (const codec of primaryCodecs) {
+      rebuilt.push(codec.pt);
+      if (codec.rtxPt) {
+        rebuilt.push(codec.rtxPt);
+      }
+    }
+    for (const aux of auxiliaryPts) {
+      rebuilt.push(aux);
+    }
+
+    if (rebuilt.length > 0) {
+      orderedPayloadTypes = rebuilt;
+      primaryVideoPt = primaryCodecs[0]?.pt ?? null;
+    }
+  }
+
+  const maxKbps = Math.max(4_000, Math.min(40_000, Math.round(maxBitrateMbps * 1_000)));
+  const startKbps = Math.min(maxKbps, Math.max(3_500, Math.round(maxKbps * 0.45)));
+  const minKbps = 1_500;
+
+  const updatedLines = [...lines];
+  updatedLines[0] = [...headerParts, ...orderedPayloadTypes].join(" ");
+
+  // Выставляем потолок битрейта b=AS для видеосекции (удаляем старый b=AS если был)
+  const filteredLines = updatedLines.filter((line) => !line.startsWith("b=AS:"));
+  const cLineIdx = filteredLines.findIndex((l) => l.startsWith("c="));
+  const insertAt = cLineIdx >= 0 ? cLineIdx + 1 : 1;
+  filteredLines.splice(insertAt, 0, `b=AS:${maxKbps}`);
+
+  // Прописываем подсказки начального/максимального битрейта libwebrtc на приоритетный кодек
+  if (primaryVideoPt) {
+    const fmtpPrefix = `a=fmtp:${primaryVideoPt} `;
+    const idx = filteredLines.findIndex((l) => l.startsWith(fmtpPrefix));
+    const bitrateHints = `x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
+    if (idx >= 0) {
+      const existing = filteredLines[idx] ?? "";
+      if (!existing.includes("x-google-max-bitrate")) {
+        filteredLines[idx] = `${existing};${bitrateHints}`;
+      }
+    } else {
+      const rtpIdx = filteredLines.findIndex((l) =>
+        l.startsWith(`a=rtpmap:${primaryVideoPt} `)
+      );
+      if (rtpIdx >= 0) {
+        filteredLines.splice(rtpIdx + 1, 0, `${fmtpPrefix}${bitrateHints}`);
+      }
+    }
+  }
+
+  return filteredLines.join("\r\n");
+}
+
+/**
+ * Оптимизирует локальный/удаленный SDP:
+ * - Opus 64–128 kbps, 10ms фрейминг, FEC для речи + 192 kbps stereo для аудио стрима игры
+ * - Приоритет аппаратных видеокодеков (H264 NVENC/QSV/AMF, H265/HEVC, AV1) и высокий стартовый битрейт для 2K/4K 60–120 FPS
+ */
+export function tuneSdpForSparta(sdp: string, options: SdpTuningOptions): string {
+  const sections = splitSdpSections(sdp);
+  let audioSectionCount = 0;
+
+  const tuned = sections.map((section) => {
+    if (section.startsWith("m=audio ")) {
+      const isGameAudio = audioSectionCount > 0;
+      audioSectionCount += 1;
+      return tuneAudioSection(section, options.opusBitrateKbps, isGameAudio);
+    }
+    if (section.startsWith("m=video ")) {
+      return tuneVideoSection(
+        section,
+        options.videoMaxBitrateMbps,
+        options.preferHardwareVideoCodecs
+      );
+    }
+    return section;
+  });
+
+  return tuned.join("\r\n");
+}

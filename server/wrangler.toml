@@ -1,0 +1,23 @@
+name = "sparta-signaling"
+main = "src/index.ts"
+compatibility_date = "2026-04-01"
+workers_dev = true
+
+[observability]
+enabled = true
+
+[durable_objects]
+bindings = [
+  { name = "SIGNALING_HUB", class_name = "SignalingHub" }
+]
+
+# SQLite-backed Durable Objects доступны на бесплатном тарифе Cloudflare Workers Free Plan
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalingHub"]
+
+# Опциональные переменные окружения (можно оставить пустыми для быстрого запуска):
+# - SPARTA_SERVER_KEY: общий секретный ключ вашей компании друзей (задается через `wrangler secret put SPARTA_SERVER_KEY`)
+# - CF_TURN_TOKEN_ID и CF_TURN_API_TOKEN: для автоматической генерации временных TURN-кредов Cloudflare Realtime TURN (1 ТБ/мес бесплатно)
+[vars]
+APP_ENV = "production"

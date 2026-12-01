@@ -1,0 +1,1708 @@
+import type { Update } from "@tauri-apps/plugin-updater";
+import { create } from "zustand";
+import {
+  nostrSignaling,
+  type RelayConnectionState,
+} from "../services/nostrSignaling";
+import {
+  focusMainWindow,
+  onPttKeyCaptured,
+  onPttState,
+  onTrayAction,
+  setPttConfig,
+  updateCallRuntimeState,
+} from "../services/tauriBridge";
+import {
+  FALLBACK_APP_VERSION,
+  checkForAppUpdate,
+  downloadAndInstallUpdate,
+  getCurrentAppVersion,
+} from "../services/updaterService";
+import {
+  DEFAULT_AUDIO_SETTINGS,
+  DEFAULT_NETWORK_SETTINGS,
+  DEFAULT_NOSTR_RELAYS,
+  DEFAULT_STREAM_CONFIG,
+  type AudioSettings,
+  type ChatMessage,
+  type FriendEntry,
+  type IncomingCallState,
+  type NetworkSettings,
+  type PeerConnectionMeta,
+  type RelayHealth,
+  type RemoteScreenStream,
+  type StreamQualityConfig,
+  type UserProfile,
+} from "../types/app";
+import {
+  CALL_INVITE_TTL_MS,
+  MAX_ROOM_PARTICIPANTS,
+  type IncomingStatusBeacon,
+  type IncomingVerifiedSignal,
+  type OnlineStatus,
+  type RoomParticipant,
+} from "../types/signaling";
+import { ensureProfileKeys, generateUserProfile } from "../utils/identity";
+import { soundFX } from "../utils/sounds";
+import { audioEngine } from "../webrtc/audioEngine";
+import { meshManager } from "../webrtc/meshManager";
+
+const STORAGE_KEYS = {
+  profile: "sparta:profile:v2",
+  legacyProfile: "sparta:profile:v1",
+  friends: "sparta:friends:v2",
+  legacyFriends: "sparta:friends:v1",
+  audio: "sparta:audio:v1",
+  network: "sparta:network:v2",
+  stream: "sparta:stream:v1",
+  streamVolume: "sparta:streamVolume:v1",
+} as const;
+
+const PRESENCE_STALE_MS = 70_000;
+
+function readStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStorage(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Игнорируем переполнение localStorage
+  }
+}
+
+function sameId(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+export interface ToastNotice {
+  id: string;
+  text: string;
+  tone: "info" | "success" | "error";
+}
+
+interface AppStoreState {
+  profile: UserProfile | null;
+  selfStatus: "online" | "dnd";
+  friends: FriendEntry[];
+  audioSettings: AudioSettings;
+  networkSettings: NetworkSettings;
+  streamConfig: StreamQualityConfig;
+  streamVolume: number;
+
+  connectionState: RelayConnectionState;
+  relays: RelayHealth[];
+
+  activeRoomId: string | null;
+  callStartedAt: number | null;
+  participants: RoomParticipant[];
+  pendingCallTargets: string[];
+  incomingCall: IncomingCallState | null;
+  muted: boolean;
+  deafened: boolean;
+  pttHeld: boolean;
+  speakingPeers: Record<string, boolean>;
+  peerMeta: Record<string, PeerConnectionMeta>;
+
+  localScreenStream: MediaStream | null;
+  remoteScreens: Record<string, RemoteScreenStream>;
+  focusedStreamPeerId: string | null;
+
+  chatOpen: boolean;
+  activeChatChannel: string;
+  messagesByChannel: Record<string, ChatMessage[]>;
+  unreadByChannel: Record<string, number>;
+  dmReadyPeers: Record<string, boolean>;
+
+  settingsOpen: boolean;
+  streamConfigOpen: boolean;
+  inviteModalOpen: boolean;
+  capturingPttKey: boolean;
+  toasts: ToastNotice[];
+
+  // Автообновление OTA (tauri-plugin-updater)
+  appVersion: string;
+  updateStatus:
+    | "idle"
+    | "checking"
+    | "available"
+    | "downloading"
+    | "installing"
+    | "up_to_date"
+    | "error";
+  availableUpdate: Update | null;
+  updateVersion: string | null;
+  updateNotes: string | null;
+  updateProgress: number;
+  updateDownloadedBytes: number;
+  updateTotalBytes: number;
+  updateBannerDismissed: boolean;
+  updateError: string | null;
+
+  initialized: boolean;
+  initializeApp: () => void;
+
+  checkForUpdates: (silent?: boolean) => Promise<void>;
+  installAvailableUpdate: () => Promise<void>;
+  dismissUpdateBanner: () => void;
+
+  completeOnboarding: (nickname: string, avatarColor: string) => void;
+  updateProfile: (
+    nickname: string,
+    avatarColor: string,
+    status?: "online" | "dnd"
+  ) => void;
+  addFriend: (targetId: string) => void;
+  removeFriend: (targetId: string) => void;
+  setFriendVolume: (userId: string, volume: number) => void;
+  refreshFriendsPresence: () => void;
+
+  updateAudioSettings: (
+    patch: Partial<AudioSettings>,
+    restartMic?: boolean
+  ) => Promise<void>;
+  updateNetworkSettings: (patch: Partial<NetworkSettings>) => void;
+  setStreamConfig: (patch: Partial<StreamQualityConfig>) => void;
+  setStreamVolume: (volume: number) => void;
+
+  startCall: (targetIds: string[]) => void;
+  inviteToCall: (targetId: string) => void;
+  acceptIncomingCall: () => void;
+  declineIncomingCall: () => void;
+  cancelOutgoingTarget: (targetId: string) => void;
+  leaveCall: () => void;
+
+  toggleMute: () => void;
+  toggleDeafen: () => void;
+  startScreenShare: (config: StreamQualityConfig) => Promise<void>;
+  stopScreenShare: () => void;
+  setFocusedStreamPeerId: (peerId: string | null) => void;
+
+  setChatOpen: (open: boolean) => void;
+  openDmChat: (friendUserId: string) => void;
+  openCallChat: () => void;
+  sendChatText: (text: string) => void;
+  sendChatFile: (file: File) => Promise<void>;
+
+  setSettingsOpen: (open: boolean) => void;
+  setStreamConfigOpen: (open: boolean) => void;
+  setInviteModalOpen: (open: boolean) => void;
+  setCapturingPttKey: (capturing: boolean) => void;
+  pushToast: (text: string, tone?: ToastNotice["tone"]) => void;
+  dismissToast: (id: string) => void;
+}
+
+const rawInitialProfile =
+  readStorage<Partial<UserProfile> | null>(STORAGE_KEYS.profile, null) ??
+  readStorage<Partial<UserProfile> | null>(STORAGE_KEYS.legacyProfile, null);
+const initialProfile = rawInitialProfile
+  ? ensureProfileKeys(rawInitialProfile)
+  : null;
+if (initialProfile) {
+  writeStorage(STORAGE_KEYS.profile, initialProfile);
+}
+
+const rawInitialFriends = readStorage<FriendEntry[]>(
+  STORAGE_KEYS.friends,
+  readStorage<FriendEntry[]>(STORAGE_KEYS.legacyFriends, [])
+);
+const initialFriends: FriendEntry[] = rawInitialFriends.map((f) => ({
+  ...f,
+  status: "offline",
+  roomId: null,
+  volume: typeof f.volume === "number" ? f.volume : 100,
+}));
+
+const initialAudio: AudioSettings = {
+  ...DEFAULT_AUDIO_SETTINGS,
+  ...readStorage<Partial<AudioSettings>>(STORAGE_KEYS.audio, {}),
+};
+
+const storedNetwork = readStorage<Partial<NetworkSettings>>(
+  STORAGE_KEYS.network,
+  {}
+);
+const initialNetwork: NetworkSettings = {
+  ...DEFAULT_NETWORK_SETTINGS,
+  ...storedNetwork,
+  relays:
+    Array.isArray(storedNetwork.relays) && storedNetwork.relays.length > 0
+      ? storedNetwork.relays
+      : [...DEFAULT_NOSTR_RELAYS],
+};
+
+const initialStream: StreamQualityConfig = {
+  ...DEFAULT_STREAM_CONFIG,
+  ...readStorage<Partial<StreamQualityConfig>>(STORAGE_KEYS.stream, {}),
+};
+const initialStreamVolume = readStorage<number>(STORAGE_KEYS.streamVolume, 100);
+
+let unlistenCleanup: Array<() => void> = [];
+let presenceSweepTimer: number | null = null;
+const ringTimeouts = new Map<string, number>();
+let incomingExpireTimer: number | null = null;
+
+function clearRingTimeout(targetId: string): void {
+  const key = targetId.trim().toLowerCase();
+  const handle = ringTimeouts.get(key);
+  if (handle !== undefined) {
+    window.clearTimeout(handle);
+    ringTimeouts.delete(key);
+  }
+}
+
+function clearAllRingTimeouts(): void {
+  for (const handle of ringTimeouts.values()) {
+    window.clearTimeout(handle);
+  }
+  ringTimeouts.clear();
+}
+
+function clearIncomingExpireTimer(): void {
+  if (incomingExpireTimer !== null) {
+    window.clearTimeout(incomingExpireTimer);
+    incomingExpireTimer = null;
+  }
+}
+
+export const useAppStore = create<AppStoreState>((set, get) => ({
+  profile: initialProfile,
+  selfStatus: "online",
+  friends: initialFriends,
+  audioSettings: initialAudio,
+  networkSettings: initialNetwork,
+  streamConfig: initialStream,
+  streamVolume: initialStreamVolume,
+
+  connectionState: "disconnected",
+  relays: initialNetwork.relays.map((url) => ({
+    url,
+    status: "disconnected",
+    latencyMs: null,
+  })),
+
+  activeRoomId: null,
+  callStartedAt: null,
+  participants: [],
+  pendingCallTargets: [],
+  incomingCall: null,
+  muted: false,
+  deafened: false,
+  pttHeld: false,
+  speakingPeers: {},
+  peerMeta: {},
+
+  localScreenStream: null,
+  remoteScreens: {},
+  focusedStreamPeerId: null,
+
+  chatOpen: false,
+  activeChatChannel: "call",
+  messagesByChannel: {},
+  unreadByChannel: {},
+  dmReadyPeers: {},
+
+  settingsOpen: false,
+  streamConfigOpen: false,
+  inviteModalOpen: false,
+  capturingPttKey: false,
+  toasts: [],
+
+  appVersion: FALLBACK_APP_VERSION,
+  updateStatus: "idle",
+  availableUpdate: null,
+  updateVersion: null,
+  updateNotes: null,
+  updateProgress: 0,
+  updateDownloadedBytes: 0,
+  updateTotalBytes: 0,
+  updateBannerDismissed: false,
+  updateError: null,
+
+  initialized: false,
+
+  initializeApp: () => {
+    if (get().initialized) return;
+    set({ initialized: true });
+
+    // Читаем актуальную версию приложения из метаданных Tauri и запускаем тихую проверку OTA
+    void getCurrentAppVersion().then((version) => {
+      set({ appVersion: version });
+    });
+    window.setTimeout(() => {
+      void get().checkForUpdates(true);
+    }, 3_500);
+
+    const volMap: Record<string, number> = {};
+    for (const f of get().friends) {
+      volMap[f.userId] = f.volume;
+    }
+    audioEngine.hydratePeerVolumes(volMap);
+    audioEngine.setStreamVolume(get().streamVolume);
+    audioEngine.updateSettings(get().audioSettings);
+
+    void setPttConfig(
+      get().audioSettings.pttEnabled,
+      get().audioSettings.pttVkCode
+    );
+
+    const unsubVad = audioEngine.onSpeakingChange((speakingMap) => {
+      set({ speakingPeers: speakingMap });
+    });
+
+    const unsubHealth = nostrSignaling.onHealthChange((state, relays) => {
+      set({ connectionState: state, relays });
+    });
+
+    const unsubSignal = nostrSignaling.onSignal((signal) => {
+      handleIncomingSignal(signal, get, set);
+    });
+
+    const unsubStatus = nostrSignaling.onStatusBeacon((beacon) => {
+      handleIncomingStatusBeacon(beacon, get, set);
+    });
+
+    const onBeforeUnload = () => {
+      const st = get();
+      if (st.activeRoomId) {
+        for (const p of st.participants) {
+          if (st.profile && !sameId(p.userId, st.profile.userId)) {
+            nostrSignaling.sendDirect(p.userId, {
+              type: "room_leave",
+              roomId: st.activeRoomId,
+            });
+          }
+        }
+      }
+      nostrSignaling.announceOfflineGracefully();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+
+    unlistenCleanup = [
+      unsubVad,
+      unsubHealth,
+      unsubSignal,
+      unsubStatus,
+      () => window.removeEventListener("beforeunload", onBeforeUnload),
+    ];
+
+    void onPttState(({ active }) => {
+      const st = get();
+      if (!st.audioSettings.pttEnabled) return;
+      set({ pttHeld: active });
+      audioEngine.setPttActive(active);
+      if (st.activeRoomId) {
+        soundFX.playPttClick(active);
+      }
+    }).then((fn) => unlistenCleanup.push(fn));
+
+    void onPttKeyCaptured(({ vkCode, label }) => {
+      set({ capturingPttKey: false });
+      void get().updateAudioSettings({
+        pttVkCode: vkCode,
+        pttKeyLabel: label,
+      });
+      get().pushToast(`Клавиша Push-to-Talk: ${label}`, "success");
+    }).then((fn) => unlistenCleanup.push(fn));
+
+    void onTrayAction(({ action }) => {
+      if (action === "toggle_mute") {
+        get().toggleMute();
+      } else if (action === "toggle_deafen") {
+        get().toggleDeafen();
+      }
+    }).then((fn) => unlistenCleanup.push(fn));
+
+    // Периодическая проверка устаревших онлайн-статусов (если друг резко потерял интернет)
+    if (presenceSweepTimer !== null) {
+      window.clearInterval(presenceSweepTimer);
+    }
+    presenceSweepTimer = window.setInterval(() => {
+      const now = Date.now();
+      let changed = false;
+      const updated = get().friends.map((f) => {
+        if (
+          f.status !== "offline" &&
+          f.lastSeenAt !== null &&
+          now - f.lastSeenAt > PRESENCE_STALE_MS
+        ) {
+          changed = true;
+          return { ...f, status: "offline" as const, roomId: null };
+        }
+        return f;
+      });
+      if (changed) {
+        set({ friends: updated });
+      }
+    }, 10_000);
+
+    // Автоматический запуск бессерверной сети Nostr сразу «из коробки»
+    const { profile, networkSettings, friends } = get();
+    if (profile) {
+      configureMeshForProfile(profile, get, set);
+      nostrSignaling.start(profile, networkSettings.relays, friends);
+    }
+  },
+
+  completeOnboarding: (nickname, avatarColor) => {
+    const profile = generateUserProfile(nickname, avatarColor);
+    writeStorage(STORAGE_KEYS.profile, profile);
+    set({ profile });
+
+    configureMeshForProfile(profile, get, set);
+    nostrSignaling.start(profile, get().networkSettings.relays, get().friends);
+
+    get().pushToast(`Готово! Ваш ID: ${profile.userId}`, "success");
+  },
+
+  updateProfile: (nickname, avatarColor, status) => {
+    const current = get().profile;
+    if (!current) return;
+
+    const updated: UserProfile = {
+      ...current,
+      nickname: nickname.trim().slice(0, 24) || current.nickname,
+      avatarColor,
+    };
+    const nextStatus = status ?? get().selfStatus;
+    writeStorage(STORAGE_KEYS.profile, updated);
+    set({ profile: updated, selfStatus: nextStatus });
+
+    configureMeshForProfile(updated, get, set);
+    const effectiveStatus: OnlineStatus = get().activeRoomId
+      ? "in_call"
+      : nextStatus;
+    nostrSignaling.updateProfile(updated, effectiveStatus, get().activeRoomId);
+  },
+
+  addFriend: (rawTargetId) => {
+    const targetId = rawTargetId.trim();
+    const selfId = get().profile?.userId;
+    if (!targetId) return;
+    if (selfId && sameId(targetId, selfId)) {
+      get().pushToast("Нельзя добавить самого себя", "error");
+      return;
+    }
+
+    const exists = get().friends.some((f) => sameId(f.userId, targetId));
+    if (exists) {
+      get().pushToast(`${targetId} уже в списке друзей`, "info");
+      nostrSignaling.probeFriend(targetId);
+      return;
+    }
+
+    const optimistic: FriendEntry = {
+      userId: targetId,
+      nickname: targetId.split("#")[0] ?? targetId,
+      avatarColor: "#64748b",
+      status: "offline",
+      roomId: null,
+      known: false,
+      lastSeenAt: null,
+      volume: 100,
+    };
+
+    const nextFriends = [...get().friends, optimistic];
+    writeStorage(STORAGE_KEYS.friends, nextFriends);
+    set({ friends: nextFriends });
+
+    // Подписываемся на статус и мгновенно отправляем зашифрованный запрос присутствия
+    nostrSignaling.syncFriends(nextFriends, true);
+    get().pushToast(`Поиск ${targetId} в сети...`, "info");
+  },
+
+  removeFriend: (targetId) => {
+    const nextFriends = get().friends.filter((f) => !sameId(f.userId, targetId));
+    writeStorage(STORAGE_KEYS.friends, nextFriends);
+    set((prev) => ({
+      friends: nextFriends,
+      activeChatChannel: sameId(prev.activeChatChannel, targetId)
+        ? "call"
+        : prev.activeChatChannel,
+    }));
+    nostrSignaling.syncFriends(nextFriends, false);
+  },
+
+  setFriendVolume: (userId, volume) => {
+    const clamped = Math.max(0, Math.min(200, Math.round(volume)));
+    audioEngine.setPeerVolume(userId, clamped);
+
+    const nextFriends = get().friends.map((f) =>
+      sameId(f.userId, userId) ? { ...f, volume: clamped } : f
+    );
+    writeStorage(STORAGE_KEYS.friends, nextFriends);
+    set({ friends: nextFriends });
+  },
+
+  refreshFriendsPresence: () => {
+    nostrSignaling.probeAllFriends();
+  },
+
+  updateAudioSettings: async (patch, restartMic = false) => {
+    const next: AudioSettings = {
+      ...get().audioSettings,
+      ...patch,
+    };
+    writeStorage(STORAGE_KEYS.audio, next);
+    set({ audioSettings: next });
+
+    if (patch.pttEnabled !== undefined || patch.pttVkCode !== undefined) {
+      await setPttConfig(next.pttEnabled, next.pttVkCode);
+      if (!next.pttEnabled) {
+        set({ pttHeld: false });
+      }
+    }
+
+    if (restartMic && get().activeRoomId) {
+      try {
+        await meshManager.restartMicrophoneWithSettings(next);
+      } catch {
+        get().pushToast("Не удалось применить настройки микрофона", "error");
+      }
+    } else {
+      meshManager.updateSettings(next, get().networkSettings);
+    }
+  },
+
+  updateNetworkSettings: (patch) => {
+    const prev = get().networkSettings;
+    const nextRelays =
+      patch.relays && patch.relays.length > 0
+        ? patch.relays
+        : prev.relays.length > 0
+          ? prev.relays
+          : [...DEFAULT_NOSTR_RELAYS];
+    const next: NetworkSettings = { ...prev, ...patch, relays: nextRelays };
+    writeStorage(STORAGE_KEYS.network, next);
+    set({ networkSettings: next });
+    meshManager.updateSettings(get().audioSettings, next);
+
+    const relaysChanged =
+      prev.relays.join("|") !== next.relays.join("|");
+    const profile = get().profile;
+    if (relaysChanged && profile) {
+      nostrSignaling.start(profile, next.relays, get().friends);
+    }
+  },
+
+  setStreamConfig: (patch) => {
+    const next: StreamQualityConfig = { ...get().streamConfig, ...patch };
+    writeStorage(STORAGE_KEYS.stream, next);
+    set({ streamConfig: next });
+  },
+
+  setStreamVolume: (volume) => {
+    const clamped = Math.max(0, Math.min(200, Math.round(volume)));
+    audioEngine.setStreamVolume(clamped);
+    writeStorage(STORAGE_KEYS.streamVolume, clamped);
+    set({ streamVolume: clamped });
+  },
+
+  startCall: (targetIds) => {
+    const st = get();
+    const profile = st.profile;
+    if (!profile) return;
+
+    if (st.connectionState !== "connected") {
+      st.pushToast("Идет подключение к релеям Nostr, подождите секунду...", "info");
+      return;
+    }
+
+    const targets = targetIds
+      .filter((id) => !sameId(id, profile.userId))
+      .slice(0, MAX_ROOM_PARTICIPANTS - 1);
+    if (targets.length === 0) return;
+
+    if (st.activeRoomId) {
+      st.leaveCall();
+    }
+
+    const roomId = crypto.randomUUID();
+    const now = Date.now();
+    const selfParticipant: RoomParticipant = {
+      userId: profile.userId,
+      nickname: profile.nickname,
+      avatarColor: profile.avatarColor,
+      nostrPubkey: profile.nostrPubkey,
+      muted: get().muted,
+      deafened: get().deafened,
+      screenSharing: false,
+      joinedAt: now,
+    };
+
+    set({
+      activeRoomId: roomId,
+      callStartedAt: now,
+      participants: [selfParticipant],
+      pendingCallTargets: targets,
+      activeChatChannel: "call",
+    });
+
+    nostrSignaling.setSelfPresence("in_call", roomId);
+    void updateCallRuntimeState(true, get().muted, get().deafened);
+    void meshManager.enterCallRoom(roomId, [selfParticipant]);
+    soundFX.startDialtone();
+
+    const expiresAt = now + CALL_INVITE_TTL_MS;
+    for (const targetId of targets) {
+      const friend = get().friends.find((f) => sameId(f.userId, targetId));
+      nostrSignaling.sendDirect(
+        targetId,
+        {
+          type: "call_incoming",
+          roomId,
+          from: {
+            userId: profile.userId,
+            nickname: profile.nickname,
+            avatarColor: profile.avatarColor,
+            nostrPubkey: profile.nostrPubkey,
+          },
+          participants: [selfParticipant],
+          expiresAt,
+        },
+        friend?.nostrPubkey
+      );
+      scheduleOutgoingRingTimeout(roomId, targetId, get, set);
+    }
+  },
+
+  inviteToCall: (targetId) => {
+    const st = get();
+    const { activeRoomId, profile, participants } = st;
+    if (!activeRoomId || !profile) return;
+    if (participants.length >= MAX_ROOM_PARTICIPANTS) {
+      st.pushToast(`Лимит группового звонка — ${MAX_ROOM_PARTICIPANTS} чел.`, "error");
+      return;
+    }
+    if (participants.some((p) => sameId(p.userId, targetId))) return;
+
+    const friend = st.friends.find((f) => sameId(f.userId, targetId));
+    const expiresAt = Date.now() + CALL_INVITE_TTL_MS;
+
+    nostrSignaling.sendDirect(
+      targetId,
+      {
+        type: "call_incoming",
+        roomId: activeRoomId,
+        from: {
+          userId: profile.userId,
+          nickname: profile.nickname,
+          avatarColor: profile.avatarColor,
+          nostrPubkey: profile.nostrPubkey,
+        },
+        participants,
+        expiresAt,
+      },
+      friend?.nostrPubkey
+    );
+
+    set((prev) => ({
+      pendingCallTargets: prev.pendingCallTargets.some((id) =>
+        sameId(id, targetId)
+      )
+        ? prev.pendingCallTargets
+        : [...prev.pendingCallTargets, targetId],
+    }));
+
+    scheduleOutgoingRingTimeout(activeRoomId, targetId, get, set);
+    st.pushToast(`Отправлено приглашение ${friend?.nickname ?? targetId}`, "info");
+  },
+
+  acceptIncomingCall: () => {
+    const st = get();
+    const { incomingCall, profile } = st;
+    if (!incomingCall || !profile) return;
+
+    clearIncomingExpireTimer();
+    soundFX.stopRingtone();
+    set({ incomingCall: null });
+
+    if (st.activeRoomId && st.activeRoomId !== incomingCall.roomId) {
+      st.leaveCall();
+    }
+
+    const now = Date.now();
+    const selfParticipant: RoomParticipant = {
+      userId: profile.userId,
+      nickname: profile.nickname,
+      avatarColor: profile.avatarColor,
+      nostrPubkey: profile.nostrPubkey,
+      muted: get().muted,
+      deafened: get().deafened,
+      screenSharing: false,
+      joinedAt: now,
+    };
+
+    const existingPeers = incomingCall.participants.filter(
+      (p) => !sameId(p.userId, profile.userId)
+    );
+    for (const p of existingPeers) {
+      nostrSignaling.rememberPeerPubkey(p.userId, p.nostrPubkey);
+    }
+
+    const allParticipants = [...existingPeers, selfParticipant];
+
+    set({
+      activeRoomId: incomingCall.roomId,
+      callStartedAt: now,
+      participants: allParticipants,
+      pendingCallTargets: [],
+      activeChatChannel: "call",
+    });
+
+    nostrSignaling.setSelfPresence("in_call", incomingCall.roomId);
+    void updateCallRuntimeState(true, get().muted, get().deafened);
+    soundFX.playPeerJoined();
+
+    // Сообщаем всем участникам комнаты о присоединении и поднимаем WebRTC Mesh
+    for (const peer of existingPeers) {
+      nostrSignaling.sendDirect(
+        peer.userId,
+        {
+          type: "call_accept",
+          roomId: incomingCall.roomId,
+          peer: selfParticipant,
+        },
+        peer.nostrPubkey
+      );
+    }
+
+    void meshManager.enterCallRoom(incomingCall.roomId, allParticipants);
+  },
+
+  declineIncomingCall: () => {
+    const { incomingCall, profile } = get();
+    if (!incomingCall) return;
+
+    clearIncomingExpireTimer();
+    soundFX.stopRingtone();
+    set({ incomingCall: null });
+
+    for (const peer of incomingCall.participants) {
+      if (profile && sameId(peer.userId, profile.userId)) continue;
+      nostrSignaling.sendDirect(
+        peer.userId,
+        {
+          type: "call_decline",
+          roomId: incomingCall.roomId,
+          reason: "declined",
+        },
+        peer.nostrPubkey
+      );
+    }
+  },
+
+  cancelOutgoingTarget: (targetId) => {
+    const roomId = get().activeRoomId;
+    if (!roomId) return;
+
+    clearRingTimeout(targetId);
+    nostrSignaling.sendDirect(targetId, {
+      type: "call_cancel",
+      roomId,
+    });
+
+    set((prev) => ({
+      pendingCallTargets: prev.pendingCallTargets.filter(
+        (id) => !sameId(id, targetId)
+      ),
+    }));
+
+    if (
+      get().participants.length <= 1 &&
+      get().pendingCallTargets.length === 0
+    ) {
+      soundFX.stopDialtone();
+    }
+  },
+
+  leaveCall: () => {
+    const { activeRoomId, participants, pendingCallTargets, profile } = get();
+    clearAllRingTimeouts();
+    soundFX.stopDialtone();
+    soundFX.playPeerLeft();
+
+    if (activeRoomId) {
+      for (const peer of participants) {
+        if (profile && sameId(peer.userId, profile.userId)) continue;
+        nostrSignaling.sendDirect(
+          peer.userId,
+          {
+            type: "room_leave",
+            roomId: activeRoomId,
+          },
+          peer.nostrPubkey
+        );
+      }
+
+      for (const targetId of pendingCallTargets) {
+        nostrSignaling.sendDirect(targetId, {
+          type: "call_cancel",
+          roomId: activeRoomId,
+        });
+      }
+    }
+
+    meshManager.leaveCallRoom();
+    nostrSignaling.setSelfPresence(get().selfStatus, null);
+    void updateCallRuntimeState(false, get().muted, get().deafened);
+
+    set({
+      activeRoomId: null,
+      callStartedAt: null,
+      participants: [],
+      pendingCallTargets: [],
+      peerMeta: {},
+      localScreenStream: null,
+      remoteScreens: {},
+      focusedStreamPeerId: null,
+      pttHeld: false,
+    });
+  },
+
+  toggleMute: () => {
+    const nextMuted = !get().muted;
+    const nextDeafened = nextMuted ? get().deafened : false;
+    set({ muted: nextMuted, deafened: nextDeafened });
+
+    audioEngine.setMuted(nextMuted);
+    if (!nextDeafened) {
+      audioEngine.setDeafened(false);
+      soundFX.setDeafened(false);
+    }
+    soundFX.playMuteToggle(nextMuted);
+    void updateCallRuntimeState(
+      Boolean(get().activeRoomId),
+      nextMuted,
+      nextDeafened
+    );
+
+    broadcastMediaStateToRoom(get());
+  },
+
+  toggleDeafen: () => {
+    const nextDeafened = !get().deafened;
+    const nextMuted = nextDeafened ? true : get().muted;
+    set({ deafened: nextDeafened, muted: nextMuted });
+
+    audioEngine.setDeafened(nextDeafened);
+    audioEngine.setMuted(nextMuted);
+    soundFX.setDeafened(nextDeafened);
+    if (!nextDeafened) {
+      soundFX.playMuteToggle(false);
+    }
+    void updateCallRuntimeState(
+      Boolean(get().activeRoomId),
+      nextMuted,
+      nextDeafened
+    );
+
+    broadcastMediaStateToRoom(get());
+  },
+
+  startScreenShare: async (config) => {
+    get().setStreamConfig(config);
+    try {
+      const stream = await meshManager.startScreenShare(config);
+      set({
+        localScreenStream: stream,
+        focusedStreamPeerId: "__self__",
+        streamConfigOpen: false,
+      });
+
+      broadcastMediaStateToRoom(get());
+
+      get().pushToast(
+        `Стрим запущен: ${config.resolution} @ ${config.fps} FPS (${config.bitrateMbps} Мбит/с)`,
+        "success"
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === "NotAllowedError"
+          ? "Выбор окна отменен"
+          : "Не удалось запустить захват экрана";
+      get().pushToast(msg, "info");
+    }
+  },
+
+  stopScreenShare: () => {
+    meshManager.stopScreenShare();
+    set((prev) => {
+      const remainingRemote = Object.keys(prev.remoteScreens)[0] ?? null;
+      return {
+        localScreenStream: null,
+        focusedStreamPeerId:
+          prev.focusedStreamPeerId === "__self__"
+            ? remainingRemote
+            : prev.focusedStreamPeerId,
+      };
+    });
+
+    broadcastMediaStateToRoom(get());
+  },
+
+  setFocusedStreamPeerId: (peerId) => {
+    set({ focusedStreamPeerId: peerId });
+  },
+
+  setChatOpen: (open) => {
+    set((prev) => {
+      if (!open) return { chatOpen: false };
+      const channel = prev.activeChatChannel;
+      const nextUnread = { ...prev.unreadByChannel };
+      delete nextUnread[channel];
+      return { chatOpen: true, unreadByChannel: nextUnread };
+    });
+  },
+
+  openDmChat: (friendUserId) => {
+    const friend = get().friends.find((f) => sameId(f.userId, friendUserId));
+    set((prev) => {
+      const nextUnread = { ...prev.unreadByChannel };
+      delete nextUnread[friendUserId];
+      return {
+        chatOpen: true,
+        activeChatChannel: friendUserId,
+        unreadByChannel: nextUnread,
+      };
+    });
+
+    if (friend && friend.status !== "offline") {
+      meshManager.ensureDmConnection(friend.userId, friend.nickname, true);
+    }
+  },
+
+  openCallChat: () => {
+    set((prev) => {
+      const nextUnread = { ...prev.unreadByChannel };
+      delete nextUnread["call"];
+      return {
+        chatOpen: true,
+        activeChatChannel: "call",
+        unreadByChannel: nextUnread,
+      };
+    });
+  },
+
+  sendChatText: (text) => {
+    const channelKey = get().activeChatChannel;
+    const sent = meshManager.sendChatText(channelKey, text);
+    if (!sent) {
+      get().pushToast(
+        channelKey === "call"
+          ? "В звонке пока нет собеседников для доставки сообщения"
+          : "P2P-соединение с другом еще устанавливается или друг не в сети",
+        "error"
+      );
+      return;
+    }
+
+    set((prev) => ({
+      messagesByChannel: {
+        ...prev.messagesByChannel,
+        [channelKey]: [...(prev.messagesByChannel[channelKey] ?? []), sent],
+      },
+    }));
+  },
+
+  sendChatFile: async (file) => {
+    const channelKey = get().activeChatChannel;
+    try {
+      const msg = await meshManager.sendFileOrScreenshot(channelKey, file);
+      set((prev) => ({
+        messagesByChannel: {
+          ...prev.messagesByChannel,
+          [channelKey]: [...(prev.messagesByChannel[channelKey] ?? []), msg],
+        },
+      }));
+    } catch (err) {
+      get().pushToast(
+        err instanceof Error ? err.message : "Ошибка отправки файла",
+        "error"
+      );
+    }
+  },
+
+  setSettingsOpen: (open) => set({ settingsOpen: open }),
+  setStreamConfigOpen: (open) => set({ streamConfigOpen: open }),
+  setInviteModalOpen: (open) => set({ inviteModalOpen: open }),
+  setCapturingPttKey: (capturing) => set({ capturingPttKey: capturing }),
+
+  pushToast: (text, tone = "info") => {
+    const id = crypto.randomUUID();
+    set((prev) => ({
+      toasts: [...prev.toasts.slice(-3), { id, text, tone }],
+    }));
+    window.setTimeout(() => {
+      get().dismissToast(id);
+    }, 3_800);
+  },
+
+  dismissToast: (id) => {
+    set((prev) => ({
+      toasts: prev.toasts.filter((t) => t.id !== id),
+    }));
+  },
+
+  checkForUpdates: async (silent = false) => {
+    const current = get().updateStatus;
+    if (
+      current === "checking" ||
+      current === "downloading" ||
+      current === "installing"
+    ) {
+      return;
+    }
+
+    set({ updateStatus: "checking", updateError: null });
+
+    try {
+      const prevUpdate = get().availableUpdate;
+      const update = await checkForAppUpdate();
+
+      if (update) {
+        if (prevUpdate && prevUpdate !== update) {
+          void prevUpdate.close().catch(() => {});
+        }
+        set({
+          updateStatus: "available",
+          availableUpdate: update,
+          updateVersion: update.version,
+          updateNotes: update.body ?? null,
+          updateProgress: 0,
+          updateDownloadedBytes: 0,
+          updateTotalBytes: 0,
+          updateBannerDismissed: false,
+          updateError: null,
+        });
+        if (!silent) {
+          get().pushToast(`Найдена новая версия v${update.version}`, "success");
+        }
+      } else {
+        set({
+          updateStatus: "up_to_date",
+          availableUpdate: null,
+          updateVersion: null,
+          updateNotes: null,
+          updateError: null,
+        });
+        if (!silent) {
+          get().pushToast(
+            `Установлена последняя версия v${get().appVersion}`,
+            "success"
+          );
+        }
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Не удалось проверить обновления";
+      set({
+        updateStatus: silent ? "idle" : "error",
+        updateError: silent ? null : message,
+      });
+      if (!silent) {
+        get().pushToast("Не удалось проверить обновления", "error");
+      }
+    }
+  },
+
+  installAvailableUpdate: async () => {
+    const update = get().availableUpdate;
+    if (!update) return;
+
+    set({
+      updateStatus: "downloading",
+      updateProgress: 0,
+      updateDownloadedBytes: 0,
+      updateTotalBytes: 0,
+      updateBannerDismissed: false,
+      updateError: null,
+    });
+
+    try {
+      await downloadAndInstallUpdate(
+        update,
+        (progress) => {
+          set({
+            updateStatus: progress.phase,
+            updateProgress: progress.percent,
+            updateDownloadedBytes: progress.downloadedBytes,
+            updateTotalBytes: progress.totalBytes,
+          });
+        },
+        () => {
+          // Корректно закрываем активный звонок и объявляем статус offline перед перезапуском
+          if (get().activeRoomId) {
+            get().leaveCall();
+          }
+          nostrSignaling.announceOfflineGracefully();
+        }
+      );
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Ошибка установки обновления";
+      set({
+        updateStatus: "error",
+        updateError: message,
+      });
+      get().pushToast("Ошибка загрузки обновления", "error");
+    }
+  },
+
+  dismissUpdateBanner: () => {
+    set({ updateBannerDismissed: true });
+  },
+}));
+
+function broadcastMediaStateToRoom(state: AppStoreState): void {
+  const { activeRoomId, participants, profile, muted, deafened, localScreenStream } =
+    state;
+  if (!activeRoomId || !profile) return;
+
+  for (const peer of participants) {
+    if (sameId(peer.userId, profile.userId)) continue;
+    nostrSignaling.sendDirect(
+      peer.userId,
+      {
+        type: "media_state_update",
+        roomId: activeRoomId,
+        muted,
+        deafened,
+        screenSharing: Boolean(localScreenStream),
+      },
+      peer.nostrPubkey
+    );
+  }
+}
+
+function scheduleOutgoingRingTimeout(
+  roomId: string,
+  targetId: string,
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((state: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): void {
+  clearRingTimeout(targetId);
+  const key = targetId.trim().toLowerCase();
+  const handle = window.setTimeout(() => {
+    ringTimeouts.delete(key);
+    const st = get();
+    if (st.activeRoomId !== roomId) return;
+    if (!st.pendingCallTargets.some((id) => sameId(id, targetId))) return;
+
+    nostrSignaling.sendDirect(targetId, {
+      type: "call_cancel",
+      roomId,
+    });
+
+    set((prev) => ({
+      pendingCallTargets: prev.pendingCallTargets.filter(
+        (id) => !sameId(id, targetId)
+      ),
+    }));
+
+    const name =
+      st.friends.find((f) => sameId(f.userId, targetId))?.nickname ?? targetId;
+    st.pushToast(`${name} не ответил(а)`, "info");
+
+    const after = get();
+    if (
+      after.participants.length <= 1 &&
+      after.pendingCallTargets.length === 0
+    ) {
+      soundFX.stopDialtone();
+      after.leaveCall();
+    }
+  }, CALL_INVITE_TTL_MS);
+
+  ringTimeouts.set(key, handle);
+}
+
+function upsertFriendLivePresence(
+  peer: {
+    userId: string;
+    nickname: string;
+    avatarColor: string;
+    nostrPubkey?: string;
+    status: "offline" | "online" | "in_call" | "dnd";
+    roomId: string | null;
+  },
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((state: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): void {
+  const existing = get().friends.find((f) => sameId(f.userId, peer.userId));
+  if (!existing) return;
+
+  const wasOffline = existing.status === "offline";
+  const nowOnline = peer.status === "online";
+
+  if (wasOffline && nowOnline) {
+    soundFX.playFriendOnline();
+    get().pushToast(`${peer.nickname} в сети`, "info");
+  }
+
+  const nextFriends = get().friends.map((f) =>
+    sameId(f.userId, peer.userId)
+      ? {
+          ...f,
+          userId: peer.userId, // Канонический регистр ID друга
+          nickname: peer.nickname,
+          avatarColor: peer.avatarColor,
+          nostrPubkey: peer.nostrPubkey ?? f.nostrPubkey,
+          status: peer.status,
+          roomId: peer.roomId,
+          known: true,
+          lastSeenAt: peer.status === "offline" ? f.lastSeenAt : Date.now(),
+        }
+      : f
+  );
+
+  writeStorage(STORAGE_KEYS.friends, nextFriends);
+  set({ friends: nextFriends });
+}
+
+function handleIncomingStatusBeacon(
+  beacon: IncomingStatusBeacon,
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((state: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): void {
+  upsertFriendLivePresence(
+    {
+      userId: beacon.userId,
+      nickname: beacon.nickname,
+      avatarColor: beacon.avatarColor,
+      nostrPubkey: beacon.pubkey,
+      status: beacon.status,
+      roomId: beacon.roomId,
+    },
+    get,
+    set
+  );
+}
+
+function handleIncomingSignal(
+  signal: IncomingVerifiedSignal,
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((state: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): void {
+  const { fromId, fromPubkey, body } = signal;
+  const st = get();
+  const profile = st.profile;
+  if (!profile) return;
+
+  switch (body.type) {
+    case "presence_probe": {
+      // Обновляем статус отправителя, если он уже у нас в списке друзей
+      upsertFriendLivePresence(
+        {
+          userId: body.from.userId,
+          nickname: body.from.nickname,
+          avatarColor: body.from.avatarColor,
+          nostrPubkey: fromPubkey,
+          status: body.status,
+          roomId: body.roomId,
+        },
+        get,
+        set
+      );
+
+      // Мгновенно отвечаем своим текущим статусом и публичным ключом для NIP-44
+      const myStatus: OnlineStatus = st.activeRoomId
+        ? "in_call"
+        : st.selfStatus;
+      nostrSignaling.sendDirect(
+        fromId,
+        {
+          type: "presence_pong",
+          from: {
+            userId: profile.userId,
+            nickname: profile.nickname,
+            avatarColor: profile.avatarColor,
+            nostrPubkey: profile.nostrPubkey,
+          },
+          status: myStatus,
+          roomId: st.activeRoomId,
+        },
+        fromPubkey
+      );
+      return;
+    }
+
+    case "presence_pong": {
+      upsertFriendLivePresence(
+        {
+          userId: body.from.userId,
+          nickname: body.from.nickname,
+          avatarColor: body.from.avatarColor,
+          nostrPubkey: fromPubkey,
+          status: body.status,
+          roomId: body.roomId,
+        },
+        get,
+        set
+      );
+      return;
+    }
+
+    case "call_incoming": {
+      if (Date.now() > body.expiresAt) return;
+
+      // Если стоит режим «Не беспокоить» — автоматически отклоняем как busy
+      if (st.selfStatus === "dnd" && !st.activeRoomId) {
+        nostrSignaling.sendDirect(
+          fromId,
+          { type: "call_decline", roomId: body.roomId, reason: "busy" },
+          fromPubkey
+        );
+        return;
+      }
+
+      if (st.activeRoomId === body.roomId) return;
+
+      clearIncomingExpireTimer();
+      soundFX.startRingtone();
+      void focusMainWindow();
+
+      set({
+        incomingCall: {
+          roomId: body.roomId,
+          from: { ...body.from, nostrPubkey: fromPubkey },
+          participants: body.participants,
+          expiresAt: body.expiresAt,
+        },
+      });
+
+      const remainingMs = Math.max(1_000, body.expiresAt - Date.now());
+      incomingExpireTimer = window.setTimeout(() => {
+        incomingExpireTimer = null;
+        if (get().incomingCall?.roomId === body.roomId) {
+          soundFX.stopRingtone();
+          set({ incomingCall: null });
+        }
+      }, remainingMs);
+      return;
+    }
+
+    case "call_cancel": {
+      if (st.incomingCall?.roomId === body.roomId) {
+        clearIncomingExpireTimer();
+        soundFX.stopRingtone();
+        set({ incomingCall: null });
+      }
+      return;
+    }
+
+    case "call_accept": {
+      if (st.activeRoomId !== body.roomId) return;
+      clearRingTimeout(fromId);
+      soundFX.stopDialtone();
+      soundFX.playPeerJoined();
+
+      const peerWithKey: RoomParticipant = {
+        ...body.peer,
+        nostrPubkey: fromPubkey,
+      };
+
+      const alreadyInRoom = st.participants.some((p) =>
+        sameId(p.userId, peerWithKey.userId)
+      );
+      const nextParticipants = alreadyInRoom
+        ? st.participants.map((p) =>
+            sameId(p.userId, peerWithKey.userId) ? peerWithKey : p
+          )
+        : [...st.participants, peerWithKey];
+
+      set((prev) => ({
+        participants: nextParticipants,
+        pendingCallTargets: prev.pendingCallTargets.filter(
+          (id) => !sameId(id, fromId)
+        ),
+      }));
+
+      meshManager.addCallPeer(peerWithKey.userId, peerWithKey.nickname);
+
+      // Синхронизируем полный список участников на случай одновременного входа 2 друзей
+      nostrSignaling.sendDirect(
+        peerWithKey.userId,
+        {
+          type: "room_sync",
+          roomId: body.roomId,
+          participants: nextParticipants,
+        },
+        fromPubkey
+      );
+      return;
+    }
+
+    case "room_sync": {
+      if (st.activeRoomId !== body.roomId) return;
+      const merged = [...st.participants];
+      for (const peer of body.participants) {
+        nostrSignaling.rememberPeerPubkey(peer.userId, peer.nostrPubkey);
+        if (!merged.some((p) => sameId(p.userId, peer.userId))) {
+          merged.push(peer);
+          if (!sameId(peer.userId, profile.userId)) {
+            meshManager.addCallPeer(peer.userId, peer.nickname);
+          }
+        }
+      }
+      set({ participants: merged });
+      return;
+    }
+
+    case "call_decline": {
+      if (st.activeRoomId !== body.roomId) return;
+      clearRingTimeout(fromId);
+
+      set((prev) => ({
+        pendingCallTargets: prev.pendingCallTargets.filter(
+          (id) => !sameId(id, fromId)
+        ),
+      }));
+
+      const name =
+        st.friends.find((f) => sameId(f.userId, fromId))?.nickname ?? fromId;
+      const reasonText =
+        body.reason === "busy"
+          ? `${name} в режиме «Не беспокоить»`
+          : body.reason === "timeout"
+            ? `${name} не ответил(а)`
+            : `${name} отклонил(а) вызов`;
+      st.pushToast(reasonText, "info");
+
+      const after = get();
+      if (
+        after.participants.length <= 1 &&
+        after.pendingCallTargets.length === 0
+      ) {
+        soundFX.stopDialtone();
+        after.leaveCall();
+      }
+      return;
+    }
+
+    case "room_leave": {
+      if (st.activeRoomId !== body.roomId) return;
+      soundFX.playPeerLeft();
+      meshManager.removeCallPeer(fromId);
+
+      set((prev) => {
+        const nextMeta = { ...prev.peerMeta };
+        delete nextMeta[fromId];
+        return {
+          participants: prev.participants.filter(
+            (p) => !sameId(p.userId, fromId)
+          ),
+          peerMeta: nextMeta,
+        };
+      });
+      return;
+    }
+
+    case "media_state_update": {
+      if (st.activeRoomId !== body.roomId) return;
+      set((prev) => ({
+        participants: prev.participants.map((p) =>
+          sameId(p.userId, fromId)
+            ? {
+                ...p,
+                muted: body.muted,
+                deafened: body.deafened,
+                screenSharing: body.screenSharing,
+              }
+            : p
+        ),
+      }));
+      return;
+    }
+
+    case "rtc_offer": {
+      void meshManager.handleRemoteOffer(
+        body.scope,
+        fromId,
+        body.roomId,
+        body.sdp
+      );
+      return;
+    }
+
+    case "rtc_answer": {
+      void meshManager.handleRemoteAnswer(
+        body.scope,
+        fromId,
+        body.roomId,
+        body.sdp
+      );
+      return;
+    }
+
+    case "rtc_ice_batch": {
+      void meshManager.handleRemoteIceBatch(
+        body.scope,
+        fromId,
+        body.roomId,
+        body.candidates
+      );
+      return;
+    }
+
+    case "dm_peer_request": {
+      upsertFriendLivePresence(
+        {
+          userId: body.from.userId,
+          nickname: body.from.nickname,
+          avatarColor: body.from.avatarColor,
+          nostrPubkey: fromPubkey,
+          status: "online",
+          roomId: null,
+        },
+        get,
+        set
+      );
+      meshManager.ensureDmConnection(
+        body.from.userId,
+        body.from.nickname,
+        false
+      );
+      return;
+    }
+  }
+}
+
+function configureMeshForProfile(
+  profile: UserProfile,
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((state: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): void {
+  meshManager.configure({
+    userId: profile.userId,
+    nickname: profile.nickname,
+    avatarColor: profile.avatarColor,
+    nostrPubkey: profile.nostrPubkey,
+    audioSettings: get().audioSettings,
+    networkSettings: get().networkSettings,
+    callbacks: {
+      onPeerMetaChange: (peerId, meta) => {
+        set((prev) => ({
+          peerMeta: { ...prev.peerMeta, [peerId]: meta },
+        }));
+      },
+      onRemoteScreenAdded: (screen) => {
+        set((prev) => ({
+          remoteScreens: { ...prev.remoteScreens, [screen.peerId]: screen },
+          focusedStreamPeerId: prev.focusedStreamPeerId ?? screen.peerId,
+        }));
+      },
+      onRemoteScreenRemoved: (peerId) => {
+        set((prev) => {
+          const next = { ...prev.remoteScreens };
+          delete next[peerId];
+          const fallback =
+            Object.keys(next)[0] ?? (prev.localScreenStream ? "__self__" : null);
+          return {
+            remoteScreens: next,
+            focusedStreamPeerId:
+              prev.focusedStreamPeerId === peerId
+                ? fallback
+                : prev.focusedStreamPeerId,
+          };
+        });
+      },
+      onLocalScreenEnded: () => {
+        get().stopScreenShare();
+      },
+      onChatMessage: (_peerId, message) => {
+        soundFX.playMessageReceived();
+        set((prev) => {
+          const isVisible =
+            prev.chatOpen && prev.activeChatChannel === message.channelKey;
+          const nextUnread = { ...prev.unreadByChannel };
+          if (!isVisible) {
+            nextUnread[message.channelKey] =
+              (nextUnread[message.channelKey] ?? 0) + 1;
+          }
+          return {
+            messagesByChannel: {
+              ...prev.messagesByChannel,
+              [message.channelKey]: [
+                ...(prev.messagesByChannel[message.channelKey] ?? []),
+                message,
+              ],
+            },
+            unreadByChannel: nextUnread,
+          };
+        });
+      },
+      onFileProgress: (channelKey, fileId, progress, status, objectUrl) => {
+        set((prev) => {
+          const list = prev.messagesByChannel[channelKey];
+          if (!list) return {};
+          const updated = list.map((m) => {
+            if (m.attachment?.fileId !== fileId) return m;
+            return {
+              ...m,
+              attachment: {
+                ...m.attachment,
+                progress,
+                status,
+                url: objectUrl ?? m.attachment.url,
+              },
+            };
+          });
+          return {
+            messagesByChannel: {
+              ...prev.messagesByChannel,
+              [channelKey]: updated,
+            },
+          };
+        });
+      },
+      onDmReadyChange: (peerId, ready) => {
+        set((prev) => ({
+          dmReadyPeers: { ...prev.dmReadyPeers, [peerId]: ready },
+        }));
+      },
+    },
+  });
+}
+
+export function disposeAppListeners(): void {
+  if (presenceSweepTimer !== null) {
+    window.clearInterval(presenceSweepTimer);
+    presenceSweepTimer = null;
+  }
+  clearAllRingTimeouts();
+  clearIncomingExpireTimer();
+  for (const fn of unlistenCleanup) {
+    fn();
+  }
+  unlistenCleanup = [];
+  meshManager.destroy();
+  nostrSignaling.stop();
+}

@@ -1,0 +1,29 @@
+# Зависимости и сборки фронтенда
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Сборки Rust / Tauri
+target/
+client/src-tauri/gen/
+*.pdb
+
+# Приватные ключи подписи OTA и локальные секреты (НИКОГДА не коммитить!)
+*.key
+*.key.pub
+*.pem
+*.sig
+.env
+.env.*
+.dev.vars
+.wrangler/
+
+# Системные и IDE файлы
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+npm-debug.log*
+.vscode/
+.idea/

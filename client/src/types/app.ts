@@ -1,0 +1,193 @@
+import type { PeerProfile, PresenceStatus, RoomParticipant } from "./signaling";
+
+export interface UserProfile {
+  userId: string;
+  nickname: string;
+  avatarColor: string;
+  nostrSecretKeyHex: string;
+  nostrPubkey: string;
+  createdAt: number;
+}
+
+export interface FriendEntry {
+  userId: string;
+  nickname: string;
+  avatarColor: string;
+  nostrPubkey?: string;
+  status: PresenceStatus;
+  roomId: string | null;
+  known: boolean;
+  lastSeenAt: number | null;
+  volume: number; // 0..200 (%)
+}
+
+export interface AudioSettings {
+  inputDeviceId: string;
+  outputDeviceId: string;
+  opusBitrateKbps: 64 | 96 | 128;
+  noiseSuppression: boolean;
+  echoCancellation: boolean;
+  autoGainControl: boolean;
+  noiseGateEnabled: boolean;
+  noiseGateThresholdDb: number;
+  pttEnabled: boolean;
+  pttVkCode: number;
+  pttKeyLabel: string;
+  pttReleaseDelayMs: number;
+}
+
+export interface NetworkSettings {
+  relays: string[];
+  turnEnabled: boolean;
+  turnUrls: string;
+  turnUsername: string;
+  turnCredential: string;
+  forceRelay: boolean;
+}
+
+export type StreamResolution = "1080p" | "1440p" | "2160p";
+export type StreamFps = 60 | 120;
+export type StreamPriority = "smoothness" | "clarity";
+
+export interface StreamQualityConfig {
+  resolution: StreamResolution;
+  fps: StreamFps;
+  bitrateMbps: number; // 10..35
+  priority: StreamPriority;
+  includeAudio: boolean;
+}
+
+export interface StreamTelemetry {
+  width: number;
+  height: number;
+  fps: number;
+  bitrateMbps: number;
+  codec: string;
+  implementation: string;
+  rttMs: number;
+  transportType: "p2p" | "turn" | "unknown";
+}
+
+export interface RemoteScreenStream {
+  peerId: string;
+  peerName: string;
+  stream: MediaStream;
+  hasAudio: boolean;
+}
+
+export interface ChatAttachment {
+  fileId: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  url?: string;
+  progress: number; // 0..100
+  status: "sending" | "receiving" | "completed" | "failed";
+}
+
+export interface ChatMessage {
+  id: string;
+  channelKey: string; // "call" или friendUserId для личного P2P чата
+  senderId: string;
+  senderName: string;
+  senderColor: string;
+  text: string;
+  timestamp: number;
+  attachment?: ChatAttachment;
+}
+
+export interface IncomingCallState {
+  roomId: string;
+  from: PeerProfile;
+  participants: RoomParticipant[];
+  expiresAt: number;
+}
+
+export type PeerLinkState =
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "failed";
+
+export interface PeerConnectionMeta {
+  state: PeerLinkState;
+  rttMs: number;
+  transportType: "p2p" | "turn" | "unknown";
+}
+
+export interface RelayHealth {
+  url: string;
+  status: "connecting" | "connected" | "disconnected";
+  latencyMs: number | null;
+}
+
+export interface CaptureMonitor {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  isPrimary: boolean;
+}
+
+export interface CaptureWindow {
+  hwnd: number;
+  title: string;
+  processName: string;
+  width: number;
+  height: number;
+}
+
+export interface CaptureSourcesResponse {
+  monitors: CaptureMonitor[];
+  windows: CaptureWindow[];
+}
+
+export interface ProcessMemoryInfo {
+  workingSetMb: number;
+  peakWorkingSetMb: number;
+}
+
+/**
+ * Проверенные бесплатные публичные Nostr-релеи, поддерживающие мгновенные
+ * эфемерные события (NIP-01 kind 24242) без регистрации и API-ключей.
+ */
+export const DEFAULT_NOSTR_RELAYS: string[] = [
+  "wss://nostr.mom",
+  "wss://nos.lol",
+  "wss://relay.angor.io",
+  "wss://relay.nostr.net",
+  "wss://nostr.bitcoiner.social",
+  "wss://offchain.pub",
+];
+
+export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
+  inputDeviceId: "default",
+  outputDeviceId: "default",
+  opusBitrateKbps: 96,
+  noiseSuppression: true,
+  echoCancellation: true,
+  autoGainControl: true,
+  noiseGateEnabled: true,
+  noiseGateThresholdDb: -50,
+  pttEnabled: false,
+  pttVkCode: 0x56, // V
+  pttKeyLabel: "V",
+  pttReleaseDelayMs: 160,
+};
+
+export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
+  relays: [...DEFAULT_NOSTR_RELAYS],
+  turnEnabled: false,
+  turnUrls: "",
+  turnUsername: "",
+  turnCredential: "",
+  forceRelay: false,
+};
+
+export const DEFAULT_STREAM_CONFIG: StreamQualityConfig = {
+  resolution: "1440p",
+  fps: 60,
+  bitrateMbps: 18,
+  priority: "smoothness",
+  includeAudio: true,
+};
