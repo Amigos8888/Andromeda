@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   ArrowDownToLine,
   Check,
@@ -11,6 +11,8 @@ import {
   RefreshCw,
   RotateCcw,
   Shield,
+  Trash2,
+  Upload,
   User,
   X,
 } from "lucide-react";
@@ -27,9 +29,14 @@ import {
   type ProcessMemoryInfo,
   type StreamEncoderPreference,
 } from "../types/app";
+import {
+  processAvatarFile,
+  uploadAvatarWithFallback,
+} from "../utils/avatar";
 import { AVATAR_PALETTE } from "../utils/identity";
 import { audioEngine } from "../webrtc/audioEngine";
 import { STREAM_ENCODER_OPTIONS } from "../webrtc/screenCapture";
+import { UserAvatar } from "./UserAvatar";
 
 type SettingsTab = "audio" | "network" | "profile";
 
@@ -47,6 +54,7 @@ export function SettingsModal() {
   const setStreamConfig = useAppStore((s) => s.setStreamConfig);
   const updateNetworkSettings = useAppStore((s) => s.updateNetworkSettings);
   const updateProfile = useAppStore((s) => s.updateProfile);
+  const setProfileAvatar = useAppStore((s) => s.setProfileAvatar);
   const setCapturingPttKey = useAppStore((s) => s.setCapturingPttKey);
   const pushToast = useAppStore((s) => s.pushToast);
 
@@ -84,7 +92,9 @@ export function SettingsModal() {
     profile?.avatarColor ?? "#3b82f6"
   );
   const [copiedId, setCopiedId] = useState(false);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [memoryInfo, setMemoryInfo] = useState<ProcessMemoryInfo | null>(null);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadAudioDevices = async () => {
     try {
@@ -203,6 +213,32 @@ export function SettingsModal() {
     }
     updateProfile(nickname, avatarColor);
     pushToast("Профиль обновлен", "success");
+  };
+
+  const handleAvatarFileSelected = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setUploadingAvatar(true);
+    try {
+      const processed = await processAvatarFile(file);
+      const { url, hosted } = await uploadAvatarWithFallback(processed);
+      setProfileAvatar(url);
+      pushToast(
+        hosted
+          ? `Аватар загружен (${Math.round(processed.sizeBytes / 1024)} КБ)`
+          : "Аватар сохранён (сжатый data-URL)",
+        "success"
+      );
+    } catch (err) {
+      pushToast(
+        err instanceof Error ? err.message : "Не удалось загрузить аватар",
+        "error"
+      );
+    } finally {
+      setUploadingAvatar(false);
+    }
   };
 
   const handleTogglePttCapture = async () => {
@@ -763,6 +799,68 @@ export function SettingsModal() {
                   </div>
                   <div className="mt-0.5 truncate font-mono text-[10px] text-zinc-400">
                     {profile.nostrPubkey}
+                  </div>
+                </div>
+
+                {/* Загрузка собственного аватара (256x256, Nostr kind: 0) */}
+                <div className="flex items-center justify-between gap-4 rounded-xl border border-white/[0.06] bg-[#14171c] p-3">
+                  <div className="flex items-center gap-3">
+                    <UserAvatar
+                      nickname={nickname || profile.nickname}
+                      avatarColor={avatarColor}
+                      avatarUrl={profile.avatarUrl}
+                      className="h-14 w-14 text-base ring-1 ring-white/[0.1]"
+                    />
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-200">
+                        Аватар профиля
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-zinc-500">
+                        PNG, JPG, WEBP или GIF · автообрезка 256×256 и синхронизация по Nostr
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <input
+                      ref={avatarInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      onChange={(e) => void handleAvatarFileSelected(e)}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingAvatar}
+                      onClick={() => avatarInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#3b82f6] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
+                    >
+                      {uploadingAvatar ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Загрузка...
+                        </>
+                      ) : (
+                        <>
+                          <Upload className="h-3.5 w-3.5" />
+                          Загрузить аватар
+                        </>
+                      )}
+                    </button>
+                    {profile.avatarUrl && (
+                      <button
+                        type="button"
+                        disabled={uploadingAvatar}
+                        onClick={() => {
+                          setProfileAvatar(undefined);
+                          pushToast("Аватар удалён", "info");
+                        }}
+                        title="Удалить аватар"
+                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-zinc-400 transition hover:bg-red-500/15 hover:text-red-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
 

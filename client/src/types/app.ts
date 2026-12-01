@@ -1,9 +1,12 @@
 import type { PeerProfile, PresenceStatus, RoomParticipant } from "./signaling";
 
+export type UserSelfStatus = "online" | "dnd" | "invisible";
+
 export interface UserProfile {
   userId: string;
   nickname: string;
   avatarColor: string;
+  avatarUrl?: string;
   nostrSecretKeyHex: string;
   nostrPubkey: string;
   createdAt: number;
@@ -13,6 +16,7 @@ export interface FriendEntry {
   userId: string;
   nickname: string;
   avatarColor: string;
+  avatarUrl?: string;
   nostrPubkey?: string;
   status: PresenceStatus;
   roomId: string | null;
@@ -46,7 +50,7 @@ export interface NetworkSettings {
 }
 
 export type StreamResolution = "native" | "1080p" | "2k" | "4k" | "720p";
-export type StreamFps = 60 | 120;
+export type StreamFps = 30 | 60;
 export type StreamPriority = "smoothness" | "clarity";
 export type StreamEncoderPreference =
   | "auto"
@@ -98,6 +102,7 @@ export interface ChatMessage {
   senderId: string;
   senderName: string;
   senderColor: string;
+  senderAvatarUrl?: string;
   text: string;
   timestamp: number;
   attachment?: ChatAttachment;
@@ -200,7 +205,7 @@ export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
 export const DEFAULT_STREAM_CONFIG: StreamQualityConfig = {
   resolution: "native",
   fps: 60,
-  bitrateMbps: 10,
+  bitrateMbps: 12,
   priority: "smoothness",
   encoder: "auto",
   includeAudio: true,

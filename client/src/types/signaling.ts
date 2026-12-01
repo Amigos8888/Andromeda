@@ -10,6 +10,7 @@ export interface PeerProfile {
   userId: string;
   nickname: string;
   avatarColor: string;
+  avatarUrl?: string;
   nostrPubkey?: string;
 }
 
@@ -40,6 +41,7 @@ export interface StatusBeaconPayload {
   userId: string;
   nickname: string;
   avatarColor: string;
+  avatarUrl?: string;
   status: PresenceStatus;
   roomId: string | null;
   ts: number;
@@ -49,13 +51,13 @@ export type DirectSignalBody =
   | {
       type: "presence_probe";
       from: PeerProfile;
-      status: OnlineStatus;
+      status: PresenceStatus;
       roomId: string | null;
     }
   | {
       type: "presence_pong";
       from: PeerProfile;
-      status: OnlineStatus;
+      status: PresenceStatus;
       roomId: string | null;
     }
   | {
@@ -138,7 +140,15 @@ export interface IncomingStatusBeacon {
   pubkey: string;
   nickname: string;
   avatarColor: string;
+  avatarUrl?: string;
   status: PresenceStatus;
   roomId: string | null;
   ts: number;
+}
+
+export interface IncomingProfileMetadata {
+  pubkey: string;
+  name?: string;
+  picture?: string;
+  updatedAt: number;
 }

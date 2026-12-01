@@ -1,6 +1,6 @@
 import { UserPlus, X } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
-import { getInitials } from "../utils/identity";
+import { UserAvatar } from "./UserAvatar";
 
 export function InviteModal() {
   const open = useAppStore((s) => s.inviteModalOpen);
@@ -48,12 +48,12 @@ export function InviteModal() {
                   className="flex items-center justify-between rounded-xl border border-white/[0.06] bg-[#0d0f12] px-3 py-2"
                 >
                   <div className="flex items-center gap-2.5">
-                    <div
-                      className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-semibold text-white"
-                      style={{ backgroundColor: friend.avatarColor }}
-                    >
-                      {getInitials(friend.nickname)}
-                    </div>
+                    <UserAvatar
+                      nickname={friend.nickname}
+                      avatarColor={friend.avatarColor}
+                      avatarUrl={friend.avatarUrl}
+                      className="h-8 w-8 text-xs"
+                    />
                     <div>
                       <div className="text-xs font-medium text-zinc-100">
                         {friend.nickname}

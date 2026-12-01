@@ -106,31 +106,39 @@ export function isResolutionSupported(
   }
 }
 
-export function getTargetBitrateMbps(resolution: StreamResolution): number {
+export function getTargetBitrateMbps(
+  resolution: StreamResolution,
+  priority: StreamQualityConfig["priority"] = "smoothness"
+): number {
+  const boost = priority === "clarity" ? 2 : 0;
   switch (resolution) {
     case "720p":
-      return 4;
+      return 4 + boost;
     case "1080p":
-      return 6;
+      return 8 + boost;
     case "2k":
     case "native":
-      return 10;
+      return 12 + boost;
     case "4k":
-      return 15;
+      return 15 + boost;
   }
 }
 
-export function getTargetMaxBitrateBps(resolution: StreamResolution): number {
+export function getTargetMaxBitrateBps(
+  resolution: StreamResolution,
+  priority: StreamQualityConfig["priority"] = "smoothness"
+): number {
+  const boost = priority === "clarity" ? 2_000_000 : 0;
   switch (resolution) {
     case "720p":
-      return 3_500_000;
+      return 4_000_000 + boost;
     case "1080p":
-      return 6_000_000;
+      return 8_000_000 + boost;
     case "2k":
     case "native":
-      return 10_000_000;
+      return 12_000_000 + boost;
     case "4k":
-      return 15_000_000;
+      return 15_000_000 + boost;
   }
 }
 
@@ -147,7 +155,7 @@ export function getResolutionOptions(
       label: "Нативное",
       sub: `Родное (${screenSize.width}×${screenSize.height})`,
       supported: true,
-      defaultBitrateMbps: 10,
+      defaultBitrateMbps: 12,
     },
     {
       id: "1080p",
@@ -155,7 +163,7 @@ export function getResolutionOptions(
       sub: can1080 ? "Без искажения пропорций" : UNSUPPORTED_MONITOR_HINT,
       supported: can1080,
       disabledReason: can1080 ? undefined : UNSUPPORTED_MONITOR_HINT,
-      defaultBitrateMbps: 6,
+      defaultBitrateMbps: 8,
     },
     {
       id: "2k",
@@ -163,7 +171,7 @@ export function getResolutionOptions(
       sub: can2k ? "QHD высокая чёткость" : UNSUPPORTED_MONITOR_HINT,
       supported: can2k,
       disabledReason: can2k ? undefined : UNSUPPORTED_MONITOR_HINT,
-      defaultBitrateMbps: 10,
+      defaultBitrateMbps: 12,
     },
     {
       id: "4k",
@@ -204,8 +212,9 @@ export function getResolutionLabel(resolution: StreamResolution): string {
  * - Если разрешение не поддерживается текущим монитором, автоматически сбрасывает на "native".
  */
 export function sanitizeStreamConfig(
-  raw: Partial<Omit<StreamQualityConfig, "resolution">> & {
+  raw: Partial<Omit<StreamQualityConfig, "resolution" | "fps">> & {
     resolution?: string;
+    fps?: number;
   }
 ): StreamQualityConfig {
   const screenSize = getPhysicalScreenResolution();
@@ -241,12 +250,13 @@ export function sanitizeStreamConfig(
       ? raw.encoder
       : DEFAULT_STREAM_CONFIG.encoder;
 
-  const fps = raw.fps === 120 ? 120 : 60;
+  // Поддерживаем только стабильные 60 FPS (по умолчанию) и 30 FPS
+  const fps = raw.fps === 30 ? 30 : 60;
   const priority = raw.priority === "clarity" ? "clarity" : "smoothness";
   const bitrateMbps =
     typeof raw.bitrateMbps === "number" && Number.isFinite(raw.bitrateMbps)
       ? Math.max(3, Math.min(35, Math.round(raw.bitrateMbps)))
-      : getTargetBitrateMbps(res);
+      : getTargetBitrateMbps(res, priority);
 
   return {
     resolution: res,
@@ -432,8 +442,41 @@ export function applyVideoCodecPreferences(
 }
 
 /**
- * Применяет параметры битрейта, minBitrate (1.5 Mbps), целевой maxBitrate под разрешение
- * и degradationPreference = 'maintain-framerate' для мгновенного старта в 60/120 FPS.
+ * Применяет изменения FPS / разрешения прямо на активном видеотреке без пересоздания RTCPeerConnection.
+ */
+export async function applyLiveScreenTrackConstraints(
+  stream: MediaStream,
+  config: StreamQualityConfig
+): Promise<void> {
+  const videoTrack = stream.getVideoTracks()[0];
+  if (!videoTrack || videoTrack.readyState !== "live") return;
+
+  videoTrack.contentHint = "motion";
+  const targetHeight = getTargetHeight(config.resolution);
+  const constraints: MediaTrackConstraints =
+    targetHeight === null
+      ? { frameRate: { ideal: config.fps, max: config.fps } }
+      : {
+          height: { ideal: targetHeight, max: targetHeight },
+          frameRate: { ideal: config.fps, max: config.fps },
+        };
+
+  try {
+    await videoTrack.applyConstraints(constraints);
+  } catch {
+    // Некоторые драйверы не поддерживают смену высоты на лету — применяем только FPS
+    await videoTrack
+      .applyConstraints({
+        frameRate: { ideal: config.fps, max: config.fps },
+      })
+      .catch(() => {});
+  }
+}
+
+/**
+ * Применяет параметры битрейта (minBitrate 2.5 Mbps, целевой maxBitrate 8/12/15+ Mbps)
+ * и жёсткий degradationPreference = 'maintain-framerate' в обоих пресетах («Качество» и «Плавность»),
+ * чтобы FPS держался стабильно 58–60 (или 30) без просадок.
  */
 export async function applyScreenVideoSenderParameters(
   sender: RTCRtpSender,
@@ -444,25 +487,26 @@ export async function applyScreenVideoSenderParameters(
     params.encodings = [{}];
   }
 
-  const targetMaxBitrate = Math.max(
-    getTargetMaxBitrateBps(config.resolution),
-    Math.round(config.bitrateMbps * 1_000_000)
+  const presetTargetBps = getTargetMaxBitrateBps(
+    config.resolution,
+    config.priority
   );
-  // Если пользователь явно выбрал битрейт на слайдере для этого разрешения, уважаем его значение (не ниже 2 Mbps)
-  const resolvedMaxBitrate =
-    config.bitrateMbps === getTargetBitrateMbps(config.resolution)
-      ? getTargetMaxBitrateBps(config.resolution)
-      : Math.max(2_000_000, Math.round(config.bitrateMbps * 1_000_000));
+  const sliderBps = Math.round(config.bitrateMbps * 1_000_000);
+  // В режиме «Качество» увеличиваем потолок битрейта, сохраняя maintain-framerate
+  const resolvedMaxBitrate = Math.min(
+    35_000_000,
+    Math.max(presetTargetBps, sliderBps)
+  );
 
   const encoding = params.encodings[0] as ChromiumRtpEncodingParameters;
-  encoding.minBitrate = 1_500_000;
-  encoding.maxBitrate = Math.min(35_000_000, resolvedMaxBitrate || targetMaxBitrate);
+  encoding.minBitrate = 2_500_000;
+  encoding.maxBitrate = resolvedMaxBitrate;
   encoding.maxFramerate = config.fps;
   encoding.scaleResolutionDownBy = 1;
   encoding.priority = "high";
   encoding.networkPriority = "high";
 
-  // Всегда поддерживаем стабильный FPS без просадки на старте
+  // В обоих режимах («Качество» и «Плавность») жёстко держим стабильный FPS
   params.degradationPreference = "maintain-framerate";
 
   try {

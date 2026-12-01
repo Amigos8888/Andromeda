@@ -252,8 +252,8 @@ function tuneVideoSection(
   }
 
   const maxKbps = Math.max(4_000, Math.min(40_000, Math.round(maxBitrateMbps * 1_000)));
-  const startKbps = Math.min(maxKbps, Math.max(3_500, Math.round(maxKbps * 0.45)));
-  const minKbps = 1_500;
+  const startKbps = Math.min(maxKbps, Math.max(4_500, Math.round(maxKbps * 0.55)));
+  const minKbps = 2_500;
 
   const updatedLines = [...lines];
   updatedLines[0] = [...headerParts, ...orderedPayloadTypes].join(" ");

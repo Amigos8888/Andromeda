@@ -17,6 +17,7 @@ import {
 import { useAppStore } from "../store/useAppStore";
 import { formatBytes, formatTimeShort } from "../utils/identity";
 import { meshManager } from "../webrtc/meshManager";
+import { UserAvatar } from "./UserAvatar";
 
 export function ChatPanel() {
   const profile = useAppStore((s) => s.profile);
@@ -117,34 +118,44 @@ export function ChatPanel() {
       >
         {/* Шапка чата */}
         <div className="flex h-14 shrink-0 items-center justify-between border-b border-white/[0.06] px-4">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="truncate text-xs font-semibold text-zinc-100">
-                {isCallChannel
-                  ? "Чат звонка"
-                  : targetFriend?.nickname ?? activeChatChannel}
-              </span>
-              {activeRoomId && !isCallChannel && (
-                <button
-                  type="button"
-                  onClick={openCallChat}
-                  className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-300 transition hover:bg-white/[0.1]"
-                >
-                  К звонку
-                </button>
-              )}
-            </div>
-            <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-500">
-              <Lock className="h-3 w-3 text-[#10b981]" />
-              <span>
-                {isP2pReady
-                  ? "P2P DataChannel активен"
-                  : isCallChannel
-                    ? "Ожидание участников..."
-                    : targetFriend?.status === "offline"
-                      ? "Друг не в сети"
-                      : "Установка P2P-канала..."}
-              </span>
+          <div className="flex min-w-0 items-center gap-2.5">
+            {!isCallChannel && targetFriend && (
+              <UserAvatar
+                nickname={targetFriend.nickname}
+                avatarColor={targetFriend.avatarColor}
+                avatarUrl={targetFriend.avatarUrl}
+                className="h-8 w-8 text-xs"
+              />
+            )}
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="truncate text-xs font-semibold text-zinc-100">
+                  {isCallChannel
+                    ? "Чат звонка"
+                    : targetFriend?.nickname ?? activeChatChannel}
+                </span>
+                {activeRoomId && !isCallChannel && (
+                  <button
+                    type="button"
+                    onClick={openCallChat}
+                    className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-300 transition hover:bg-white/[0.1]"
+                  >
+                    К звонку
+                  </button>
+                )}
+              </div>
+              <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-500">
+                <Lock className="h-3 w-3 text-[#10b981]" />
+                <span>
+                  {isP2pReady
+                    ? "P2P DataChannel активен"
+                    : isCallChannel
+                      ? "Ожидание участников..."
+                      : targetFriend?.status === "offline"
+                        ? "Друг не в сети"
+                        : "Установка P2P-канала..."}
+                </span>
+              </div>
             </div>
           </div>
 
@@ -169,31 +180,53 @@ export function ChatPanel() {
               const isSelf = msg.senderId === profile?.userId;
               const att = msg.attachment;
               const isImage = att?.mimeType.startsWith("image/");
+              const senderNorm = msg.senderId.trim().toLowerCase();
+              const resolvedAvatarUrl = isSelf
+                ? profile?.avatarUrl
+                : (msg.senderAvatarUrl ??
+                  participants.find(
+                    (p) => p.userId.trim().toLowerCase() === senderNorm
+                  )?.avatarUrl ??
+                  friends.find(
+                    (f) => f.userId.trim().toLowerCase() === senderNorm
+                  )?.avatarUrl);
 
               return (
                 <div
                   key={msg.id}
-                  className={`flex flex-col ${
-                    isSelf ? "items-end" : "items-start"
+                  className={`flex items-end gap-2 ${
+                    isSelf ? "flex-row-reverse" : "flex-row"
                   }`}
                 >
-                  <div className="mb-1 flex items-center gap-1.5 px-1 text-[10px] text-zinc-500">
-                    <span
-                      className="font-medium"
-                      style={{ color: isSelf ? "#93c5fd" : msg.senderColor }}
-                    >
-                      {isSelf ? "Вы" : msg.senderName}
-                    </span>
-                    <span>{formatTimeShort(msg.timestamp)}</span>
-                  </div>
+                  <UserAvatar
+                    nickname={isSelf ? (profile?.nickname ?? msg.senderName) : msg.senderName}
+                    avatarColor={isSelf ? (profile?.avatarColor ?? msg.senderColor) : msg.senderColor}
+                    avatarUrl={resolvedAvatarUrl}
+                    className="h-6 w-6 text-[10px]"
+                  />
 
                   <div
-                    className={`max-w-[260px] rounded-2xl border px-3 py-2 text-xs leading-relaxed ${
-                      isSelf
-                        ? "border-[#3b82f6]/30 bg-[#3b82f6]/15 text-zinc-100"
-                        : "border-white/[0.06] bg-[#0d0f12] text-zinc-200"
+                    className={`flex min-w-0 flex-col ${
+                      isSelf ? "items-end" : "items-start"
                     }`}
                   >
+                    <div className="mb-1 flex items-center gap-1.5 px-1 text-[10px] text-zinc-500">
+                      <span
+                        className="font-medium"
+                        style={{ color: isSelf ? "#93c5fd" : msg.senderColor }}
+                      >
+                        {isSelf ? "Вы" : msg.senderName}
+                      </span>
+                      <span>{formatTimeShort(msg.timestamp)}</span>
+                    </div>
+
+                    <div
+                      className={`max-w-[235px] rounded-2xl border px-3 py-2 text-xs leading-relaxed ${
+                        isSelf
+                          ? "border-[#3b82f6]/30 bg-[#3b82f6]/15 text-zinc-100"
+                          : "border-white/[0.06] bg-[#0d0f12] text-zinc-200"
+                      }`}
+                    >
                     {msg.text && (
                       <p className="whitespace-pre-wrap break-words">
                         {msg.text}
@@ -266,6 +299,7 @@ export function ChatPanel() {
                     )}
                   </div>
                 </div>
+              </div>
               );
             })
           )}

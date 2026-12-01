@@ -24,7 +24,7 @@ import {
   sanitizeStreamConfig,
 } from "../webrtc/screenCapture";
 
-const FPS_OPTIONS: StreamFps[] = [60, 120];
+const FPS_OPTIONS: StreamFps[] = [60, 30];
 
 export function StreamConfigModal() {
   const open = useAppStore((s) => s.streamConfigOpen);
@@ -267,13 +267,23 @@ export function StreamConfigModal() {
                 {(
                   [
                     { id: "smoothness", label: "Плавность" },
-                    { id: "clarity", label: "Четкость" },
+                    { id: "clarity", label: "Качество" },
                   ] as Array<{ id: StreamPriority; label: string }>
                 ).map((item) => (
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setConfig({ ...config, priority: item.id })}
+                    onClick={() => {
+                      const nextBitrate =
+                        item.id === "clarity"
+                          ? Math.max(config.bitrateMbps, 12)
+                          : config.bitrateMbps;
+                      setConfig({
+                        ...config,
+                        priority: item.id,
+                        bitrateMbps: nextBitrate,
+                      });
+                    }}
                     className={`rounded-xl border py-2 text-xs font-medium transition ${
                       config.priority === item.id
                         ? "border-[#10b981] bg-[#10b981]/15 text-[#10b981]"
@@ -291,7 +301,7 @@ export function StreamConfigModal() {
           <div>
             <div className="mb-2 flex items-center justify-between text-xs">
               <span className="font-medium text-zinc-300">
-                Целевой видеобитрейт (min 1.5 Mbps)
+                Целевой видеобитрейт (min 2.5 Mbps)
               </span>
               <span className="font-mono font-semibold text-[#3b82f6]">
                 {config.bitrateMbps} Мбит/с
@@ -309,8 +319,8 @@ export function StreamConfigModal() {
               className="sparta-range w-full"
             />
             <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
-              <span>6 Mbps (1080p)</span>
-              <span>10 Mbps (2K/Native)</span>
+              <span>8 Mbps (1080p)</span>
+              <span>12 Mbps (2K/Native)</span>
               <span>15+ Mbps (4K)</span>
             </div>
           </div>

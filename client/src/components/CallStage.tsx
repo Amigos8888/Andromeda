@@ -19,6 +19,7 @@ import { useAppStore } from "../store/useAppStore";
 import { formatCallDuration, getInitials } from "../utils/identity";
 import { audioEngine } from "../webrtc/audioEngine";
 import { StreamPlayer } from "./StreamPlayer";
+import { UserAvatar } from "./UserAvatar";
 
 export function CallStage() {
   const profile = useAppStore((s) => s.profile);
@@ -142,12 +143,12 @@ export function CallStage() {
                     onClick={() => startCall([friend.userId])}
                     className="inline-flex items-center gap-2 rounded-xl border border-white/[0.06] bg-[#0d0f12] px-3 py-2 text-xs font-medium text-zinc-200 transition hover:border-[#10b981]/40 hover:bg-white/[0.04]"
                   >
-                    <span
-                      className="flex h-5 w-5 items-center justify-center rounded-full text-[10px] font-semibold text-white"
-                      style={{ backgroundColor: friend.avatarColor }}
-                    >
-                      {getInitials(friend.nickname)}
-                    </span>
+                    <UserAvatar
+                      nickname={friend.nickname}
+                      avatarColor={friend.avatarColor}
+                      avatarUrl={friend.avatarUrl}
+                      className="h-5 w-5 text-[10px]"
+                    />
                     <span>{friend.nickname}</span>
                     <Phone className="h-3 w-3 text-[#10b981]" />
                   </button>
@@ -356,14 +357,18 @@ export function CallStage() {
                 </div>
 
                 <div className="my-2 flex flex-col items-center">
-                  <div
-                    className={`flex items-center justify-center rounded-full font-semibold text-white transition-all duration-150 ${
+                  <UserAvatar
+                    nickname={p.nickname}
+                    avatarColor={p.avatarColor}
+                    avatarUrl={
+                      isSelf
+                        ? profile?.avatarUrl
+                        : (p.avatarUrl ?? friendRecord?.avatarUrl)
+                    }
+                    className={`transition-all duration-150 ${
                       isSpeaking ? "speaking-ring scale-[1.03]" : ""
                     } ${showStreamStage ? "h-11 w-11 text-sm" : "h-20 w-20 text-xl"}`}
-                    style={{ backgroundColor: p.avatarColor }}
-                  >
-                    {getInitials(p.nickname)}
-                  </div>
+                  />
 
                   <div className="mt-2.5 flex items-center gap-1.5">
                     <span className="max-w-[140px] truncate text-sm font-medium text-zinc-100">

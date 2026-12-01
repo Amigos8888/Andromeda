@@ -14,29 +14,34 @@ import {
 import type {
   DirectSignalBody,
   DirectSignalEnvelope,
+  IncomingProfileMetadata,
   IncomingStatusBeacon,
   IncomingVerifiedSignal,
-  OnlineStatus,
   PresenceStatus,
   RTCIceCandidatePayload,
   SignalScope,
   StatusBeaconPayload,
 } from "../types/signaling";
+import { isValidAvatarUrl } from "../utils/avatar";
 
 const SPARTA_EVENT_KIND = 24242; // NIP-01 Ephemeral Event (не хранится в БД релеев, мгновенный fan-out)
+const PROFILE_EVENT_KIND = 0; // NIP-01 Replaceable Metadata Event (picture / name)
 const INBOX_SUB_ID = "sparta-inbox";
 const STATUS_SUB_ID = "sparta-status";
+const PROFILE_SUB_ID = "sparta-profiles";
 
 const PRESENCE_BEACON_INTERVAL_MS = 25_000;
 const ICE_BATCH_DELAY_MS = 140;
 const ICE_BATCH_MAX_SIZE = 12;
 const EVENT_MAX_AGE_SEC = 75;
 const SEEN_IDS_LIMIT = 1_200;
+const MAX_INLINE_AVATAR_LEN = 38_000;
 
 export type RelayConnectionState = "disconnected" | "connecting" | "connected";
 
 type SignalListener = (signal: IncomingVerifiedSignal) => void;
 type StatusBeaconListener = (beacon: IncomingStatusBeacon) => void;
+type ProfileMetadataListener = (meta: IncomingProfileMetadata) => void;
 type RelayHealthListener = (
   state: RelayConnectionState,
   relays: RelayHealth[]
@@ -100,7 +105,7 @@ export class NostrSignalingTransport {
   private secretKey: Uint8Array | null = null;
   private selfInboxHash = "";
   private selfStatusHash = "";
-  private selfStatus: OnlineStatus = "online";
+  private selfStatus: PresenceStatus = "online";
   private selfRoomId: string | null = null;
 
   private relayUrls: string[] = [...DEFAULT_NOSTR_RELAYS];
@@ -116,6 +121,7 @@ export class NostrSignalingTransport {
 
   private signalListeners = new Set<SignalListener>();
   private statusListeners = new Set<StatusBeaconListener>();
+  private profileListeners = new Set<ProfileMetadataListener>();
   private healthListeners = new Set<RelayHealthListener>();
 
   public onSignal(listener: SignalListener): () => void {
@@ -129,6 +135,13 @@ export class NostrSignalingTransport {
     this.statusListeners.add(listener);
     return () => {
       this.statusListeners.delete(listener);
+    };
+  }
+
+  public onProfileMetadata(listener: ProfileMetadataListener): () => void {
+    this.profileListeners.add(listener);
+    return () => {
+      this.profileListeners.delete(listener);
     };
   }
 
@@ -159,7 +172,8 @@ export class NostrSignalingTransport {
   public start(
     profile: UserProfile,
     relays: string[],
-    initialFriends: Array<{ userId: string; nostrPubkey?: string }>
+    initialFriends: Array<{ userId: string; nostrPubkey?: string }>,
+    initialSelfStatus: PresenceStatus = "online"
   ): void {
     this.stop();
 
@@ -167,6 +181,7 @@ export class NostrSignalingTransport {
     this.secretKey = hexToBytes(profile.nostrSecretKeyHex);
     this.selfInboxHash = inboxTagHash(profile.userId);
     this.selfStatusHash = statusTagHash(profile.userId);
+    this.selfStatus = initialSelfStatus;
     this.running = true;
 
     const cleanRelays = relays
@@ -197,7 +212,7 @@ export class NostrSignalingTransport {
 
   public updateProfile(
     profile: UserProfile,
-    status: OnlineStatus,
+    status: PresenceStatus,
     roomId: string | null
   ): void {
     this.profile = profile;
@@ -206,10 +221,11 @@ export class NostrSignalingTransport {
     this.selfStatusHash = statusTagHash(profile.userId);
     this.selfStatus = status;
     this.selfRoomId = roomId;
+    this.publishProfileMetadata();
     this.publishOwnStatus(status, roomId);
   }
 
-  public setSelfPresence(status: OnlineStatus, roomId: string | null): void {
+  public setSelfPresence(status: PresenceStatus, roomId: string | null): void {
     this.selfStatus = status;
     this.selfRoomId = roomId;
     this.publishOwnStatus(status, roomId);
@@ -217,7 +233,16 @@ export class NostrSignalingTransport {
 
   public rememberPeerPubkey(userId: string, pubkey?: string): void {
     if (!pubkey || pubkey.length !== 64) return;
-    this.knownPubkeys.set(normalizeId(userId), pubkey);
+    const norm = normalizeId(userId);
+    const prev = this.knownPubkeys.get(norm);
+    this.knownPubkeys.set(norm, pubkey);
+    if (prev !== pubkey) {
+      for (const managed of this.relays.values()) {
+        if (managed.ws && managed.ws.readyState === WebSocket.OPEN) {
+          this.subscribeFriendProfiles(managed.ws);
+        }
+      }
+    }
   }
 
   public getPeerPubkey(userId: string): string | undefined {
@@ -246,10 +271,11 @@ export class NostrSignalingTransport {
       }
     }
 
-    // Обновляем подписку на статусы друзей на всех активных релеях
+    // Обновляем подписку на статусы и профили (kind: 0) друзей на всех активных релеях
     for (const managed of this.relays.values()) {
       if (managed.ws && managed.ws.readyState === WebSocket.OPEN) {
         this.subscribeFriendStatuses(managed.ws);
+        this.subscribeFriendProfiles(managed.ws);
       }
     }
 
@@ -260,6 +286,12 @@ export class NostrSignalingTransport {
     }
   }
 
+  private getSafeInlineAvatarUrl(): string | undefined {
+    const raw = this.profile?.avatarUrl;
+    if (!isValidAvatarUrl(raw)) return undefined;
+    return raw.length <= MAX_INLINE_AVATAR_LEN ? raw : undefined;
+  }
+
   public probeFriend(targetId: string): void {
     if (!this.profile) return;
     this.sendDirect(targetId, {
@@ -268,10 +300,11 @@ export class NostrSignalingTransport {
         userId: this.profile.userId,
         nickname: this.profile.nickname,
         avatarColor: this.profile.avatarColor,
+        avatarUrl: this.getSafeInlineAvatarUrl(),
         nostrPubkey: this.profile.nostrPubkey,
       },
       status: this.selfStatus,
-      roomId: this.selfRoomId,
+      roomId: this.selfStatus === "offline" ? null : this.selfRoomId,
     });
   }
 
@@ -397,6 +430,32 @@ export class NostrSignalingTransport {
     }
   }
 
+  /**
+   * Публикует метаданные профиля Nostr (kind: 0) с полем picture (URL аватара или компактный data-URL).
+   */
+  public publishProfileMetadata(): void {
+    if (!this.profile || !this.secretKey || !this.running) return;
+    const picture = this.getSafeInlineAvatarUrl() ?? "";
+    const content = JSON.stringify({
+      name: this.profile.nickname,
+      display_name: this.profile.nickname,
+      picture,
+      about: "Andromeda P2P Messenger",
+    });
+
+    const event = finalizeEvent(
+      {
+        kind: PROFILE_EVENT_KIND,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [],
+        content,
+      },
+      this.secretKey
+    );
+
+    this.broadcastEvent(event);
+  }
+
   public publishOwnStatus(
     status: PresenceStatus,
     roomId: string | null = this.selfRoomId
@@ -408,8 +467,9 @@ export class NostrSignalingTransport {
       userId: this.profile.userId,
       nickname: this.profile.nickname,
       avatarColor: this.profile.avatarColor,
+      avatarUrl: this.getSafeInlineAvatarUrl(),
       status,
-      roomId,
+      roomId: status === "offline" ? null : roomId,
       ts: Date.now(),
     };
 
@@ -521,12 +581,14 @@ export class NostrSignalingTransport {
 
       this.subscribeOwnInbox(ws);
       this.subscribeFriendStatuses(ws);
+      this.subscribeFriendProfiles(ws);
       this.emitHealth();
 
-      // Как только подключился релей — объявляем статус и опрашиваем друзей
+      // Как только подключился релей — объявляем профиль (kind: 0), статус и опрашиваем друзей
       if (wasFirstConnected) {
         window.setTimeout(() => {
           if (!this.running) return;
+          this.publishProfileMetadata();
           this.publishOwnStatus(this.selfStatus, this.selfRoomId);
           this.probeAllFriends();
         }, 250);
@@ -632,6 +694,29 @@ export class NostrSignalingTransport {
     }
   }
 
+  private subscribeFriendProfiles(ws: WebSocket): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const authors = Array.from(new Set(this.knownPubkeys.values())).filter(
+      (pk) => pk.length === 64
+    );
+    if (authors.length === 0) return;
+
+    try {
+      ws.send(
+        JSON.stringify([
+          "REQ",
+          PROFILE_SUB_ID,
+          {
+            kinds: [PROFILE_EVENT_KIND],
+            authors,
+          },
+        ])
+      );
+    } catch {
+      // Игнорируем
+    }
+  }
+
   private broadcastEvent(event: NostrEvent): boolean {
     const serialized = JSON.stringify(["EVENT", event]);
     let sentCount = 0;
@@ -664,7 +749,7 @@ export class NostrSignalingTransport {
 
     const subId = parsed[1];
     const event = parsed[2] as NostrEvent;
-    if (!event || typeof event.id !== "string" || event.kind !== SPARTA_EVENT_KIND) {
+    if (!event || typeof event.id !== "string") {
       return;
     }
 
@@ -674,6 +759,17 @@ export class NostrSignalingTransport {
     if (event.pubkey === this.profile.nostrPubkey) return;
     if (this.seenEventIds.has(event.id)) return;
     this.rememberSeenEventId(event.id);
+
+    // Обработка метаданных профиля (NIP-01 kind: 0 -> picture / name)
+    if (event.kind === PROFILE_EVENT_KIND) {
+      if (!verifyEvent(event)) return;
+      this.handleIncomingProfileMetadata(event);
+      return;
+    }
+
+    if (event.kind !== SPARTA_EVENT_KIND) {
+      return;
+    }
 
     const nowSec = Math.floor(Date.now() / 1000);
     if (Math.abs(nowSec - event.created_at) > EVENT_MAX_AGE_SEC) {
@@ -780,6 +876,9 @@ export class NostrSignalingTransport {
       pubkey: event.pubkey,
       nickname: payload.nickname,
       avatarColor: payload.avatarColor,
+      avatarUrl: isValidAvatarUrl(payload.avatarUrl)
+        ? payload.avatarUrl
+        : undefined,
       status: payload.status,
       roomId: payload.roomId,
       ts: payload.ts,
@@ -790,12 +889,51 @@ export class NostrSignalingTransport {
     }
   }
 
+  private handleIncomingProfileMetadata(event: NostrEvent): void {
+    let parsed: { name?: unknown; display_name?: unknown; picture?: unknown };
+    try {
+      parsed = JSON.parse(event.content) as {
+        name?: unknown;
+        display_name?: unknown;
+        picture?: unknown;
+      };
+    } catch {
+      return;
+    }
+
+    const picture =
+      typeof parsed.picture === "string" && isValidAvatarUrl(parsed.picture)
+        ? parsed.picture
+        : undefined;
+    const name =
+      typeof parsed.display_name === "string" && parsed.display_name.trim()
+        ? parsed.display_name.trim()
+        : typeof parsed.name === "string" && parsed.name.trim()
+          ? parsed.name.trim()
+          : undefined;
+
+    if (!picture && !name) return;
+
+    const meta: IncomingProfileMetadata = {
+      pubkey: event.pubkey,
+      name,
+      picture,
+      updatedAt: event.created_at * 1_000,
+    };
+
+    for (const listener of this.profileListeners) {
+      listener(meta);
+    }
+  }
+
   private startStatusBeaconLoop(): void {
     if (this.beaconTimer !== null) {
       window.clearInterval(this.beaconTimer);
     }
     this.beaconTimer = window.setInterval(() => {
       if (!this.running || this.getConnectedCount() === 0) return;
+      // В режиме «Невидимый» не шлём периодические онлайн-маяки
+      if (this.selfStatus === "offline") return;
       this.publishOwnStatus(this.selfStatus, this.selfRoomId);
     }, PRESENCE_BEACON_INTERVAL_MS);
   }

@@ -1,27 +1,35 @@
 import { Phone, PhoneOff } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
-import { getInitials } from "../utils/identity";
+import { UserAvatar } from "./UserAvatar";
 
 export function IncomingCallModal() {
   const incomingCall = useAppStore((s) => s.incomingCall);
+  const friends = useAppStore((s) => s.friends);
   const acceptIncomingCall = useAppStore((s) => s.acceptIncomingCall);
   const declineIncomingCall = useAppStore((s) => s.declineIncomingCall);
 
   if (!incomingCall) return null;
 
   const extraCount = Math.max(0, incomingCall.participants.length - 1);
+  const callerAvatarUrl =
+    incomingCall.from.avatarUrl ??
+    friends.find(
+      (f) =>
+        f.userId.trim().toLowerCase() ===
+        incomingCall.from.userId.trim().toLowerCase()
+    )?.avatarUrl;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
       <div className="w-full max-w-sm rounded-2xl border border-white/[0.08] bg-[#14171c] p-6 text-center shadow-2xl">
         <div className="relative mx-auto flex h-20 w-20 items-center justify-center">
           <span className="absolute inset-0 animate-ping rounded-full bg-[#10b981]/25" />
-          <div
-            className="relative flex h-20 w-20 items-center justify-center rounded-full text-2xl font-semibold text-white ring-2 ring-[#10b981]"
-            style={{ backgroundColor: incomingCall.from.avatarColor }}
-          >
-            {getInitials(incomingCall.from.nickname)}
-          </div>
+          <UserAvatar
+            nickname={incomingCall.from.nickname}
+            avatarColor={incomingCall.from.avatarColor}
+            avatarUrl={callerAvatarUrl}
+            className="h-20 w-20 text-2xl ring-2 ring-[#10b981]"
+          />
         </div>
 
         <h2 className="mt-4 text-base font-semibold text-zinc-100">

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Check,
   Copy,
@@ -13,9 +13,35 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
-import type { FriendEntry } from "../types/app";
+import type { FriendEntry, UserSelfStatus } from "../types/app";
 import { USER_ID_REGEX } from "../types/signaling";
-import { getInitials } from "../utils/identity";
+import { UserAvatar } from "./UserAvatar";
+
+const SELF_STATUS_OPTIONS: Array<{
+  id: UserSelfStatus;
+  label: string;
+  desc: string;
+  dotClass: string;
+}> = [
+  {
+    id: "online",
+    label: "В сети",
+    desc: "Обычный режим со звуком",
+    dotClass: "bg-[#10b981]",
+  },
+  {
+    id: "dnd",
+    label: "Не беспокоить",
+    desc: "Тихий режим без звуков",
+    dotClass: "bg-red-500",
+  },
+  {
+    id: "invisible",
+    label: "Невидимый / Офлайн",
+    desc: "Для друзей вы «Не в сети»",
+    dotClass: "bg-zinc-500",
+  },
+];
 
 function statusRank(status: FriendEntry["status"]): number {
   if (status === "in_call") return 0;
@@ -31,7 +57,7 @@ function statusDotClass(status: FriendEntry["status"]): string {
     case "in_call":
       return "bg-[#3b82f6]";
     case "dnd":
-      return "bg-amber-500";
+      return "bg-red-500";
     default:
       return "bg-zinc-600";
   }
@@ -69,13 +95,38 @@ export function Sidebar() {
   const startCall = useAppStore((s) => s.startCall);
   const inviteToCall = useAppStore((s) => s.inviteToCall);
   const openDmChat = useAppStore((s) => s.openDmChat);
-  const updateProfile = useAppStore((s) => s.updateProfile);
+  const setSelfStatus = useAppStore((s) => s.setSelfStatus);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [addOpen, setAddOpen] = useState(false);
   const [friendIdInput, setFriendIdInput] = useState("");
   const [copiedId, setCopiedId] = useState(false);
+  const [statusMenuOpen, setStatusMenuOpen] = useState(false);
+  const statusMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!statusMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        statusMenuRef.current &&
+        !statusMenuRef.current.contains(e.target as Node)
+      ) {
+        setStatusMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setStatusMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [statusMenuOpen]);
 
   const connectedRelays = relays.filter((r) => r.status === "connected").length;
   const sortedFriends = [...friends].sort((a, b) => {
@@ -108,11 +159,24 @@ export function Sidebar() {
     }
   };
 
-  const toggleDnd = () => {
-    if (!profile) return;
-    const next = selfStatus === "online" ? "dnd" : "online";
-    updateProfile(profile.nickname, profile.avatarColor, next);
+  const handleSelectStatus = (next: UserSelfStatus) => {
+    setSelfStatus(next);
+    setStatusMenuOpen(false);
   };
+
+  const selfDotClass =
+    selfStatus === "invisible"
+      ? "bg-zinc-500"
+      : selfStatus === "dnd"
+        ? "bg-red-500"
+        : activeRoomId
+          ? "bg-[#3b82f6]"
+          : connectionState === "connected"
+            ? "bg-[#10b981]"
+            : "bg-zinc-600";
+
+  const selfStatusTitle =
+    SELF_STATUS_OPTIONS.find((opt) => opt.id === selfStatus)?.label ?? "В сети";
 
   const onlineCount = friends.filter((f) => f.status !== "offline").length;
 
@@ -241,11 +305,15 @@ export function Sidebar() {
                 <button
                   type="button"
                   onClick={() => openDmChat(friend.userId)}
-                  className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white"
-                  style={{ backgroundColor: friend.avatarColor }}
+                  className="relative shrink-0"
                   title={`Личный P2P-чат с ${friend.nickname}`}
                 >
-                  {getInitials(friend.nickname)}
+                  <UserAvatar
+                    nickname={friend.nickname}
+                    avatarColor={friend.avatarColor}
+                    avatarUrl={friend.avatarUrl}
+                    className="h-8 w-8 text-xs"
+                  />
                   <span
                     className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[#14171c] ${statusDotClass(
                       friend.status
@@ -335,37 +403,72 @@ export function Sidebar() {
       </div>
 
       {profile && (
-        <div className="border-t border-white/[0.06] bg-[#101318] p-3">
+        <div
+          ref={statusMenuRef}
+          className="relative border-t border-white/[0.06] bg-[#101318] p-3"
+        >
+          {/* Всплывающее меню выбора статуса пользователя */}
+          {statusMenuOpen && (
+            <div className="absolute bottom-full left-2.5 right-2.5 z-40 mb-2 overflow-hidden rounded-xl border border-white/[0.09] bg-[#14171c] p-1.5 shadow-2xl">
+              <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                Статус в сети
+              </div>
+              {SELF_STATUS_OPTIONS.map((opt) => {
+                const active = selfStatus === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleSelectStatus(opt.id)}
+                    className={`flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-left transition ${
+                      active
+                        ? "bg-white/[0.08] text-zinc-100"
+                        : "text-zinc-300 hover:bg-white/[0.05]"
+                    }`}
+                  >
+                    <span
+                      className={`mt-1 h-2.5 w-2.5 shrink-0 rounded-full ${opt.dotClass}`}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between text-xs font-medium">
+                        <span>{opt.label}</span>
+                        {active && <Check className="h-3.5 w-3.5 text-[#10b981]" />}
+                      </div>
+                      <div className="text-[10px] text-zinc-500">{opt.desc}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div className="flex items-center gap-2.5">
             <button
               type="button"
-              onClick={toggleDnd}
-              title={
-                selfStatus === "online"
-                  ? "В сети (кликните для «Не беспокоить»)"
-                  : "Не беспокоить (кликните для «В сети»)"
-              }
-              className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white transition hover:opacity-90"
-              style={{ backgroundColor: profile.avatarColor }}
+              onClick={() => setStatusMenuOpen((v) => !v)}
+              title={`Статус: ${selfStatusTitle} (нажмите для смены)`}
+              className="relative shrink-0 rounded-full transition hover:opacity-90"
             >
-              {getInitials(profile.nickname)}
+              <UserAvatar
+                nickname={profile.nickname}
+                avatarColor={profile.avatarColor}
+                avatarUrl={profile.avatarUrl}
+                className="h-9 w-9 text-xs"
+              />
               <span
-                className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-[#101318] ${
-                  activeRoomId
-                    ? "bg-[#3b82f6]"
-                    : selfStatus === "dnd"
-                      ? "bg-amber-500"
-                      : connectionState === "connected"
-                        ? "bg-[#10b981]"
-                        : "bg-zinc-600"
-                }`}
+                className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-[#101318] ${selfDotClass}`}
               />
             </button>
 
             <div className="min-w-0 flex-1">
-              <div className="truncate text-xs font-semibold text-zinc-100">
+              <button
+                type="button"
+                onClick={() => setStatusMenuOpen((v) => !v)}
+                className="block max-w-full truncate text-left text-xs font-semibold text-zinc-100 transition hover:text-white"
+                title={`Статус: ${selfStatusTitle}`}
+              >
                 {profile.nickname}
-              </div>
+              </button>
               <button
                 type="button"
                 onClick={() => void handleCopySelfId()}

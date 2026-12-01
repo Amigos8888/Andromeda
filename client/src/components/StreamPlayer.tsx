@@ -17,10 +17,13 @@ export function StreamPlayer() {
   const localScreenStream = useAppStore((s) => s.localScreenStream);
   const remoteScreens = useAppStore((s) => s.remoteScreens);
   const focusedStreamPeerId = useAppStore((s) => s.focusedStreamPeerId);
+  const streamViewerVisible = useAppStore((s) => s.streamViewerVisible);
+  const streamConfig = useAppStore((s) => s.streamConfig);
   const streamVolume = useAppStore((s) => s.streamVolume);
 
   const setFocusedStreamPeerId = useAppStore((s) => s.setFocusedStreamPeerId);
   const setStreamViewerVisible = useAppStore((s) => s.setStreamViewerVisible);
+  const updateLiveStreamConfig = useAppStore((s) => s.updateLiveStreamConfig);
   const setStreamVolume = useAppStore((s) => s.setStreamVolume);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -48,7 +51,14 @@ export function StreamPlayer() {
     const videoEl = videoRef.current;
     if (!videoEl || !activeStream) return;
 
+    // Если свой предпросмотр скрыт — ставим локальный <video> на паузу, не прерывая стрим для друзей
+    if (isLocal && !streamViewerVisible) {
+      videoEl.pause();
+      return;
+    }
+
     const ensurePlay = () => {
+      if (isLocal && !streamViewerVisible) return;
       videoEl.play().catch(() => {});
     };
 
@@ -67,9 +77,10 @@ export function StreamPlayer() {
       for (const track of videoTracks) {
         track.removeEventListener("unmute", ensurePlay);
       }
+      videoEl.pause();
       videoEl.srcObject = null;
     };
-  }, [activeStream]);
+  }, [activeStream, isLocal, streamViewerVisible]);
 
   useEffect(() => {
     if (!activeKey) {
@@ -96,6 +107,14 @@ export function StreamPlayer() {
   useEffect(() => {
     const onFsChange = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
+      // Фикс зелёного кадра при входе/выходе из Fullscreen в WebView2
+      const videoEl = videoRef.current;
+      if (videoEl && videoEl.srcObject) {
+        videoEl.play().catch(() => {});
+        window.requestAnimationFrame(() => {
+          videoRef.current?.play().catch(() => {});
+        });
+      }
     };
     document.addEventListener("fullscreenchange", onFsChange);
     return () => document.removeEventListener("fullscreenchange", onFsChange);
@@ -143,6 +162,12 @@ export function StreamPlayer() {
   return (
     <div
       ref={containerRef}
+      style={{
+        transform: "translateZ(0)",
+        backfaceVisibility: "hidden",
+        willChange: "transform",
+        backgroundColor: "#000",
+      }}
       className="group relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.06] bg-black"
     >
       <video
@@ -151,7 +176,13 @@ export function StreamPlayer() {
         playsInline
         muted
         onDoubleClick={() => void toggleFullscreen()}
-        className="h-full w-full object-contain"
+        style={{
+          transform: "translateZ(0)",
+          backfaceVisibility: "hidden",
+          willChange: "transform",
+          backgroundColor: "#000",
+        }}
+        className="h-full w-full bg-black object-contain"
       />
 
       {/* Верхняя панель: переключатель стримов, телеметрия и кнопка «Скрыть» */}
@@ -276,9 +307,48 @@ export function StreamPlayer() {
               </span>
             </>
           ) : (
-            <span className="text-xs text-zinc-300">
-              Предпросмотр вашей трансляции
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-zinc-300">Ваш стрим</span>
+              <div className="flex items-center gap-1 rounded-lg bg-white/[0.06] p-0.5">
+                {([60, 30] as const).map((fps) => (
+                  <button
+                    key={fps}
+                    type="button"
+                    onClick={() => void updateLiveStreamConfig({ fps })}
+                    className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-semibold transition ${
+                      streamConfig.fps === fps
+                        ? "bg-[#3b82f6] text-white"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {fps} FPS
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-1 rounded-lg bg-white/[0.06] p-0.5">
+                {(
+                  [
+                    { id: "smoothness", label: "Плавность" },
+                    { id: "clarity", label: "Качество" },
+                  ] as const
+                ).map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      void updateLiveStreamConfig({ priority: preset.id })
+                    }
+                    className={`rounded-md px-2 py-0.5 text-[10px] font-medium transition ${
+                      streamConfig.priority === preset.id
+                        ? "bg-[#10b981] text-[#06150f] font-semibold"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           )}
         </div>
 

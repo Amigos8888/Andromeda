@@ -17,6 +17,7 @@ import type {
 import { audioEngine } from "./audioEngine";
 import { P2PDataChannelSession } from "./dataChannel";
 import {
+  applyLiveScreenTrackConstraints,
   applyScreenAudioSenderParameters,
   applyScreenVideoSenderParameters,
   applyVideoCodecPreferences,
@@ -478,6 +479,28 @@ export class WebRtcMeshManager {
 
   public getLocalScreenStream(): MediaStream | null {
     return this.localScreenStream;
+  }
+
+  /**
+   * Применяет смену пресета («Качество»/«Плавность») или частоты (60/30 FPS) на лету
+   * через track.applyConstraints() и sender.setParameters() без пересоздания RTCPeerConnection.
+   */
+  public async updateActiveScreenShareConfig(
+    config: StreamQualityConfig
+  ): Promise<void> {
+    this.localScreenConfig = config;
+    if (!this.localScreenStream) return;
+
+    await applyLiveScreenTrackConstraints(this.localScreenStream, config);
+
+    for (const peer of this.callPeers.values()) {
+      if (peer.screenVideoSender && peer.pc.signalingState !== "closed") {
+        await applyScreenVideoSenderParameters(
+          peer.screenVideoSender,
+          config
+        ).catch(() => {});
+      }
+    }
   }
 
   public ensureDmConnection(

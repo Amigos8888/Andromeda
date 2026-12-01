@@ -6,7 +6,6 @@ import {
   Monitor,
   MonitorOff,
   PhoneOff,
-  Settings,
 } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
 
@@ -22,7 +21,6 @@ export function ControlDock() {
   const toggleDeafen = useAppStore((s) => s.toggleDeafen);
   const setStreamConfigOpen = useAppStore((s) => s.setStreamConfigOpen);
   const stopScreenShare = useAppStore((s) => s.stopScreenShare);
-  const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const leaveCall = useAppStore((s) => s.leaveCall);
 
   const isStreaming = Boolean(localScreenStream);
@@ -79,7 +77,7 @@ export function ControlDock() {
           )}
         </button>
 
-        {/* Стрим экрана 2K/4K 60–120 FPS */}
+        {/* Стрим экрана до 4K 60 FPS */}
         <button
           type="button"
           disabled={!activeRoomId}
@@ -95,7 +93,7 @@ export function ControlDock() {
               ? "Доступно во время звонка"
               : isStreaming
                 ? "Остановить демонстрацию экрана"
-                : "Демонстрация экрана (до 4K 120 FPS)"
+                : "Демонстрация экрана (60 / 30 FPS)"
           }
           className={`flex h-11 items-center gap-2 rounded-xl border px-4 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
             isStreaming
@@ -114,16 +112,6 @@ export function ControlDock() {
               <span>Стрим экрана</span>
             </>
           )}
-        </button>
-
-        {/* Настройки устройств / TURN / PTT */}
-        <button
-          type="button"
-          onClick={() => setSettingsOpen(true)}
-          title="Настройки аудио, PTT и TURN"
-          className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/[0.08] bg-[#1b1f27] text-zinc-300 transition hover:bg-[#222732] hover:text-white"
-        >
-          <Settings className="h-4 w-4" />
         </button>
 
         {/* Завершить вызов */}

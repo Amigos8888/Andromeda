@@ -33,13 +33,15 @@ import {
   type RemoteScreenStream,
   type StreamQualityConfig,
   type UserProfile,
+  type UserSelfStatus,
 } from "../types/app";
 import {
   CALL_INVITE_TTL_MS,
   MAX_ROOM_PARTICIPANTS,
+  type IncomingProfileMetadata,
   type IncomingStatusBeacon,
   type IncomingVerifiedSignal,
-  type OnlineStatus,
+  type PresenceStatus,
   type RoomParticipant,
 } from "../types/signaling";
 import { ensureProfileKeys, generateUserProfile } from "../utils/identity";
@@ -61,6 +63,7 @@ const STORAGE_KEYS = {
   stream: "sparta:stream:v1",
   streamVolume: "sparta:streamVolume:v1",
   peerVolumes: "sparta:peerVolumes:v1",
+  selfStatus: "sparta:selfStatus:v1",
 } as const;
 
 const PRESENCE_STALE_MS = 70_000;
@@ -92,6 +95,15 @@ function sameId(a: string, b: string): boolean {
   return normKey(a) === normKey(b);
 }
 
+function resolvePublishedPresence(
+  selfStatus: UserSelfStatus,
+  activeRoomId: string | null
+): PresenceStatus {
+  if (selfStatus === "invisible") return "offline";
+  if (activeRoomId) return "in_call";
+  return selfStatus;
+}
+
 export interface ToastNotice {
   id: string;
   text: string;
@@ -100,7 +112,7 @@ export interface ToastNotice {
 
 interface AppStoreState {
   profile: UserProfile | null;
-  selfStatus: "online" | "dnd";
+  selfStatus: UserSelfStatus;
   friends: FriendEntry[];
   audioSettings: AudioSettings;
   networkSettings: NetworkSettings;
@@ -169,8 +181,11 @@ interface AppStoreState {
   updateProfile: (
     nickname: string,
     avatarColor: string,
-    status?: "online" | "dnd"
+    status?: UserSelfStatus,
+    avatarUrl?: string | null
   ) => void;
+  setSelfStatus: (status: UserSelfStatus) => void;
+  setProfileAvatar: (avatarUrl: string | undefined) => void;
   addFriend: (targetId: string) => void;
   removeFriend: (targetId: string) => void;
   setFriendVolume: (userId: string, volume: number) => void;
@@ -182,6 +197,7 @@ interface AppStoreState {
   ) => Promise<void>;
   updateNetworkSettings: (patch: Partial<NetworkSettings>) => void;
   setStreamConfig: (patch: Partial<StreamQualityConfig>) => void;
+  updateLiveStreamConfig: (patch: Partial<StreamQualityConfig>) => Promise<void>;
   setStreamVolume: (volume: number) => void;
 
   startCall: (targetIds: string[]) => void;
@@ -296,6 +312,15 @@ for (const f of initialFriends) {
   }
 }
 
+const rawInitialSelfStatus = readStorage<string>(
+  STORAGE_KEYS.selfStatus,
+  "online"
+);
+const initialSelfStatus: UserSelfStatus =
+  rawInitialSelfStatus === "dnd" || rawInitialSelfStatus === "invisible"
+    ? rawInitialSelfStatus
+    : "online";
+
 let unlistenCleanup: Array<() => void> = [];
 let presenceSweepTimer: number | null = null;
 let updateCheckTimer: number | null = null;
@@ -327,7 +352,7 @@ function clearIncomingExpireTimer(): void {
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
   profile: initialProfile,
-  selfStatus: "online",
+  selfStatus: initialSelfStatus,
   friends: initialFriends,
   audioSettings: initialAudio,
   networkSettings: initialNetwork,
@@ -426,6 +451,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       handleIncomingStatusBeacon(beacon, get, set);
     });
 
+    const unsubProfileMeta = nostrSignaling.onProfileMetadata((meta) => {
+      handleIncomingProfileMetadata(meta, get, set);
+    });
+
     const onBeforeUnload = () => {
       const st = get();
       if (st.activeRoomId) {
@@ -447,6 +476,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       unsubHealth,
       unsubSignal,
       unsubStatus,
+      unsubProfileMeta,
       () => window.removeEventListener("beforeunload", onBeforeUnload),
     ];
 
@@ -501,10 +531,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }, 10_000);
 
     // Автоматический запуск бессерверной сети Nostr сразу «из коробки»
-    const { profile, networkSettings, friends } = get();
+    const { profile, networkSettings, friends, selfStatus, activeRoomId } =
+      get();
     if (profile) {
       configureMeshForProfile(profile, get, set);
-      nostrSignaling.start(profile, networkSettings.relays, friends);
+      nostrSignaling.start(
+        profile,
+        networkSettings.relays,
+        friends,
+        resolvePublishedPresence(selfStatus, activeRoomId)
+      );
     }
   },
 
@@ -514,29 +550,85 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set({ profile });
 
     configureMeshForProfile(profile, get, set);
-    nostrSignaling.start(profile, get().networkSettings.relays, get().friends);
+    nostrSignaling.start(
+      profile,
+      get().networkSettings.relays,
+      get().friends,
+      resolvePublishedPresence(get().selfStatus, get().activeRoomId)
+    );
 
     get().pushToast(`Готово! Ваш ID: ${profile.userId}`, "success");
   },
 
-  updateProfile: (nickname, avatarColor, status) => {
+  updateProfile: (nickname, avatarColor, status, avatarUrl) => {
     const current = get().profile;
     if (!current) return;
+
+    const nextAvatarUrl =
+      avatarUrl === undefined
+        ? current.avatarUrl
+        : avatarUrl
+          ? avatarUrl
+          : undefined;
 
     const updated: UserProfile = {
       ...current,
       nickname: nickname.trim().slice(0, 24) || current.nickname,
       avatarColor,
+      avatarUrl: nextAvatarUrl,
     };
     const nextStatus = status ?? get().selfStatus;
     writeStorage(STORAGE_KEYS.profile, updated);
-    set({ profile: updated, selfStatus: nextStatus });
+    if (status !== undefined) {
+      writeStorage(STORAGE_KEYS.selfStatus, nextStatus);
+    }
+
+    set((prev) => ({
+      profile: updated,
+      selfStatus: nextStatus,
+      participants: prev.participants.map((p) =>
+        sameId(p.userId, updated.userId)
+          ? {
+              ...p,
+              nickname: updated.nickname,
+              avatarColor: updated.avatarColor,
+              avatarUrl: updated.avatarUrl,
+            }
+          : p
+      ),
+    }));
 
     configureMeshForProfile(updated, get, set);
-    const effectiveStatus: OnlineStatus = get().activeRoomId
-      ? "in_call"
-      : nextStatus;
-    nostrSignaling.updateProfile(updated, effectiveStatus, get().activeRoomId);
+    const effectiveStatus = resolvePublishedPresence(
+      nextStatus,
+      get().activeRoomId
+    );
+    nostrSignaling.updateProfile(
+      updated,
+      effectiveStatus,
+      nextStatus === "invisible" ? null : get().activeRoomId
+    );
+  },
+
+  setSelfStatus: (status) => {
+    writeStorage(STORAGE_KEYS.selfStatus, status);
+    set({ selfStatus: status });
+    const published = resolvePublishedPresence(status, get().activeRoomId);
+    nostrSignaling.setSelfPresence(
+      published,
+      status === "invisible" ? null : get().activeRoomId
+    );
+  },
+
+  setProfileAvatar: (avatarUrl) => {
+    const current = get().profile;
+    if (!current) return;
+    get().updateProfile(
+      current.nickname,
+      current.avatarColor,
+      undefined,
+      avatarUrl ?? null
+    );
   },
 
   addFriend: (rawTargetId) => {
@@ -657,7 +749,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       prev.relays.join("|") !== next.relays.join("|");
     const profile = get().profile;
     if (relaysChanged && profile) {
-      nostrSignaling.start(profile, next.relays, get().friends);
+      nostrSignaling.start(
+        profile,
+        next.relays,
+        get().friends,
+        resolvePublishedPresence(get().selfStatus, get().activeRoomId)
+      );
     }
   },
 
@@ -665,6 +762,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const next = sanitizeStreamConfig({ ...get().streamConfig, ...patch });
     writeStorage(STORAGE_KEYS.stream, next);
     set({ streamConfig: next });
+  },
+
+  updateLiveStreamConfig: async (patch) => {
+    const prev = get().streamConfig;
+    const next = sanitizeStreamConfig({ ...prev, ...patch });
+    writeStorage(STORAGE_KEYS.stream, next);
+    set({ streamConfig: next });
+    if (get().localScreenStream) {
+      await meshManager.updateActiveScreenShareConfig(next);
+      get().pushToast(
+        `Стрим обновлён на лету: ${next.fps} FPS · ${
+          next.priority === "clarity" ? "Качество" : "Плавность"
+        }`,
+        "info"
+      );
+    }
   },
 
   setStreamVolume: (volume) => {
@@ -703,6 +816,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       userId: profile.userId,
       nickname: profile.nickname,
       avatarColor: profile.avatarColor,
+      avatarUrl: profile.avatarUrl,
       nostrPubkey: profile.nostrPubkey,
       muted: get().muted,
       deafened: get().deafened,
@@ -718,7 +832,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       activeChatChannel: "call",
     });
 
-    nostrSignaling.setSelfPresence("in_call", roomId);
+    nostrSignaling.setSelfPresence(
+      resolvePublishedPresence(get().selfStatus, roomId),
+      get().selfStatus === "invisible" ? null : roomId
+    );
     void updateCallRuntimeState(true, get().muted, get().deafened);
     soundFX.startDialtone();
 
@@ -737,6 +854,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               userId: profile.userId,
               nickname: profile.nickname,
               avatarColor: profile.avatarColor,
+              avatarUrl: profile.avatarUrl,
               nostrPubkey: profile.nostrPubkey,
             },
             participants: [selfParticipant],
@@ -771,6 +889,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           userId: profile.userId,
           nickname: profile.nickname,
           avatarColor: profile.avatarColor,
+          avatarUrl: profile.avatarUrl,
           nostrPubkey: profile.nostrPubkey,
         },
         participants,
@@ -814,6 +933,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       userId: profile.userId,
       nickname: profile.nickname,
       avatarColor: profile.avatarColor,
+      avatarUrl: profile.avatarUrl,
       nostrPubkey: profile.nostrPubkey,
       muted: get().muted,
       deafened: get().deafened,
@@ -838,7 +958,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       activeChatChannel: "call",
     });
 
-    nostrSignaling.setSelfPresence("in_call", incomingCall.roomId);
+    nostrSignaling.setSelfPresence(
+      resolvePublishedPresence(get().selfStatus, incomingCall.roomId),
+      get().selfStatus === "invisible" ? null : incomingCall.roomId
+    );
     void updateCallRuntimeState(true, get().muted, get().deafened);
     soundFX.playPeerJoined();
 
@@ -936,7 +1059,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
 
     meshManager.leaveCallRoom();
-    nostrSignaling.setSelfPresence(get().selfStatus, null);
+    nostrSignaling.setSelfPresence(
+      resolvePublishedPresence(get().selfStatus, null),
+      null
+    );
     void updateCallRuntimeState(false, get().muted, get().deafened);
 
     set({
@@ -1339,6 +1465,7 @@ function upsertFriendLivePresence(
     userId: string;
     nickname: string;
     avatarColor: string;
+    avatarUrl?: string;
     nostrPubkey?: string;
     status: "offline" | "online" | "in_call" | "dnd";
     roomId: string | null;
@@ -1357,7 +1484,9 @@ function upsertFriendLivePresence(
   const nowOnline = peer.status === "online";
 
   if (wasOffline && nowOnline) {
-    soundFX.playFriendOnline();
+    if (get().selfStatus !== "dnd") {
+      soundFX.playFriendOnline();
+    }
     get().pushToast(`${peer.nickname} в сети`, "info");
   }
 
@@ -1368,6 +1497,7 @@ function upsertFriendLivePresence(
           userId: peer.userId, // Канонический регистр ID друга
           nickname: peer.nickname,
           avatarColor: peer.avatarColor,
+          avatarUrl: peer.avatarUrl ?? f.avatarUrl,
           nostrPubkey: peer.nostrPubkey ?? f.nostrPubkey,
           status: peer.status,
           roomId: peer.roomId,
@@ -1378,7 +1508,53 @@ function upsertFriendLivePresence(
   );
 
   writeStorage(STORAGE_KEYS.friends, nextFriends);
-  set({ friends: nextFriends });
+  set((prev) => ({
+    friends: nextFriends,
+    participants: prev.participants.map((p) =>
+      sameId(p.userId, peer.userId)
+        ? {
+            ...p,
+            nickname: peer.nickname,
+            avatarColor: peer.avatarColor,
+            avatarUrl: peer.avatarUrl ?? p.avatarUrl,
+          }
+        : p
+    ),
+  }));
+}
+
+function handleIncomingProfileMetadata(
+  meta: IncomingProfileMetadata,
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((state: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): void {
+  if (!meta.picture && !meta.name) return;
+
+  let changedFriend = false;
+  const nextFriends = get().friends.map((f) => {
+    if (f.nostrPubkey !== meta.pubkey) return f;
+    const nextAvatar = meta.picture ?? f.avatarUrl;
+    if (nextAvatar === f.avatarUrl) return f;
+    changedFriend = true;
+    return { ...f, avatarUrl: nextAvatar };
+  });
+
+  if (changedFriend) {
+    writeStorage(STORAGE_KEYS.friends, nextFriends);
+  }
+
+  set((prev) => ({
+    ...(changedFriend ? { friends: nextFriends } : {}),
+    participants: prev.participants.map((p) =>
+      p.nostrPubkey === meta.pubkey && meta.picture
+        ? { ...p, avatarUrl: meta.picture }
+        : p
+    ),
+  }));
 }
 
 function handleIncomingStatusBeacon(
@@ -1395,6 +1571,7 @@ function handleIncomingStatusBeacon(
       userId: beacon.userId,
       nickname: beacon.nickname,
       avatarColor: beacon.avatarColor,
+      avatarUrl: beacon.avatarUrl,
       nostrPubkey: beacon.pubkey,
       status: beacon.status,
       roomId: beacon.roomId,
@@ -1420,12 +1597,13 @@ function handleIncomingSignal(
 
   switch (body.type) {
     case "presence_probe": {
-      // Обновляем статус отправителя, если он уже у нас в списке друзей
+      // Обновляем статус и аватар отправителя, если он уже у нас в списке друзей
       upsertFriendLivePresence(
         {
           userId: body.from.userId,
           nickname: body.from.nickname,
           avatarColor: body.from.avatarColor,
+          avatarUrl: body.from.avatarUrl,
           nostrPubkey: fromPubkey,
           status: body.status,
           roomId: body.roomId,
@@ -1434,10 +1612,8 @@ function handleIncomingSignal(
         set
       );
 
-      // Мгновенно отвечаем своим текущим статусом и публичным ключом для NIP-44
-      const myStatus: OnlineStatus = st.activeRoomId
-        ? "in_call"
-        : st.selfStatus;
+      // Мгновенно отвечаем своим публикуемым статусом (в режиме «Невидимый» -> offline)
+      const myStatus = resolvePublishedPresence(st.selfStatus, st.activeRoomId);
       nostrSignaling.sendDirect(
         fromId,
         {
@@ -1446,10 +1622,11 @@ function handleIncomingSignal(
             userId: profile.userId,
             nickname: profile.nickname,
             avatarColor: profile.avatarColor,
+            avatarUrl: profile.avatarUrl,
             nostrPubkey: profile.nostrPubkey,
           },
           status: myStatus,
-          roomId: st.activeRoomId,
+          roomId: st.selfStatus === "invisible" ? null : st.activeRoomId,
         },
         fromPubkey
       );
@@ -1462,6 +1639,7 @@ function handleIncomingSignal(
           userId: body.from.userId,
           nickname: body.from.nickname,
           avatarColor: body.from.avatarColor,
+          avatarUrl: body.from.avatarUrl,
           nostrPubkey: fromPubkey,
           status: body.status,
           roomId: body.roomId,
@@ -1474,21 +1652,13 @@ function handleIncomingSignal(
 
     case "call_incoming": {
       if (Date.now() > body.expiresAt) return;
-
-      // Если стоит режим «Не беспокоить» — автоматически отклоняем как busy
-      if (st.selfStatus === "dnd" && !st.activeRoomId) {
-        nostrSignaling.sendDirect(
-          fromId,
-          { type: "call_decline", roomId: body.roomId, reason: "busy" },
-          fromPubkey
-        );
-        return;
-      }
-
       if (st.activeRoomId === body.roomId) return;
 
       clearIncomingExpireTimer();
-      soundFX.startRingtone();
+      // В режиме «Не беспокоить» входящий звонок принимается в тихом режиме (без рингтона)
+      if (st.selfStatus !== "dnd") {
+        soundFX.startRingtone();
+      }
       void focusMainWindow();
 
       set({
@@ -1781,7 +1951,9 @@ function configureMeshForProfile(
         get().stopScreenShare();
       },
       onChatMessage: (_peerId, message) => {
-        soundFX.playMessageReceived();
+        if (get().selfStatus !== "dnd") {
+          soundFX.playMessageReceived();
+        }
         set((prev) => {
           const isVisible =
             prev.chatOpen && prev.activeChatChannel === message.channelKey;
