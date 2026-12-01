@@ -1,21 +1,103 @@
 /**
- * Клиентская обработка, квадратная обрезка 256×256, сжатие (WebP/JPEG ~60–80 КБ)
- * и загрузка аватара на бесплатный медиа-хостинг Nostr (nostr.build / void.cat)
- * с автоматическим fallback на сжатый data-URL.
+ * Обработка пользовательских аватаров (живые GIF / анимированный WebP и фото PNG/JPG/WebP):
+ * - Живые GIF и анимированный WebP (до 3 МБ) НЕ проходят через <canvas>, чтобы сохранить все кадры анимации,
+ *   и загружаются напрямую на медиа-хостинг Nostr (nostr.build / void.cat) с fallback data-URL до 250 КБ.
+ * - Статичные фото (PNG / JPG / статичный WebP) обрезаются в квадрат 256×256 px и сжимаются до ~70 КБ.
  */
 
 const AVATAR_SIZE = 256;
-const TARGET_MAX_BYTES = 75_000;
+const TARGET_MAX_BYTES = 70_000;
 const FALLBACK_DATA_URL_SIZE = 128;
 const FALLBACK_DATA_URL_MAX_BYTES = 26_000;
-const UPLOAD_TIMEOUT_MS = 8_000;
+export const MAX_AVATAR_FILE_BYTES = 3 * 1024 * 1024; // 3 МБ
+const ANIMATED_DATA_URL_MAX_BYTES = 250 * 1024; // 250 КБ
+const UPLOAD_TIMEOUT_MS = 15_000;
 
 export interface ProcessedAvatar {
   blob: Blob;
-  dataUrl: string;
-  compactDataUrl: string;
+  dataUrl: string | null;
+  compactDataUrl: string | null;
   mimeType: string;
   sizeBytes: number;
+  isAnimated: boolean;
+}
+
+function getExtensionFromMime(mimeType: string): string {
+  const lower = mimeType.toLowerCase();
+  if (lower.includes("gif")) return "gif";
+  if (lower.includes("webp")) return "webp";
+  if (lower.includes("png")) return "png";
+  return "jpg";
+}
+
+function inferAvatarMimeType(file: File): string {
+  if (file.type && file.type.startsWith("image/")) {
+    return file.type.toLowerCase();
+  }
+  const name = file.name.toLowerCase();
+  if (name.endsWith(".gif")) return "image/gif";
+  if (name.endsWith(".webp")) return "image/webp";
+  if (name.endsWith(".png")) return "image/png";
+  if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image/jpeg";
+  return "";
+}
+
+/**
+ * Проверяет бинарный заголовок RIFF/WebP на наличие флага анимации (VP8X bit 0x02) или чанка ANIM.
+ */
+async function isAnimatedWebp(file: File): Promise<boolean> {
+  try {
+    const sliceLen = Math.min(file.size, 65_536);
+    const buffer = await file.slice(0, sliceLen).arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    if (bytes.length < 21) return false;
+    // Проверяем сигнатуру "RIFF....WEBP"
+    const isRiff =
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46;
+    const isWebp =
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50;
+    if (!isRiff || !isWebp) return false;
+
+    // Чанк VP8X на смещении 12: байт флагов на смещении 20, бит 1 (0x02) = Animation
+    const isVp8x =
+      bytes[12] === 0x56 &&
+      bytes[13] === 0x50 &&
+      bytes[14] === 0x38 &&
+      bytes[15] === 0x58;
+    if (isVp8x && (bytes[20] & 0x02) !== 0) {
+      return true;
+    }
+
+    // Резервный поиск чанка "ANIM"
+    for (let i = 12; i < bytes.length - 4; i += 1) {
+      if (
+        bytes[i] === 0x41 &&
+        bytes[i + 1] === 0x4e &&
+        bytes[i + 2] === 0x49 &&
+        bytes[i + 3] === 0x4d
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function isAnimatedAvatarUrl(url?: string): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  return (
+    lower.startsWith("data:image/gif") ||
+    /\.gif(\?|#|$)/i.test(lower)
+  );
 }
 
 function loadImageElement(file: File): Promise<HTMLImageElement> {
@@ -113,13 +195,41 @@ async function compressCanvasUnderLimit(
 }
 
 export async function processAvatarFile(file: File): Promise<ProcessedAvatar> {
-  if (!file.type.startsWith("image/")) {
-    throw new Error("Выберите файл изображения (PNG, JPG, WEBP или GIF)");
+  const resolvedMime = inferAvatarMimeType(file);
+  if (
+    !resolvedMime ||
+    !["image/gif", "image/webp", "image/png", "image/jpeg", "image/jpg"].includes(
+      resolvedMime
+    )
+  ) {
+    throw new Error("Поддерживаются только файлы GIF, WEBP, PNG или JPG");
+  }
+
+  if (file.size > MAX_AVATAR_FILE_BYTES) {
+    throw new Error("Максимальный размер файла аватара — 3 МБ");
+  }
+
+  const isGif = resolvedMime === "image/gif";
+  const isAnimWebp =
+    resolvedMime === "image/webp" ? await isAnimatedWebp(file) : false;
+
+  // Живые GIF / анимированный WebP НЕ пропускаем через <canvas>, чтобы полностью сохранить анимацию
+  if (isGif || isAnimWebp) {
+    const compactDataUrl =
+      file.size <= ANIMATED_DATA_URL_MAX_BYTES ? await blobToDataUrl(file) : null;
+    return {
+      blob: file,
+      dataUrl: compactDataUrl,
+      compactDataUrl,
+      mimeType: isGif ? "image/gif" : "image/webp",
+      sizeBytes: file.size,
+      isAnimated: true,
+    };
   }
 
   const img = await loadImageElement(file);
 
-  // Основная квадратная версия 256×256 до ~75 КБ (для хостинга nostr.build / void.cat)
+  // Статичное фото: квадратная обрезка 256×256 px и сжатие в WebP/JPEG до ~70 КБ
   const mainCanvas = drawCenterCroppedSquare(img, AVATAR_SIZE);
   const { blob, mimeType } = await compressCanvasUnderLimit(
     mainCanvas,
@@ -127,7 +237,7 @@ export async function processAvatarFile(file: File): Promise<ProcessedAvatar> {
   );
   const dataUrl = await blobToDataUrl(blob);
 
-  // Компактная fallback-версия (128×128 <= 26 КБ) для безопасной передачи в Nostr-событиях без хостинга
+  // Компактная fallback-версия (128×128 <= 26 КБ) для безопасной передачи без хостинга
   let compactDataUrl = dataUrl;
   if (blob.size > FALLBACK_DATA_URL_MAX_BYTES) {
     const compactCanvas = drawCenterCroppedSquare(img, FALLBACK_DATA_URL_SIZE);
@@ -144,6 +254,7 @@ export async function processAvatarFile(file: File): Promise<ProcessedAvatar> {
     compactDataUrl,
     mimeType,
     sizeBytes: blob.size,
+    isAnimated: false,
   };
 }
 
@@ -166,7 +277,7 @@ async function tryUploadNostrBuild(
   mimeType: string
 ): Promise<string | null> {
   try {
-    const ext = mimeType === "image/webp" ? "webp" : "jpg";
+    const ext = getExtensionFromMime(mimeType);
     const form = new FormData();
     form.append("file", blob, `avatar.${ext}`);
     const res = await fetchWithTimeout(
@@ -227,24 +338,43 @@ export function isValidAvatarUrl(url?: string): url is string {
 }
 
 /**
- * Загружает сжатый 256×256 аватар на nostr.build -> void.cat; при недоступности
- * медиа-хостингов возвращает компактный data-URL, чтобы аватар всё равно работал.
+ * Загружает аватар (оригинальный GIF/анимированный WebP или сжатый 256×256 WebP/JPEG)
+ * на nostr.build -> void.cat; при недоступности хостингов использует fallback data-URL
+ * (для анимированных файлов — до 250 КБ).
  */
 export async function uploadAvatarWithFallback(
   processed: ProcessedAvatar
-): Promise<{ url: string; hosted: boolean }> {
+): Promise<{ url: string; hosted: boolean; isAnimated: boolean }> {
   const nostrBuildUrl = await tryUploadNostrBuild(
     processed.blob,
     processed.mimeType
   );
   if (nostrBuildUrl) {
-    return { url: nostrBuildUrl, hosted: true };
+    return {
+      url: nostrBuildUrl,
+      hosted: true,
+      isAnimated: processed.isAnimated,
+    };
   }
 
   const voidCatUrl = await tryUploadVoidCat(processed.blob, processed.mimeType);
   if (voidCatUrl) {
-    return { url: voidCatUrl, hosted: true };
+    return {
+      url: voidCatUrl,
+      hosted: true,
+      isAnimated: processed.isAnimated,
+    };
   }
 
-  return { url: processed.compactDataUrl, hosted: false };
+  if (processed.compactDataUrl) {
+    return {
+      url: processed.compactDataUrl,
+      hosted: false,
+      isAnimated: processed.isAnimated,
+    };
+  }
+
+  throw new Error(
+    "Медиа-хостинг Nostr временно недоступен, а размер GIF превышает 250 КБ для локального fallback. Выберите GIF до 250 КБ или повторите попытку чуть позже."
+  );
 }

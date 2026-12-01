@@ -20,6 +20,15 @@
   }
 }
 
+/* Полностью прозрачный фон для click-through окна игрового оверлея (#/overlay) */
+html.overlay-mode,
+html.overlay-mode body,
+html.overlay-mode #root {
+  background: transparent !important;
+  background-color: transparent !important;
+  overflow: hidden !important;
+}
+
 /* Тонкий минималистичный скроллбар */
 ::-webkit-scrollbar {
   width: 6px;

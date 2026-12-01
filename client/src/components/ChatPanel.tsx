@@ -181,15 +181,19 @@ export function ChatPanel() {
               const att = msg.attachment;
               const isImage = att?.mimeType.startsWith("image/");
               const senderNorm = msg.senderId.trim().toLowerCase();
+              const liveParticipant = participants.find(
+                (p) => p.userId.trim().toLowerCase() === senderNorm
+              );
+              const liveFriend = friends.find(
+                (f) => f.userId.trim().toLowerCase() === senderNorm
+              );
               const resolvedAvatarUrl = isSelf
                 ? profile?.avatarUrl
-                : (msg.senderAvatarUrl ??
-                  participants.find(
-                    (p) => p.userId.trim().toLowerCase() === senderNorm
-                  )?.avatarUrl ??
-                  friends.find(
-                    (f) => f.userId.trim().toLowerCase() === senderNorm
-                  )?.avatarUrl);
+                : liveParticipant
+                  ? liveParticipant.avatarUrl
+                  : liveFriend
+                    ? liveFriend.avatarUrl
+                    : msg.senderAvatarUrl;
 
               return (
                 <div

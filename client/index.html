@@ -4,6 +4,11 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Andromeda</title>
+    <script>
+      if (window.location.hash.startsWith("#/overlay")) {
+        document.documentElement.classList.add("overlay-mode");
+      }
+    </script>
   </head>
   <body class="bg-[#0d0f12] text-zinc-100 antialiased selection:bg-blue-500/30">
     <div id="root"></div>

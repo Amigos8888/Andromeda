@@ -4,17 +4,25 @@ compile_error!(
 );
 
 mod capture;
+mod overlay;
 mod performance;
 mod ptt;
 mod state;
 mod tray;
 
 use capture::CaptureSourcesResponse;
+use overlay::OverlayWindowConfig;
 use performance::ProcessMemoryInfo;
 use serde::Serialize;
 use state::AppRuntimeState;
 use std::sync::{atomic::Ordering, Arc};
-use tauri::{AppHandle, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MainWindowVisibilityPayload {
+    obscured: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,6 +103,30 @@ fn focus_main_window(app: AppHandle) {
     tray::restore_main_window(&app);
 }
 
+#[tauri::command]
+fn configure_game_overlay(app: AppHandle, config: OverlayWindowConfig) {
+    overlay::configure_overlay(&app, &config);
+}
+
+#[tauri::command]
+fn set_game_overlay_visible(
+    app: AppHandle,
+    visible: bool,
+    config: Option<OverlayWindowConfig>,
+) {
+    overlay::set_overlay_visible(&app, visible, config);
+}
+
+#[tauri::command]
+fn emit_game_overlay_state(app: AppHandle, payload: serde_json::Value) {
+    let _ = app.emit_to(overlay::OVERLAY_LABEL, "game-overlay-state", payload);
+}
+
+#[tauri::command]
+fn is_main_window_foreground(app: AppHandle) -> bool {
+    overlay::is_main_window_foreground(&app)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let runtime_state = Arc::new(AppRuntimeState::new());
@@ -110,17 +142,60 @@ pub fn run() {
         .manage(runtime_state)
         .setup(move |app| {
             tray::init_tray(app)?;
+            overlay::init_overlay_window(app);
             ptt::start_ptt_listener(app.handle().clone(), Arc::clone(&hook_state));
             Ok(())
         })
         .on_window_event(move |window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                // Сворачиваем в системный трей вместо закрытия, чтобы оставаться на связи
-                api.prevent_close();
-                let _ = window.hide();
-                if !close_state.is_in_call() {
-                    performance::trim_working_set();
+            if window.label() == overlay::OVERLAY_LABEL {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
                 }
+                return;
+            }
+
+            if window.label() != "main" {
+                return;
+            }
+
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    // Сворачиваем в системный трей вместо закрытия, чтобы оставаться на связи
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let _ = window.app_handle().emit_to(
+                        "main",
+                        "main-window-visibility",
+                        MainWindowVisibilityPayload { obscured: true },
+                    );
+                    if !close_state.is_in_call() {
+                        performance::trim_working_set();
+                    }
+                }
+                WindowEvent::Focused(focused) => {
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    let visible = window.is_visible().unwrap_or(false);
+                    let obscured = !focused || minimized || !visible;
+                    let _ = window.app_handle().emit_to(
+                        "main",
+                        "main-window-visibility",
+                        MainWindowVisibilityPayload { obscured },
+                    );
+                }
+                WindowEvent::Resized(_) => {
+                    if window.is_minimized().unwrap_or(false) {
+                        let _ = window.app_handle().emit_to(
+                            "main",
+                            "main-window-visibility",
+                            MainWindowVisibilityPayload { obscured: true },
+                        );
+                    }
+                }
+                WindowEvent::Destroyed => {
+                    overlay::close_overlay_window(window.app_handle());
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -132,6 +207,10 @@ pub fn run() {
             get_process_memory_mb,
             optimize_memory,
             focus_main_window,
+            configure_game_overlay,
+            set_game_overlay_visible,
+            emit_game_overlay_state,
+            is_main_window_foreground,
         ])
         .run(tauri::generate_context!())
         .expect("Failed to launch Andromeda desktop application");

@@ -35,7 +35,8 @@ const ICE_BATCH_DELAY_MS = 140;
 const ICE_BATCH_MAX_SIZE = 12;
 const EVENT_MAX_AGE_SEC = 75;
 const SEEN_IDS_LIMIT = 1_200;
-const MAX_INLINE_AVATAR_LEN = 38_000;
+const MAX_INLINE_AVATAR_LEN = 45_000; // Безопасный лимит для NIP-44 (< 65 KB plaintext)
+const MAX_KIND0_AVATAR_LEN = 360_000; // Лимит для kind: 0 (вмещает GIF data-URL до 250 КБ)
 
 export type RelayConnectionState = "disconnected" | "connecting" | "connected";
 
@@ -292,6 +293,45 @@ export class NostrSignalingTransport {
     return raw.length <= MAX_INLINE_AVATAR_LEN ? raw : undefined;
   }
 
+  private getSafeKind0AvatarUrl(): string {
+    const raw = this.profile?.avatarUrl;
+    if (!isValidAvatarUrl(raw)) return "";
+    return raw.length <= MAX_KIND0_AVATAR_LEN ? raw : "";
+  }
+
+  /**
+   * Мгновенно рассылает обновлённый аватар / никнейм всем участникам активного звонка
+   * и известным друзьям, чтобы новая GIF-аватарка или удаление отображались без перезапуска.
+   */
+  public broadcastProfileUpdate(
+    profile: UserProfile,
+    roomId: string | null,
+    extraTargetIds: string[] = []
+  ): void {
+    if (!this.running) return;
+    const targets = new Map<string, string>();
+    for (const [norm, displayId] of this.friendIds.entries()) {
+      targets.set(norm, displayId);
+    }
+    for (const id of extraTargetIds) {
+      const norm = normalizeId(id);
+      if (norm && norm !== normalizeId(profile.userId)) {
+        targets.set(norm, id);
+      }
+    }
+
+    const avatarUrl = this.getSafeInlineAvatarUrl() ?? null;
+    for (const targetId of targets.values()) {
+      this.sendDirect(targetId, {
+        type: "profile_update",
+        roomId,
+        nickname: profile.nickname,
+        avatarColor: profile.avatarColor,
+        avatarUrl,
+      });
+    }
+  }
+
   public probeFriend(targetId: string): void {
     if (!this.profile) return;
     this.sendDirect(targetId, {
@@ -431,11 +471,11 @@ export class NostrSignalingTransport {
   }
 
   /**
-   * Публикует метаданные профиля Nostr (kind: 0) с полем picture (URL аватара или компактный data-URL).
+   * Публикует метаданные профиля Nostr (kind: 0) с полем picture (URL аватара/GIF или data-URL).
    */
   public publishProfileMetadata(): void {
     if (!this.profile || !this.secretKey || !this.running) return;
-    const picture = this.getSafeInlineAvatarUrl() ?? "";
+    const picture = this.getSafeKind0AvatarUrl();
     const content = JSON.stringify({
       name: this.profile.nickname,
       display_name: this.profile.nickname,
@@ -462,12 +502,14 @@ export class NostrSignalingTransport {
   ): void {
     if (!this.profile || !this.secretKey || !this.running) return;
 
+    const inlineAvatar = this.getSafeInlineAvatarUrl();
     const payload: StatusBeaconPayload = {
       kind: "status_beacon",
       userId: this.profile.userId,
       nickname: this.profile.nickname,
       avatarColor: this.profile.avatarColor,
-      avatarUrl: this.getSafeInlineAvatarUrl(),
+      avatarUrl: inlineAvatar,
+      avatarCleared: !this.profile.avatarUrl,
       status,
       roomId: status === "offline" ? null : roomId,
       ts: Date.now(),
@@ -879,6 +921,7 @@ export class NostrSignalingTransport {
       avatarUrl: isValidAvatarUrl(payload.avatarUrl)
         ? payload.avatarUrl
         : undefined,
+      avatarCleared: Boolean(payload.avatarCleared),
       status: payload.status,
       roomId: payload.roomId,
       ts: payload.ts,
@@ -901,6 +944,8 @@ export class NostrSignalingTransport {
       return;
     }
 
+    const pictureCleared =
+      typeof parsed.picture === "string" && parsed.picture.trim() === "";
     const picture =
       typeof parsed.picture === "string" && isValidAvatarUrl(parsed.picture)
         ? parsed.picture
@@ -912,12 +957,13 @@ export class NostrSignalingTransport {
           ? parsed.name.trim()
           : undefined;
 
-    if (!picture && !name) return;
+    if (!picture && !pictureCleared && !name) return;
 
     const meta: IncomingProfileMetadata = {
       pubkey: event.pubkey,
       name,
       picture,
+      pictureCleared,
       updatedAt: event.created_at * 1_000,
     };
 

@@ -17,6 +17,11 @@ pub fn restore_main_window(app: &AppHandle) {
         let _ = window.show();
         let _ = window.set_focus();
     }
+    let _ = app.emit_to(
+        "main",
+        "main-window-visibility",
+        serde_json::json!({ "obscured": false }),
+    );
 }
 
 pub fn init_tray(app: &App) -> tauri::Result<()> {
@@ -75,6 +80,7 @@ pub fn init_tray(app: &App) -> tauri::Result<()> {
                 );
             }
             "tray_quit" => {
+                crate::overlay::close_overlay_window(app_handle);
                 app_handle.exit(0);
             }
             _ => {}

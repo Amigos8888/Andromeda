@@ -1,6 +1,23 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { CaptureSourcesResponse, ProcessMemoryInfo } from "../types/app";
+import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  CaptureSourcesResponse,
+  GameOverlayPayload,
+  OverlayCorner,
+  ProcessMemoryInfo,
+} from "../types/app";
+
+export interface OverlayWindowConfig {
+  corner: OverlayCorner;
+  offsetX: number;
+  offsetY: number;
+  compact: boolean;
+  participantCount: number;
+}
+
+export interface MainWindowVisibilityEvent {
+  obscured: boolean;
+}
 
 export interface PttConfigResponse {
   enabled: boolean;
@@ -102,4 +119,64 @@ export async function onTrayAction(
   return listen<TrayActionEvent>("tray-action", (event) =>
     handler(event.payload)
   );
+}
+
+export async function configureGameOverlay(
+  config: OverlayWindowConfig
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("configure_game_overlay", { config });
+}
+
+export async function setGameOverlayVisible(
+  visible: boolean,
+  config?: OverlayWindowConfig
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_game_overlay_visible", {
+    visible,
+    config: config ?? null,
+  });
+}
+
+export async function emitGameOverlayState(
+  payload: GameOverlayPayload
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("emit_game_overlay_state", { payload });
+}
+
+export async function isMainWindowForeground(): Promise<boolean> {
+  if (!isTauriRuntime()) return !document.hidden && document.hasFocus();
+  return invoke<boolean>("is_main_window_foreground");
+}
+
+export async function onMainWindowVisibility(
+  handler: (payload: MainWindowVisibilityEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<MainWindowVisibilityEvent>("main-window-visibility", (event) =>
+    handler(event.payload)
+  );
+}
+
+export async function onGameOverlayState(
+  handler: (payload: GameOverlayPayload) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<GameOverlayPayload>("game-overlay-state", (event) =>
+    handler(event.payload)
+  );
+}
+
+export async function emitGameOverlayReady(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await emit("game-overlay-ready", {});
+}
+
+export async function onGameOverlayReady(
+  handler: () => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen("game-overlay-ready", () => handler());
 }

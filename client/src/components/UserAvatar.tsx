@@ -32,8 +32,9 @@ export function UserAvatar({
         <img
           src={avatarUrl}
           alt={nickname}
-          loading="lazy"
-          decoding="async"
+          loading="eager"
+          decoding="auto"
+          draggable={false}
           onError={() => setFailed(true)}
           className="h-full w-full object-cover"
         />

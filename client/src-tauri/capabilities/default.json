@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for Andromeda main desktop window",
-  "windows": ["main"],
+  "description": "Default capability for Andromeda desktop and game overlay windows",
+  "windows": ["main", "game-overlay"],
   "permissions": [
     "core:default",
     "core:event:default",

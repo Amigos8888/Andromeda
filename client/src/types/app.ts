@@ -161,6 +161,42 @@ export interface ProcessMemoryInfo {
   peakWorkingSetMb: number;
 }
 
+export type OverlayCorner =
+  | "top-left"
+  | "top-right"
+  | "bottom-left"
+  | "bottom-right";
+
+export type OverlayDisplayMode = "all" | "speaking";
+export type OverlayScale = "compact" | "normal";
+
+export interface OverlaySettings {
+  enabled: boolean;
+  corner: OverlayCorner;
+  offsetX: number; // 8..64 px
+  offsetY: number; // 8..64 px
+  displayMode: OverlayDisplayMode;
+  scale: OverlayScale;
+  opacity: number; // 30..100 (%)
+}
+
+export interface OverlayParticipantItem {
+  userId: string;
+  nickname: string;
+  avatarColor: string;
+  avatarUrl?: string;
+  muted: boolean;
+  deafened: boolean;
+  isSpeaking: boolean;
+  isSelf: boolean;
+}
+
+export interface GameOverlayPayload {
+  settings: OverlaySettings;
+  participants: OverlayParticipantItem[];
+  isTestMode: boolean;
+}
+
 /**
  * Проверенные бесплатные публичные Nostr-релеи, поддерживающие мгновенные
  * эфемерные события (NIP-01 kind 24242) без регистрации и API-ключей.
@@ -213,4 +249,14 @@ export const DEFAULT_STREAM_CONFIG: StreamQualityConfig = {
   priority: "smoothness",
   encoder: "auto",
   includeAudio: true,
+};
+
+export const DEFAULT_OVERLAY_SETTINGS: OverlaySettings = {
+  enabled: true,
+  corner: "top-left",
+  offsetX: 20,
+  offsetY: 20,
+  displayMode: "all",
+  scale: "normal",
+  opacity: 75,
 };

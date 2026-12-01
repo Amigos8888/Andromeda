@@ -5,12 +5,19 @@ import {
   type RelayConnectionState,
 } from "../services/nostrSignaling";
 import {
+  configureGameOverlay,
+  emitGameOverlayState,
   focusMainWindow,
+  isMainWindowForeground,
+  onGameOverlayReady,
+  onMainWindowVisibility,
   onPttKeyCaptured,
   onPttState,
   onTrayAction,
+  setGameOverlayVisible,
   setPttConfig,
   updateCallRuntimeState,
+  type OverlayWindowConfig,
 } from "../services/tauriBridge";
 import {
   FALLBACK_APP_VERSION,
@@ -22,12 +29,17 @@ import {
   DEFAULT_AUDIO_SETTINGS,
   DEFAULT_NETWORK_SETTINGS,
   DEFAULT_NOSTR_RELAYS,
+  DEFAULT_OVERLAY_SETTINGS,
   DEFAULT_STREAM_CONFIG,
   type AudioSettings,
   type ChatMessage,
   type FriendEntry,
+  type GameOverlayPayload,
   type IncomingCallState,
   type NetworkSettings,
+  type OverlayCorner,
+  type OverlayParticipantItem,
+  type OverlaySettings,
   type PeerConnectionMeta,
   type RelayHealth,
   type RemoteScreenStream,
@@ -66,6 +78,7 @@ const STORAGE_KEYS = {
   streamVolume: "sparta:streamVolume:v1",
   peerVolumes: "sparta:peerVolumes:v1",
   selfStatus: "sparta:selfStatus:v1",
+  overlay: "sparta:overlay:v1",
 } as const;
 
 const PRESENCE_STALE_MS = 70_000;
@@ -120,6 +133,9 @@ interface AppStoreState {
   networkSettings: NetworkSettings;
   streamConfig: StreamQualityConfig;
   streamVolume: number;
+  overlaySettings: OverlaySettings;
+  overlayTestSecondsLeft: number;
+  mainWindowObscured: boolean;
 
   connectionState: RelayConnectionState;
   relays: RelayHealth[];
@@ -201,6 +217,8 @@ interface AppStoreState {
   setStreamConfig: (patch: Partial<StreamQualityConfig>) => void;
   updateLiveStreamConfig: (patch: Partial<StreamQualityConfig>) => Promise<void>;
   setStreamVolume: (volume: number) => void;
+  updateOverlaySettings: (patch: Partial<OverlaySettings>) => void;
+  triggerOverlayTest: () => void;
 
   startCall: (targetIds: string[]) => void;
   inviteToCall: (targetId: string) => void;
@@ -343,11 +361,170 @@ const initialSelfStatus: UserSelfStatus =
     ? rawInitialSelfStatus
     : "online";
 
+function sanitizeOverlaySettings(
+  raw: Partial<OverlaySettings>
+): OverlaySettings {
+  const validCorners: OverlayCorner[] = [
+    "top-left",
+    "top-right",
+    "bottom-left",
+    "bottom-right",
+  ];
+  const corner: OverlayCorner =
+    raw.corner && validCorners.includes(raw.corner)
+      ? raw.corner
+      : DEFAULT_OVERLAY_SETTINGS.corner;
+  const offsetX =
+    typeof raw.offsetX === "number" && Number.isFinite(raw.offsetX)
+      ? Math.max(8, Math.min(64, Math.round(raw.offsetX)))
+      : DEFAULT_OVERLAY_SETTINGS.offsetX;
+  const offsetY =
+    typeof raw.offsetY === "number" && Number.isFinite(raw.offsetY)
+      ? Math.max(8, Math.min(64, Math.round(raw.offsetY)))
+      : DEFAULT_OVERLAY_SETTINGS.offsetY;
+  const opacity =
+    typeof raw.opacity === "number" && Number.isFinite(raw.opacity)
+      ? Math.max(30, Math.min(100, Math.round(raw.opacity)))
+      : DEFAULT_OVERLAY_SETTINGS.opacity;
+  return {
+    enabled:
+      typeof raw.enabled === "boolean"
+        ? raw.enabled
+        : DEFAULT_OVERLAY_SETTINGS.enabled,
+    corner,
+    offsetX,
+    offsetY,
+    displayMode: raw.displayMode === "speaking" ? "speaking" : "all",
+    scale: raw.scale === "compact" ? "compact" : "normal",
+    opacity,
+  };
+}
+
+const initialOverlay: OverlaySettings = sanitizeOverlaySettings(
+  readStorage<Partial<OverlaySettings>>(STORAGE_KEYS.overlay, {})
+);
+
 let unlistenCleanup: Array<() => void> = [];
 let presenceSweepTimer: number | null = null;
 let updateCheckTimer: number | null = null;
+let overlayTestTimer: number | null = null;
+let lastOverlayVisible = false;
+let lastOverlayConfigKey = "";
+let lastOverlayPayloadSig = "";
 const ringTimeouts = new Map<string, number>();
 let incomingExpireTimer: number | null = null;
+
+function buildOverlayPayload(state: AppStoreState): GameOverlayPayload {
+  const isTestMode = state.overlayTestSecondsLeft > 0;
+  let participants: OverlayParticipantItem[] = [];
+
+  if (isTestMode) {
+    const selfName = state.profile?.nickname ?? "Вы";
+    const selfColor = state.profile?.avatarColor ?? "#3b82f6";
+    const selfAvatar = state.profile?.avatarUrl;
+    participants = [
+      {
+        userId: "__overlay_test_self__",
+        nickname: selfName,
+        avatarColor: selfColor,
+        avatarUrl: selfAvatar,
+        muted: false,
+        deafened: false,
+        isSpeaking: true,
+        isSelf: true,
+      },
+      {
+        userId: "__overlay_test_peer1__",
+        nickname: "Alex",
+        avatarColor: "#10b981",
+        muted: false,
+        deafened: false,
+        isSpeaking: state.overlayTestSecondsLeft % 2 === 1,
+        isSelf: false,
+      },
+      {
+        userId: "__overlay_test_peer2__",
+        nickname: "Mira",
+        avatarColor: "#8b5cf6",
+        muted: true,
+        deafened: false,
+        isSpeaking: false,
+        isSelf: false,
+      },
+    ];
+  } else if (state.activeRoomId) {
+    participants = state.participants.map((p) => {
+      const normId = normKey(p.userId);
+      const isSelf =
+        state.profile !== null && normId === normKey(state.profile.userId);
+      const friendRecord = state.friends.find((f) => sameId(f.userId, p.userId));
+      const isSpeaking = isSelf
+        ? Boolean(state.speakingPeers["__self__"])
+        : Boolean(state.speakingPeers[normId] ?? state.speakingPeers[p.userId]);
+      return {
+        userId: p.userId,
+        nickname: p.nickname,
+        avatarColor: p.avatarColor,
+        avatarUrl: isSelf
+          ? state.profile?.avatarUrl
+          : (p.avatarUrl ?? friendRecord?.avatarUrl),
+        muted: isSelf ? state.muted : p.muted,
+        deafened: isSelf ? state.deafened : p.deafened,
+        isSpeaking,
+        isSelf,
+      };
+    });
+  }
+
+  return {
+    settings: state.overlaySettings,
+    participants,
+    isTestMode,
+  };
+}
+
+function syncGameOverlayNow(state: AppStoreState, force = false): void {
+  const isTestMode = state.overlayTestSecondsLeft > 0;
+  const shouldShow =
+    isTestMode ||
+    (state.overlaySettings.enabled &&
+      state.activeRoomId !== null &&
+      state.mainWindowObscured);
+
+  if (!shouldShow) {
+    if (force || lastOverlayVisible) {
+      lastOverlayVisible = false;
+      lastOverlayPayloadSig = "";
+      void setGameOverlayVisible(false);
+    }
+    return;
+  }
+
+  const payload = buildOverlayPayload(state);
+  const windowCfg: OverlayWindowConfig = {
+    corner: state.overlaySettings.corner,
+    offsetX: state.overlaySettings.offsetX,
+    offsetY: state.overlaySettings.offsetY,
+    compact: state.overlaySettings.scale === "compact",
+    participantCount: Math.max(1, payload.participants.length),
+  };
+  const cfgKey = `${windowCfg.corner}|${windowCfg.offsetX}|${windowCfg.offsetY}|${windowCfg.compact ? 1 : 0}|${windowCfg.participantCount}`;
+
+  if (force || !lastOverlayVisible) {
+    lastOverlayVisible = true;
+    lastOverlayConfigKey = cfgKey;
+    void setGameOverlayVisible(true, windowCfg);
+  } else if (cfgKey !== lastOverlayConfigKey) {
+    lastOverlayConfigKey = cfgKey;
+    void configureGameOverlay(windowCfg);
+  }
+
+  const payloadSig = JSON.stringify(payload);
+  if (force || payloadSig !== lastOverlayPayloadSig) {
+    lastOverlayPayloadSig = payloadSig;
+    void emitGameOverlayState(payload);
+  }
+}
 
 function clearRingTimeout(targetId: string): void {
   const key = targetId.trim().toLowerCase();
@@ -380,6 +557,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   networkSettings: initialNetwork,
   streamConfig: initialStream,
   streamVolume: initialStreamVolume,
+  overlaySettings: initialOverlay,
+  overlayTestSecondsLeft: 0,
+  mainWindowObscured: false,
 
   connectionState: "disconnected",
   relays: initialNetwork.relays.map((url) => ({
@@ -497,14 +677,52 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     };
     window.addEventListener("beforeunload", onBeforeUnload);
 
+    const onWindowBlur = () => {
+      set({ mainWindowObscured: true });
+    };
+    const onWindowFocus = () => {
+      if (!document.hidden) {
+        set({ mainWindowObscured: false });
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        set({ mainWindowObscured: true });
+      }
+    };
+    window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("focus", onWindowFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    const unsubOverlayStore = useAppStore.subscribe((nextState) => {
+      syncGameOverlayNow(nextState, false);
+    });
+
     unlistenCleanup = [
       unsubVad,
       unsubHealth,
       unsubSignal,
       unsubStatus,
       unsubProfileMeta,
+      unsubOverlayStore,
       () => window.removeEventListener("beforeunload", onBeforeUnload),
+      () => window.removeEventListener("blur", onWindowBlur),
+      () => window.removeEventListener("focus", onWindowFocus),
+      () => document.removeEventListener("visibilitychange", onVisibilityChange),
     ];
+
+    void isMainWindowForeground().then((isFg) => {
+      set({ mainWindowObscured: !isFg });
+      syncGameOverlayNow(get(), true);
+    });
+
+    void onMainWindowVisibility(({ obscured }) => {
+      set({ mainWindowObscured: obscured });
+    }).then((fn) => unlistenCleanup.push(fn));
+
+    void onGameOverlayReady(() => {
+      syncGameOverlayNow(get(), true);
+    }).then((fn) => unlistenCleanup.push(fn));
 
     void onPttState(({ active }) => {
       const st = get();
@@ -633,6 +851,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       updated,
       effectiveStatus,
       nextStatus === "invisible" ? null : get().activeRoomId
+    );
+    const activePeerIds = get()
+      .participants.map((p) => p.userId)
+      .filter((id) => !sameId(id, updated.userId));
+    nostrSignaling.broadcastProfileUpdate(
+      updated,
+      get().activeRoomId,
+      activePeerIds
     );
   },
 
@@ -826,6 +1052,39 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     audioEngine.setStreamVolume(clamped);
     writeStorage(STORAGE_KEYS.streamVolume, clamped);
     set({ streamVolume: clamped });
+  },
+
+  updateOverlaySettings: (patch) => {
+    const next = sanitizeOverlaySettings({
+      ...get().overlaySettings,
+      ...patch,
+    });
+    writeStorage(STORAGE_KEYS.overlay, next);
+    set({ overlaySettings: next });
+    syncGameOverlayNow(get(), false);
+  },
+
+  triggerOverlayTest: () => {
+    if (overlayTestTimer !== null) {
+      window.clearInterval(overlayTestTimer);
+      overlayTestTimer = null;
+    }
+    set({ overlayTestSecondsLeft: 5 });
+    syncGameOverlayNow(get(), true);
+
+    overlayTestTimer = window.setInterval(() => {
+      const remaining = get().overlayTestSecondsLeft - 1;
+      if (remaining <= 0) {
+        if (overlayTestTimer !== null) {
+          window.clearInterval(overlayTestTimer);
+          overlayTestTimer = null;
+        }
+        set({ overlayTestSecondsLeft: 0 });
+        syncGameOverlayNow(get(), true);
+      } else {
+        set({ overlayTestSecondsLeft: remaining });
+      }
+    }, 1_000);
   },
 
   startCall: (targetIds) => {
@@ -1515,6 +1774,7 @@ function upsertFriendLivePresence(
     nickname: string;
     avatarColor: string;
     avatarUrl?: string;
+    avatarCleared?: boolean;
     nostrPubkey?: string;
     status: "offline" | "online" | "in_call" | "dnd";
     roomId: string | null;
@@ -1546,7 +1806,9 @@ function upsertFriendLivePresence(
           userId: peer.userId, // Канонический регистр ID друга
           nickname: peer.nickname,
           avatarColor: peer.avatarColor,
-          avatarUrl: peer.avatarUrl ?? f.avatarUrl,
+          avatarUrl: peer.avatarCleared
+            ? undefined
+            : (peer.avatarUrl ?? f.avatarUrl),
           nostrPubkey: peer.nostrPubkey ?? f.nostrPubkey,
           status: peer.status,
           roomId: peer.roomId,
@@ -1565,7 +1827,9 @@ function upsertFriendLivePresence(
             ...p,
             nickname: peer.nickname,
             avatarColor: peer.avatarColor,
-            avatarUrl: peer.avatarUrl ?? p.avatarUrl,
+            avatarUrl: peer.avatarCleared
+              ? undefined
+              : (peer.avatarUrl ?? p.avatarUrl),
           }
         : p
     ),
@@ -1581,12 +1845,14 @@ function handleIncomingProfileMetadata(
       | ((state: AppStoreState) => Partial<AppStoreState>)
   ) => void
 ): void {
-  if (!meta.picture && !meta.name) return;
+  if (!meta.picture && !meta.pictureCleared && !meta.name) return;
 
   let changedFriend = false;
   const nextFriends = get().friends.map((f) => {
     if (f.nostrPubkey !== meta.pubkey) return f;
-    const nextAvatar = meta.picture ?? f.avatarUrl;
+    const nextAvatar = meta.pictureCleared
+      ? undefined
+      : (meta.picture ?? f.avatarUrl);
     if (nextAvatar === f.avatarUrl) return f;
     changedFriend = true;
     return { ...f, avatarUrl: nextAvatar };
@@ -1598,11 +1864,16 @@ function handleIncomingProfileMetadata(
 
   set((prev) => ({
     ...(changedFriend ? { friends: nextFriends } : {}),
-    participants: prev.participants.map((p) =>
-      p.nostrPubkey === meta.pubkey && meta.picture
-        ? { ...p, avatarUrl: meta.picture }
-        : p
-    ),
+    participants: prev.participants.map((p) => {
+      if (p.nostrPubkey !== meta.pubkey) return p;
+      if (meta.pictureCleared) {
+        return { ...p, avatarUrl: undefined };
+      }
+      if (meta.picture) {
+        return { ...p, avatarUrl: meta.picture };
+      }
+      return p;
+    }),
   }));
 }
 
@@ -1621,6 +1892,7 @@ function handleIncomingStatusBeacon(
       nickname: beacon.nickname,
       avatarColor: beacon.avatarColor,
       avatarUrl: beacon.avatarUrl,
+      avatarCleared: beacon.avatarCleared,
       nostrPubkey: beacon.pubkey,
       status: beacon.status,
       roomId: beacon.roomId,
@@ -1901,6 +2173,7 @@ function handleIncomingSignal(
           userId: body.from.userId,
           nickname: body.from.nickname,
           avatarColor: body.from.avatarColor,
+          avatarUrl: body.from.avatarUrl,
           nostrPubkey: fromPubkey,
           status: "online",
           roomId: null,
@@ -1913,6 +2186,39 @@ function handleIncomingSignal(
         body.from.nickname,
         false
       );
+      return;
+    }
+
+    case "profile_update": {
+      const nextAvatarUrl = body.avatarUrl ?? undefined;
+      let changedFriend = false;
+      const nextFriends = get().friends.map((f) => {
+        if (!sameId(f.userId, fromId)) return f;
+        changedFriend = true;
+        return {
+          ...f,
+          nickname: body.nickname || f.nickname,
+          avatarColor: body.avatarColor || f.avatarColor,
+          avatarUrl: nextAvatarUrl,
+          nostrPubkey: fromPubkey || f.nostrPubkey,
+        };
+      });
+      if (changedFriend) {
+        writeStorage(STORAGE_KEYS.friends, nextFriends);
+      }
+      set((prev) => ({
+        ...(changedFriend ? { friends: nextFriends } : {}),
+        participants: prev.participants.map((p) =>
+          sameId(p.userId, fromId)
+            ? {
+                ...p,
+                nickname: body.nickname || p.nickname,
+                avatarColor: body.avatarColor || p.avatarColor,
+                avatarUrl: nextAvatarUrl,
+              }
+            : p
+        ),
+      }));
       return;
     }
   }
@@ -2069,6 +2375,11 @@ export function disposeAppListeners(): void {
     window.clearInterval(updateCheckTimer);
     updateCheckTimer = null;
   }
+  if (overlayTestTimer !== null) {
+    window.clearInterval(overlayTestTimer);
+    overlayTestTimer = null;
+  }
+  void setGameOverlayVisible(false);
   clearAllRingTimeouts();
   clearIncomingExpireTimer();
   for (const fn of unlistenCleanup) {

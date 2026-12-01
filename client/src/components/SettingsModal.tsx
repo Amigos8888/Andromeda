@@ -5,6 +5,8 @@ import {
   Check,
   Copy,
   Cpu,
+  Eye,
+  Gamepad2,
   Globe,
   Keyboard,
   Loader2,
@@ -12,6 +14,7 @@ import {
   RefreshCw,
   RotateCcw,
   Shield,
+  Sparkles,
   Trash2,
   Upload,
   User,
@@ -29,6 +32,9 @@ import { useAppStore } from "../store/useAppStore";
 import {
   DEFAULT_NETWORK_SETTINGS,
   DEFAULT_NOSTR_RELAYS,
+  type OverlayCorner,
+  type OverlayDisplayMode,
+  type OverlayScale,
   type ProcessMemoryInfo,
   type StreamEncoderPreference,
 } from "../types/app";
@@ -42,12 +48,37 @@ import { audioEngine } from "../webrtc/audioEngine";
 import { STREAM_ENCODER_OPTIONS } from "../webrtc/screenCapture";
 import { UserAvatar } from "./UserAvatar";
 
-type SettingsTab = "audio" | "network" | "profile";
+type SettingsTab = "audio" | "overlay" | "network" | "profile";
+
+const OVERLAY_CORNERS: Array<{
+  id: OverlayCorner;
+  label: string;
+  positionClass: string;
+}> = [
+  { id: "top-left", label: "Слева сверху", positionClass: "left-2.5 top-2.5" },
+  {
+    id: "top-right",
+    label: "Справа сверху",
+    positionClass: "right-2.5 top-2.5",
+  },
+  {
+    id: "bottom-left",
+    label: "Слева снизу",
+    positionClass: "bottom-2.5 left-2.5",
+  },
+  {
+    id: "bottom-right",
+    label: "Справа снизу",
+    positionClass: "bottom-2.5 right-2.5",
+  },
+];
 
 export function SettingsModal() {
   const open = useAppStore((s) => s.settingsOpen);
   const profile = useAppStore((s) => s.profile);
   const audioSettings = useAppStore((s) => s.audioSettings);
+  const overlaySettings = useAppStore((s) => s.overlaySettings);
+  const overlayTestSecondsLeft = useAppStore((s) => s.overlayTestSecondsLeft);
   const streamConfig = useAppStore((s) => s.streamConfig);
   const networkSettings = useAppStore((s) => s.networkSettings);
   const relays = useAppStore((s) => s.relays);
@@ -55,6 +86,8 @@ export function SettingsModal() {
 
   const setOpen = useAppStore((s) => s.setSettingsOpen);
   const updateAudioSettings = useAppStore((s) => s.updateAudioSettings);
+  const updateOverlaySettings = useAppStore((s) => s.updateOverlaySettings);
+  const triggerOverlayTest = useAppStore((s) => s.triggerOverlayTest);
   const setStreamConfig = useAppStore((s) => s.setStreamConfig);
   const updateNetworkSettings = useAppStore((s) => s.updateNetworkSettings);
   const updateProfile = useAppStore((s) => s.updateProfile);
@@ -227,12 +260,18 @@ export function SettingsModal() {
     setUploadingAvatar(true);
     try {
       const processed = await processAvatarFile(file);
-      const { url, hosted } = await uploadAvatarWithFallback(processed);
+      const { url, hosted, isAnimated } =
+        await uploadAvatarWithFallback(processed);
       setProfileAvatar(url);
+      const kb = Math.max(1, Math.round(processed.sizeBytes / 1024));
       pushToast(
-        hosted
-          ? `Аватар загружен (${Math.round(processed.sizeBytes / 1024)} КБ)`
-          : "Аватар сохранён (сжатый data-URL)",
+        isAnimated
+          ? hosted
+            ? `Живой GIF-аватар загружен (${kb} КБ) и синхронизирован`
+            : `Живой GIF-аватар сохранён (data-URL ${kb} КБ)`
+          : hosted
+            ? `Аватар загружен (256×256, ${kb} КБ)`
+            : "Аватар сохранён (сжатый data-URL)",
         "success"
       );
     } catch (err) {
@@ -268,7 +307,7 @@ export function SettingsModal() {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#14171c] shadow-2xl">
+      <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#14171c] shadow-2xl">
         <div className="flex shrink-0 items-center justify-between border-b border-white/[0.06] px-5 py-4">
           <div className="flex items-center gap-2">
             <h2 className="text-sm font-semibold text-zinc-100">
@@ -287,31 +326,43 @@ export function SettingsModal() {
           </button>
         </div>
 
-        <div className="flex shrink-0 gap-1 border-b border-white/[0.06] px-5 pt-2">
-          {(
-            [
-              { id: "audio", label: "Звук и уведомления", icon: Mic },
-              { id: "network", label: "Релеи Nostr и TURN", icon: Globe },
-              { id: "profile", label: "Профиль и ОЗУ", icon: User },
-            ] as const
-          ).map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={`inline-flex items-center gap-2 border-b-2 px-3 py-2.5 text-xs font-medium transition ${
-                tab === id
-                  ? "border-[#3b82f6] text-zinc-100"
-                  : "border-transparent text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {label}
-            </button>
-          ))}
-        </div>
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* Левое меню разделов настроек Andromeda */}
+          <nav className="flex w-48 shrink-0 flex-col gap-1 border-r border-white/[0.06] bg-[#101318] p-3">
+            {(
+              [
+                { id: "audio", label: "Звук и уведомления", icon: Mic },
+                { id: "overlay", label: "Игровой оверлей", icon: Gamepad2 },
+                { id: "network", label: "Релеи Nostr и TURN", icon: Globe },
+                { id: "profile", label: "Профиль и ОЗУ", icon: User },
+              ] as const
+            ).map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setTab(id)}
+                className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-xs font-medium transition ${
+                  tab === id
+                    ? "bg-[#3b82f6]/15 text-white ring-1 ring-[#3b82f6]/40"
+                    : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <Icon
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      tab === id ? "text-[#3b82f6]" : "text-zinc-500"
+                    }`}
+                  />
+                  <span className="truncate">{label}</span>
+                </span>
+                {id === "overlay" && overlaySettings.enabled && (
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#10b981]" />
+                )}
+              </button>
+            ))}
+          </nav>
 
-        <div className="flex-1 overflow-y-auto p-5">
+          <div className="flex-1 overflow-y-auto p-5">
           {tab === "audio" && (
             <div className="space-y-5">
               <div className="grid grid-cols-2 gap-4">
@@ -671,6 +722,300 @@ export function SettingsModal() {
             </div>
           )}
 
+          {tab === "overlay" && (
+            <div className="space-y-4">
+              {/* Главный тумблер + кнопка теста 5 сек */}
+              <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                      <Gamepad2 className="h-4 w-4 text-[#10b981]" />
+                      Включить игровой оверлей
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-zinc-500">
+                      Прозрачный click-through виджет голосовой комнаты поверх
+                      игр. Автоматически появляется во время звонка, когда
+                      Andromeda свёрнута или перекрыта игрой, и скрывается при
+                      выходе из звонка.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={overlaySettings.enabled}
+                    onClick={() =>
+                      updateOverlaySettings({
+                        enabled: !overlaySettings.enabled,
+                      })
+                    }
+                    className={`relative mt-0.5 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition ${
+                      overlaySettings.enabled ? "bg-[#10b981]" : "bg-zinc-700"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                        overlaySettings.enabled
+                          ? "translate-x-6"
+                          : "translate-x-1"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between border-t border-white/[0.06] pt-3">
+                  <span className="text-[11px] text-zinc-400">
+                    Клики мыши проходят сквозь виджет прямо в игру
+                  </span>
+                  <button
+                    type="button"
+                    onClick={triggerOverlayTest}
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+                      overlayTestSecondsLeft > 0
+                        ? "border border-[#10b981]/40 bg-[#10b981]/15 text-[#34d399]"
+                        : "bg-[#3b82f6] text-white hover:bg-blue-500"
+                    }`}
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    {overlayTestSecondsLeft > 0
+                      ? `Тест оверлея (${overlayTestSecondsLeft} с)`
+                      : "Тест оверлея (5 сек)"}
+                  </button>
+                </div>
+              </div>
+
+              {/* Визуальный выбор угла экрана + отступы X/Y */}
+              <div className="space-y-3.5 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-zinc-200">
+                    Расположение на экране
+                  </span>
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    {
+                      OVERLAY_CORNERS.find(
+                        (c) => c.id === overlaySettings.corner
+                      )?.label
+                    }
+                  </span>
+                </div>
+
+                {/* Интерактивная схема монитора с 4 кликабельными углами */}
+                <div className="flex flex-col items-center">
+                  <div className="relative h-40 w-full rounded-xl border-2 border-white/[0.1] bg-gradient-to-br from-[#121826] via-[#0d111a] to-[#0a0d14] shadow-inner">
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                      <span className="rounded-lg border border-white/[0.05] bg-white/[0.02] px-3 py-1 font-mono text-[10px] uppercase tracking-widest text-zinc-600">
+                        Экран игры
+                      </span>
+                    </div>
+
+                    {OVERLAY_CORNERS.map((corner) => {
+                      const active = overlaySettings.corner === corner.id;
+                      return (
+                        <button
+                          key={corner.id}
+                          type="button"
+                          onClick={() =>
+                            updateOverlaySettings({ corner: corner.id })
+                          }
+                          className={`absolute ${corner.positionClass} flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                            active
+                              ? "border-[#10b981] bg-[#10b981]/20 text-emerald-100 shadow-[0_0_16px_rgba(16,185,129,0.28)]"
+                              : "border-white/[0.1] bg-[#14171c]/85 text-zinc-400 hover:border-white/[0.25] hover:text-zinc-200"
+                          }`}
+                        >
+                          <span
+                            className={`h-2.5 w-2.5 rounded-full ${
+                              active
+                                ? "bg-[#10b981] ring-2 ring-[#10b981]/40"
+                                : "bg-zinc-600"
+                            }`}
+                          />
+                          {corner.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="h-2.5 w-16 rounded-b-lg bg-white/[0.08]" />
+                  <div className="h-1 w-28 rounded-full bg-white/[0.06]" />
+                </div>
+
+                <div className="grid grid-cols-2 gap-4 pt-1">
+                  <div>
+                    <div className="mb-1.5 flex justify-between text-[11px]">
+                      <span className="text-zinc-400">Отступ X (гориз.)</span>
+                      <span className="font-mono text-zinc-200">
+                        {overlaySettings.offsetX}px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={8}
+                      max={64}
+                      step={2}
+                      value={overlaySettings.offsetX}
+                      onChange={(e) =>
+                        updateOverlaySettings({
+                          offsetX: Number(e.target.value),
+                        })
+                      }
+                      className="sparta-range w-full"
+                    />
+                  </div>
+                  <div>
+                    <div className="mb-1.5 flex justify-between text-[11px]">
+                      <span className="text-zinc-400">Отступ Y (верт.)</span>
+                      <span className="font-mono text-zinc-200">
+                        {overlaySettings.offsetY}px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={8}
+                      max={64}
+                      step={2}
+                      value={overlaySettings.offsetY}
+                      onChange={(e) =>
+                        updateOverlaySettings({
+                          offsetY: Number(e.target.value),
+                        })
+                      }
+                      className="sparta-range w-full"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Режим отображения, размер и прозрачность */}
+              <div className="space-y-4 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
+                <div>
+                  <label className="mb-2 block text-xs font-medium text-zinc-300">
+                    Режим отображения участников
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        { id: "all", label: "Показывать всех в комнате" },
+                        { id: "speaking", label: "Только говорящих сейчас" },
+                      ] as Array<{ id: OverlayDisplayMode; label: string }>
+                    ).map((mode) => (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() =>
+                          updateOverlaySettings({ displayMode: mode.id })
+                        }
+                        className={`rounded-xl border px-3 py-2 text-xs font-medium transition ${
+                          overlaySettings.displayMode === mode.id
+                            ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
+                            : "border-white/[0.06] bg-[#14171c] text-zinc-400 hover:border-white/[0.14]"
+                        }`}
+                      >
+                        {mode.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label className="mb-2 block text-xs font-medium text-zinc-300">
+                      Размер виджета
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(
+                        [
+                          { id: "compact", label: "Компактный" },
+                          { id: "normal", label: "Обычный" },
+                        ] as Array<{ id: OverlayScale; label: string }>
+                      ).map((sc) => (
+                        <button
+                          key={sc.id}
+                          type="button"
+                          onClick={() =>
+                            updateOverlaySettings({ scale: sc.id })
+                          }
+                          className={`rounded-xl border py-2 text-xs font-medium transition ${
+                            overlaySettings.scale === sc.id
+                              ? "border-[#10b981] bg-[#10b981]/15 text-[#34d399]"
+                              : "border-white/[0.06] bg-[#14171c] text-zinc-400 hover:border-white/[0.14]"
+                          }`}
+                        >
+                          {sc.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-2 flex items-center justify-between text-xs">
+                      <span className="font-medium text-zinc-300">
+                        Прозрачность фона
+                      </span>
+                      <span className="font-mono font-semibold text-zinc-200">
+                        {overlaySettings.opacity}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={30}
+                      max={100}
+                      step={5}
+                      value={overlaySettings.opacity}
+                      onChange={(e) =>
+                        updateOverlaySettings({
+                          opacity: Number(e.target.value),
+                        })
+                      }
+                      className="sparta-range mt-1.5 w-full"
+                    />
+                  </div>
+                </div>
+
+                {/* Мини-превью капсулы с живой аватаркой пользователя */}
+                {profile && (
+                  <div className="flex items-center justify-between rounded-xl border border-white/[0.06] bg-gradient-to-r from-[#182236] via-[#131a29] to-[#111622] px-3.5 py-2.5">
+                    <span className="text-[11px] text-zinc-400">
+                      Превью капсулы:
+                    </span>
+                    <div
+                      className={`flex items-center rounded-full border border-[#10b981]/80 shadow-[0_0_14px_rgba(16,185,129,0.28)] backdrop-blur-md ${
+                        overlaySettings.scale === "compact"
+                          ? "gap-2 py-1 pl-1.5 pr-3"
+                          : "gap-2.5 py-1.5 pl-2 pr-3.5"
+                      }`}
+                      style={{
+                        backgroundColor: `rgba(11, 24, 22, ${
+                          overlaySettings.opacity / 100
+                        })`,
+                      }}
+                    >
+                      <div className="rounded-full ring-2 ring-[#10b981]">
+                        <UserAvatar
+                          nickname={profile.nickname}
+                          avatarColor={profile.avatarColor}
+                          avatarUrl={profile.avatarUrl}
+                          className={
+                            overlaySettings.scale === "compact"
+                              ? "h-6 w-6 text-[10px]"
+                              : "h-8 w-8 text-xs"
+                          }
+                        />
+                      </div>
+                      <span
+                        className={`font-semibold text-emerald-50 ${
+                          overlaySettings.scale === "compact"
+                            ? "text-xs"
+                            : "text-[13px]"
+                        }`}
+                      >
+                        {profile.nickname}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {tab === "network" && (
             <div className="space-y-5">
               {/* Статус публичных релеев Nostr (работает из коробки) */}
@@ -897,30 +1242,44 @@ export function SettingsModal() {
                   </div>
                 </div>
 
-                {/* Загрузка собственного аватара (256x256, Nostr kind: 0) */}
-                <div className="flex items-center justify-between gap-4 rounded-xl border border-white/[0.06] bg-[#14171c] p-3">
-                  <div className="flex items-center gap-3">
-                    <UserAvatar
-                      nickname={nickname || profile.nickname}
-                      avatarColor={avatarColor}
-                      avatarUrl={profile.avatarUrl}
-                      className="h-14 w-14 text-base ring-1 ring-white/[0.1]"
-                    />
-                    <div>
-                      <div className="text-xs font-semibold text-zinc-200">
-                        Аватар профиля
+                {/* Живое превью карточки профиля и загрузка живой GIF-аватарки / фото */}
+                <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#14171c] p-3.5">
+                  <div className="flex items-center gap-3.5">
+                    <div className="relative">
+                      <UserAvatar
+                        nickname={nickname || profile.nickname}
+                        avatarColor={avatarColor}
+                        avatarUrl={profile.avatarUrl}
+                        className="h-16 w-16 text-lg ring-2 ring-[#10b981]/70 shadow-[0_0_16px_rgba(16,185,129,0.2)]"
+                      />
+                      <span className="absolute -bottom-0.5 -right-0.5 h-4 w-4 rounded-full border-2 border-[#14171c] bg-[#10b981]" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-sm font-semibold text-zinc-100">
+                          {nickname.trim() || profile.nickname}
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded-md border border-[#3b82f6]/30 bg-[#3b82f6]/10 px-1.5 py-0.5 text-[10px] font-medium text-blue-300">
+                          <Sparkles className="h-2.5 w-2.5" />
+                          GIF / WebP / Фото
+                        </span>
                       </div>
-                      <p className="mt-0.5 text-[11px] text-zinc-500">
-                        PNG, JPG, WEBP или GIF · автообрезка 256×256 и синхронизация по Nostr
+                      <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
+                        {profile.userId}
+                      </div>
+                      <p className="mt-1 text-[11px] text-zinc-500">
+                        Загрузите любой GIF, анимированный WebP, PNG или JPG до
+                        3 МБ — живые GIF сохраняют анимацию и мгновенно
+                        синхронизируются с друзьями по Nostr.
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-3">
                     <input
                       ref={avatarInputRef}
                       type="file"
-                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      accept="image/gif,image/webp,image/png,image/jpeg"
                       onChange={(e) => void handleAvatarFileSelected(e)}
                       className="hidden"
                     />
@@ -928,7 +1287,7 @@ export function SettingsModal() {
                       type="button"
                       disabled={uploadingAvatar}
                       onClick={() => avatarInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#3b82f6] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#3b82f6] px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-blue-500 disabled:opacity-50"
                     >
                       {uploadingAvatar ? (
                         <>
@@ -938,7 +1297,7 @@ export function SettingsModal() {
                       ) : (
                         <>
                           <Upload className="h-3.5 w-3.5" />
-                          Загрузить аватар
+                          Загрузить аватар / GIF
                         </>
                       )}
                     </button>
@@ -948,12 +1307,12 @@ export function SettingsModal() {
                         disabled={uploadingAvatar}
                         onClick={() => {
                           setProfileAvatar(undefined);
-                          pushToast("Аватар удалён", "info");
+                          pushToast("Аватар удалён и синхронизирован", "info");
                         }}
-                        title="Удалить аватар"
-                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-zinc-400 transition hover:bg-red-500/15 hover:text-red-400"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/20 disabled:opacity-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
+                        Удалить аватар
                       </button>
                     )}
                   </div>
@@ -1031,6 +1390,7 @@ export function SettingsModal() {
               </div>
             </div>
           )}
+          </div>
         </div>
 
         {/* Нижняя панель версии и автообновления (OTA) */}

@@ -42,6 +42,7 @@ export interface StatusBeaconPayload {
   nickname: string;
   avatarColor: string;
   avatarUrl?: string;
+  avatarCleared?: boolean;
   status: PresenceStatus;
   roomId: string | null;
   ts: number;
@@ -118,6 +119,13 @@ export type DirectSignalBody =
   | {
       type: "dm_peer_request";
       from: PeerProfile;
+    }
+  | {
+      type: "profile_update";
+      roomId: string | null;
+      nickname: string;
+      avatarColor: string;
+      avatarUrl: string | null;
     };
 
 export interface DirectSignalEnvelope {
@@ -141,6 +149,7 @@ export interface IncomingStatusBeacon {
   nickname: string;
   avatarColor: string;
   avatarUrl?: string;
+  avatarCleared?: boolean;
   status: PresenceStatus;
   roomId: string | null;
   ts: number;
@@ -150,5 +159,6 @@ export interface IncomingProfileMetadata {
   pubkey: string;
   name?: string;
   picture?: string;
+  pictureCleared?: boolean;
   updatedAt: number;
 }
