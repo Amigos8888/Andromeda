@@ -59,6 +59,7 @@ const STORAGE_KEYS = {
 } as const;
 
 const PRESENCE_STALE_MS = 70_000;
+const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1_000;
 
 function readStorage<T>(key: string, fallback: T): T {
   try {
@@ -143,7 +144,7 @@ interface AppStoreState {
   updateProgress: number;
   updateDownloadedBytes: number;
   updateTotalBytes: number;
-  updateBannerDismissed: boolean;
+  updateModalOpen: boolean;
   updateError: string | null;
 
   initialized: boolean;
@@ -151,7 +152,7 @@ interface AppStoreState {
 
   checkForUpdates: (silent?: boolean) => Promise<void>;
   installAvailableUpdate: () => Promise<void>;
-  dismissUpdateBanner: () => void;
+  setUpdateModalOpen: (open: boolean) => void;
 
   completeOnboarding: (nickname: string, avatarColor: string) => void;
   updateProfile: (
@@ -246,6 +247,7 @@ const initialStreamVolume = readStorage<number>(STORAGE_KEYS.streamVolume, 100);
 
 let unlistenCleanup: Array<() => void> = [];
 let presenceSweepTimer: number | null = null;
+let updateCheckTimer: number | null = null;
 const ringTimeouts = new Map<string, number>();
 let incomingExpireTimer: number | null = null;
 
@@ -323,7 +325,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   updateProgress: 0,
   updateDownloadedBytes: 0,
   updateTotalBytes: 0,
-  updateBannerDismissed: false,
+  updateModalOpen: false,
   updateError: null,
 
   initialized: false,
@@ -332,13 +334,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (get().initialized) return;
     set({ initialized: true });
 
-    // Читаем актуальную версию приложения из метаданных Tauri и запускаем тихую проверку OTA
+    // Читаем актуальную версию приложения из метаданных Tauri и запускаем тихие проверки OTA
     void getCurrentAppVersion().then((version) => {
       set({ appVersion: version });
     });
     window.setTimeout(() => {
       void get().checkForUpdates(true);
     }, 3_500);
+    if (updateCheckTimer !== null) {
+      window.clearInterval(updateCheckTimer);
+    }
+    updateCheckTimer = window.setInterval(() => {
+      void get().checkForUpdates(true);
+    }, UPDATE_CHECK_INTERVAL_MS);
 
     const volMap: Record<string, number> = {};
     for (const f of get().friends) {
@@ -1061,7 +1069,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
 
-    set({ updateStatus: "checking", updateError: null });
+    if (!silent) {
+      set({ updateStatus: "checking", updateError: null });
+    }
 
     try {
       const prevUpdate = get().availableUpdate;
@@ -1079,7 +1089,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           updateProgress: 0,
           updateDownloadedBytes: 0,
           updateTotalBytes: 0,
-          updateBannerDismissed: false,
           updateError: null,
         });
         if (!silent) {
@@ -1091,6 +1100,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           availableUpdate: null,
           updateVersion: null,
           updateNotes: null,
+          updateModalOpen: false,
           updateError: null,
         });
         if (!silent) {
@@ -1103,11 +1113,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Не удалось проверить обновления";
-      set({
-        updateStatus: silent ? "idle" : "error",
-        updateError: silent ? null : message,
-      });
-      if (!silent) {
+      if (silent) {
+        // При тихой фоновой проверке не сбрасываем уже найденное обновление
+        if (!get().availableUpdate) {
+          set({ updateStatus: "idle", updateError: null });
+        }
+      } else {
+        set({
+          updateStatus: "error",
+          updateError: message,
+        });
         get().pushToast("Не удалось проверить обновления", "error");
       }
     }
@@ -1122,7 +1137,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       updateProgress: 0,
       updateDownloadedBytes: 0,
       updateTotalBytes: 0,
-      updateBannerDismissed: false,
       updateError: null,
     });
 
@@ -1156,8 +1170,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  dismissUpdateBanner: () => {
-    set({ updateBannerDismissed: true });
+  setUpdateModalOpen: (open) => {
+    set({ updateModalOpen: open });
   },
 }));
 
@@ -1696,6 +1710,10 @@ export function disposeAppListeners(): void {
   if (presenceSweepTimer !== null) {
     window.clearInterval(presenceSweepTimer);
     presenceSweepTimer = null;
+  }
+  if (updateCheckTimer !== null) {
+    window.clearInterval(updateCheckTimer);
+    updateCheckTimer = null;
   }
   clearAllRingTimeouts();
   clearIncomingExpireTimer();

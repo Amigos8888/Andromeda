@@ -43,12 +43,13 @@ export function SettingsModal() {
   const pushToast = useAppStore((s) => s.pushToast);
 
   const appVersion = useAppStore((s) => s.appVersion);
+  const availableUpdate = useAppStore((s) => s.availableUpdate);
   const updateStatus = useAppStore((s) => s.updateStatus);
   const updateVersion = useAppStore((s) => s.updateVersion);
   const updateProgress = useAppStore((s) => s.updateProgress);
   const updateError = useAppStore((s) => s.updateError);
   const checkForUpdates = useAppStore((s) => s.checkForUpdates);
-  const installAvailableUpdate = useAppStore((s) => s.installAvailableUpdate);
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
 
   const [tab, setTab] = useState<SettingsTab>("audio");
   const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
@@ -181,7 +182,7 @@ export function SettingsModal() {
         <div className="flex shrink-0 items-center justify-between border-b border-white/[0.06] px-5 py-4">
           <div className="flex items-center gap-2">
             <h2 className="text-sm font-semibold text-zinc-100">
-              Настройки Sparta
+              Настройки Andromeda
             </h2>
             <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] font-medium text-zinc-400">
               v{appVersion}
@@ -743,7 +744,7 @@ export function SettingsModal() {
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
-                  <span>Sparta</span>
+                  <span>Andromeda</span>
                   <span className="font-mono text-[11px] text-zinc-400">
                     v{appVersion}
                   </span>
@@ -763,7 +764,7 @@ export function SettingsModal() {
                     ? "Проверка обновлений..."
                     : updateStatus === "up_to_date"
                       ? "Установлена последняя версия"
-                      : updateStatus === "available" && updateVersion
+                      : availableUpdate && updateVersion && updateStatus === "available"
                         ? `Доступна новая версия v${updateVersion}`
                         : updateStatus === "downloading"
                           ? `Загрузка обновления... ${updateProgress}%`
@@ -771,19 +772,25 @@ export function SettingsModal() {
                             ? "Установка обновления и перезапуск..."
                             : updateStatus === "error" && updateError
                               ? updateError
-                              : "Автоматическая проверка обновлений при запуске"}
+                              : "Фоновая проверка при запуске и каждые 30 минут"}
                 </div>
               </div>
             </div>
 
-            {updateStatus === "available" ? (
+            {availableUpdate &&
+            updateVersion &&
+            updateStatus !== "downloading" &&
+            updateStatus !== "installing" ? (
               <button
                 type="button"
-                onClick={() => void installAvailableUpdate()}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#3b82f6] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-blue-500"
+                onClick={() => {
+                  setOpen(false);
+                  setUpdateModalOpen(true);
+                }}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#10b981] px-3.5 py-2 text-xs font-semibold text-[#06150f] shadow-[0_0_12px_rgba(16,185,129,0.3)] transition hover:bg-emerald-400"
               >
                 <ArrowDownToLine className="h-3.5 w-3.5" />
-                Обновить и перезапустить
+                Обновить v{updateVersion}
               </button>
             ) : updateStatus === "downloading" ||
               updateStatus === "installing" ? (

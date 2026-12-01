@@ -83,7 +83,7 @@ export function CallStage() {
           </div>
 
           <h1 className="mt-4 text-lg font-semibold text-zinc-100">
-            Sparta готова к звонкам
+            Andromeda готова к звонкам
           </h1>
           <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
             Отправьте свой ID друзьям или добавьте их ID слева — связь идет

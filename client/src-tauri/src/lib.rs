@@ -134,5 +134,5 @@ pub fn run() {
             focus_main_window,
         ])
         .run(tauri::generate_context!())
-        .expect("Failed to launch Sparta desktop application");
+        .expect("Failed to launch Andromeda desktop application");
 }

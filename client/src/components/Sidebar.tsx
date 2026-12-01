@@ -52,6 +52,7 @@ function statusLabel(status: FriendEntry["status"]): string {
 
 export function Sidebar() {
   const profile = useAppStore((s) => s.profile);
+  const appVersion = useAppStore((s) => s.appVersion);
   const selfStatus = useAppStore((s) => s.selfStatus);
   const friends = useAppStore((s) => s.friends);
   const connectionState = useAppStore((s) => s.connectionState);
@@ -117,14 +118,19 @@ export function Sidebar() {
 
   return (
     <aside className="flex h-full w-[240px] shrink-0 flex-col border-r border-white/[0.06] bg-[#14171c]">
-      <div className="flex h-14 items-center justify-between border-b border-white/[0.06] px-4">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-[#10b981] to-[#3b82f6] text-xs font-bold tracking-tight text-white shadow-sm">
+      <div className="flex h-14 items-center justify-between border-b border-white/[0.06] px-3.5">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-[#10b981] to-[#3b82f6] text-xs font-bold tracking-tight text-white shadow-sm">
             Λ
           </div>
-          <span className="text-sm font-semibold tracking-wide text-zinc-100">
-            SPARTA
-          </span>
+          <div className="min-w-0 leading-tight">
+            <div className="truncate text-[13px] font-semibold tracking-wider text-zinc-100">
+              ANDROMEDA
+            </div>
+            <div className="font-mono text-[10px] text-zinc-500">
+              v{appVersion}
+            </div>
+          </div>
         </div>
 
         <button

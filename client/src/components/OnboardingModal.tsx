@@ -16,7 +16,7 @@ export function OnboardingModal() {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0d0f12] p-6">
+    <div className="flex flex-1 items-center justify-center bg-[#0d0f12] p-6">
       <div className="w-full max-w-md rounded-2xl border border-white/[0.06] bg-[#14171c] p-7 shadow-2xl">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-[#10b981] to-[#3b82f6] text-base font-bold text-white">
@@ -24,7 +24,7 @@ export function OnboardingModal() {
           </div>
           <div>
             <h1 className="text-base font-semibold text-zinc-100">
-              Добро пожаловать в Sparta
+              Добро пожаловать в Andromeda
             </h1>
             <p className="text-xs text-zinc-400">
               Введите никнейм — подключение к P2P-сети произойдет автоматически
@@ -38,7 +38,7 @@ export function OnboardingModal() {
               className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full text-lg font-semibold text-white transition"
               style={{ backgroundColor: avatarColor }}
             >
-              {getInitials(nickname || "SP")}
+              {getInitials(nickname || "AN")}
             </div>
 
             <div className="flex flex-wrap gap-2">
@@ -87,7 +87,7 @@ export function OnboardingModal() {
             disabled={nickname.trim().length < 2}
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#3b82f6] py-2.5 text-sm font-medium text-white transition hover:bg-blue-500 disabled:opacity-40"
           >
-            <span>Войти в Sparta</span>
+            <span>Войти в Andromeda</span>
             <ArrowRight className="h-4 w-4" />
           </button>
         </form>

@@ -23,7 +23,7 @@ pub fn restore_main_window(app: &AppHandle) {
 pub fn init_tray(app: &App) -> tauri::Result<()> {
     let handle = app.handle();
 
-    let show_item = MenuItem::with_id(handle, "tray_show", "Открыть Sparta", true, None::<&str>)?;
+    let show_item = MenuItem::with_id(handle, "tray_show", "Открыть Andromeda", true, None::<&str>)?;
     let sep_top = PredefinedMenuItem::separator(handle)?;
     let mute_item = MenuItem::with_id(
         handle,
@@ -62,7 +62,7 @@ pub fn init_tray(app: &App) -> tauri::Result<()> {
         .build()?;
 
     let mut builder = TrayIconBuilder::with_id("sparta-tray")
-        .tooltip("Sparta — P2P Voice & 4K Stream")
+        .tooltip("Andromeda — P2P Voice & 4K Stream")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app_handle, event| match event.id.as_ref() {

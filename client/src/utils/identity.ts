@@ -18,7 +18,7 @@ export function sanitizeHandleBase(nickname: string): string {
     .trim()
     .replace(/[^\p{L}\p{N}_-]/gu, "")
     .slice(0, 20);
-  return cleaned.length >= 2 ? cleaned : "Spartan";
+  return cleaned.length >= 2 ? cleaned : "Andromeda";
 }
 
 export function generateUserProfile(

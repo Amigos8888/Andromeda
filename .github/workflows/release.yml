@@ -1,4 +1,4 @@
-name: Release Sparta
+name: Release Andromeda
 
 on:
   push:
@@ -44,8 +44,13 @@ jobs:
         with:
           projectPath: client
           tagName: "v__VERSION__"
-          releaseName: "Sparta v__VERSION__"
-          releaseBody: "Актуальный релиз Sparta для Windows. Установленные клиенты обновятся автоматически (OTA), либо скачайте установщик из ассетов ниже."
+          releaseName: "Andromeda v__VERSION__"
+          releaseBody: |
+            ### Что нового в Andromeda v__VERSION__
+            - Ребрендинг приложения в **Andromeda** с полной совместимостью с существующими профилями, друзьями и OTA-обновлениями со Sparta v1.0.0.
+            - Новая тёмная верхняя шапка окна с элементами управления (`_ □ ×`) и динамическим отображением текущей версии приложения.
+            - Фоновая проверка обновлений при запуске и каждые 30 минут с аккуратной светящейся зелёной кнопкой **«Обновить»** в шапке окна.
+            - Новое модальное окно обновления с просмотром списка изменений (Release Notes), живым прогресс-баром загрузки и автоперезапуском.
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
