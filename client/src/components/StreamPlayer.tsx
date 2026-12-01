@@ -66,7 +66,11 @@ export function StreamPlayer() {
     videoEl.muted = true; // Звук стрима идет через AudioEngine с отдельной громкостью 0–200%
     ensurePlay();
 
+    const onEnterPip = () => setIsPip(true);
+    const onLeavePip = () => setIsPip(false);
     videoEl.addEventListener("loadedmetadata", ensurePlay);
+    videoEl.addEventListener("enterpictureinpicture", onEnterPip);
+    videoEl.addEventListener("leavepictureinpicture", onLeavePip);
     const videoTracks = activeStream.getVideoTracks();
     for (const track of videoTracks) {
       track.addEventListener("unmute", ensurePlay);
@@ -74,6 +78,8 @@ export function StreamPlayer() {
 
     return () => {
       videoEl.removeEventListener("loadedmetadata", ensurePlay);
+      videoEl.removeEventListener("enterpictureinpicture", onEnterPip);
+      videoEl.removeEventListener("leavepictureinpicture", onLeavePip);
       for (const track of videoTracks) {
         track.removeEventListener("unmute", ensurePlay);
       }

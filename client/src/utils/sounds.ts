@@ -79,6 +79,10 @@ class SoundSynthesizer {
 
     osc.connect(gain);
     gain.connect(ctx.destination);
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
     osc.start(now);
     osc.stop(now + durationSec + 0.02);
   }

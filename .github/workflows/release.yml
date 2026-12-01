@@ -47,9 +47,9 @@ jobs:
           releaseName: "Andromeda v__VERSION__"
           releaseBody: |
             ### Что нового в Andromeda v__VERSION__
-            - **Надёжная загрузка живых GIF-аватарок (цепочка Blossom / Nostr):** добавлен автоматический перебор серверов с криптографической подписью Nostr (`https://blossom.primal.net/upload` по BUD-02 `kind: 24242` → `https://nostr.build/api/v2/nip96/upload` по NIP-96/NIP-98 `kind: 27235` → `https://cdn.satellite.earth` → резервные узлы), чтобы публичная `https://` ссылка на гифку гарантированно публиковалась в `kind: 0` и отображалась у всех друзей.
-            - **Прямая ссылка на GIF / фото:** в настройках профиля под кнопкой «Загрузить аватар / GIF» добавлено поле «Прямая ссылка на GIF / фото (необязательно)» для вставки любой готовой `https://...gif` ссылки (Catbox, Imgur и др.) с мгновенной публикацией в Nostr и локальным кэшированием в `app_config_dir()` (мгновенный показ без интернета).
-            - **Чистая форма создания профиля:** убран пример плейсхолдера из поля «Ваш никнейм» на экране создания нового профиля.
+            - **Оптимизация игрового оверлея и памяти:** устранена лишняя сериализация `JSON.stringify` и передача тяжёлых base64 GIF по Tauri IPC на каждом VAD-тике речи (`computeFastOverlaySig` + компактный `resolveOverlayAvatarUrl`), что радикально снизило нагрузку на CPU/GC во время игр.
+            - **Защита от утечек памяти при длительных сессиях:** добавлено освобождение `blob:` ObjectURL при выходе из аккаунта и вытеснении старых сообщений (лимит 300 сообщений на канал), автоочистка незавершённых буферов файлов при обрыве P2P DataChannel, очистка таймеров `nostrSignaling` / `useAppStore`, отключение Web Audio узлов по `osc.onended` в `sounds.ts` и синхронизация нативного закрытия PiP в `StreamPlayer.tsx`.
+            - **Очистка кода и Rust Clippy (0 предупреждений):** удалены неиспользуемые функции (`isAnimatedAvatarUrl`, `getTargetMaxBitrateBps`), устранены все 3 предупреждения `cargo clippy` в `storage.rs`, подтверждено отсутствие `.unwrap()` / `.expect()` во всём Rust-коде и актуальность `AGENTS.md` / `.cursorrules`.
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true

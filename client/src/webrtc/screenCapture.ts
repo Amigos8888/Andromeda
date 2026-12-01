@@ -169,13 +169,6 @@ export function getTargetBitrateMbps(
   return Math.round((maxBitrate / 1_000_000) * 10) / 10;
 }
 
-export function getTargetMaxBitrateBps(
-  resolution: StreamResolution,
-  fps: StreamFps = 60
-): number {
-  return getDynamicStreamBitrates(resolution, fps).maxBitrate;
-}
-
 export function getResolutionOptions(
   screenSize: PhysicalScreenSize = getPhysicalScreenResolution(),
   fps: StreamFps = 60

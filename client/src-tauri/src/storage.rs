@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -145,11 +145,11 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
             return Err("Invalid base64 character".to_string());
         }
     }
-    if vals.len() % 4 != 0 {
+    if !vals.len().is_multiple_of(4) {
         return Err("Invalid base64 length".to_string());
     }
     let mut out = Vec::with_capacity((vals.len() / 4) * 3);
-    for chunk in vals.chunks_exact(4) {
+    for chunk in vals.as_chunks::<4>().0 {
         let n = ((chunk[0] as u32) << 18)
             | ((chunk[1] as u32) << 12)
             | ((chunk[2] as u32) << 6)
@@ -230,7 +230,7 @@ pub struct PersistentAvatarRecord {
     pub updated_at: u64,
 }
 
-fn remove_old_avatar_files(avatars_dir: &PathBuf, slug: &str) {
+fn remove_old_avatar_files(avatars_dir: &Path, slug: &str) {
     for ext in ["gif", "webp", "png", "jpg"] {
         let candidate = avatars_dir.join(format!("avatar_{slug}.{ext}"));
         if candidate.exists() {

@@ -87,15 +87,6 @@ async function isAnimatedWebp(file: File): Promise<boolean> {
   }
 }
 
-export function isAnimatedAvatarUrl(url?: string): boolean {
-  if (!url) return false;
-  const lower = url.toLowerCase();
-  return (
-    lower.startsWith("data:image/gif") ||
-    /\.gif(\?|#|$)/i.test(lower)
-  );
-}
-
 function loadImageElement(file: File): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const objectUrl = URL.createObjectURL(file);

@@ -99,6 +99,43 @@ const STORAGE_KEYS = {
 const PRESENCE_STALE_MS = 70_000;
 const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1_000; // Каждые 15 минут
 const STARTUP_UPDATE_CHECK_DELAY_MS = 3_000; // Через 3 секунды после запуска
+const MAX_MESSAGES_PER_CHANNEL = 300;
+const MAX_OVERLAY_INLINE_AVATAR_LEN = 350_000;
+
+function revokeBlobUrlIfNeeded(url?: string): void {
+  if (url && url.startsWith("blob:")) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Игнорируем
+    }
+  }
+}
+
+function revokeMessagesBlobUrls(
+  messagesByChannel: Record<string, ChatMessage[]>
+): void {
+  for (const list of Object.values(messagesByChannel)) {
+    for (const msg of list) {
+      revokeBlobUrlIfNeeded(msg.attachment?.url);
+    }
+  }
+}
+
+function appendBoundedMessage(
+  existing: ChatMessage[] | undefined,
+  nextMessage: ChatMessage
+): ChatMessage[] {
+  const prev = existing ?? [];
+  if (prev.length < MAX_MESSAGES_PER_CHANNEL) {
+    return [...prev, nextMessage];
+  }
+  const overflow = prev.length - MAX_MESSAGES_PER_CHANNEL + 1;
+  for (let i = 0; i < overflow; i += 1) {
+    revokeBlobUrlIfNeeded(prev[i]?.attachment?.url);
+  }
+  return [...prev.slice(overflow), nextMessage];
+}
 
 function readStorage<T>(key: string, fallback: T): T {
   try {
@@ -429,6 +466,7 @@ const initialOverlay: OverlaySettings = sanitizeOverlaySettings(
 
 let unlistenCleanup: Array<() => void> = [];
 let presenceSweepTimer: number | null = null;
+let startupUpdateTimer: number | null = null;
 let updateCheckTimer: number | null = null;
 let overlayTestTimer: number | null = null;
 let lastOverlayVisible = false;
@@ -439,6 +477,24 @@ let lastSelfProfileEventTs = 0;
 const ringTimeouts = new Map<string, number>();
 let incomingExpireTimer: number | null = null;
 
+/**
+ * Выбирает компактный URL аватара для IPC-передачи в окно game-overlay:
+ * - Если есть https:// ссылка — передаём её (~60 байт, браузер кэширует на диске),
+ *   исключая многомегабайтную сериализацию base64 GIF на каждом VAD-тике речи.
+ * - Локальный data-URL передаём только если нет https:// или он <= 350 КБ.
+ */
+function resolveOverlayAvatarUrl(rawUrl?: string): string | undefined {
+  if (!rawUrl) return undefined;
+  if (/^https?:\/\//i.test(rawUrl)) {
+    return rawUrl;
+  }
+  const cached = getCachedLocalAvatar(rawUrl);
+  if (cached && cached.length <= MAX_OVERLAY_INLINE_AVATAR_LEN) {
+    return cached;
+  }
+  return rawUrl.length <= MAX_OVERLAY_INLINE_AVATAR_LEN ? rawUrl : undefined;
+}
+
 function buildOverlayPayload(state: AppStoreState): GameOverlayPayload {
   const isTestMode = state.overlayTestSecondsLeft > 0;
   let participants: OverlayParticipantItem[] = [];
@@ -446,9 +502,7 @@ function buildOverlayPayload(state: AppStoreState): GameOverlayPayload {
   if (isTestMode) {
     const selfName = state.profile?.nickname ?? "Вы";
     const selfColor = state.profile?.avatarColor ?? "#3b82f6";
-    const selfAvatar =
-      getCachedLocalAvatar(state.profile?.avatarUrl) ??
-      state.profile?.avatarUrl;
+    const selfAvatar = resolveOverlayAvatarUrl(state.profile?.avatarUrl);
     participants = [
       {
         userId: "__overlay_test_self__",
@@ -493,9 +547,8 @@ function buildOverlayPayload(state: AppStoreState): GameOverlayPayload {
         nickname: p.nickname,
         avatarColor: p.avatarColor,
         avatarUrl: isSelf
-          ? (getCachedLocalAvatar(state.profile?.avatarUrl) ??
-            state.profile?.avatarUrl)
-          : (p.avatarUrl ?? friendRecord?.avatarUrl),
+          ? resolveOverlayAvatarUrl(state.profile?.avatarUrl)
+          : resolveOverlayAvatarUrl(p.avatarUrl ?? friendRecord?.avatarUrl),
         muted: isSelf ? state.muted : p.muted,
         deafened: isSelf ? state.deafened : p.deafened,
         isSpeaking,
@@ -509,6 +562,31 @@ function buildOverlayPayload(state: AppStoreState): GameOverlayPayload {
     participants,
     isTestMode,
   };
+}
+
+function computeFastOverlaySig(
+  state: AppStoreState,
+  isTestMode: boolean
+): string {
+  const s = state.overlaySettings;
+  let sig = `${s.corner}|${s.offsetX}|${s.offsetY}|${s.displayMode}|${s.scale}|${s.opacity}|${isTestMode ? state.overlayTestSecondsLeft : 0}`;
+  if (isTestMode) {
+    sig += `|${state.profile?.nickname ?? ""}|${state.profile?.avatarColor ?? ""}|${state.profile?.avatarUrl ?? ""}`;
+    return sig;
+  }
+  for (const p of state.participants) {
+    const normId = normKey(p.userId);
+    const isSelf =
+      state.profile !== null && normId === normKey(state.profile.userId);
+    const speaking = isSelf
+      ? Boolean(state.speakingPeers["__self__"])
+      : Boolean(state.speakingPeers[normId] ?? state.speakingPeers[p.userId]);
+    const muted = isSelf ? state.muted : p.muted;
+    const deafened = isSelf ? state.deafened : p.deafened;
+    const avatar = isSelf ? state.profile?.avatarUrl : p.avatarUrl;
+    sig += `;${p.userId}|${p.nickname}|${p.avatarColor}|${avatar ?? ""}|${muted ? 1 : 0}|${deafened ? 1 : 0}|${speaking ? 1 : 0}`;
+  }
+  return sig;
 }
 
 function syncGameOverlayNow(state: AppStoreState, force = false): void {
@@ -527,6 +605,11 @@ function syncGameOverlayNow(state: AppStoreState, force = false): void {
       lastOverlayPayloadSig = "";
       void setGameOverlayVisible(false);
     }
+    return;
+  }
+
+  const fastSig = computeFastOverlaySig(state, isTestMode);
+  if (!force && lastOverlayVisible && fastSig === lastOverlayPayloadSig) {
     return;
   }
 
@@ -549,11 +632,8 @@ function syncGameOverlayNow(state: AppStoreState, force = false): void {
     void configureGameOverlay(windowCfg);
   }
 
-  const payloadSig = JSON.stringify(payload);
-  if (force || payloadSig !== lastOverlayPayloadSig) {
-    lastOverlayPayloadSig = payloadSig;
-    void emitGameOverlayState(payload);
-  }
+  lastOverlayPayloadSig = fastSig;
+  void emitGameOverlayState(payload);
 }
 
 function clearRingTimeout(targetId: string): void {
@@ -649,7 +729,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     void getCurrentAppVersion().then((version) => {
       set({ appVersion: version });
     });
-    window.setTimeout(() => {
+    if (startupUpdateTimer !== null) {
+      window.clearTimeout(startupUpdateTimer);
+    }
+    startupUpdateTimer = window.setTimeout(() => {
+      startupUpdateTimer = null;
       void get().checkForUpdates(true);
     }, STARTUP_UPDATE_CHECK_DELAY_MS);
     if (updateCheckTimer !== null) {
@@ -908,6 +992,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       lastOverlayPayloadSig = "";
       void setGameOverlayVisible(false);
     }
+
+    clearAllRingTimeouts();
+    clearIncomingExpireTimer();
+    soundFX.stopRingtone();
+    soundFX.stopDialtone();
+    revokeMessagesBlobUrls(get().messagesByChannel);
 
     nostrSignaling.announceOfflineGracefully();
     nostrSignaling.stop();
@@ -1709,7 +1799,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set((prev) => ({
       messagesByChannel: {
         ...prev.messagesByChannel,
-        [channelKey]: [...(prev.messagesByChannel[channelKey] ?? []), sent],
+        [channelKey]: appendBoundedMessage(
+          prev.messagesByChannel[channelKey],
+          sent
+        ),
       },
     }));
   },
@@ -1721,7 +1814,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set((prev) => ({
         messagesByChannel: {
           ...prev.messagesByChannel,
-          [channelKey]: [...(prev.messagesByChannel[channelKey] ?? []), msg],
+          [channelKey]: appendBoundedMessage(
+            prev.messagesByChannel[channelKey],
+            msg
+          ),
         },
       }));
     } catch (err) {
@@ -2710,10 +2806,10 @@ function configureMeshForProfile(
           return {
             messagesByChannel: {
               ...prev.messagesByChannel,
-              [message.channelKey]: [
-                ...(prev.messagesByChannel[message.channelKey] ?? []),
-                message,
-              ],
+              [message.channelKey]: appendBoundedMessage(
+                prev.messagesByChannel[message.channelKey],
+                message
+              ),
             },
             unreadByChannel: nextUnread,
           };
@@ -2757,6 +2853,10 @@ export function disposeAppListeners(): void {
     window.clearInterval(presenceSweepTimer);
     presenceSweepTimer = null;
   }
+  if (startupUpdateTimer !== null) {
+    window.clearTimeout(startupUpdateTimer);
+    startupUpdateTimer = null;
+  }
   if (updateCheckTimer !== null) {
     window.clearInterval(updateCheckTimer);
     updateCheckTimer = null;
@@ -2765,9 +2865,17 @@ export function disposeAppListeners(): void {
     window.clearInterval(overlayTestTimer);
     overlayTestTimer = null;
   }
-  void setGameOverlayVisible(false);
+  if (lastOverlayVisible) {
+    lastOverlayVisible = false;
+    lastOverlayConfigKey = "";
+    lastOverlayPayloadSig = "";
+    void setGameOverlayVisible(false);
+  }
+  revokeMessagesBlobUrls(useAppStore.getState().messagesByChannel);
   clearAllRingTimeouts();
   clearIncomingExpireTimer();
+  soundFX.stopRingtone();
+  soundFX.stopDialtone();
   for (const fn of unlistenCleanup) {
     fn();
   }

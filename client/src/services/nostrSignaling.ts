@@ -122,6 +122,7 @@ export class NostrSignalingTransport {
 
   private seenEventIds = new Set<string>();
   private iceBatches = new Map<string, IceBatchBucket>();
+  private startupTimers = new Set<number>();
   private beaconTimer: number | null = null;
   private running = false;
   private skipInitialProfilePublish = false;
@@ -623,6 +624,10 @@ export class NostrSignalingTransport {
       window.clearInterval(this.beaconTimer);
       this.beaconTimer = null;
     }
+    for (const timer of this.startupTimers) {
+      window.clearTimeout(timer);
+    }
+    this.startupTimers.clear();
 
     for (const bucket of this.iceBatches.values()) {
       if (bucket.timer !== null) {
@@ -707,7 +712,8 @@ export class NostrSignalingTransport {
 
       // Как только подключился релей — объявляем профиль (если не ждём восстановление по nsec), статус и опрашиваем друзей
       if (wasFirstConnected) {
-        window.setTimeout(() => {
+        const t1 = window.setTimeout(() => {
+          this.startupTimers.delete(t1);
           if (!this.running) return;
           if (!this.skipInitialProfilePublish) {
             this.publishProfileMetadata();
@@ -715,12 +721,15 @@ export class NostrSignalingTransport {
           this.publishOwnStatus(this.selfStatus, this.selfRoomId);
           this.probeAllFriends();
         }, 250);
+        this.startupTimers.add(t1);
         // Повторный опрос через 2.5 сек, когда подключатся остальные резервные релеи
-        window.setTimeout(() => {
+        const t2 = window.setTimeout(() => {
+          this.startupTimers.delete(t2);
           if (!this.running) return;
           this.publishOwnStatus(this.selfStatus, this.selfRoomId);
           this.probeAllFriends();
         }, 2_500);
+        this.startupTimers.add(t2);
       } else {
         this.publishOwnStatus(this.selfStatus, this.selfRoomId);
       }

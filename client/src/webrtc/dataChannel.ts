@@ -135,6 +135,9 @@ export class P2PDataChannelSession {
   private readonly channel: RTCDataChannel;
   private readonly events: DataChannelEvents;
   private readonly incomingFiles = new Map<string, IncomingFileAssembly>();
+  private readonly handleChannelAbort = () => {
+    this.failPendingIncomingFiles();
+  };
 
   constructor(
     peerId: string,
@@ -150,6 +153,8 @@ export class P2PDataChannelSession {
     this.channel.onmessage = (event) => {
       this.handleIncomingData(event.data);
     };
+    this.channel.addEventListener("close", this.handleChannelAbort);
+    this.channel.addEventListener("error", this.handleChannelAbort);
   }
 
   public isOpen(): boolean {
@@ -257,8 +262,24 @@ export class P2PDataChannelSession {
   }
 
   public dispose(): void {
+    this.channel.removeEventListener("close", this.handleChannelAbort);
+    this.channel.removeEventListener("error", this.handleChannelAbort);
     this.incomingFiles.clear();
     this.channel.onmessage = null;
+  }
+
+  private failPendingIncomingFiles(): void {
+    if (this.incomingFiles.size === 0) return;
+    const pending = Array.from(this.incomingFiles.values());
+    this.incomingFiles.clear();
+    for (const assembly of pending) {
+      this.events.onFileProgress(
+        assembly.channelKey,
+        assembly.fileId,
+        0,
+        "failed"
+      );
+    }
   }
 
   private handleIncomingData(data: unknown): void {
