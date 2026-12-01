@@ -1,3 +1,7 @@
+import {
+  blackBox,
+  type DiagnosticTelemetrySnapshot,
+} from "../features/diagnostics/blackBox";
 import { nostrSignaling } from "../services/nostrSignaling";
 import {
   DEFAULT_NETWORK_SETTINGS,
@@ -21,8 +25,12 @@ import {
   applyScreenAudioSenderParameters,
   applyScreenVideoSenderParameters,
   applyVideoCodecPreferences,
+  applyVoiceSenderParameters,
   captureScreenStream,
   collectStreamTelemetry,
+  enforceScreenLockIfDrifted,
+  getDynamicStreamBitrates,
+  resolveLockedTargetDimensions,
   type CapturedScreenResult,
   type StatsSnapshot,
 } from "./screenCapture";
@@ -125,6 +133,9 @@ export class WebRtcMeshManager {
 
   private localScreenStream: MediaStream | null = null;
   private localScreenConfig: StreamQualityConfig | null = null;
+  private lockedScreenDimensions: { width: number; height: number } | null = null;
+  private screenWatchdogTimer: number | null = null;
+  private micRecoveryInFlight = false;
   private statsTimer: number | null = null;
 
   public configure(params: {
@@ -328,7 +339,12 @@ export class WebRtcMeshManager {
       this.ensureCallPeer(roomId, peer.userId, peer.nickname);
     }
 
+    audioEngine.startCallAudioWatchdog((reason) => {
+      void this.recoverMicrophoneAfterGameInterrupt(reason);
+    });
     this.startConnectionStatsMonitor();
+    blackBox.setTelemetryCollector(() => this.collectDiagnosticSnapshot());
+    blackBox.startCallTelemetry();
   }
 
   public addCallPeer(
@@ -380,6 +396,8 @@ export class WebRtcMeshManager {
 
     this.stopScreenShare();
     this.stopConnectionStatsMonitor();
+    blackBox.stopCallTelemetry();
+    audioEngine.stopCallAudioWatchdog();
 
     for (const peer of this.callPeers.values()) {
       this.teardownPeer(peer);
@@ -391,6 +409,57 @@ export class WebRtcMeshManager {
 
     audioEngine.stopMicrophone();
     audioEngine.detachAllRemotes();
+  }
+
+  private async recoverMicrophoneAfterGameInterrupt(
+    reason: string
+  ): Promise<void> {
+    if (!this.activeRoomId || !this.audioSettings || this.micRecoveryInFlight) {
+      return;
+    }
+    this.micRecoveryInFlight = true;
+    const epoch = this.callSessionEpoch;
+    try {
+      const stream = await audioEngine.startMicrophone(
+        this.audioSettings,
+        false
+      );
+      if (this.callSessionEpoch !== epoch || !this.activeRoomId) {
+        audioEngine.stopMicrophone();
+        return;
+      }
+      const newTrack = stream.getAudioTracks()[0] ?? null;
+      if (!newTrack) return;
+
+      for (const peer of this.callPeers.values()) {
+        if (peer.pc.signalingState === "closed") continue;
+        if (peer.voiceSender) {
+          await peer.voiceSender.replaceTrack(newTrack).catch((err) => {
+            console.warn(
+              `[WebRTC][${peer.peerId}] voice replaceTrack failed during recovery:`,
+              err
+            );
+          });
+          await applyVoiceSenderParameters(
+            peer.voiceSender,
+            this.audioSettings.opusBitrateKbps
+          );
+        } else {
+          this.ensureLocalAudioTrackAttached(peer);
+        }
+      }
+      console.info(
+        `[WebRTC][room] Microphone auto-recovered without dropping call (${reason})`
+      );
+    } catch (err) {
+      blackBox.logError(
+        "MIC_RECOVERY_FAILED",
+        err instanceof Error ? err.message : String(err),
+        { reason }
+      );
+    } finally {
+      this.micRecoveryInFlight = false;
+    }
   }
 
   public async restartMicrophoneWithSettings(
@@ -429,6 +498,10 @@ export class WebRtcMeshManager {
 
     const videoTrack = stream.getVideoTracks()[0];
     if (videoTrack) {
+      this.lockedScreenDimensions = resolveLockedTargetDimensions(
+        config.resolution,
+        videoTrack.getSettings()
+      );
       videoTrack.onended = () => {
         this.stopScreenShare();
         this.callbacks?.onLocalScreenEnded();
@@ -439,10 +512,14 @@ export class WebRtcMeshManager {
       await this.attachLocalScreenToPeer(peer, stream, config, true);
     }
 
+    this.startScreenWatchdog();
+
     return { stream, audioFallback };
   }
 
   public stopScreenShare(): void {
+    this.stopScreenWatchdog();
+    this.lockedScreenDimensions = null;
     if (!this.localScreenStream) return;
 
     const stream = this.localScreenStream;
@@ -457,17 +534,23 @@ export class WebRtcMeshManager {
           try {
             peer.pc.removeTrack(peer.screenVideoSender);
             removedAny = true;
-          } catch {
-            // Игнорируем
+          } catch (err) {
+            console.warn(
+              `[WebRTC][${peer.peerId}] removeTrack(screenVideo) warning:`,
+              err
+            );
           }
           peer.screenVideoSender = null;
         }
-        if (peer.screenAudioSender) {
+        if (peer.screenAudioSender && peer.screenAudioSender !== peer.voiceSender) {
           try {
             peer.pc.removeTrack(peer.screenAudioSender);
             removedAny = true;
-          } catch {
-            // Игнорируем
+          } catch (err) {
+            console.warn(
+              `[WebRTC][${peer.peerId}] removeTrack(screenAudio) warning:`,
+              err
+            );
           }
           peer.screenAudioSender = null;
         }
@@ -475,6 +558,8 @@ export class WebRtcMeshManager {
         peer.suppressNegotiation = false;
       }
 
+      // Гарантируем неприкосновенность голосового канала микрофона после остановки стрима
+      this.ensureLocalAudioTrackAttached(peer);
       peer.dataSession?.sendStreamMeta(null, false);
       if (removedAny && peer.pc.signalingState !== "closed") {
         void this.enqueueSignaling(peer, () => this.negotiateOffer(peer));
@@ -483,6 +568,36 @@ export class WebRtcMeshManager {
 
     for (const track of stream.getTracks()) {
       track.stop();
+    }
+  }
+
+  private startScreenWatchdog(): void {
+    this.stopScreenWatchdog();
+    this.screenWatchdogTimer = window.setInterval(() => {
+      const stream = this.localScreenStream;
+      const cfg = this.localScreenConfig;
+      if (!stream || !cfg) {
+        this.stopScreenWatchdog();
+        return;
+      }
+      const videoTrack = stream.getVideoTracks()[0] ?? null;
+      for (const peer of this.callPeers.values()) {
+        if (peer.screenVideoSender && peer.pc.signalingState !== "closed") {
+          void enforceScreenLockIfDrifted(
+            peer.screenVideoSender,
+            cfg,
+            videoTrack,
+            this.lockedScreenDimensions
+          );
+        }
+      }
+    }, 1_500);
+  }
+
+  private stopScreenWatchdog(): void {
+    if (this.screenWatchdogTimer !== null) {
+      window.clearInterval(this.screenWatchdogTimer);
+      this.screenWatchdogTimer = null;
     }
   }
 
@@ -500,7 +615,13 @@ export class WebRtcMeshManager {
     this.localScreenConfig = config;
     if (!this.localScreenStream) return;
 
-    await applyLiveScreenTrackConstraints(this.localScreenStream, config);
+    const locked = await applyLiveScreenTrackConstraints(
+      this.localScreenStream,
+      config
+    );
+    if (locked) {
+      this.lockedScreenDimensions = locked;
+    }
 
     for (const peer of this.callPeers.values()) {
       if (peer.screenVideoSender && peer.pc.signalingState !== "closed") {
@@ -832,6 +953,84 @@ export class WebRtcMeshManager {
     return res.telemetry;
   }
 
+  public async collectDiagnosticSnapshot(): Promise<DiagnosticTelemetrySnapshot> {
+    const audioDiag = audioEngine.getDiagnosticState();
+    const peers: DiagnosticTelemetrySnapshot["peers"] = [];
+
+    for (const [key, peer] of this.callPeers.entries()) {
+      let outboundVideo: DiagnosticTelemetrySnapshot["peers"][number]["outboundVideo"];
+      let inboundVideo: DiagnosticTelemetrySnapshot["peers"][number]["inboundVideo"];
+      let rttMs = 0;
+      let transportType = "unknown";
+
+      if (peer.pc.signalingState !== "closed") {
+        try {
+          if (this.localScreenStream) {
+            const out = await collectStreamTelemetry(
+              peer.pc,
+              "outbound",
+              peer.outboundStatsSnapshot
+            );
+            peer.outboundStatsSnapshot = out.nextSnapshot;
+            rttMs = out.telemetry.rttMs;
+            transportType = out.telemetry.transportType;
+            if (out.telemetry.width > 0 || out.telemetry.fps > 0) {
+              outboundVideo = {
+                width: out.telemetry.width,
+                height: out.telemetry.height,
+                fps: out.telemetry.fps,
+                bitrateMbps: out.telemetry.bitrateMbps,
+                codec: out.telemetry.codec,
+                hardwareMode: out.telemetry.hardwareMode,
+                qualityLimitationReason: out.qualityLimitationReason,
+              };
+            }
+          }
+          if (peer.remoteScreenStream) {
+            const inp = await collectStreamTelemetry(
+              peer.pc,
+              "inbound",
+              peer.inboundStatsSnapshot
+            );
+            peer.inboundStatsSnapshot = inp.nextSnapshot;
+            if (rttMs === 0) rttMs = inp.telemetry.rttMs;
+            if (transportType === "unknown") {
+              transportType = inp.telemetry.transportType;
+            }
+            if (inp.telemetry.width > 0 || inp.telemetry.fps > 0) {
+              inboundVideo = {
+                width: inp.telemetry.width,
+                height: inp.telemetry.height,
+                fps: inp.telemetry.fps,
+                bitrateMbps: inp.telemetry.bitrateMbps,
+                codec: inp.telemetry.codec,
+                hardwareMode: inp.telemetry.hardwareMode,
+              };
+            }
+          }
+        } catch (err) {
+          console.warn("[BlackBox] Stats snapshot warning:", err);
+        }
+      }
+
+      peers.push({
+        peerKey: key,
+        iceState: peer.pc.iceConnectionState,
+        transportType,
+        rttMs,
+        ...(outboundVideo ? { outboundVideo } : {}),
+        ...(inboundVideo ? { inboundVideo } : {}),
+      });
+    }
+
+    return {
+      ...audioDiag,
+      inCall: Boolean(this.activeRoomId),
+      screenSharing: Boolean(this.localScreenStream),
+      peers,
+    };
+  }
+
   public destroy(): void {
     this.leaveCallRoom();
     for (const dm of this.dmPeers.values()) {
@@ -969,7 +1168,7 @@ export class WebRtcMeshManager {
         }
       }
 
-      // Явно фиксируем двустороннее направление sendrecv на голосовом трансивере
+      // Явно фиксируем двустороннее направление sendrecv и максимальный сетевой приоритет на голосовом трансивере
       for (const transceiver of peer.pc.getTransceivers()) {
         if (transceiver.sender === peer.voiceSender) {
           if (transceiver.direction !== "sendrecv") {
@@ -977,6 +1176,12 @@ export class WebRtcMeshManager {
           }
           break;
         }
+      }
+      if (peer.voiceSender) {
+        void applyVoiceSenderParameters(
+          peer.voiceSender,
+          this.audioSettings?.opusBitrateKbps ?? 96
+        );
       }
     } else {
       // Режим слушателя (микрофон недоступен): гарантируем хотя бы recvonly audio-трансивер
@@ -1213,12 +1418,20 @@ export class WebRtcMeshManager {
         if (peer.screenVideoSender) {
           try {
             peer.pc.removeTrack(peer.screenVideoSender);
-          } catch {
-            // Игнорируем
+          } catch (err) {
+            console.warn(
+              `[WebRTC][${peer.peerId}] removeTrack(old screenVideo) warning:`,
+              err
+            );
           }
           peer.screenVideoSender = null;
         }
-        peer.screenVideoSender = peer.pc.addTrack(videoTrack, stream);
+        // Отдельный видеотрансивер для демонстрации экрана (никогда не пересекается с микрофоном)
+        const videoTransceiver = peer.pc.addTransceiver(videoTrack, {
+          direction: "sendonly",
+          streams: [stream],
+        });
+        peer.screenVideoSender = videoTransceiver.sender;
         applyVideoCodecPreferences(
           peer.pc,
           peer.screenVideoSender,
@@ -1232,19 +1445,33 @@ export class WebRtcMeshManager {
       }
 
       if (audioTrack) {
-        if (peer.screenAudioSender) {
+        if (
+          peer.screenAudioSender &&
+          peer.screenAudioSender !== peer.voiceSender
+        ) {
           try {
             peer.pc.removeTrack(peer.screenAudioSender);
-          } catch {
-            // Игнорируем
+          } catch (err) {
+            console.warn(
+              `[WebRTC][${peer.peerId}] removeTrack(old screenAudio) warning:`,
+              err
+            );
           }
           peer.screenAudioSender = null;
         }
-        peer.screenAudioSender = peer.pc.addTrack(audioTrack, stream);
+        // Выделенный sendonly аудио-трансивер для системного звука игры (изолирован от voiceSender микрофона)
+        const screenAudioTransceiver = peer.pc.addTransceiver(audioTrack, {
+          direction: "sendonly",
+          streams: [stream],
+        });
+        peer.screenAudioSender = screenAudioTransceiver.sender;
         try {
           await applyScreenAudioSenderParameters(peer.screenAudioSender);
-        } catch {
-          // Игнорируем
+        } catch (err) {
+          console.warn(
+            `[WebRTC][${peer.peerId}] screenAudio parameters warning:`,
+            err
+          );
         }
       }
     } finally {
@@ -1288,12 +1515,18 @@ export class WebRtcMeshManager {
       const offer = await peer.pc.createOffer(
         iceRestart ? { iceRestart: true } : undefined
       );
+      const cbr = getDynamicStreamBitrates(
+        this.localScreenConfig?.resolution ?? "native",
+        this.localScreenConfig?.fps ?? 60
+      );
       const tunedSdp = offer.sdp
         ? tuneSdpForSparta(offer.sdp, {
             opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
+            videoMinBitrateMbps: cbr.minBitrate / 1_000_000,
+            videoStartBitrateMbps: cbr.startBitrate / 1_000_000,
             videoMaxBitrateMbps: Math.max(
-              15,
-              this.localScreenConfig?.bitrateMbps ?? 15
+              cbr.maxBitrate / 1_000_000,
+              this.localScreenConfig?.bitrateMbps ?? 25
             ),
             preferHardwareVideoCodecs: true,
             videoEncoderPreference: this.localScreenConfig?.encoder ?? "auto",
@@ -1390,11 +1623,17 @@ export class WebRtcMeshManager {
 
       peer.isSettingRemoteDescription = true;
 
+      const cbrRemote = getDynamicStreamBitrates(
+        this.localScreenConfig?.resolution ?? "native",
+        this.localScreenConfig?.fps ?? 60
+      );
       const tunedRemoteSdp = tuneSdpForSparta(description.sdp, {
         opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
+        videoMinBitrateMbps: cbrRemote.minBitrate / 1_000_000,
+        videoStartBitrateMbps: cbrRemote.startBitrate / 1_000_000,
         videoMaxBitrateMbps: Math.max(
-          15,
-          this.localScreenConfig?.bitrateMbps ?? 15
+          cbrRemote.maxBitrate / 1_000_000,
+          this.localScreenConfig?.bitrateMbps ?? 25
         ),
         preferHardwareVideoCodecs: true,
       });
@@ -1446,12 +1685,18 @@ export class WebRtcMeshManager {
         this.ensureLocalAudioTrackAttached(peer);
 
         const answer = await peer.pc.createAnswer();
+        const cbrAns = getDynamicStreamBitrates(
+          this.localScreenConfig?.resolution ?? "native",
+          this.localScreenConfig?.fps ?? 60
+        );
         const tunedAnswer = answer.sdp
           ? tuneSdpForSparta(answer.sdp, {
               opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
+              videoMinBitrateMbps: cbrAns.minBitrate / 1_000_000,
+              videoStartBitrateMbps: cbrAns.startBitrate / 1_000_000,
               videoMaxBitrateMbps: Math.max(
-                15,
-                this.localScreenConfig?.bitrateMbps ?? 15
+                cbrAns.maxBitrate / 1_000_000,
+                this.localScreenConfig?.bitrateMbps ?? 25
               ),
               preferHardwareVideoCodecs: true,
             })
@@ -1491,11 +1736,18 @@ export class WebRtcMeshManager {
         }
       }
 
+      if (peer.voiceSender) {
+        await applyVoiceSenderParameters(
+          peer.voiceSender,
+          this.audioSettings?.opusBitrateKbps ?? 96
+        );
+      }
+
       if (peer.screenVideoSender && this.localScreenConfig) {
         await applyScreenVideoSenderParameters(
           peer.screenVideoSender,
           this.localScreenConfig
-        ).catch(() => {});
+        );
       }
 
       // Если во время обмена SDP накопилось новое согласование (например, старт стрима) — запускаем
@@ -1575,6 +1827,13 @@ export class WebRtcMeshManager {
 
       event.track.onunmute = () => {
         void audioEngine.resumeContextIfNeeded();
+        if (!isScreenAudio) {
+          void audioEngine.attachRemoteVoice(
+            peer.peerId,
+            stream,
+            event.receiver
+          );
+        }
       };
 
       if (isScreenAudio) {
@@ -1590,7 +1849,7 @@ export class WebRtcMeshManager {
         }
       } else {
         peer.remoteVoiceStreamId = stream.id;
-        void audioEngine.attachRemoteVoice(peer.peerId, stream);
+        void audioEngine.attachRemoteVoice(peer.peerId, stream, event.receiver);
       }
     }
   }
@@ -1629,6 +1888,7 @@ export class WebRtcMeshManager {
       peer.iceRestartAttempts = 0;
 
       if (peer.scope === "call") {
+        void audioEngine.resumeContextIfNeeded();
         this.callbacks?.onPeerMetaChange(peer.peerId, {
           state: "connected",
           rttMs: 0,
@@ -1639,6 +1899,11 @@ export class WebRtcMeshManager {
     }
 
     if (iceState === "disconnected") {
+      blackBox.logEvent(
+        "WEBRTC_ICE_DISCONNECTED",
+        { peerId: peer.peerId, scope: peer.scope },
+        true
+      );
       if (peer.scope === "call") {
         this.callbacks?.onPeerMetaChange(peer.peerId, {
           state: "reconnecting",
@@ -1651,6 +1916,11 @@ export class WebRtcMeshManager {
     }
 
     if (iceState === "failed") {
+      blackBox.logEvent(
+        "WEBRTC_ICE_FAILED",
+        { peerId: peer.peerId, scope: peer.scope },
+        true
+      );
       if (peer.scope === "call") {
         this.callbacks?.onPeerMetaChange(peer.peerId, {
           state: "failed",

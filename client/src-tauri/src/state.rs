@@ -13,6 +13,7 @@ pub struct AppRuntimeState {
     pub ptt_pressed: AtomicBool,
     pub ptt_capturing: AtomicBool,
     pub in_call: AtomicBool,
+    pub streaming: AtomicBool,
     pub muted: AtomicBool,
     pub deafened: AtomicBool,
 }
@@ -25,6 +26,7 @@ impl AppRuntimeState {
             ptt_pressed: AtomicBool::new(false),
             ptt_capturing: AtomicBool::new(false),
             in_call: AtomicBool::new(false),
+            streaming: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
         }

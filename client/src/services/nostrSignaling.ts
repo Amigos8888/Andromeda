@@ -6,6 +6,7 @@ import {
   type Event as NostrEvent,
 } from "nostr-tools/pure";
 import { bytesToHex, hexToBytes, utf8Encoder } from "nostr-tools/utils";
+import { blackBox } from "../features/diagnostics/blackBox";
 import {
   CURRENT_DEVICE_ID,
   type SelfDeviceSyncAction,
@@ -122,6 +123,7 @@ export class NostrSignalingTransport {
   private selfStatusHash = "";
   private selfStatus: PresenceStatus = "online";
   private selfRoomId: string | null = null;
+  private selfCurrentGame: string | null = null;
 
   private relayUrls: string[] = [...DEFAULT_NOSTR_RELAYS];
   private relays = new Map<string, ManagedRelaySocket>();
@@ -282,6 +284,15 @@ export class NostrSignalingTransport {
     this.publishOwnStatus(status, roomId);
   }
 
+  public setCurrentGame(game: string | null): void {
+    const cleaned = game?.trim() ? game.trim().slice(0, 64) : null;
+    if (this.selfCurrentGame === cleaned) return;
+    this.selfCurrentGame = cleaned;
+    if (this.running && this.selfStatus !== "offline") {
+      this.publishOwnStatus(this.selfStatus, this.selfRoomId);
+    }
+  }
+
   public rememberPeerPubkey(userId: string, pubkey?: string): void {
     if (!pubkey || pubkey.length !== 64) return;
     const norm = normalizeId(userId);
@@ -378,6 +389,7 @@ export class NostrSignalingTransport {
         nickname: profile.nickname,
         avatarColor: profile.avatarColor,
         avatarUrl,
+        about: profile.about ?? "",
       });
     }
   }
@@ -391,10 +403,14 @@ export class NostrSignalingTransport {
         nickname: this.profile.nickname,
         avatarColor: this.profile.avatarColor,
         avatarUrl: this.getSafeInlineAvatarUrl(),
+        about: this.profile.about,
+        currentGame:
+          this.selfStatus === "offline" ? null : this.selfCurrentGame,
         nostrPubkey: this.profile.nostrPubkey,
       },
       status: this.selfStatus,
       roomId: this.selfStatus === "offline" ? null : this.selfRoomId,
+      currentGame: this.selfStatus === "offline" ? null : this.selfCurrentGame,
     });
   }
 
@@ -536,11 +552,12 @@ export class NostrSignalingTransport {
   public publishProfileMetadata(): void {
     if (!this.profile || !this.secretKey || !this.running) return;
     const picture = this.getSafeKind0AvatarUrl();
+    const customAbout = this.profile.about?.trim() ?? "";
     const content = JSON.stringify({
       name: this.profile.nickname,
       display_name: this.profile.nickname,
       picture,
-      about: "Andromeda P2P Messenger",
+      about: customAbout || "Andromeda P2P Messenger",
       andromeda_id: this.profile.userId,
       andromeda_color: this.profile.avatarColor,
     });
@@ -670,6 +687,8 @@ export class NostrSignalingTransport {
       avatarColor: this.profile.avatarColor,
       avatarUrl: inlineAvatar,
       avatarCleared: !this.profile.avatarUrl,
+      about: this.profile.about,
+      currentGame: status === "offline" ? null : this.selfCurrentGame,
       status,
       roomId: status === "offline" ? null : roomId,
       ts: Date.now(),
@@ -834,10 +853,22 @@ export class NostrSignalingTransport {
 
     ws.onclose = () => {
       if (managed.ws !== ws) return;
+      const wasConnected = managed.status === "connected";
       managed.ws = null;
       managed.status = "disconnected";
       managed.latencyMs = null;
       this.emitHealth();
+
+      if (wasConnected && this.running) {
+        blackBox.logEvent(
+          "NOSTR_RELAY_DISCONNECTED",
+          {
+            relay: managed.url,
+            remainingConnected: this.getConnectedCount(),
+          },
+          this.getConnectedCount() === 0
+        );
+      }
 
       if (this.running) {
         this.scheduleRelayReconnect(managed);
@@ -878,8 +909,8 @@ export class NostrSignalingTransport {
           },
         ])
       );
-    } catch {
-      // Игнорируем
+    } catch (err) {
+      console.warn("[Nostr] Failed to subscribe own inbox:", err);
     }
   }
 
@@ -889,8 +920,8 @@ export class NostrSignalingTransport {
     if (hashes.length === 0) {
       try {
         ws.send(JSON.stringify(["CLOSE", STATUS_SUB_ID]));
-      } catch {
-        // Игнорируем
+      } catch (err) {
+        console.warn("[Nostr] Failed to close status subscription:", err);
       }
       return;
     }
@@ -908,8 +939,8 @@ export class NostrSignalingTransport {
           },
         ])
       );
-    } catch {
-      // Игнорируем
+    } catch (err) {
+      console.warn("[Nostr] Failed to subscribe friend statuses:", err);
     }
   }
 
@@ -931,8 +962,8 @@ export class NostrSignalingTransport {
           },
         ])
       );
-    } catch {
-      // Игнорируем
+    } catch (err) {
+      console.warn("[Nostr] Failed to subscribe friend profiles:", err);
     }
   }
 
@@ -954,8 +985,8 @@ export class NostrSignalingTransport {
           },
         ])
       );
-    } catch {
-      // Игнорируем
+    } catch (err) {
+      console.warn("[Nostr] Failed to subscribe self restore:", err);
     }
   }
 
@@ -968,8 +999,8 @@ export class NostrSignalingTransport {
         try {
           managed.ws.send(serialized);
           sentCount += 1;
-        } catch {
-          // Игнорируем ошибку отдельного релея — доставят остальные
+        } catch (err) {
+          console.warn(`[Nostr] Send error on ${managed.url}:`, err);
         }
       }
     }
@@ -1205,6 +1236,17 @@ export class NostrSignalingTransport {
         ? payload.avatarUrl
         : undefined,
       avatarCleared: Boolean(payload.avatarCleared),
+      about:
+        typeof payload.about === "string"
+          ? payload.about.slice(0, 180)
+          : undefined,
+      currentGame:
+        payload.status === "offline"
+          ? null
+          : typeof payload.currentGame === "string" &&
+              payload.currentGame.trim().length > 0
+            ? payload.currentGame.trim().slice(0, 64)
+            : null,
       status: payload.status,
       roomId: payload.roomId,
       ts: payload.ts,
@@ -1223,6 +1265,7 @@ export class NostrSignalingTransport {
       name?: unknown;
       display_name?: unknown;
       picture?: unknown;
+      about?: unknown;
       andromeda_id?: unknown;
       andromeda_color?: unknown;
     };
@@ -1231,6 +1274,7 @@ export class NostrSignalingTransport {
         name?: unknown;
         display_name?: unknown;
         picture?: unknown;
+        about?: unknown;
         andromeda_id?: unknown;
         andromeda_color?: unknown;
       };
@@ -1250,6 +1294,10 @@ export class NostrSignalingTransport {
         : typeof parsed.name === "string" && parsed.name.trim()
           ? parsed.name.trim()
           : undefined;
+    const rawAbout =
+      typeof parsed.about === "string" ? parsed.about.trim().slice(0, 180) : undefined;
+    const about =
+      rawAbout && rawAbout !== "Andromeda P2P Messenger" ? rawAbout : undefined;
     const andromedaId =
       typeof parsed.andromeda_id === "string" && parsed.andromeda_id.trim()
         ? parsed.andromeda_id.trim()
@@ -1260,13 +1308,22 @@ export class NostrSignalingTransport {
         ? parsed.andromeda_color.trim()
         : undefined;
 
-    if (!picture && !pictureCleared && !name && !andromedaId) return;
+    if (
+      !picture &&
+      !pictureCleared &&
+      !name &&
+      !andromedaId &&
+      about === undefined
+    ) {
+      return;
+    }
 
     const meta: IncomingProfileMetadata = {
       pubkey: event.pubkey,
       name,
       picture,
       pictureCleared,
+      about,
       andromedaId,
       avatarColor,
       updatedAt: event.created_at * 1_000,

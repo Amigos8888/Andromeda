@@ -76,6 +76,7 @@ export function ensureProfileKeys(raw: Partial<UserProfile>): UserProfile | null
     nickname: raw.nickname,
     avatarColor: raw.avatarColor ?? "#3b82f6",
     avatarUrl: raw.avatarUrl,
+    about: typeof raw.about === "string" ? raw.about.slice(0, 180) : undefined,
     nostrSecretKeyHex: secretHex,
     nostrPubkey: pubkey,
     createdAt: raw.createdAt ?? Date.now(),
@@ -88,6 +89,43 @@ export function encodeNsec(secretKeyHex: string): string {
   } catch {
     return secretKeyHex;
   }
+}
+
+export function encodeNpub(pubkeyHex: string): string {
+  if (!pubkeyHex || pubkeyHex.length !== 64) return "";
+  try {
+    return nip19.npubEncode(pubkeyHex);
+  } catch {
+    return pubkeyHex;
+  }
+}
+
+export function shortenNpub(npub: string): string {
+  if (!npub) return "";
+  if (npub.length <= 22) return npub;
+  return `${npub.slice(0, 12)}...${npub.slice(-8)}`;
+}
+
+export function formatLastSeen(ts: number | null): string {
+  if (!ts || !Number.isFinite(ts)) {
+    return "Давно не был(а) в сети";
+  }
+  const diffMs = Math.max(0, Date.now() - ts);
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) return "Был(а) в сети только что";
+  if (diffMin < 60) return `Был(а) в сети ${diffMin} мин назад`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `Был(а) в сети ${diffHours} ч назад`;
+  const date = new Date(ts);
+  const day = date.toLocaleDateString("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+  });
+  const time = date.toLocaleTimeString("ru-RU", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return `Был(а) в сети ${day} в ${time}`;
 }
 
 export function parseSecretKeyInput(rawInput: string): {

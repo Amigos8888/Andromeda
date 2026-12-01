@@ -7,6 +7,7 @@ export interface UserProfile {
   nickname: string;
   avatarColor: string;
   avatarUrl?: string;
+  about?: string;
   nostrSecretKeyHex: string;
   nostrPubkey: string;
   createdAt: number;
@@ -17,6 +18,8 @@ export interface FriendEntry {
   nickname: string;
   avatarColor: string;
   avatarUrl?: string;
+  about?: string;
+  currentGame?: string | null;
   nostrPubkey?: string;
   status: PresenceStatus;
   roomId: string | null;
@@ -182,6 +185,7 @@ export interface OverlaySettings {
 
 export interface OverlayParticipantItem {
   userId: string;
+  pubkey?: string;
   nickname: string;
   avatarColor: string;
   avatarUrl?: string;
@@ -189,6 +193,16 @@ export interface OverlayParticipantItem {
   deafened: boolean;
   isSpeaking: boolean;
   isSelf: boolean;
+}
+
+export interface HardwareProfileInfo {
+  os: string;
+  osVersion: string;
+  cpuModel: string;
+  cpuCores: number;
+  ramTotalMb: number;
+  gpuAdapters: string[];
+  appVersion: string;
 }
 
 export interface GameOverlayPayload {
@@ -245,7 +259,7 @@ export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
 export const DEFAULT_STREAM_CONFIG: StreamQualityConfig = {
   resolution: "native",
   fps: 60,
-  bitrateMbps: 15,
+  bitrateMbps: 25,
   priority: "smoothness",
   encoder: "auto",
   includeAudio: true,

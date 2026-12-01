@@ -47,9 +47,11 @@ jobs:
           releaseName: "Andromeda v__VERSION__"
           releaseBody: |
             ### Что нового в Andromeda v__VERSION__
-            - **Оптимизация игрового оверлея и памяти:** устранена лишняя сериализация `JSON.stringify` и передача тяжёлых base64 GIF по Tauri IPC на каждом VAD-тике речи (`computeFastOverlaySig` + компактный `resolveOverlayAvatarUrl`), что радикально снизило нагрузку на CPU/GC во время игр.
-            - **Защита от утечек памяти при длительных сессиях:** добавлено освобождение `blob:` ObjectURL при выходе из аккаунта и вытеснении старых сообщений (лимит 300 сообщений на канал), автоочистка незавершённых буферов файлов при обрыве P2P DataChannel, очистка таймеров `nostrSignaling` / `useAppStore`, отключение Web Audio узлов по `osc.onended` в `sounds.ts` и синхронизация нативного закрытия PiP в `StreamPlayer.tsx`.
-            - **Очистка кода и Rust Clippy (0 предупреждений):** удалены неиспользуемые функции (`isAnimatedAvatarUrl`, `getTargetMaxBitrateBps`), устранены все 3 предупреждения `cargo clippy` в `storage.rs`, подтверждено отсутствие `.unwrap()` / `.expect()` во всём Rust-коде и актуальность `AGENTS.md` / `.cursorrules`.
+            - **Нейросетевое шумоподавление RNNoise AI и защита звука в играх:** встроен локальный WASM-модуль `@shiguredo/rnnoise-wasm` в `AudioWorkletNode` (480 сэмплов @ 48 кГц с поддержкой ресемплинга) с полным отказом от браузерного WebRTC NS; единый студийный DSP-тракт (`High-Pass 80 Hz -> RNNoise AI -> Плавный Noise Gate -> Компрессор`) и watchdog-защита микрофона и `AudioContext` от засыпания в полноэкранных играх.
+            - **Фиксатор битрейта CBR-Lock 60 FPS и приоритет голоса:** жёсткая фиксация разрешения (`exact` + `resizeMode: "none"`), высокий битрейт CBR-Lock (`20–25 Мбит/с` для 1080p/Native 60 FPS и `12–15 Мбит/с` для 720p/30 FPS), повышение приоритета процесса Windows (`HIGH_PRIORITY_CLASS`) и отключение EcoQoS во время стрима, изолированный голосовой трансceiver с приоритетом `high`.
+            - **Нативный WinAPI игровой оверлей и гарантированная подсветка речи:** стили `WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` с keepalive каждые 2 сек, точный расчёт высоты окна без обрезки 2–6 участников, переработанный детектор речи собеседников по `track.id` + `getSynchronizationSources()`.
+            - **Профили друзей, бейджи, проверка микрофона и игровая активность:** новая карточка профиля друга (`FriendProfileModal`), поле «О себе» в Nostr `kind: 0`, SAO-бейджи, живая проверка микрофона с RNNoise AI + DSP в настройках (`MicTestCard`) и отображение запущенной игры Windows (`Играет в ...`).
+            - **Автономная диагностика «Чёрный ящик»:** запись телеметрии WebRTC/FPS/ошибок и паспорта железа (`HARDWARE_PROFILE`, без приватных ключей и переписок) + кнопка «Выгрузить чёрный ящик (.zip)» на Рабочий стол в 1 клик.
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true

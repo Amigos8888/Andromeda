@@ -18,15 +18,23 @@ struct TrayActionPayload {
 #[cfg(not(target_os = "android"))]
 pub fn restore_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+        if let Err(err) = window.unminimize() {
+            crate::storage::append_crash_log(&format!("Tray restore unminimize warning: {err}"));
+        }
+        if let Err(err) = window.show() {
+            crate::storage::append_crash_log(&format!("Tray restore show warning: {err}"));
+        }
+        if let Err(err) = window.set_focus() {
+            crate::storage::append_crash_log(&format!("Tray restore focus warning: {err}"));
+        }
     }
-    let _ = app.emit_to(
+    if let Err(err) = app.emit_to(
         "main",
         "main-window-visibility",
         serde_json::json!({ "obscured": false }),
-    );
+    ) {
+        crate::storage::append_crash_log(&format!("Tray visibility emit warning: {err}"));
+    }
 }
 
 #[cfg(target_os = "android")]

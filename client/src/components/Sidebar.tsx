@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Check,
   Copy,
+  Gamepad2,
   LogOut,
   MessageSquare,
   Phone,
@@ -13,6 +14,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
+import { CreatorBadge } from "../features/profile/CreatorBadge";
 import { useAppStore } from "../store/useAppStore";
 import type { FriendEntry, UserSelfStatus } from "../types/app";
 import { USER_ID_REGEX } from "../types/signaling";
@@ -96,6 +98,7 @@ export function Sidebar() {
   const startCall = useAppStore((s) => s.startCall);
   const inviteToCall = useAppStore((s) => s.inviteToCall);
   const openDmChat = useAppStore((s) => s.openDmChat);
+  const openFriendProfile = useAppStore((s) => s.openFriendProfile);
   const setSelfStatus = useAppStore((s) => s.setSelfStatus);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const setLogoutConfirmOpen = useAppStore((s) => s.setLogoutConfirmOpen);
@@ -306,9 +309,9 @@ export function Sidebar() {
               >
                 <button
                   type="button"
-                  onClick={() => openDmChat(friend.userId)}
+                  onClick={() => openFriendProfile(friend.userId)}
                   className="relative shrink-0"
-                  title={`Личный P2P-чат с ${friend.nickname}`}
+                  title={`Профиль ${friend.nickname}`}
                 >
                   <UserAvatar
                     nickname={friend.nickname}
@@ -325,8 +328,9 @@ export function Sidebar() {
 
                 <button
                   type="button"
-                  onClick={() => openDmChat(friend.userId)}
+                  onClick={() => openFriendProfile(friend.userId)}
                   className="min-w-0 flex-1 text-left"
+                  title={`Открыть профиль ${friend.nickname}`}
                 >
                   <div className="flex items-center gap-1.5">
                     <span
@@ -336,15 +340,25 @@ export function Sidebar() {
                     >
                       {friend.nickname}
                     </span>
+                    <CreatorBadge pubkey={friend.nostrPubkey} compact />
                     {unread > 0 && (
                       <span className="rounded-full bg-[#3b82f6] px-1.5 py-0.2 text-[10px] font-semibold text-white">
                         {unread}
                       </span>
                     )}
                   </div>
-                  <div className="truncate text-[11px] text-zinc-500">
-                    {statusLabel(friend.status)}
-                  </div>
+                  {isOnline && friend.currentGame ? (
+                    <div className="flex items-center gap-1 truncate text-[11px] text-emerald-400/90">
+                      <Gamepad2 className="h-3 w-3 shrink-0" />
+                      <span className="truncate">
+                        Играет в {friend.currentGame}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="truncate text-[11px] text-zinc-500">
+                      {statusLabel(friend.status)}
+                    </div>
+                  )}
                 </button>
 
                 <div className="flex shrink-0 items-center gap-0.5">
@@ -479,10 +493,11 @@ export function Sidebar() {
               <button
                 type="button"
                 onClick={() => setStatusMenuOpen((v) => !v)}
-                className="block max-w-full truncate text-left text-xs font-semibold text-zinc-100 transition hover:text-white"
+                className="flex max-w-full items-center gap-1.5 text-left text-xs font-semibold text-zinc-100 transition hover:text-white"
                 title={`Статус: ${selfStatusTitle}`}
               >
-                {profile.nickname}
+                <span className="truncate">{profile.nickname}</span>
+                <CreatorBadge pubkey={profile.nostrPubkey} compact />
               </button>
               <button
                 type="button"

@@ -16,6 +16,7 @@ import {
   Send,
   X,
 } from "lucide-react";
+import { CreatorBadge } from "../features/profile/CreatorBadge";
 import { useAppStore } from "../store/useAppStore";
 import { formatBytes, formatTimeShort } from "../utils/identity";
 import { meshManager } from "../webrtc/meshManager";
@@ -43,6 +44,7 @@ export function ChatPanel({
 
   const setChatOpen = useAppStore((s) => s.setChatOpen);
   const openCallChat = useAppStore((s) => s.openCallChat);
+  const openFriendProfile = useAppStore((s) => s.openFriendProfile);
   const sendChatText = useAppStore((s) => s.sendChatText);
   const sendChatFile = useAppStore((s) => s.sendChatFile);
 
@@ -147,44 +149,66 @@ export function ChatPanel({
                 <span>Назад</span>
               </button>
             )}
-            {!isCallChannel && targetFriend && (
-              <UserAvatar
-                nickname={targetFriend.nickname}
-                avatarColor={targetFriend.avatarColor}
-                avatarUrl={targetFriend.avatarUrl}
-                className="h-8 w-8 text-xs"
-              />
-            )}
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="truncate text-xs font-semibold text-zinc-100">
-                  {isCallChannel
-                    ? "Чат звонка"
-                    : targetFriend?.nickname ?? activeChatChannel}
-                </span>
-                {!mobileFullscreen && activeRoomId && !isCallChannel && (
-                  <button
-                    type="button"
-                    onClick={openCallChat}
-                    className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-300 transition hover:bg-white/[0.1]"
-                  >
-                    К звонку
-                  </button>
-                )}
-              </div>
-              <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-500">
-                <Lock className="h-3 w-3 shrink-0 text-[#10b981]" />
-                <span className="truncate">
-                  {isP2pReady
-                    ? "P2P DataChannel активен"
-                    : isCallChannel
-                      ? "Ожидание участников..."
-                      : targetFriend?.status === "offline"
-                        ? "Друг не в сети"
+            {!isCallChannel && targetFriend ? (
+              <button
+                type="button"
+                onClick={() => openFriendProfile(targetFriend.userId)}
+                title={`Открыть профиль ${targetFriend.nickname}`}
+                className="flex min-w-0 items-center gap-2.5 rounded-lg text-left transition hover:opacity-90"
+              >
+                <UserAvatar
+                  nickname={targetFriend.nickname}
+                  avatarColor={targetFriend.avatarColor}
+                  avatarUrl={targetFriend.avatarUrl}
+                  className="h-8 w-8 text-xs"
+                />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-xs font-semibold text-zinc-100">
+                      {targetFriend.nickname}
+                    </span>
+                    <CreatorBadge pubkey={targetFriend.nostrPubkey} compact />
+                  </div>
+                  <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-500">
+                    <Lock className="h-3 w-3 shrink-0 text-[#10b981]" />
+                    <span className="truncate">
+                      {isP2pReady
+                        ? "P2P DataChannel активен"
+                        : targetFriend.status === "offline"
+                          ? "Друг не в сети"
+                          : "Установка P2P-канала..."}
+                    </span>
+                  </div>
+                </div>
+              </button>
+            ) : (
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="truncate text-xs font-semibold text-zinc-100">
+                    {isCallChannel ? "Чат звонка" : activeChatChannel}
+                  </span>
+                </div>
+                <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-500">
+                  <Lock className="h-3 w-3 shrink-0 text-[#10b981]" />
+                  <span className="truncate">
+                    {isP2pReady
+                      ? "P2P DataChannel активен"
+                      : isCallChannel
+                        ? "Ожидание участников..."
                         : "Установка P2P-канала..."}
-                </span>
+                  </span>
+                </div>
               </div>
-            </div>
+            )}
+            {!mobileFullscreen && activeRoomId && !isCallChannel && (
+              <button
+                type="button"
+                onClick={openCallChat}
+                className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-300 transition hover:bg-white/[0.1]"
+              >
+                К звонку
+              </button>
+            )}
           </div>
 
           {mobileFullscreen ? (

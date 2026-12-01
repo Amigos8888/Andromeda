@@ -3,6 +3,8 @@ import type { StreamEncoderPreference } from "../types/app";
 export interface SdpTuningOptions {
   opusBitrateKbps: number;
   videoMaxBitrateMbps: number;
+  videoMinBitrateMbps?: number;
+  videoStartBitrateMbps?: number;
   preferHardwareVideoCodecs: boolean;
   videoEncoderPreference?: StreamEncoderPreference;
 }
@@ -60,7 +62,7 @@ function tuneAudioSection(
   const desiredParams: Record<string, string> = {
     minptime: "10",
     useinbandfec: "1",
-    usedtx: "0",
+    usedtx: isGameAudio ? "0" : "1",
     cbr: "0",
     stereo: isGameAudio ? "1" : "0",
     "sprop-stereo": isGameAudio ? "1" : "0",
@@ -157,7 +159,9 @@ function tuneVideoSection(
   section: string,
   maxBitrateMbps: number,
   preferHardwareCodecs: boolean,
-  encoder: StreamEncoderPreference = "auto"
+  encoder: StreamEncoderPreference = "auto",
+  minBitrateMbps?: number,
+  startBitrateMbps?: number
 ): string {
   const lines = section.split("\r\n");
   const mLine = lines[0];
@@ -251,13 +255,19 @@ function tuneVideoSection(
     }
   }
 
-  // Снимаем заниженные лимиты полосы WebRTC на старте (минимум b=AS:15000 для P2P и TURN)
+  // Форсируем высокий стартовый и минимальный коридор битрейта (CBR-Lock: 20/22/25 Mbps для 1080p/Native 60 FPS)
   const maxKbps = Math.max(
     15_000,
     Math.min(40_000, Math.round(maxBitrateMbps * 1_000))
   );
-  const startKbps = Math.min(maxKbps, Math.max(4_500, Math.round(maxKbps * 0.5)));
-  const minKbps = 1_500;
+  const minKbps = Math.min(
+    maxKbps,
+    Math.max(12_000, Math.round((minBitrateMbps ?? 20) * 1_000))
+  );
+  const startKbps = Math.min(
+    maxKbps,
+    Math.max(minKbps, Math.round((startBitrateMbps ?? 22) * 1_000))
+  );
 
   const updatedLines = [...lines];
   updatedLines[0] = [...headerParts, ...orderedPayloadTypes].join(" ");
@@ -325,7 +335,9 @@ export function tuneSdpForSparta(sdp: string, options: SdpTuningOptions): string
         section,
         options.videoMaxBitrateMbps,
         options.preferHardwareVideoCodecs,
-        options.videoEncoderPreference ?? "auto"
+        options.videoEncoderPreference ?? "auto",
+        options.videoMinBitrateMbps,
+        options.videoStartBitrateMbps
       );
     }
     return section;

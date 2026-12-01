@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Check,
   Copy,
+  Gamepad2,
   MessageSquare,
   Phone,
   PhoneCall,
@@ -20,6 +21,7 @@ import { UserAvatar } from "../../components/UserAvatar";
 import { useAppStore } from "../../store/useAppStore";
 import type { FriendEntry } from "../../types/app";
 import { USER_ID_REGEX } from "../../types/signaling";
+import { CreatorBadge } from "../profile/CreatorBadge";
 import { MobileProfileView } from "./MobileProfileView";
 import { MobileTabBar, type MobileTabId } from "./MobileTabBar";
 
@@ -74,6 +76,7 @@ export function MobileShell() {
   const participants = useAppStore((s) => s.participants);
   const unreadByChannel = useAppStore((s) => s.unreadByChannel);
   const messagesByChannel = useAppStore((s) => s.messagesByChannel);
+  const chatOpen = useAppStore((s) => s.chatOpen);
   const activeChatChannel = useAppStore((s) => s.activeChatChannel);
 
   const addFriend = useAppStore((s) => s.addFriend);
@@ -82,6 +85,7 @@ export function MobileShell() {
   const startCall = useAppStore((s) => s.startCall);
   const inviteToCall = useAppStore((s) => s.inviteToCall);
   const openDmChat = useAppStore((s) => s.openDmChat);
+  const openFriendProfile = useAppStore((s) => s.openFriendProfile);
   const openCallChat = useAppStore((s) => s.openCallChat);
   const setChatOpen = useAppStore((s) => s.setChatOpen);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -108,6 +112,13 @@ export function MobileShell() {
       );
     }
   }, [activeRoomId]);
+
+  // При открытии ЛС (в том числе из FriendProfileModal) переключаем мобильный экран в полноэкранный DM
+  useEffect(() => {
+    if (chatOpen && activeChatChannel && activeChatChannel !== "call") {
+      setScreenMode("dm");
+    }
+  }, [chatOpen, activeChatChannel]);
 
   const connectedRelays = relays.filter((r) => r.status === "connected").length;
   const onlineFriends = friends.filter((f) => f.status !== "offline");
@@ -372,7 +383,7 @@ export function MobileShell() {
                   >
                     <button
                       type="button"
-                      onClick={() => handleOpenFriendDm(friend.userId)}
+                      onClick={() => openFriendProfile(friend.userId)}
                       className="flex min-w-0 flex-1 items-center gap-3 text-left"
                     >
                       <div className="relative shrink-0">
@@ -390,7 +401,7 @@ export function MobileShell() {
                       </div>
 
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5">
                           <span
                             className={`truncate text-sm font-medium ${
                               isOnline ? "text-zinc-100" : "text-zinc-400"
@@ -398,19 +409,37 @@ export function MobileShell() {
                           >
                             {friend.nickname}
                           </span>
+                          <CreatorBadge pubkey={friend.nostrPubkey} compact />
                           {unread > 0 && (
                             <span className="rounded-full bg-[#3b82f6] px-2 py-0.5 text-[10px] font-bold text-white">
                               {unread}
                             </span>
                           )}
                         </div>
-                        <div className="truncate text-xs text-zinc-500">
-                          {statusLabel(friend.status)}
-                        </div>
+                        {isOnline && friend.currentGame ? (
+                          <div className="flex items-center gap-1 truncate text-xs text-emerald-400/90">
+                            <Gamepad2 className="h-3.5 w-3.5 shrink-0" />
+                            <span className="truncate">
+                              Играет в {friend.currentGame}
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="truncate text-xs text-zinc-500">
+                            {statusLabel(friend.status)}
+                          </div>
+                        )}
                       </div>
                     </button>
 
                     <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenFriendDm(friend.userId)}
+                        title="Написать"
+                        className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/[0.06] bg-white/[0.03] text-zinc-300 active:bg-white/[0.08]"
+                      >
+                        <MessageSquare className="h-4 w-4" />
+                      </button>
                       {!inSameCall && (
                         <button
                           type="button"

@@ -2,6 +2,11 @@ use serde::Deserialize;
 use tauri::AppHandle;
 
 #[cfg(not(target_os = "android"))]
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+#[cfg(not(target_os = "android"))]
 use tauri::{
     Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
@@ -9,6 +14,11 @@ use tauri::{
 
 #[cfg(not(target_os = "android"))]
 pub const OVERLAY_LABEL: &str = "game-overlay";
+
+#[cfg(not(target_os = "android"))]
+static OVERLAY_KEEPALIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(not(target_os = "android"))]
+static OVERLAY_KEEPALIVE_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,28 +29,118 @@ pub struct OverlayWindowConfig {
     pub offset_y: i32,
     pub compact: bool,
     pub participant_count: usize,
+    #[serde(default)]
+    pub has_test_banner: bool,
 }
 
 #[cfg(not(target_os = "android"))]
 fn compute_logical_dimensions(cfg: Option<&OverlayWindowConfig>) -> (f64, f64) {
     let compact = cfg.map(|c| c.compact).unwrap_or(false);
     let rows = cfg.map(|c| c.participant_count).unwrap_or(2).clamp(1, 6) as f64;
-    let logical_w = if compact { 264.0 } else { 316.0 };
-    let logical_h = if compact {
-        (rows * 46.0 + 36.0).clamp(96.0, 360.0)
+    let test_banner_h = if cfg.map(|c| c.has_test_banner).unwrap_or(false) {
+        32.0
     } else {
-        (rows * 58.0 + 40.0).clamp(112.0, 440.0)
+        0.0
     };
+    let logical_w = if compact { 276.0 } else { 328.0 };
+    // Точная высота плашек + запас +24px снизу под тени и отступы (исключает обрезание 2-й и следующих плашек)
+    let row_pitch = if compact { 46.0 } else { 58.0 };
+    let base_padding = 28.0 + 24.0;
+    let logical_h = (rows * row_pitch + test_banner_h + base_padding).clamp(112.0, 540.0);
     (logical_w, logical_h)
+}
+
+#[cfg(all(windows, not(target_os = "android")))]
+fn apply_win32_overlay_styles(overlay: &WebviewWindow) {
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        },
+    };
+
+    if let Ok(raw_hwnd) = overlay.hwnd() {
+        let hwnd = raw_hwnd.0 as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let required_ex =
+                    (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+                        as isize;
+                let next_ex = current_ex | required_ex;
+                if next_ex != current_ex {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                }
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "android"))]
 fn enforce_click_through_flags(overlay: &WebviewWindow) {
-    let _ = overlay.set_ignore_cursor_events(true);
-    let _ = overlay.set_always_on_top(true);
+    if let Err(err) = overlay.set_ignore_cursor_events(true) {
+        crate::storage::append_crash_log(&format!("Overlay click-through warning: {err}"));
+    }
+    if let Err(err) = overlay.set_always_on_top(true) {
+        crate::storage::append_crash_log(&format!("Overlay always-on-top warning: {err}"));
+    }
     let _ = overlay.set_skip_taskbar(true);
     let _ = overlay.set_focusable(false);
     let _ = overlay.set_shadow(false);
+
+    #[cfg(windows)]
+    apply_win32_overlay_styles(overlay);
+}
+
+#[cfg(not(target_os = "android"))]
+fn start_overlay_topmost_keepalive(app: &AppHandle) {
+    OVERLAY_KEEPALIVE_ACTIVE.store(true, Ordering::Release);
+    if OVERLAY_KEEPALIVE_THREAD_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    let handle = app.clone();
+    let spawn_res = std::thread::Builder::new()
+        .name("andromeda-overlay-topmost".into())
+        .spawn(move || {
+            while OVERLAY_KEEPALIVE_ACTIVE.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_secs(2));
+                if !OVERLAY_KEEPALIVE_ACTIVE.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(overlay) = handle.get_webview_window(OVERLAY_LABEL) else {
+                    OVERLAY_KEEPALIVE_ACTIVE.store(false, Ordering::Release);
+                    break;
+                };
+                if overlay.is_visible().unwrap_or(false) {
+                    let _ = overlay.set_always_on_top(true);
+                    #[cfg(windows)]
+                    apply_win32_overlay_styles(&overlay);
+                }
+            }
+            OVERLAY_KEEPALIVE_THREAD_RUNNING.store(false, Ordering::Release);
+        });
+
+    if let Err(err) = spawn_res {
+        OVERLAY_KEEPALIVE_THREAD_RUNNING.store(false, Ordering::Release);
+        crate::storage::append_crash_log(&format!("Overlay keepalive thread warning: {err}"));
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn stop_overlay_topmost_keepalive() {
+    OVERLAY_KEEPALIVE_ACTIVE.store(false, Ordering::Release);
 }
 
 #[cfg(not(target_os = "android"))]
@@ -49,6 +149,8 @@ fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) {
 
     let (logical_w, logical_h) = compute_logical_dimensions(Some(cfg));
 
+    // Используем полные экранные координаты монитора (monitor.position() / monitor.size()),
+    // а не work_area, чтобы скрытие панели задач в полноэкранной игре не сдвигало оверлей
     let monitor = overlay
         .primary_monitor()
         .ok()
@@ -56,7 +158,6 @@ fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) {
         .or_else(|| overlay.current_monitor().ok().flatten());
 
     let Some(monitor) = monitor else {
-        // Если монитор не определился — безопасно задаём логический размер без паники
         let _ = overlay.set_size(Size::Logical(tauri::LogicalSize::new(logical_w, logical_h)));
         return;
     };
@@ -65,9 +166,11 @@ fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) {
     let mon_pos = monitor.position();
     let mon_size = monitor.size();
 
-    let phys_w = (logical_w * scale).round().max(120.0) as u32;
-    let phys_h = (logical_h * scale).round().max(80.0) as u32;
-    let _ = overlay.set_size(Size::Physical(PhysicalSize::new(phys_w, phys_h)));
+    let phys_w = (logical_w * scale).round().max(140.0) as u32;
+    let phys_h = (logical_h * scale).round().max(112.0) as u32;
+    if let Err(err) = overlay.set_size(Size::Physical(PhysicalSize::new(phys_w, phys_h))) {
+        crate::storage::append_crash_log(&format!("Overlay set_size warning: {err}"));
+    }
 
     let margin_x = (cfg.offset_x.clamp(8, 128) as f64 * scale).round() as i32;
     let margin_y = (cfg.offset_y.clamp(8, 128) as f64 * scale).round() as i32;
@@ -90,11 +193,12 @@ fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) {
             mon_pos.x + (mon_w - win_w - margin_x).max(0),
             mon_pos.y + (mon_h - win_h - margin_y).max(0),
         ),
-        // "top-left" по умолчанию
         _ => (mon_pos.x + margin_x, mon_pos.y + margin_y),
     };
 
-    let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    if let Err(err) = overlay.set_position(Position::Physical(PhysicalPosition::new(x, y))) {
+        crate::storage::append_crash_log(&format!("Overlay set_position warning: {err}"));
+    }
 }
 
 /**
@@ -176,9 +280,13 @@ pub fn set_overlay_visible(
         } else {
             enforce_click_through_flags(&overlay);
         }
-        let _ = overlay.show();
+        if let Err(err) = overlay.show() {
+            crate::storage::append_crash_log(&format!("Overlay show warning: {err}"));
+        }
         enforce_click_through_flags(&overlay);
+        start_overlay_topmost_keepalive(app);
     } else {
+        stop_overlay_topmost_keepalive();
         close_overlay_window(app);
     }
     Ok(())
@@ -196,7 +304,9 @@ pub fn set_overlay_visible(
 #[cfg(not(target_os = "android"))]
 pub fn emit_overlay_state(app: &AppHandle, payload: serde_json::Value) {
     if app.get_webview_window(OVERLAY_LABEL).is_some() {
-        let _ = app.emit_to(OVERLAY_LABEL, "game-overlay-state", payload);
+        if let Err(err) = app.emit_to(OVERLAY_LABEL, "game-overlay-state", payload) {
+            crate::storage::append_crash_log(&format!("Overlay state emit warning: {err}"));
+        }
     }
 }
 
@@ -205,6 +315,7 @@ pub fn emit_overlay_state(_app: &AppHandle, _payload: serde_json::Value) {}
 
 #[cfg(not(target_os = "android"))]
 pub fn close_overlay_window(app: &AppHandle) {
+    stop_overlay_topmost_keepalive();
     if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
         if overlay.close().is_err() {
             let _ = overlay.destroy();

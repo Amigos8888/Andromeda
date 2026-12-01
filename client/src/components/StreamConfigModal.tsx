@@ -309,11 +309,11 @@ export function StreamConfigModal() {
             </div>
           </div>
 
-          {/* Динамический видеобитрейт */}
+          {/* Жёсткий видеобитрейт (CBR-Lock) */}
           <div>
             <div className="mb-2 flex items-center justify-between text-xs">
               <span className="font-medium text-zinc-300">
-                Целевой видеобитрейт (min {minBitrateMbps} Мбит/с)
+                Фиксатор битрейта CBR-Lock (min {minBitrateMbps} Мбит/с)
               </span>
               <span className="font-mono font-semibold text-[#3b82f6]">
                 {config.bitrateMbps} Мбит/с
@@ -321,19 +321,19 @@ export function StreamConfigModal() {
             </div>
             <input
               type="range"
-              min={2}
-              max={25}
+              min={minBitrateMbps}
+              max={35}
               step={0.5}
-              value={config.bitrateMbps}
+              value={Math.max(minBitrateMbps, config.bitrateMbps)}
               onChange={(e) =>
                 setConfig({ ...config, bitrateMbps: Number(e.target.value) })
               }
               className="sparta-range w-full"
             />
             <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
-              <span>4.5 Mbps (720p)</span>
-              <span>9 Mbps (1080p)</span>
-              <span>15 Mbps (2K/Native)</span>
+              <span>15 Mbps (720p / 30 FPS)</span>
+              <span>25 Mbps (1080p / Native 60 FPS)</span>
+              <span>35 Mbps (Макс)</span>
             </div>
           </div>
 

@@ -139,8 +139,8 @@ export function StreamPlayer() {
       } else {
         await el.requestFullscreen();
       }
-    } catch {
-      // Игнорируем отказ
+    } catch (err) {
+      console.warn("[StreamPlayer] Fullscreen toggle warning:", err);
     }
   };
 
@@ -152,11 +152,12 @@ export function StreamPlayer() {
         await document.exitPictureInPicture();
         setIsPip(false);
       } else {
+        videoEl.disablePictureInPicture = false;
         await videoEl.requestPictureInPicture();
         setIsPip(true);
       }
-    } catch {
-      // Игнорируем
+    } catch (err) {
+      console.warn("[StreamPlayer] Picture-in-Picture toggle warning:", err);
     }
   };
 
@@ -181,6 +182,7 @@ export function StreamPlayer() {
         autoPlay
         playsInline
         muted
+        disablePictureInPicture={!isPip}
         onDoubleClick={() => void toggleFullscreen()}
         style={{
           transform: "translateZ(0)",

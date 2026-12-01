@@ -17,16 +17,34 @@ import {
   useHideDesktopOnlyFeatures,
   useIsMobileViewport,
 } from "./features/mobile/platform";
+import { FriendProfileModal } from "./features/profile/FriendProfileModal";
 import { useAppStore } from "./store/useAppStore";
 
 export function App() {
   const profile = useAppStore((s) => s.profile);
+  const friends = useAppStore((s) => s.friends);
+  const activeRoomId = useAppStore((s) => s.activeRoomId);
+  const connectionState = useAppStore((s) => s.connectionState);
+  const profileModalFriendId = useAppStore((s) => s.profileModalFriendId);
   const toasts = useAppStore((s) => s.toasts);
   const initializeApp = useAppStore((s) => s.initializeApp);
   const dismissToast = useAppStore((s) => s.dismissToast);
+  const openFriendProfile = useAppStore((s) => s.openFriendProfile);
+  const openDmChat = useAppStore((s) => s.openDmChat);
+  const startCall = useAppStore((s) => s.startCall);
+  const inviteToCall = useAppStore((s) => s.inviteToCall);
+  const pushToast = useAppStore((s) => s.pushToast);
   const isMobileViewport = useIsMobileViewport();
   const hideDesktopOnly = useHideDesktopOnlyFeatures();
   const isAndroid = isAndroidPlatform();
+
+  const inspectedFriend = profileModalFriendId
+    ? friends.find(
+        (f) =>
+          f.userId.trim().toLowerCase() ===
+          profileModalFriendId.trim().toLowerCase()
+      ) ?? null
+    : null;
 
   useEffect(() => {
     initializeApp();
@@ -68,6 +86,21 @@ export function App() {
           <InviteModal />
           <SettingsModal />
           <LogoutConfirmModal />
+          <FriendProfileModal
+            friend={inspectedFriend}
+            inActiveCall={Boolean(activeRoomId)}
+            connected={connectionState === "connected"}
+            onClose={() => openFriendProfile(null)}
+            onMessage={(userId) => openDmChat(userId)}
+            onCall={(userId) => {
+              if (activeRoomId) {
+                inviteToCall(userId);
+              } else {
+                startCall([userId]);
+              }
+            }}
+            onCopied={(msg) => pushToast(msg, "success")}
+          />
 
           {/* Компактные уведомления (Toasts) */}
           {toasts.length > 0 && (

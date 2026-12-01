@@ -34,7 +34,9 @@ import {
 import { AVATAR_PALETTE, encodeNsec } from "../../utils/identity";
 import { soundFX } from "../../utils/sounds";
 import { audioEngine } from "../../webrtc/audioEngine";
+import { CreatorBadge } from "../profile/CreatorBadge";
 import { DirectAvatarUrlInput } from "../profile/DirectAvatarUrlInput";
+import { MicTestCard } from "../voice/MicTestCard";
 
 type MobileProfileSection = "profile" | "audio" | "network";
 
@@ -93,6 +95,7 @@ export function MobileProfileView({
 
   const [section, setSection] = useState<MobileProfileSection>(initialSection);
   const [nickname, setNickname] = useState(profile?.nickname ?? "");
+  const [aboutText, setAboutText] = useState(profile?.about ?? "");
   const [avatarColor, setAvatarColor] = useState(
     profile?.avatarColor ?? "#3b82f6"
   );
@@ -124,6 +127,7 @@ export function MobileProfileView({
 
   useEffect(() => {
     setNickname(profile?.nickname ?? "");
+    setAboutText(profile?.about ?? "");
     setAvatarColor(profile?.avatarColor ?? "#3b82f6");
   }, [profile]);
 
@@ -140,8 +144,8 @@ export function MobileProfileView({
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
       setInputs(devices.filter((d) => d.kind === "audioinput"));
-    } catch {
-      // Игнорируем до первого разрешения микрофона
+    } catch (err) {
+      console.warn("[MobileProfile] enumerateDevices warning:", err);
     }
   };
 
@@ -176,7 +180,7 @@ export function MobileProfileView({
       pushToast("Никнейм должен содержать минимум 2 символа", "error");
       return;
     }
-    updateProfile(nickname, avatarColor);
+    updateProfile(nickname, avatarColor, undefined, undefined, aboutText);
     pushToast("Профиль обновлён и синхронизирован по Nostr", "success");
   };
 
@@ -378,10 +382,11 @@ export function MobileProfileView({
                   className="h-16 w-16 shrink-0 text-lg ring-2 ring-[#10b981]/60"
                 />
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span className="truncate text-sm font-semibold text-zinc-100">
                       {nickname.trim() || profile.nickname}
                     </span>
+                    <CreatorBadge pubkey={profile.nostrPubkey} compact />
                     <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#3b82f6]/30 bg-[#3b82f6]/10 px-1.5 py-0.5 text-[10px] text-blue-300">
                       <Sparkles className="h-2.5 w-2.5" />
                       GIF
@@ -455,6 +460,23 @@ export function MobileProfileView({
                   maxLength={24}
                   onChange={(e) => setNickname(e.target.value)}
                   className="min-h-[44px] w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3.5 text-sm text-zinc-100 outline-none focus:border-[#3b82f6]"
+                />
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between text-xs text-zinc-400">
+                  <label>О себе</label>
+                  <span className="font-mono text-[10px] text-zinc-500">
+                    {aboutText.length}/180
+                  </span>
+                </div>
+                <textarea
+                  rows={2}
+                  value={aboutText}
+                  maxLength={180}
+                  onChange={(e) => setAboutText(e.target.value)}
+                  placeholder="Расскажите о себе друзьям..."
+                  className="w-full resize-none rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-[#3b82f6]"
                 />
               </div>
 
@@ -699,30 +721,30 @@ export function MobileProfileView({
               <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
                 Обработка голоса (DSP)
               </div>
-              {(
-                [
-                  {
-                    key: "noiseSuppression",
-                    label: "Шумоподавление (WebRTC NS)",
-                    restart: true,
-                  },
-                  {
-                    key: "echoCancellation",
-                    label: "Эхоподавление (AEC)",
-                    restart: true,
-                  },
-                  {
-                    key: "autoGainControl",
-                    label: "Авторегулировка усиления (AGC)",
-                    restart: true,
-                  },
-                  {
-                    key: "noiseGateEnabled",
-                    label: "Студийный Noise Gate + High-Pass 80 Hz",
-                    restart: false,
-                  },
-                ] as const
-              ).map((item) => (
+                {(
+                  [
+                    {
+                      key: "noiseSuppression",
+                      label: "Нейросетевое шумоподавление (RNNoise AI)",
+                      restart: false,
+                    },
+                    {
+                      key: "echoCancellation",
+                      label: "Эхоподавление (AEC)",
+                      restart: true,
+                    },
+                    {
+                      key: "autoGainControl",
+                      label: "Авторегулировка усиления (AGC)",
+                      restart: true,
+                    },
+                    {
+                      key: "noiseGateEnabled",
+                      label: "Студийный DSP (Noise Gate + Компрессор + 80 Hz)",
+                      restart: false,
+                    },
+                  ] as const
+                ).map((item) => (
                 <label
                   key={item.key}
                   className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 text-xs text-zinc-200"
@@ -772,6 +794,8 @@ export function MobileProfileView({
                 </div>
               )}
             </div>
+
+            <MicTestCard audioSettings={audioSettings} onNotify={pushToast} />
           </>
         )}
 

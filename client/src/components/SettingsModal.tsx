@@ -7,6 +7,7 @@ import {
   Cpu,
   Eye,
   EyeOff,
+  FileArchive,
   Gamepad2,
   Globe,
   KeyRound,
@@ -30,10 +31,13 @@ import {
   isAndroidPlatform,
   useHideDesktopOnlyFeatures,
 } from "../features/mobile/platform";
+import { CreatorBadge } from "../features/profile/CreatorBadge";
 import { DirectAvatarUrlInput } from "../features/profile/DirectAvatarUrlInput";
 import { NsecQrModal } from "../features/profile/NsecQrModal";
+import { MicTestCard } from "../features/voice/MicTestCard";
 import {
   cancelPttKeyCapture,
+  exportBlackBoxZip,
   getProcessMemoryMb,
   optimizeMemory,
   startPttKeyCapture,
@@ -138,6 +142,7 @@ export function SettingsModal() {
 
   // Локальные поля вкладки Профиль / ОЗУ
   const [nickname, setNickname] = useState(profile?.nickname ?? "");
+  const [aboutText, setAboutText] = useState(profile?.about ?? "");
   const [avatarColor, setAvatarColor] = useState(
     profile?.avatarColor ?? "#3b82f6"
   );
@@ -146,6 +151,7 @@ export function SettingsModal() {
   const [copiedRecoveryKey, setCopiedRecoveryKey] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [exportingBlackBox, setExportingBlackBox] = useState(false);
   const [memoryInfo, setMemoryInfo] = useState<ProcessMemoryInfo | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -154,8 +160,8 @@ export function SettingsModal() {
       const devices = await navigator.mediaDevices.enumerateDevices();
       setInputs(devices.filter((d) => d.kind === "audioinput"));
       setOutputs(devices.filter((d) => d.kind === "audiooutput"));
-    } catch {
-      // Игнорируем отказ до первого звонка
+    } catch (err) {
+      console.warn("[Settings] enumerateDevices warning:", err);
     }
   };
 
@@ -187,6 +193,7 @@ export function SettingsModal() {
     setTurnCredential(networkSettings.turnCredential);
     setForceRelay(networkSettings.forceRelay);
     setNickname(profile?.nickname ?? "");
+    setAboutText(profile?.about ?? "");
     setAvatarColor(profile?.avatarColor ?? "#3b82f6");
 
     void loadAudioDevices();
@@ -271,8 +278,27 @@ export function SettingsModal() {
       pushToast("Никнейм должен содержать минимум 2 символа", "error");
       return;
     }
-    updateProfile(nickname, avatarColor);
+    updateProfile(nickname, avatarColor, undefined, undefined, aboutText);
     pushToast("Профиль обновлен", "success");
+  };
+
+  const handleExportBlackBox = async () => {
+    if (exportingBlackBox) return;
+    setExportingBlackBox(true);
+    try {
+      const savedPath = await exportBlackBoxZip(profile?.nickname);
+      const fileName = savedPath.split(/[\\/]/).pop() ?? savedPath;
+      pushToast(`Чёрный ящик сохранён на Рабочий стол: ${fileName}`, "success");
+    } catch (err) {
+      pushToast(
+        err instanceof Error
+          ? err.message
+          : "Не удалось выгрузить чёрный ящик",
+        "error"
+      );
+    } finally {
+      setExportingBlackBox(false);
+    }
   };
 
   const handleAvatarFileSelected = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -583,8 +609,8 @@ export function SettingsModal() {
                   [
                     {
                       key: "noiseSuppression",
-                      label: "Шумоподавление (WebRTC NS)",
-                      restart: true,
+                      label: "Нейросетевое шумоподавление (RNNoise AI)",
+                      restart: false,
                     },
                     {
                       key: "echoCancellation",
@@ -598,7 +624,7 @@ export function SettingsModal() {
                     },
                     {
                       key: "noiseGateEnabled",
-                      label: "Студийный Noise Gate + High-Pass 80 Hz",
+                      label: "Студийный DSP (Noise Gate + Компрессор + 80 Hz)",
                       restart: false,
                     },
                   ] as const
@@ -654,6 +680,11 @@ export function SettingsModal() {
                   </div>
                 )}
               </div>
+
+              <MicTestCard
+                audioSettings={audioSettings}
+                onNotify={pushToast}
+              />
 
               {!hideDesktopOnly && (
                 <>
@@ -1300,10 +1331,11 @@ export function SettingsModal() {
                       <span className="absolute -bottom-0.5 -right-0.5 h-4 w-4 rounded-full border-2 border-[#14171c] bg-[#10b981]" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-sm font-semibold text-zinc-100">
                           {nickname.trim() || profile.nickname}
                         </span>
+                        <CreatorBadge pubkey={profile.nostrPubkey} compact />
                         <span className="inline-flex items-center gap-1 rounded-md border border-[#3b82f6]/30 bg-[#3b82f6]/10 px-1.5 py-0.5 text-[10px] font-medium text-blue-300">
                           <Sparkles className="h-2.5 w-2.5" />
                           GIF / WebP / Фото
@@ -1383,6 +1415,23 @@ export function SettingsModal() {
                     maxLength={24}
                     onChange={(e) => setNickname(e.target.value)}
                     className="w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+                  />
+                </div>
+
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between text-xs text-zinc-400">
+                    <label>О себе (отображается в карточке профиля)</label>
+                    <span className="font-mono text-[10px] text-zinc-500">
+                      {aboutText.length}/180
+                    </span>
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={aboutText}
+                    maxLength={180}
+                    onChange={(e) => setAboutText(e.target.value)}
+                    placeholder="Напишите пару слов о себе, любимых играх или часовом поясе..."
+                    className="w-full resize-none rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 outline-none focus:border-[#3b82f6]"
                   />
                 </div>
 
@@ -1565,6 +1614,44 @@ export function SettingsModal() {
                     className="rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
                   >
                     Очистить ОЗУ
+                  </button>
+                </div>
+              )}
+
+              {!hideDesktopOnly && (
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#3b82f6]/15 text-[#3b82f6]">
+                      <FileArchive className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-zinc-200">
+                        Диагностика («Чёрный ящик»)
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-zinc-400">
+                        Упаковывает паспорт железа и логи звонков/стрима в ZIP
+                        на Рабочий стол без секретных ключей и переписки.
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={exportingBlackBox}
+                    onClick={() => void handleExportBlackBox()}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#3b82f6]/35 bg-[#3b82f6]/15 px-3 py-1.5 text-xs font-semibold text-blue-200 transition hover:bg-[#3b82f6]/25 disabled:opacity-50"
+                  >
+                    {exportingBlackBox ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Сборка...
+                      </>
+                    ) : (
+                      <>
+                        <FileArchive className="h-3.5 w-3.5" />
+                        Выгрузить чёрный ящик (.zip)
+                      </>
+                    )}
                   </button>
                 </div>
               )}

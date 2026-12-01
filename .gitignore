@@ -27,3 +27,7 @@ desktop.ini
 npm-debug.log*
 .vscode/
 .idea/
+
+# Локальные диагностические логи «Чёрного ящика»
+/diagnostics/
+/client/diagnostics/

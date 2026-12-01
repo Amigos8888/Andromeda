@@ -1,3 +1,8 @@
+import { blackBox } from "../features/diagnostics/blackBox";
+import {
+  createRnnoiseSuppressor,
+  type RnnoiseSuppressorHandle,
+} from "../features/voice/noiseSuppressor";
 import type { AudioSettings } from "../types/app";
 
 interface SinkableAudioContext extends AudioContext {
@@ -7,15 +12,21 @@ interface SinkableAudioContext extends AudioContext {
 interface RemoteAudioNodeChain {
   peerId: string;
   displayPeerId: string;
+  trackId: string;
   stream: MediaStream;
+  receiver?: RTCRtpReceiver;
   audioEl: HTMLAudioElement;
   source: MediaStreamAudioSourceNode | null;
   gain: GainNode | null;
   analyser: AnalyserNode | null;
+  vadSinkGain: GainNode | null;
   buffer: Float32Array<ArrayBuffer>;
   speaking: boolean;
   lastVoiceAt: number;
+  lastRtpTimestamp: number;
+  lastRtpUpdatedAt: number;
   playbackBlocked: boolean;
+  onStreamTracksChanged: (() => void) | null;
 }
 
 interface RemoteStreamAudioChain {
@@ -30,47 +41,68 @@ interface RemoteStreamAudioChain {
 
 type SpeakingListener = (speakingMap: Record<string, boolean>) => void;
 type MicLevelListener = (levelDb: number) => void;
+type MicRecoveryHandler = (reason: string) => void;
 
-const VAD_INTERVAL_MS = 35; // ~28 Гц — плавная обводка при околонулевой нагрузке CPU
-const REMOTE_VAD_THRESHOLD_DB = -46;
-const VAD_HANG_MS = 220;
+const VAD_INTERVAL_MS = 50; // 20 Гц — быстрая плавная подсветка речи при околонулевой нагрузке CPU
+const REMOTE_VAD_RMS_THRESHOLD = 0.012; // Чувствительный порог RMS для тихих микрофонов
+const REMOTE_VAD_HANG_MS = 250; // Задержка удержания 250 мс без мерцания между словами
+const NOISE_GATE_HOLD_MS = 180; // Hold 180 мс
+const NOISE_GATE_RELEASE_SEC = 0.12; // Плавный Release 120 мс
+const ANTISLEEP_CHECK_INTERVAL_MS = 1_000;
+const MIC_RECOVERY_COOLDOWN_MS = 2_000;
+const RTP_AUDIO_FRESH_MS = 350;
 
 function normalizePeerKey(peerId: string): string {
   return peerId.trim().toLowerCase();
 }
 
-function computeRmsDb(samples: Float32Array): number {
+export function computeRms(samples: Float32Array): number {
   let sumSq = 0;
   for (let i = 0; i < samples.length; i += 1) {
     const v = samples[i] ?? 0;
     sumSq += v * v;
   }
-  const rms = Math.sqrt(sumSq / Math.max(1, samples.length));
+  return Math.sqrt(sumSq / Math.max(1, samples.length));
+}
+
+export function rmsToDb(rms: number): number {
   if (rms < 1e-6) return -100;
   return 20 * Math.log10(rms);
 }
 
 /**
- * Студийный движок звука Sparta на Web Audio API:
- * - Захват микрофона с WebRTC NS/AEC/AGC + 80 Гц High-Pass + мягкий Noise Gate + Push-to-Talk
- * - Индивидуальная громкость 0%–200% (GainNode 0.0..2.0) для каждого друга
- * - Отдельная громкость 0%–200% для звука демонстрации экрана (игры)
- * - Точный детектор голосовой активности (VAD) для мягкой зеленой обводки аватаров
+ * Студийный движок звука Andromeda на Web Audio API:
+ * - Единый DSP-тракт: High-Pass 80 Hz -> RNNoise AI (AudioWorklet WASM) -> Плавный Noise Gate (hold 180ms / release 120ms) -> Мягкий компрессор (-24 dB, ratio 3)
+ * - Полный отказ от браузерного WebRTC NS (в getUserMedia всегда noiseSuppression: false)
+ * - Анти-сон AudioContext + авто-восстановление микрофона в полноэкранных играх
+ * - Индивидуальная громкость 0%–200% для каждого друга и 0%–200% для звука стрима
+ * - Надёжный VAD для локального и всех удалённых участников (AnalyserNode + RTP audioLevel fusion)
  */
 export class AudioEngine {
   private ctx: SinkableAudioContext | null = null;
   private masterOutputGain: GainNode | null = null;
+
+  // Анти-сон осциллятор во время активного звонка (Windows / WebView2 не усыпляют звук в играх)
+  private keepaliveOsc: OscillatorNode | null = null;
+  private keepaliveGain: GainNode | null = null;
+  private callWatchdogTimer: number | null = null;
+  private callWatchdogActive = false;
+  private micRecoveryHandler: MicRecoveryHandler | null = null;
+  private lastMicRecoveryAt = 0;
+  private micMuteRecoveryTimer: number | null = null;
+  private deviceChangeBound = false;
 
   // Локальная цепочка микрофона
   private rawMicStream: MediaStream | null = null;
   private processedMicStream: MediaStream | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
   private highPassFilter: BiquadFilterNode | null = null;
-  private compressor: DynamicsCompressorNode | null = null;
-  private noiseGateGain: GainNode | null = null;
-  private mutePttGain: GainNode | null = null;
+  private rnnoiseHandle: RnnoiseSuppressorHandle | null = null;
   private localAnalyser: AnalyserNode | null = null;
-  private localVadBuffer: Float32Array<ArrayBuffer> = new Float32Array(512);
+  private noiseGateGain: GainNode | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
+  private mutePttGain: GainNode | null = null;
+  private localVadBuffer: Float32Array<ArrayBuffer> = new Float32Array(256);
 
   // Удаленные потоки
   private remoteVoices = new Map<string, RemoteAudioNodeChain>();
@@ -95,6 +127,25 @@ export class AudioEngine {
   private lastEmittedSpeakingSignature = "";
   private audioMountRoot: HTMLDivElement | null = null;
   private unlockHooksInstalled = false;
+
+  private readonly handleDeviceChange = () => {
+    if (!this.callWatchdogActive) return;
+    const rawTrack = this.rawMicStream?.getAudioTracks()[0];
+    if (!rawTrack || rawTrack.readyState !== "live" || rawTrack.muted) {
+      this.requestMicRecovery("devicechange_mic_lost");
+    }
+    void this.resumeContextIfNeeded();
+  };
+
+  private readonly handleFocusResume = () => {
+    if (
+      this.callWatchdogActive ||
+      this.remoteVoices.size > 0 ||
+      this.remoteStreamAudios.size > 0
+    ) {
+      void this.resumeContextIfNeeded();
+    }
+  };
 
   private ensureAudioMountRoot(): HTMLDivElement | null {
     if (typeof document === "undefined" || !document.body) return null;
@@ -122,11 +173,15 @@ export class AudioEngine {
     this.unlockHooksInstalled = true;
 
     const handleUserGesture = () => {
-      if (this.remoteVoices.size === 0 && this.remoteStreamAudios.size === 0) {
+      if (
+        !this.callWatchdogActive &&
+        this.remoteVoices.size === 0 &&
+        this.remoteStreamAudios.size === 0
+      ) {
         return;
       }
       const needsUnlock =
-        this.ctx?.state === "suspended" ||
+        this.ctx?.state !== "running" ||
         Array.from(this.remoteVoices.values()).some(
           (c) => c.playbackBlocked || c.audioEl.paused
         ) ||
@@ -146,6 +201,8 @@ export class AudioEngine {
       capture: true,
       passive: true,
     });
+    window.addEventListener("focus", this.handleFocusResume);
+    document.addEventListener("visibilitychange", this.handleFocusResume);
   }
 
   private async applyElementSink(
@@ -156,8 +213,8 @@ export class AudioEngine {
     const target = !deviceId || deviceId === "default" ? "" : deviceId;
     try {
       await el.setSinkId(target);
-    } catch {
-      // Некоторые аудиодрайверы Windows не поддерживают динамический setSinkId
+    } catch (err) {
+      console.warn("[AudioEngine] setSinkId unsupported on output device:", err);
     }
   }
 
@@ -171,14 +228,11 @@ export class AudioEngine {
       this.ctx?.state === "running";
 
     if (canUseWebAudioBoost && chain.gain && this.ctx) {
-      // Режим усиления 101%–200%: единый тракт через Web Audio GainNode (без наложения и эха)
       chain.audioEl.muted = true;
       chain.audioEl.volume = 1;
       chain.gain.gain.cancelScheduledValues(this.ctx.currentTime);
       chain.gain.gain.setTargetAtTime(clamped / 100, this.ctx.currentTime, 0.015);
     } else {
-      // Режим 0%–100% (по умолчанию при старте звонка): прямой нативный <audio> в DOM
-      // Полностью исключает баг тишины MediaStreamAudioSourceNode / suspended AudioContext в WebView2
       chain.audioEl.muted = this.deafened;
       chain.audioEl.volume = Math.min(1, clamped / 100);
       if (chain.gain && this.ctx) {
@@ -233,12 +287,26 @@ export class AudioEngine {
     };
   }
 
+  public getDiagnosticState(): {
+    audioContextState: string;
+    micTrackState: string;
+    micTrackMuted: boolean;
+    rnnoiseActive: boolean;
+  } {
+    const rawTrack = this.rawMicStream?.getAudioTracks()[0] ?? null;
+    return {
+      audioContextState: this.ctx?.state ?? "uninitialized",
+      micTrackState: rawTrack ? rawTrack.readyState : "none",
+      micTrackMuted: rawTrack ? rawTrack.muted : false,
+      rnnoiseActive:
+        Boolean(this.rnnoiseHandle) && Boolean(this.settings?.noiseSuppression),
+    };
+  }
+
   public async ensureContext(outputDeviceId?: string): Promise<AudioContext> {
     this.installAutoplayUnlockHooks();
 
-    if (!this.ctx) {
-      // Используем нативную частоту дискретизации WASAPI (без принудительного 48kHz,
-      // чтобы избежать зависаний на Bluetooth-гарнитурах и USB-ЦАП в Windows)
+    if (!this.ctx || this.ctx.state === "closed") {
       const ctx = new AudioContext({
         latencyHint: "interactive",
       }) as SinkableAudioContext;
@@ -251,11 +319,11 @@ export class AudioEngine {
       this.masterOutputGain = master;
     }
 
-    if (this.ctx.state === "suspended") {
+    if (this.ctx.state !== "running") {
       try {
         await this.ctx.resume();
-      } catch {
-        // Повторно активируем при следующем пользовательском действии
+      } catch (err) {
+        console.warn("[AudioEngine] AudioContext.resume deferred:", err);
       }
     }
 
@@ -267,39 +335,132 @@ export class AudioEngine {
   }
 
   /**
-   * Явно возобновляет AudioContext и перезапускает play() на всех активных <audio>
-   * элементах, если WebView2 заблокировал автостарт звука.
+   * Запускает защиту звука во время активного звонка (анти-сон осциллятор + 1-сек проверка
+   * состояния AudioContext + авто-восстановление микрофона при перехвате игрой).
    */
-  public async resumeContextIfNeeded(): Promise<void> {
-    if (this.ctx && this.ctx.state === "suspended") {
-      try {
-        await this.ctx.resume();
-      } catch {
-        // Игнорируем отказ до следующего клика
-      }
+  public startCallAudioWatchdog(onMicRecovery: MicRecoveryHandler): void {
+    this.micRecoveryHandler = onMicRecovery;
+    this.callWatchdogActive = true;
+    this.installAutoplayUnlockHooks();
+
+    if (
+      !this.deviceChangeBound &&
+      typeof navigator !== "undefined" &&
+      navigator.mediaDevices
+    ) {
+      navigator.mediaDevices.addEventListener(
+        "devicechange",
+        this.handleDeviceChange
+      );
+      this.deviceChangeBound = true;
     }
 
+    void this.ensureContext(this.settings?.outputDeviceId).then((ctx) => {
+      if (!this.callWatchdogActive || ctx.state === "closed") return;
+      this.startSilentKeepalive(ctx);
+    });
+
+    if (this.callWatchdogTimer !== null) {
+      window.clearInterval(this.callWatchdogTimer);
+    }
+    this.callWatchdogTimer = window.setInterval(() => {
+      if (!this.callWatchdogActive) return;
+      if (this.ctx && this.ctx.state !== "running") {
+        void this.ctx.resume().catch((err) => {
+          blackBox.logError(
+            "AUDIO_CONTEXT_RESUME_FAILED",
+            err instanceof Error ? err.message : String(err)
+          );
+        });
+      }
+      this.ensureAllRemoteElementsPlaying();
+    }, ANTISLEEP_CHECK_INTERVAL_MS);
+  }
+
+  public stopCallAudioWatchdog(): void {
+    this.callWatchdogActive = false;
+    this.micRecoveryHandler = null;
+    this.clearMicMuteRecoveryTimer();
+
+    if (this.callWatchdogTimer !== null) {
+      window.clearInterval(this.callWatchdogTimer);
+      this.callWatchdogTimer = null;
+    }
+
+    this.stopSilentKeepalive();
+
+    if (
+      this.deviceChangeBound &&
+      typeof navigator !== "undefined" &&
+      navigator.mediaDevices
+    ) {
+      navigator.mediaDevices.removeEventListener(
+        "devicechange",
+        this.handleDeviceChange
+      );
+      this.deviceChangeBound = false;
+    }
+  }
+
+  private startSilentKeepalive(ctx: AudioContext): void {
+    if (this.keepaliveOsc) return;
+    try {
+      const osc = ctx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.value = 20;
+
+      const gain = ctx.createGain();
+      gain.gain.value = 0.00001;
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+
+      this.keepaliveOsc = osc;
+      this.keepaliveGain = gain;
+    } catch (err) {
+      console.warn("[AudioEngine] Failed to start anti-sleep oscillator:", err);
+    }
+  }
+
+  private stopSilentKeepalive(): void {
+    if (this.keepaliveOsc) {
+      try {
+        this.keepaliveOsc.stop();
+      } catch {
+        // Уже остановлен
+      }
+      try {
+        this.keepaliveOsc.disconnect();
+      } catch {
+        // Уже отключён
+      }
+      this.keepaliveOsc = null;
+    }
+    if (this.keepaliveGain) {
+      try {
+        this.keepaliveGain.disconnect();
+      } catch {
+        // Уже отключён
+      }
+      this.keepaliveGain = null;
+    }
+  }
+
+  private ensureAllRemoteElementsPlaying(): void {
     for (const chain of this.remoteVoices.values()) {
-      this.applyRemoteVoiceRouting(chain);
       if (chain.audioEl.srcObject && (chain.audioEl.paused || chain.playbackBlocked)) {
         chain.audioEl
           .play()
           .then(() => {
-            if (chain.playbackBlocked) {
-              chain.playbackBlocked = false;
-              console.info(
-                `[WebRTC][${chain.displayPeerId}] ontrack audio play ok (unlocked after gesture)`
-              );
-            }
+            chain.playbackBlocked = false;
           })
           .catch(() => {
             chain.playbackBlocked = true;
           });
       }
     }
-
     for (const chain of this.remoteStreamAudios.values()) {
-      this.applyRemoteStreamAudioRouting(chain);
       if (chain.audioEl.srcObject && (chain.audioEl.paused || chain.playbackBlocked)) {
         chain.audioEl
           .play()
@@ -313,9 +474,47 @@ export class AudioEngine {
     }
   }
 
+  private requestMicRecovery(reason: string): void {
+    if (!this.callWatchdogActive || !this.micRecoveryHandler) return;
+    const now = Date.now();
+    if (now - this.lastMicRecoveryAt < MIC_RECOVERY_COOLDOWN_MS) return;
+    this.lastMicRecoveryAt = now;
+    blackBox.logEvent("MIC_AUTO_RECOVERY", { reason }, true);
+    this.micRecoveryHandler(reason);
+  }
+
+  private clearMicMuteRecoveryTimer(): void {
+    if (this.micMuteRecoveryTimer !== null) {
+      window.clearTimeout(this.micMuteRecoveryTimer);
+      this.micMuteRecoveryTimer = null;
+    }
+  }
+
   /**
-   * Захватывает микрофон и собирает DSP-цепочку, возвращая готовый MediaStream для WebRTC.
-   * При reuseIfActive=true возвращает уже активный живой поток (общий для всех 6 пиров комнаты).
+   * Явно возобновляет AudioContext и перезапускает play() на всех активных <audio> элементах.
+   */
+  public async resumeContextIfNeeded(): Promise<void> {
+    if (this.ctx && this.ctx.state !== "running" && this.ctx.state !== "closed") {
+      try {
+        await this.ctx.resume();
+      } catch {
+        // Повторно активируется при следующем пользовательском событии или тике анти-сна
+      }
+    }
+
+    for (const chain of this.remoteVoices.values()) {
+      this.applyRemoteVoiceRouting(chain);
+    }
+    for (const chain of this.remoteStreamAudios.values()) {
+      this.applyRemoteStreamAudioRouting(chain);
+    }
+    this.ensureAllRemoteElementsPlaying();
+  }
+
+  /**
+   * Захватывает микрофон и собирает единый студийный DSP-конвейер:
+   * High-Pass 80 Hz -> RNNoise AI (AudioWorklet WASM) -> Плавный Noise Gate (180/120 мс) -> Компрессор (-24 dB, ratio 3).
+   * Браузерный WebRTC NS полностью отключён (noiseSuppression: false всегда).
    */
   public async startMicrophone(
     settings: AudioSettings,
@@ -330,9 +529,11 @@ export class AudioEngine {
       if (
         liveTrack &&
         liveTrack.readyState === "live" &&
+        !liveTrack.muted &&
         outTrack &&
         outTrack.readyState === "live"
       ) {
+        this.rnnoiseHandle?.setEnabled(settings.noiseSuppression);
         this.applyTransmissionGate();
         return this.processedMicStream;
       }
@@ -340,9 +541,10 @@ export class AudioEngine {
 
     this.stopMicrophone();
 
+    // Всегда отключаем встроенный браузерный WebRTC NS — шумоподавление выполняет только RNNoise AI
     const audioConstraints: MediaTrackConstraints = {
       echoCancellation: settings.echoCancellation,
-      noiseSuppression: settings.noiseSuppression,
+      noiseSuppression: false,
       autoGainControl: settings.autoGainControl,
       channelCount: 1,
       sampleRate: 48_000,
@@ -351,55 +553,121 @@ export class AudioEngine {
         : {}),
     };
 
-    const rawStream = await navigator.mediaDevices.getUserMedia({
-      audio: audioConstraints,
-      video: false,
-    });
+    let rawStream: MediaStream;
+    try {
+      rawStream = await navigator.mediaDevices.getUserMedia({
+        audio: audioConstraints,
+        video: false,
+      });
+    } catch (err) {
+      blackBox.logError(
+        "MIC_CAPTURE_ERROR",
+        err instanceof Error ? err.message : String(err),
+        { deviceId: settings.inputDeviceId }
+      );
+      throw err;
+    }
+
+    const rawTrack = rawStream.getAudioTracks()[0];
+    if (rawTrack) {
+      rawTrack.onended = () => {
+        if (this.rawMicStream !== rawStream) return;
+        this.requestMicRecovery("mic_track_ended");
+      };
+      rawTrack.onmute = () => {
+        if (this.rawMicStream !== rawStream) return;
+        this.clearMicMuteRecoveryTimer();
+        // Если полноэкранная игра перехватила устройство и трек остался в mute > 1.2 сек — переподнимаем
+        this.micMuteRecoveryTimer = window.setTimeout(() => {
+          this.micMuteRecoveryTimer = null;
+          if (
+            this.rawMicStream === rawStream &&
+            (rawTrack.muted || rawTrack.readyState !== "live")
+          ) {
+            this.requestMicRecovery("mic_track_muted_by_os");
+          }
+        }, 1_200);
+      };
+      rawTrack.onunmute = () => {
+        if (this.rawMicStream !== rawStream) return;
+        this.clearMicMuteRecoveryTimer();
+      };
+    }
 
     const source = ctx.createMediaStreamSource(rawStream);
 
-    // 1. High-Pass 80 Hz убирает низкочастотный гул вентиляторов ПК и вибрацию стола
+    // 1. High-Pass фильтр 80 Hz — срезает низкочастотный гул ПК и вибрацию стола
     const highPass = ctx.createBiquadFilter();
     highPass.type = "highpass";
     highPass.frequency.value = 80;
     highPass.Q.value = 0.707;
 
-    // 2. Мягкий компрессор выравнивает громкость речи при шепоте и криках в игре
-    const compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.value = -24;
-    compressor.knee.value = 18;
-    compressor.ratio.value = 3.2;
-    compressor.attack.value = 0.004;
-    compressor.release.value = 0.14;
+    // 2. Нейросеть RNNoise AI (AudioWorkletNode, 480 сэмплов @ 48 kHz)
+    // При отсутствии поддержки AudioWorklet/WASM безопасно пропускаем узел (без фолбэка на WebRTC NS)
+    const rnnoiseHandle = await createRnnoiseSuppressor(
+      ctx,
+      settings.noiseSuppression,
+      (msg) => blackBox.logError("RNNOISE_WORKLET_ERROR", msg)
+    );
 
-    // 3. Анализатор для VAD и Noise Gate
+    // Проверяем, не была ли вызвана остановка микрофона, пока грузился AudioWorklet
+    if (ctx.state === "closed") {
+      rnnoiseHandle?.dispose();
+      for (const track of rawStream.getTracks()) {
+        track.stop();
+      }
+      throw new Error("AudioContext closed while initializing microphone");
+    }
+
+    // 3. Анализатор уровня для плавного Noise Gate и индикатора речи
     const analyser = ctx.createAnalyser();
-    analyser.fftSize = 512;
-    analyser.smoothingTimeConstant = 0.35;
+    analyser.fftSize = 256;
+    analyser.smoothingTimeConstant = 0.4;
 
-    // 4. Гейт шумоподавления + мягкий mute/PTT-гейт без щелчков
+    // 4. Плавный Noise Gate (регулируемый порог в дБ, hold 180 мс, release 120 мс)
     const gateGain = ctx.createGain();
     gateGain.gain.value = settings.noiseGateEnabled ? 0 : 1;
 
+    // 5. Мягкий голосовой компрессор (threshold -24 dB, ratio 3)
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -24;
+    compressor.knee.value = 18;
+    compressor.ratio.value = 3;
+    compressor.attack.value = 0.004;
+    compressor.release.value = 0.14;
+
+    // 6. Мягкий mute / PTT гейт без щелчков
     const muteGain = ctx.createGain();
     const destination = ctx.createMediaStreamDestination();
 
+    // Единый тракт: source -> High-Pass 80 Hz -> [RNNoise AI] -> Analyser + Noise Gate -> Compressor -> Mute/PTT -> Destination
     source.connect(highPass);
-    highPass.connect(compressor);
-    compressor.connect(analyser);
-    compressor.connect(gateGain);
-    gateGain.connect(muteGain);
+    if (rnnoiseHandle) {
+      highPass.connect(rnnoiseHandle.node);
+      rnnoiseHandle.node.connect(analyser);
+      rnnoiseHandle.node.connect(gateGain);
+    } else {
+      highPass.connect(analyser);
+      highPass.connect(gateGain);
+    }
+    gateGain.connect(compressor);
+    compressor.connect(muteGain);
     muteGain.connect(destination);
 
     this.rawMicStream = rawStream;
     this.processedMicStream = destination.stream;
     this.micSource = source;
     this.highPassFilter = highPass;
-    this.compressor = compressor;
+    this.rnnoiseHandle = rnnoiseHandle;
     this.localAnalyser = analyser;
     this.noiseGateGain = gateGain;
+    this.compressor = compressor;
     this.mutePttGain = muteGain;
     this.gateOpen = !settings.noiseGateEnabled;
+
+    if (this.callWatchdogActive) {
+      this.startSilentKeepalive(ctx);
+    }
 
     this.applyTransmissionGate();
     this.startVadLoop();
@@ -413,27 +681,34 @@ export class AudioEngine {
 
   public stopMicrophone(): void {
     this.clearPttReleaseTimer();
+    this.clearMicMuteRecoveryTimer();
 
     if (this.rawMicStream) {
       for (const track of this.rawMicStream.getTracks()) {
+        track.onended = null;
+        track.onmute = null;
+        track.onunmute = null;
         track.stop();
       }
       this.rawMicStream = null;
     }
 
+    this.rnnoiseHandle?.dispose();
+    this.rnnoiseHandle = null;
+
     this.micSource?.disconnect();
     this.highPassFilter?.disconnect();
-    this.compressor?.disconnect();
-    this.noiseGateGain?.disconnect();
-    this.mutePttGain?.disconnect();
     this.localAnalyser?.disconnect();
+    this.noiseGateGain?.disconnect();
+    this.compressor?.disconnect();
+    this.mutePttGain?.disconnect();
 
     this.micSource = null;
     this.highPassFilter = null;
-    this.compressor = null;
-    this.noiseGateGain = null;
-    this.mutePttGain = null;
     this.localAnalyser = null;
+    this.noiseGateGain = null;
+    this.compressor = null;
+    this.mutePttGain = null;
     this.processedMicStream = null;
     this.localSpeaking = false;
 
@@ -445,8 +720,12 @@ export class AudioEngine {
 
   public updateSettings(settings: AudioSettings): void {
     this.settings = settings;
+    // Переключение RNNoise AI на лету без разрыва звонка и перезапуска трека
+    this.rnnoiseHandle?.setEnabled(settings.noiseSuppression);
+
     if (this.noiseGateGain && !settings.noiseGateEnabled && this.ctx) {
       this.gateOpen = true;
+      this.noiseGateGain.gain.cancelScheduledValues(this.ctx.currentTime);
       this.noiseGateGain.gain.setTargetAtTime(1, this.ctx.currentTime, 0.015);
     }
     this.applyTransmissionGate();
@@ -485,7 +764,6 @@ export class AudioEngine {
       return;
     }
 
-    // Небольшая задержка отпускания (по умолчанию 160 мс), чтобы не обрезать конец фразы
     const delay = this.settings?.pttReleaseDelayMs ?? 160;
     if (delay <= 0) {
       this.pttActive = false;
@@ -508,18 +786,41 @@ export class AudioEngine {
   }
 
   /**
-   * Подключает голосовой поток удаленного друга к выделенному DOM-элементу <audio autoPlay playsInline>
-   * + анализатор VAD + Web Audio GainNode для буста громкости выше 100% (до 200%).
+   * Подключает голосовой поток удалённого друга к DOM-элементу <audio autoPlay playsInline>
+   * + выделенному AnalyserNode, привязанному к конкретному track.id (с авто-пересозданием
+   * при повторном ontrack, ICE restart или смене треков потока).
    */
   public async attachRemoteVoice(
     peerId: string,
-    stream: MediaStream
+    stream: MediaStream,
+    receiver?: RTCRtpReceiver
   ): Promise<void> {
     this.installAutoplayUnlockHooks();
     const key = normalizePeerKey(peerId);
+    const liveTrack =
+      stream.getAudioTracks().find((t) => t.readyState === "live") ??
+      stream.getAudioTracks()[0] ??
+      null;
+    const nextTrackId = liveTrack?.id ?? "";
+
+    const existing = this.remoteVoices.get(key);
+    if (
+      existing &&
+      existing.trackId === nextTrackId &&
+      nextTrackId.length > 0 &&
+      existing.stream.id === stream.id &&
+      existing.analyser
+    ) {
+      if (receiver) {
+        existing.receiver = receiver;
+      }
+      await this.resumeContextIfNeeded();
+      return;
+    }
+
     this.detachRemoteVoice(key);
 
-    // 1. Выделенный DOM-элемент <audio autoPlay playsInline> для этого конкретного peerId
+    // 1. Выделенный DOM-элемент <audio autoPlay playsInline> (гарантирует активный декодер WebRTC в Chromium/WebView2)
     const audioEl = document.createElement("audio");
     audioEl.autoplay = true;
     audioEl.setAttribute("autoplay", "");
@@ -532,22 +833,36 @@ export class AudioEngine {
 
     await this.applyElementSink(audioEl, this.settings?.outputDeviceId);
 
-    // 2. Web Audio ветка (VAD для зеленой обводки + GainNode для буста 101%–200%)
+    // 2. Web Audio ветка: принудительно вызываем resume() ДО создания MediaStreamAudioSourceNode и AnalyserNode
     let source: MediaStreamAudioSourceNode | null = null;
     let gain: GainNode | null = null;
     let analyser: AnalyserNode | null = null;
+    let vadSinkGain: GainNode | null = null;
     try {
       const ctx = await this.ensureContext(this.settings?.outputDeviceId);
-      if (this.masterOutputGain) {
-        source = ctx.createMediaStreamSource(stream);
+      if (ctx.state !== "running") {
+        await ctx.resume().catch(() => {});
+      }
+      if (this.masterOutputGain && ctx.state !== "closed") {
+        const trackStream = liveTrack ? new MediaStream([liveTrack]) : stream;
+        source = ctx.createMediaStreamSource(trackStream);
+
         gain = ctx.createGain();
         gain.gain.value = 0;
 
         analyser = ctx.createAnalyser();
-        analyser.fftSize = 512;
-        analyser.smoothingTimeConstant = 0.35;
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.4;
+
+        // Подключаем AnalyserNode в активный граф к destination через бесшумный sink,
+        // чтобы WebView2/Chromium никогда не оптимизировал вычитывание буфера анализатора в нули
+        vadSinkGain = ctx.createGain();
+        vadSinkGain.gain.value = 0.00001;
 
         source.connect(analyser);
+        analyser.connect(vadSinkGain);
+        vadSinkGain.connect(ctx.destination);
+
         source.connect(gain);
         gain.connect(this.masterOutputGain);
       }
@@ -556,20 +871,45 @@ export class AudioEngine {
         `[WebRTC][${peerId}] AudioContext недоступен, используем прямой <audio>:`,
         err
       );
+      blackBox.logError(
+        "REMOTE_VAD_ATTACH_ERROR",
+        err instanceof Error ? err.message : String(err),
+        { peerId }
+      );
     }
+
+    const onStreamTracksChanged = () => {
+      const currentChain = this.remoteVoices.get(key);
+      if (!currentChain || currentChain.stream !== stream) return;
+      const latestTrack =
+        stream.getAudioTracks().find((t) => t.readyState === "live") ??
+        stream.getAudioTracks()[0] ??
+        null;
+      if (latestTrack && latestTrack.id !== currentChain.trackId) {
+        void this.attachRemoteVoice(peerId, stream, currentChain.receiver);
+      }
+    };
+    stream.addEventListener("addtrack", onStreamTracksChanged);
+    stream.addEventListener("removetrack", onStreamTracksChanged);
 
     const chain: RemoteAudioNodeChain = {
       peerId: key,
       displayPeerId: peerId,
+      trackId: nextTrackId,
       stream,
+      receiver,
       audioEl,
       source,
       gain,
       analyser,
-      buffer: new Float32Array(512),
+      vadSinkGain,
+      buffer: new Float32Array(256),
       speaking: false,
       lastVoiceAt: 0,
+      lastRtpTimestamp: -1,
+      lastRtpUpdatedAt: 0,
       playbackBlocked: false,
+      onStreamTracksChanged,
     };
 
     this.remoteVoices.set(key, chain);
@@ -579,12 +919,12 @@ export class AudioEngine {
       await audioEl.play();
       chain.playbackBlocked = false;
       console.info(
-        `[WebRTC][${peerId}] ontrack audio play ok (vol=${this.peerVolumes.get(key) ?? 100}%, muted=${audioEl.muted})`
+        `[WebRTC][${peerId}] ontrack audio play ok (track=${nextTrackId.slice(0, 8)}, vol=${this.peerVolumes.get(key) ?? 100}%)`
       );
     } catch (err) {
       chain.playbackBlocked = true;
       console.warn(
-        `[WebRTC][${peerId}] ontrack audio play blocked (will auto-retry on user gesture):`,
+        `[WebRTC][${peerId}] ontrack audio play blocked (will auto-retry):`,
         err
       );
     }
@@ -597,9 +937,36 @@ export class AudioEngine {
     const chain = this.remoteVoices.get(key);
     if (!chain) return;
 
-    chain.source?.disconnect();
-    chain.gain?.disconnect();
-    chain.analyser?.disconnect();
+    if (chain.onStreamTracksChanged) {
+      chain.stream.removeEventListener("addtrack", chain.onStreamTracksChanged);
+      chain.stream.removeEventListener(
+        "removetrack",
+        chain.onStreamTracksChanged
+      );
+      chain.onStreamTracksChanged = null;
+    }
+
+    try {
+      chain.source?.disconnect();
+    } catch {
+      // Уже отключено
+    }
+    try {
+      chain.gain?.disconnect();
+    } catch {
+      // Уже отключено
+    }
+    try {
+      chain.analyser?.disconnect();
+    } catch {
+      // Уже отключено
+    }
+    try {
+      chain.vadSinkGain?.disconnect();
+    } catch {
+      // Уже отключено
+    }
+
     chain.audioEl.pause();
     chain.audioEl.srcObject = null;
     chain.audioEl.remove();
@@ -612,9 +979,6 @@ export class AudioEngine {
     }
   }
 
-  /**
-   * Устанавливает индивидуальную громкость друга от 0% до 200%.
-   */
   public setPeerVolume(peerId: string, volumePercent: number): void {
     const key = normalizePeerKey(peerId);
     const clamped = Math.max(0, Math.min(200, Math.round(volumePercent)));
@@ -639,9 +1003,6 @@ export class AudioEngine {
     }
   }
 
-  /**
-   * Подключает системный/игровой звук стрима экрана друга с отдельным регулятором громкости.
-   */
   public async attachRemoteStreamAudio(
     peerId: string,
     stream: MediaStream
@@ -666,15 +1027,18 @@ export class AudioEngine {
     let gain: GainNode | null = null;
     try {
       const ctx = await this.ensureContext(this.settings?.outputDeviceId);
-      if (this.masterOutputGain) {
+      if (this.masterOutputGain && ctx.state !== "closed") {
         source = ctx.createMediaStreamSource(stream);
         gain = ctx.createGain();
         gain.gain.value = 0;
         source.connect(gain);
         gain.connect(this.masterOutputGain);
       }
-    } catch {
-      // Fallback на прямой <audio>
+    } catch (err) {
+      console.warn(
+        `[WebRTC][${peerId}] Stream AudioContext fallback to direct <audio>:`,
+        err
+      );
     }
 
     const chain: RemoteStreamAudioChain = {
@@ -703,8 +1067,12 @@ export class AudioEngine {
     const chain = this.remoteStreamAudios.get(key);
     if (!chain) return;
 
-    chain.source?.disconnect();
-    chain.gain?.disconnect();
+    try {
+      chain.source?.disconnect();
+      chain.gain?.disconnect();
+    } catch {
+      // Уже отключено
+    }
     chain.audioEl.pause();
     chain.audioEl.srcObject = null;
     chain.audioEl.remove();
@@ -726,8 +1094,8 @@ export class AudioEngine {
     if (this.ctx && typeof this.ctx.setSinkId === "function") {
       try {
         await this.ctx.setSinkId(target);
-      } catch {
-        // Некоторые аудиодрайверы Windows не поддерживают динамический setSinkId
+      } catch (err) {
+        console.warn("[AudioEngine] AudioContext.setSinkId unsupported:", err);
       }
     }
     for (const chain of this.remoteVoices.values()) {
@@ -748,6 +1116,7 @@ export class AudioEngine {
   }
 
   public async dispose(): Promise<void> {
+    this.stopCallAudioWatchdog();
     this.stopMicrophone();
     this.detachAllRemotes();
     this.stopVadLoop();
@@ -755,8 +1124,8 @@ export class AudioEngine {
     if (this.ctx) {
       try {
         await this.ctx.close();
-      } catch {
-        // Игнорируем
+      } catch (err) {
+        console.warn("[AudioEngine] AudioContext.close warning:", err);
       }
       this.ctx = null;
       this.masterOutputGain = null;
@@ -789,13 +1158,40 @@ export class AudioEngine {
     }
   }
 
+  private readRemoteRtpLevel(chain: RemoteAudioNodeChain, now: number): number {
+    const receiver = chain.receiver;
+    if (!receiver || typeof receiver.getSynchronizationSources !== "function") {
+      return 0;
+    }
+    try {
+      const sources = receiver.getSynchronizationSources();
+      let maxLevel = 0;
+      for (const ssrc of sources) {
+        if (typeof ssrc.audioLevel !== "number") continue;
+        if (ssrc.rtpTimestamp !== chain.lastRtpTimestamp) {
+          chain.lastRtpTimestamp = ssrc.rtpTimestamp;
+          chain.lastRtpUpdatedAt = now;
+        }
+        if (now - chain.lastRtpUpdatedAt <= RTP_AUDIO_FRESH_MS) {
+          if (ssrc.audioLevel > maxLevel) {
+            maxLevel = ssrc.audioLevel;
+          }
+        }
+      }
+      return maxLevel;
+    } catch {
+      return 0;
+    }
+  }
+
   private tickVad(): void {
     const now = performance.now();
 
-    // 1. Локальный микрофон: Noise Gate + VAD
+    // 1. Локальный микрофон: Плавный Noise Gate (hold 180 мс, release 120 мс) + VAD
     if (this.localAnalyser && this.ctx) {
       this.localAnalyser.getFloatTimeDomainData(this.localVadBuffer);
-      const db = computeRmsDb(this.localVadBuffer);
+      const rms = computeRms(this.localVadBuffer);
+      const db = rmsToDb(rms);
 
       for (const listener of this.micLevelListeners) {
         listener(db);
@@ -807,9 +1203,10 @@ export class AudioEngine {
 
       if (useGate && this.noiseGateGain) {
         if (db >= gateThreshold) {
-          this.gateHoldUntil = now + VAD_HANG_MS;
+          this.gateHoldUntil = now + NOISE_GATE_HOLD_MS;
           if (!this.gateOpen) {
             this.gateOpen = true;
+            this.noiseGateGain.gain.cancelScheduledValues(this.ctx.currentTime);
             this.noiseGateGain.gain.setTargetAtTime(
               1,
               this.ctx.currentTime,
@@ -818,19 +1215,25 @@ export class AudioEngine {
           }
         } else if (this.gateOpen && now > this.gateHoldUntil) {
           this.gateOpen = false;
-          this.noiseGateGain.gain.setTargetAtTime(
+          this.noiseGateGain.gain.cancelScheduledValues(this.ctx.currentTime);
+          this.noiseGateGain.gain.setValueAtTime(
+            this.noiseGateGain.gain.value,
+            this.ctx.currentTime
+          );
+          this.noiseGateGain.gain.linearRampToValueAtTime(
             0,
-            this.ctx.currentTime,
-            0.05
+            this.ctx.currentTime + NOISE_GATE_RELEASE_SEC
           );
         }
       }
 
       if (this.isTransmitting()) {
-        if (db >= gateThreshold + 2) {
+        const localSpeechActive =
+          rms >= REMOTE_VAD_RMS_THRESHOLD || db >= gateThreshold + 2;
+        if (localSpeechActive) {
           this.localLastVoiceAt = now;
           this.localSpeaking = true;
-        } else if (now - this.localLastVoiceAt > VAD_HANG_MS) {
+        } else if (now - this.localLastVoiceAt > REMOTE_VAD_HANG_MS) {
           this.localSpeaking = false;
         }
       } else {
@@ -838,15 +1241,20 @@ export class AudioEngine {
       }
     }
 
-    // 2. Удаленные друзья: VAD для зеленой обводки
+    // 2. Удалённые друзья: AnalyserNode RMS + RTP synchronizationSources fusion (порог >= 0.012, hold 250 мс)
     for (const chain of this.remoteVoices.values()) {
-      if (!chain.analyser) continue;
-      chain.analyser.getFloatTimeDomainData(chain.buffer);
-      const db = computeRmsDb(chain.buffer);
-      if (db >= REMOTE_VAD_THRESHOLD_DB) {
+      let analyserRms = 0;
+      if (chain.analyser) {
+        chain.analyser.getFloatTimeDomainData(chain.buffer);
+        analyserRms = computeRms(chain.buffer);
+      }
+      const rtpLevel = this.readRemoteRtpLevel(chain, now);
+      const effectiveLevel = Math.max(analyserRms, rtpLevel);
+
+      if (effectiveLevel >= REMOTE_VAD_RMS_THRESHOLD) {
         chain.lastVoiceAt = now;
         chain.speaking = true;
-      } else if (now - chain.lastVoiceAt > VAD_HANG_MS) {
+      } else if (now - chain.lastVoiceAt > REMOTE_VAD_HANG_MS) {
         chain.speaking = false;
       }
     }

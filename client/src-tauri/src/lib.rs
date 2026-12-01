@@ -4,6 +4,8 @@ compile_error!(
 );
 
 mod capture;
+mod diagnostics;
+mod game_activity;
 mod overlay;
 mod performance;
 mod ptt;
@@ -12,6 +14,7 @@ mod storage;
 mod tray;
 
 use capture::CaptureSourcesResponse;
+use diagnostics::HardwareProfileInfo;
 use overlay::OverlayWindowConfig;
 use performance::ProcessMemoryInfo;
 use serde::Serialize;
@@ -84,13 +87,24 @@ fn update_call_runtime_state(
     let prev_in_call = state.in_call.swap(in_call, Ordering::AcqRel);
     state.muted.store(muted, Ordering::Release);
     state.deafened.store(deafened, Ordering::Release);
+    if !in_call {
+        state.streaming.store(false, Ordering::Release);
+    }
 
     if prev_in_call != in_call {
-        performance::set_call_priority(in_call);
+        let streaming = state.streaming.load(Ordering::Acquire);
+        performance::apply_runtime_priority(in_call, streaming);
         if !in_call {
             performance::trim_working_set();
         }
     }
+}
+
+#[tauri::command]
+fn set_screen_share_priority(state: State<'_, Arc<AppRuntimeState>>, streaming: bool) -> bool {
+    state.streaming.store(streaming, Ordering::Release);
+    let in_call = state.in_call.load(Ordering::Acquire);
+    performance::apply_runtime_priority(in_call, streaming)
 }
 
 #[tauri::command]
@@ -158,6 +172,26 @@ fn clear_persistent_avatar(app: AppHandle, pubkey: Option<String>) -> Result<(),
     storage::clear_persistent_avatar(&app, pubkey)
 }
 
+#[tauri::command]
+fn get_current_game() -> Option<String> {
+    game_activity::get_current_game()
+}
+
+#[tauri::command]
+fn get_hardware_profile() -> HardwareProfileInfo {
+    diagnostics::get_hardware_profile()
+}
+
+#[tauri::command]
+fn append_diagnostic_event(app: AppHandle, entry: serde_json::Value) -> Result<(), String> {
+    diagnostics::append_diagnostic_event(&app, entry)
+}
+
+#[tauri::command]
+fn export_black_box_zip(app: AppHandle, label: Option<String>) -> Result<String, String> {
+    diagnostics::export_black_box_zip(&app, label)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "android")]
@@ -184,6 +218,7 @@ pub fn run() {
                     storage::append_crash_log(&format!("Tray init warning: {err}"));
                 }
                 ptt::start_ptt_listener(app.handle().clone(), Arc::clone(&hook_state));
+                game_activity::start_game_activity_monitor(app.handle().clone());
                 Ok(())
             })
             .on_window_event(move |window, event| {
@@ -193,9 +228,10 @@ pub fn run() {
 
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {
-                        // Сворачиваем в системный трей вместо закрытия, чтобы оставаться на связи
                         api.prevent_close();
-                        let _ = window.hide();
+                        if let Err(err) = window.hide() {
+                            storage::append_crash_log(&format!("Window hide warning: {err}"));
+                        }
                         let _ = window.app_handle().emit_to(
                             "main",
                             "main-window-visibility",
@@ -245,6 +281,7 @@ pub fn run() {
             start_ptt_key_capture,
             cancel_ptt_key_capture,
             update_call_runtime_state,
+            set_screen_share_priority,
             list_capture_sources,
             get_process_memory_mb,
             optimize_memory,
@@ -256,6 +293,10 @@ pub fn run() {
             save_persistent_avatar,
             load_persistent_avatar,
             clear_persistent_avatar,
+            get_current_game,
+            get_hardware_profile,
+            append_diagnostic_event,
+            export_black_box_zip,
         ])
         .run(tauri::generate_context!());
 

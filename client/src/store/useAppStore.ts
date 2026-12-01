@@ -1,5 +1,6 @@
 import type { Update } from "@tauri-apps/plugin-updater";
 import { create } from "zustand";
+import { blackBox } from "../features/diagnostics/blackBox";
 import { isAndroidPlatform } from "../features/mobile/platform";
 import {
   multiDeviceCallGuard,
@@ -20,8 +21,10 @@ import {
   configureGameOverlay,
   emitGameOverlayState,
   focusMainWindow,
+  getCurrentGame,
   isMainWindowForeground,
   loadPersistentAvatar,
+  onGameActivityChanged,
   onGameOverlayReady,
   onMainWindowVisibility,
   onPttKeyCaptured,
@@ -30,6 +33,7 @@ import {
   savePersistentAvatar,
   setGameOverlayVisible,
   setPttConfig,
+  setScreenSharePriority,
   updateCallRuntimeState,
   type OverlayWindowConfig,
 } from "../services/tauriBridge";
@@ -155,8 +159,13 @@ function readStorage<T>(key: string, fallback: T): T {
 function writeStorage(key: string, value: unknown): void {
   try {
     localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // Игнорируем переполнение localStorage
+  } catch (err) {
+    console.warn(`[Storage] Failed to persist ${key}:`, err);
+    blackBox.logError(
+      "STORAGE_WRITE_ERROR",
+      err instanceof Error ? err.message : String(err),
+      { key }
+    );
   }
 }
 
@@ -186,6 +195,7 @@ export interface ToastNotice {
 interface AppStoreState {
   profile: UserProfile | null;
   selfStatus: UserSelfStatus;
+  selfCurrentGame: string | null;
   friends: FriendEntry[];
   audioSettings: AudioSettings;
   networkSettings: NetworkSettings;
@@ -225,6 +235,7 @@ interface AppStoreState {
   logoutConfirmOpen: boolean;
   streamConfigOpen: boolean;
   inviteModalOpen: boolean;
+  profileModalFriendId: string | null;
   capturingPttKey: boolean;
   toasts: ToastNotice[];
 
@@ -261,13 +272,15 @@ interface AppStoreState {
     nickname: string,
     avatarColor: string,
     status?: UserSelfStatus,
-    avatarUrl?: string | null
+    avatarUrl?: string | null,
+    about?: string
   ) => void;
   setSelfStatus: (status: UserSelfStatus) => void;
   setProfileAvatar: (
     avatarUrl: string | undefined,
     persistMeta?: { dataUrl?: string | null; mimeType?: string | null }
   ) => void;
+  openFriendProfile: (userId: string | null) => void;
   addFriend: (targetId: string) => void;
   removeFriend: (targetId: string) => void;
   setFriendVolume: (userId: string, volume: number) => void;
@@ -549,6 +562,9 @@ function buildOverlayPayload(state: AppStoreState): GameOverlayPayload {
         : Boolean(state.speakingPeers[normId] ?? state.speakingPeers[p.userId]);
       return {
         userId: p.userId,
+        pubkey: isSelf
+          ? state.profile?.nostrPubkey
+          : (p.nostrPubkey ?? friendRecord?.nostrPubkey),
         nickname: p.nickname,
         avatarColor: p.avatarColor,
         avatarUrl: isSelf
@@ -620,14 +636,24 @@ function syncGameOverlayNow(state: AppStoreState, force = false): void {
   }
 
   const payload = buildOverlayPayload(state);
+  const visibleCount =
+    state.overlaySettings.displayMode === "speaking" && !isTestMode
+      ? Math.max(
+          1,
+          payload.participants.filter(
+            (p) => p.isSpeaking && !p.muted && !p.deafened
+          ).length
+        )
+      : Math.max(1, payload.participants.length);
   const windowCfg: OverlayWindowConfig = {
     corner: state.overlaySettings.corner,
     offsetX: state.overlaySettings.offsetX,
     offsetY: state.overlaySettings.offsetY,
     compact: state.overlaySettings.scale === "compact",
-    participantCount: Math.max(1, payload.participants.length),
+    participantCount: visibleCount,
+    hasTestBanner: isTestMode,
   };
-  const cfgKey = `${windowCfg.corner}|${windowCfg.offsetX}|${windowCfg.offsetY}|${windowCfg.compact ? 1 : 0}|${windowCfg.participantCount}`;
+  const cfgKey = `${windowCfg.corner}|${windowCfg.offsetX}|${windowCfg.offsetY}|${windowCfg.compact ? 1 : 0}|${windowCfg.participantCount}|${windowCfg.hasTestBanner ? 1 : 0}`;
 
   if (force || !lastOverlayVisible) {
     lastOverlayVisible = true;
@@ -668,6 +694,7 @@ function clearIncomingExpireTimer(): void {
 export const useAppStore = create<AppStoreState>((set, get) => ({
   profile: initialProfile,
   selfStatus: initialSelfStatus,
+  selfCurrentGame: null,
   friends: initialFriends,
   audioSettings: initialAudio,
   networkSettings: initialNetwork,
@@ -711,6 +738,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   logoutConfirmOpen: false,
   streamConfigOpen: false,
   inviteModalOpen: false,
+  profileModalFriendId: null,
   capturingPttKey: false,
   toasts: [],
 
@@ -731,9 +759,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (get().initialized) return;
     set({ initialized: true });
 
-    // Читаем актуальную версию приложения из метаданных Tauri и запускаем тихие проверки OTA (3 сек + каждые 15 мин) только на ПК
+    // Читаем актуальную версию приложения из метаданных Tauri, запускаем «Чёрный ящик» и тихие проверки OTA (3 сек + каждые 15 мин) только на ПК
     void getCurrentAppVersion().then((version) => {
       set({ appVersion: version });
+      blackBox.start(version);
     });
     const isAndroid = isAndroidPlatform();
     if (!isAndroid) {
@@ -895,6 +924,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           get().toggleDeafen();
         }
       }).then((fn) => unlistenCleanup.push(fn));
+
+      void getCurrentGame().then((game) => {
+        set({ selfCurrentGame: game });
+        nostrSignaling.setCurrentGame(game);
+      });
+
+      void onGameActivityChanged(({ game }) => {
+        set({ selfCurrentGame: game });
+        nostrSignaling.setCurrentGame(game);
+      }).then((fn) => unlistenCleanup.push(fn));
     }
 
     // Периодическая проверка устаревших онлайн-статусов (если друг резко потерял интернет)
@@ -911,7 +950,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           now - f.lastSeenAt > PRESENCE_STALE_MS
         ) {
           changed = true;
-          return { ...f, status: "offline" as const, roomId: null };
+          return {
+            ...f,
+            status: "offline" as const,
+            roomId: null,
+            currentGame: null,
+          };
         }
         return f;
       });
@@ -1056,13 +1100,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       logoutConfirmOpen: false,
       streamConfigOpen: false,
       inviteModalOpen: false,
+      profileModalFriendId: null,
       overlayTestSecondsLeft: 0,
     });
 
     get().pushToast("Вы вышли из профиля Andromeda", "info");
   },
 
-  updateProfile: (nickname, avatarColor, status, avatarUrl) => {
+  updateProfile: (nickname, avatarColor, status, avatarUrl, about) => {
     const current = get().profile;
     if (!current) return;
 
@@ -1073,11 +1118,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           ? avatarUrl
           : undefined;
 
+    const nextAbout =
+      about === undefined ? current.about : about.trim().slice(0, 180);
+
     const updated: UserProfile = {
       ...current,
       nickname: nickname.trim().slice(0, 24) || current.nickname,
       avatarColor,
       avatarUrl: nextAvatarUrl,
+      about: nextAbout,
     };
     const nextStatus = status ?? get().selfStatus;
     writeStorage(STORAGE_KEYS.profile, updated);
@@ -1095,6 +1144,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               nickname: updated.nickname,
               avatarColor: updated.avatarColor,
               avatarUrl: updated.avatarUrl,
+              about: updated.about,
             }
           : p
       ),
@@ -1157,6 +1207,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       void clearPersistentAvatar(current.nostrPubkey);
     }
   },
+
+  openFriendProfile: (userId) => set({ profileModalFriendId: userId }),
 
   addFriend: (rawTargetId) => {
     const targetId = rawTargetId.trim();
@@ -1643,6 +1695,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
 
     meshManager.leaveCallRoom();
+    void setScreenSharePriority(false);
     nostrSignaling.setSelfPresence(
       resolvePublishedPresence(get().selfStatus, null),
       null
@@ -1709,6 +1762,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     try {
       const { stream, audioFallback } =
         await meshManager.startScreenShare(safeConfig);
+      void setScreenSharePriority(true);
       set({
         localScreenStream: stream,
         focusedStreamPeerId: "__self__",
@@ -1730,16 +1784,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         );
       }
     } catch (err) {
+      void setScreenSharePriority(false);
       const msg =
         err instanceof Error && err.name === "NotAllowedError"
           ? "Выбор окна отменен"
           : "Не удалось запустить захват экрана";
+      if (!(err instanceof Error && err.name === "NotAllowedError")) {
+        blackBox.logError(
+          "SCREEN_SHARE_START_ERROR",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
       get().pushToast(msg, "info");
     }
   },
 
   stopScreenShare: () => {
     meshManager.stopScreenShare();
+    void setScreenSharePriority(false);
     set((prev) => {
       const remainingRemote = Object.keys(prev.remoteScreens)[0] ?? null;
       return {
@@ -2155,12 +2217,14 @@ function handleSelfProfileRestore(
   const nextNickname = meta.name?.trim().slice(0, 24) || current.nickname;
   const nextUserId = meta.andromedaId || current.userId;
   const nextColor = meta.avatarColor || current.avatarColor;
+  const nextAbout = meta.about !== undefined ? meta.about : current.about;
 
   const changed =
     nextAvatarUrl !== current.avatarUrl ||
     nextNickname !== current.nickname ||
     nextUserId !== current.userId ||
-    nextColor !== current.avatarColor;
+    nextColor !== current.avatarColor ||
+    nextAbout !== current.about;
   if (!changed) return;
 
   const userIdChanged = !sameId(nextUserId, current.userId);
@@ -2170,6 +2234,7 @@ function handleSelfProfileRestore(
     nickname: nextNickname,
     avatarColor: nextColor,
     avatarUrl: nextAvatarUrl,
+    about: nextAbout,
   };
 
   writeStorage(STORAGE_KEYS.profile, updated);
@@ -2283,6 +2348,8 @@ function upsertFriendLivePresence(
     avatarColor: string;
     avatarUrl?: string;
     avatarCleared?: boolean;
+    about?: string;
+    currentGame?: string | null;
     nostrPubkey?: string;
     status: "offline" | "online" | "in_call" | "dnd";
     roomId: string | null;
@@ -2317,6 +2384,13 @@ function upsertFriendLivePresence(
           avatarUrl: peer.avatarCleared
             ? undefined
             : (peer.avatarUrl ?? f.avatarUrl),
+          about: peer.about !== undefined ? peer.about : f.about,
+          currentGame:
+            peer.status === "offline"
+              ? null
+              : peer.currentGame !== undefined
+                ? peer.currentGame
+                : f.currentGame,
           nostrPubkey: peer.nostrPubkey ?? f.nostrPubkey,
           status: peer.status,
           roomId: peer.roomId,
@@ -2353,7 +2427,14 @@ function handleIncomingProfileMetadata(
       | ((state: AppStoreState) => Partial<AppStoreState>)
   ) => void
 ): void {
-  if (!meta.picture && !meta.pictureCleared && !meta.name) return;
+  if (
+    !meta.picture &&
+    !meta.pictureCleared &&
+    !meta.name &&
+    meta.about === undefined
+  ) {
+    return;
+  }
 
   let changedFriend = false;
   const nextFriends = get().friends.map((f) => {
@@ -2361,9 +2442,10 @@ function handleIncomingProfileMetadata(
     const nextAvatar = meta.pictureCleared
       ? undefined
       : (meta.picture ?? f.avatarUrl);
-    if (nextAvatar === f.avatarUrl) return f;
+    const nextAbout = meta.about !== undefined ? meta.about : f.about;
+    if (nextAvatar === f.avatarUrl && nextAbout === f.about) return f;
     changedFriend = true;
-    return { ...f, avatarUrl: nextAvatar };
+    return { ...f, avatarUrl: nextAvatar, about: nextAbout };
   });
 
   if (changedFriend) {
@@ -2401,6 +2483,8 @@ function handleIncomingStatusBeacon(
       avatarColor: beacon.avatarColor,
       avatarUrl: beacon.avatarUrl,
       avatarCleared: beacon.avatarCleared,
+      about: beacon.about,
+      currentGame: beacon.currentGame,
       nostrPubkey: beacon.pubkey,
       status: beacon.status,
       roomId: beacon.roomId,
@@ -2484,13 +2568,15 @@ function handleIncomingSignal(
 
   switch (body.type) {
     case "presence_probe": {
-      // Обновляем статус и аватар отправителя, если он уже у нас в списке друзей
+      // Обновляем статус, игру, «О себе» и аватар отправителя, если он уже у нас в списке друзей
       upsertFriendLivePresence(
         {
           userId: body.from.userId,
           nickname: body.from.nickname,
           avatarColor: body.from.avatarColor,
           avatarUrl: body.from.avatarUrl,
+          about: body.from.about,
+          currentGame: body.currentGame ?? body.from.currentGame,
           nostrPubkey: fromPubkey,
           status: body.status,
           roomId: body.roomId,
@@ -2501,6 +2587,7 @@ function handleIncomingSignal(
 
       // Мгновенно отвечаем своим публикуемым статусом (в режиме «Невидимый» -> offline)
       const myStatus = resolvePublishedPresence(st.selfStatus, st.activeRoomId);
+      const myGame = st.selfStatus === "invisible" ? null : st.selfCurrentGame;
       nostrSignaling.sendDirect(
         fromId,
         {
@@ -2510,10 +2597,13 @@ function handleIncomingSignal(
             nickname: profile.nickname,
             avatarColor: profile.avatarColor,
             avatarUrl: profile.avatarUrl,
+            about: profile.about,
+            currentGame: myGame,
             nostrPubkey: profile.nostrPubkey,
           },
           status: myStatus,
           roomId: st.selfStatus === "invisible" ? null : st.activeRoomId,
+          currentGame: myGame,
         },
         fromPubkey
       );
@@ -2527,6 +2617,8 @@ function handleIncomingSignal(
           nickname: body.from.nickname,
           avatarColor: body.from.avatarColor,
           avatarUrl: body.from.avatarUrl,
+          about: body.from.about,
+          currentGame: body.currentGame ?? body.from.currentGame,
           nostrPubkey: fromPubkey,
           status: body.status,
           roomId: body.roomId,
@@ -2774,6 +2866,7 @@ function handleIncomingSignal(
           nickname: body.nickname || f.nickname,
           avatarColor: body.avatarColor || f.avatarColor,
           avatarUrl: nextAvatarUrl,
+          about: body.about !== undefined ? body.about : f.about,
           nostrPubkey: fromPubkey || f.nostrPubkey,
         };
       });
@@ -2972,6 +3065,13 @@ export function disposeAppListeners(): void {
     fn();
   }
   unlistenCleanup = [];
+  blackBox.dispose();
+  void setScreenSharePriority(false);
   meshManager.destroy();
   nostrSignaling.stop();
+}
+
+if (import.meta.env.DEV && typeof window !== "undefined") {
+  (window as unknown as Record<string, unknown>).__ANDROMEDA_STORE__ =
+    useAppStore;
 }

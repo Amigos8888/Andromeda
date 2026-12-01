@@ -46,7 +46,7 @@ export function GameOverlay() {
   const { settings, participants, isTestMode } = payload;
   const visibleParticipants =
     settings.displayMode === "speaking" && !isTestMode
-      ? participants.filter((p) => p.isSpeaking)
+      ? participants.filter((p) => p.isSpeaking && !p.muted && !p.deafened)
       : participants;
 
   const isCompact = settings.scale === "compact";
@@ -60,25 +60,32 @@ export function GameOverlay() {
 
   if (visibleParticipants.length === 0) {
     return (
-      <div className="pointer-events-none h-screen w-screen select-none bg-transparent" />
+      <div
+        style={{ transition: "none" }}
+        className="pointer-events-none h-screen w-screen select-none bg-transparent"
+      />
     );
   }
 
   return (
     <div
-      className={`pointer-events-none flex h-screen w-screen select-none flex-col bg-transparent p-1.5 ${
+      style={{ transition: "none" }}
+      className={`pointer-events-none flex h-screen w-screen select-none flex-col overflow-visible bg-transparent px-2 pt-2 pb-6 ${
         isBottom ? "justify-end" : "justify-start"
       } ${isRight ? "items-end" : "items-start"}`}
     >
       <div
+        style={{ transition: "none" }}
         className={`flex flex-col ${isCompact ? "gap-1.5" : "gap-2"} ${
           isRight ? "items-end" : "items-start"
         }`}
       >
         {isTestMode && (
           <div
-            className="inline-flex items-center gap-1.5 rounded-full border border-[#3b82f6]/45 px-2.5 py-0.5 text-[10px] font-semibold tracking-wide text-blue-200 shadow-lg backdrop-blur-md"
-            style={{ backgroundColor: `rgba(15, 23, 42, ${Math.max(0.7, bgAlpha)})` }}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#3b82f6]/45 px-2.5 py-0.5 text-[10px] font-semibold tracking-wide text-blue-200 shadow-lg backdrop-blur-md"
+            style={{
+              backgroundColor: `rgba(15, 23, 42, ${Math.max(0.7, bgAlpha)})`,
+            }}
           >
             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#10b981]" />
             Andromeda · Тест оверлея
@@ -90,10 +97,10 @@ export function GameOverlay() {
           return (
             <div
               key={p.userId}
-              className={`flex items-center backdrop-blur-md transition-all duration-150 ${
+              className={`flex shrink-0 items-center backdrop-blur-md transition-colors duration-150 ${
                 isCompact
-                  ? "max-w-[244px] gap-2 rounded-full py-1 pl-1.5 pr-3"
-                  : "max-w-[296px] gap-2.5 rounded-full py-1.5 pl-2 pr-3.5"
+                  ? "max-w-[252px] gap-2 rounded-full py-1 pl-1.5 pr-3"
+                  : "max-w-[304px] gap-2.5 rounded-full py-1.5 pl-2 pr-3.5"
               } ${
                 isSpeaking
                   ? "border border-[#10b981]/85 shadow-[0_0_16px_rgba(16,185,129,0.34)]"
@@ -106,7 +113,7 @@ export function GameOverlay() {
               }}
             >
               <div
-                className={`rounded-full transition-all duration-150 ${
+                className={`rounded-full transition-shadow duration-150 ${
                   isSpeaking
                     ? "ring-2 ring-[#10b981] shadow-[0_0_12px_rgba(16,185,129,0.75)]"
                     : "ring-1 ring-white/[0.14]"

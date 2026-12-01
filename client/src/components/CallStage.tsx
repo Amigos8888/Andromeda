@@ -16,6 +16,7 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import { CreatorBadge } from "../features/profile/CreatorBadge";
 import { useAppStore } from "../store/useAppStore";
 import { formatCallDuration, getInitials } from "../utils/identity";
 import { audioEngine } from "../webrtc/audioEngine";
@@ -421,11 +422,19 @@ export function CallStage({
                     } ${showStreamStage ? "h-11 w-11 text-sm" : "h-20 w-20 text-xl"}`}
                   />
 
-                  <div className="mt-2.5 flex items-center gap-1.5">
+                  <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5">
                     <span className="max-w-[140px] truncate text-sm font-medium text-zinc-100">
                       {p.nickname}
                       {isSelf ? " (Вы)" : ""}
                     </span>
+                    <CreatorBadge
+                      pubkey={
+                        isSelf
+                          ? profile?.nostrPubkey
+                          : (p.nostrPubkey ?? friendRecord?.nostrPubkey)
+                      }
+                      compact
+                    />
                     {isMuted && <MicOff className="h-3.5 w-3.5 text-red-400" />}
                     {isDeafened && (
                       <HeadphoneOff className="h-3.5 w-3.5 text-red-400" />

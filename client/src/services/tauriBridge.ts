@@ -3,6 +3,7 @@ import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   CaptureSourcesResponse,
   GameOverlayPayload,
+  HardwareProfileInfo,
   OverlayCorner,
   ProcessMemoryInfo,
 } from "../types/app";
@@ -13,6 +14,11 @@ export interface OverlayWindowConfig {
   offsetY: number;
   compact: boolean;
   participantCount: number;
+  hasTestBanner?: boolean;
+}
+
+export interface GameActivityEvent {
+  game: string | null;
 }
 
 export interface MainWindowVisibilityEvent {
@@ -243,4 +249,65 @@ export async function onGameOverlayReady(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen("game-overlay-ready", () => handler());
+}
+
+export async function setScreenSharePriority(
+  streaming: boolean
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("set_screen_share_priority", { streaming });
+  } catch (err) {
+    console.warn("[Performance] setScreenSharePriority failed:", err);
+    return false;
+  }
+}
+
+export async function getCurrentGame(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string | null>("get_current_game");
+  } catch (err) {
+    console.warn("[GameActivity] getCurrentGame failed:", err);
+    return null;
+  }
+}
+
+export async function onGameActivityChanged(
+  handler: (payload: GameActivityEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<GameActivityEvent>("game-activity-changed", (event) =>
+    handler(event.payload)
+  );
+}
+
+export async function getHardwareProfile(): Promise<HardwareProfileInfo | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<HardwareProfileInfo>("get_hardware_profile");
+  } catch (err) {
+    console.warn("[BlackBox] getHardwareProfile failed:", err);
+    return null;
+  }
+}
+
+export async function appendDiagnosticEvent(
+  entry: Record<string, unknown>
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("append_diagnostic_event", { entry });
+  } catch {
+    // Избегаем рекурсивного логирования ошибок самой диагностики
+  }
+}
+
+export async function exportBlackBoxZip(label?: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Экспорт чёрного ящика доступен только в десктоп-версии");
+  }
+  return invoke<string>("export_black_box_zip", {
+    label: label ?? null,
+  });
 }

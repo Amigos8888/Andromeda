@@ -1,3 +1,4 @@
+import { blackBox } from "../features/diagnostics/blackBox";
 import {
   DEFAULT_STREAM_CONFIG,
   type StreamEncoderPreference,
@@ -14,6 +15,7 @@ export interface CapturedScreenResult {
 
 export interface DynamicStreamBitrates {
   minBitrate: number;
+  startBitrate: number;
   maxBitrate: number;
 }
 
@@ -27,6 +29,10 @@ interface ChromiumDisplayMediaOptions extends DisplayMediaStreamOptions {
 interface ChromiumRtpEncodingParameters extends RTCRtpEncodingParameters {
   networkPriority?: "very-low" | "low" | "medium" | "high";
   minBitrate?: number;
+}
+
+interface ChromiumVideoTrackConstraints extends MediaTrackConstraints {
+  resizeMode?: "none" | "crop-and-scale";
 }
 
 export interface StatsSnapshot {
@@ -84,9 +90,6 @@ export const STREAM_ENCODER_OPTIONS: EncoderOption[] = [
 
 const UNSUPPORTED_MONITOR_HINT = "Не поддерживается разрешением монитора";
 
-/**
- * Определяет реальное физическое разрешение основного монитора с учётом масштабирования Windows (DPI).
- */
 export function getPhysicalScreenResolution(): PhysicalScreenSize {
   if (typeof window === "undefined" || !window.screen) {
     return { width: 1920, height: 1080 };
@@ -118,46 +121,26 @@ export function isResolutionSupported(
 }
 
 /**
- * Динамический расчёт minBitrate и maxBitrate (бит/с) по разрешению и FPS:
- * 60 FPS:
- * - 720p:        min 1.5 Mbps, max 4.5 Mbps
- * - 1080p:       min 3.0 Mbps, max 9.0 Mbps
- * - 2K / Native: min 4.5 Mbps, max 15.0 Mbps
- * - 4K:          min 6.0 Mbps, max 18.0 Mbps
- * 30 FPS: все значения умножаются на 0.65.
+ * Жёсткий коридор битрейта (CBR-Lock) по разрешению и FPS:
+ * - 1080p / Native / 2K / 4K @ 60 FPS: min 20 Mbps, start 22 Mbps, max 25 Mbps
+ * - 720p или 30 FPS:                   min 12 Mbps, start 13.5 Mbps, max 15 Mbps
+ * Исключает проседание битрейта и срабатывание QualityScaler при резких сценах и Alt+Tab.
  */
 export function getDynamicStreamBitrates(
   resolution: StreamResolution,
   fps: StreamFps = 60
 ): DynamicStreamBitrates {
-  let minBitrate: number;
-  let maxBitrate: number;
-
-  switch (resolution) {
-    case "720p":
-      minBitrate = 1_500_000;
-      maxBitrate = 4_500_000;
-      break;
-    case "1080p":
-      minBitrate = 3_000_000;
-      maxBitrate = 9_000_000;
-      break;
-    case "4k":
-      minBitrate = 6_000_000;
-      maxBitrate = 18_000_000;
-      break;
-    case "2k":
-    case "native":
-    default:
-      minBitrate = 4_500_000;
-      maxBitrate = 15_000_000;
-      break;
+  if (resolution === "720p" || fps === 30) {
+    return {
+      minBitrate: 12_000_000,
+      startBitrate: 13_500_000,
+      maxBitrate: 15_000_000,
+    };
   }
-
-  const fpsFactor = fps === 30 ? 0.65 : 1;
   return {
-    minBitrate: Math.round(minBitrate * fpsFactor),
-    maxBitrate: Math.round(maxBitrate * fpsFactor),
+    minBitrate: 20_000_000,
+    startBitrate: 22_000_000,
+    maxBitrate: 25_000_000,
   };
 }
 
@@ -234,11 +217,6 @@ export function getResolutionLabel(resolution: StreamResolution): string {
   }
 }
 
-/**
- * Мигрирует и валидирует настройки стрима из localStorage:
- * - Переводит устаревшие 1440p -> 2k и 2160p -> 4k.
- * - Если разрешение не поддерживается текущим монитором, автоматически сбрасывает на "native".
- */
 export function sanitizeStreamConfig(
   raw: Partial<Omit<StreamQualityConfig, "resolution" | "fps">> & {
     resolution?: string;
@@ -278,13 +256,18 @@ export function sanitizeStreamConfig(
       ? raw.encoder
       : DEFAULT_STREAM_CONFIG.encoder;
 
-  // Поддерживаем только стабильные 60 FPS (по умолчанию) и 30 FPS
   const fps: StreamFps = raw.fps === 30 ? 30 : 60;
   const priority = raw.priority === "clarity" ? "clarity" : "smoothness";
+  const cbr = getDynamicStreamBitrates(res, fps);
+  const minAllowedMbps = Math.round((cbr.minBitrate / 1_000_000) * 10) / 10;
+  const defaultMbps = getTargetBitrateMbps(res, fps);
   const bitrateMbps =
     typeof raw.bitrateMbps === "number" && Number.isFinite(raw.bitrateMbps)
-      ? Math.max(2, Math.min(35, Math.round(raw.bitrateMbps * 10) / 10))
-      : getTargetBitrateMbps(res, fps);
+      ? Math.max(
+          minAllowedMbps,
+          Math.min(35, Math.round(raw.bitrateMbps * 10) / 10)
+        )
+      : defaultMbps;
 
   return {
     resolution: res,
@@ -314,6 +297,87 @@ function getTargetHeight(resolution: StreamResolution): number | null {
   }
 }
 
+export function resolveLockedTargetDimensions(
+  resolution: StreamResolution,
+  trackSettings?: MediaTrackSettings
+): { width: number; height: number } {
+  const screen = getPhysicalScreenResolution();
+  const baseWidth =
+    trackSettings?.width && trackSettings.width >= 320
+      ? Math.round(trackSettings.width)
+      : screen.width;
+  const baseHeight =
+    trackSettings?.height && trackSettings.height >= 240
+      ? Math.round(trackSettings.height)
+      : screen.height;
+
+  const targetHeight = getTargetHeight(resolution);
+  if (targetHeight === null) {
+    return {
+      width: Math.max(320, baseWidth - (baseWidth % 2)),
+      height: Math.max(240, baseHeight - (baseHeight % 2)),
+    };
+  }
+
+  const aspect = baseHeight > 0 ? baseWidth / baseHeight : 16 / 9;
+  const rawWidth = Math.round(targetHeight * aspect);
+  const evenWidth = Math.max(320, rawWidth - (rawWidth % 2));
+  return {
+    width: evenWidth,
+    height: targetHeight,
+  };
+}
+
+/**
+ * Принудительно блокирует разрешение и FPS видеотрека (`resizeMode: "none"`, `exact` с фолбэком на `ideal`),
+ * чтобы WebRTC физически не мог менять разрешение при сворачивании/открытии окон и Alt+Tab.
+ */
+export async function applyLockedTrackConstraints(
+  videoTrack: MediaStreamTrack,
+  config: StreamQualityConfig,
+  lockedSize?: { width: number; height: number }
+): Promise<{ width: number; height: number }> {
+  videoTrack.contentHint = "motion";
+  const settings = videoTrack.getSettings();
+  const target =
+    lockedSize ?? resolveLockedTargetDimensions(config.resolution, settings);
+
+  const exactConstraints: ChromiumVideoTrackConstraints = {
+    width: { exact: target.width },
+    height: { exact: target.height },
+    frameRate: { ideal: config.fps, min: config.fps },
+    resizeMode: "none",
+  };
+
+  try {
+    await videoTrack.applyConstraints(exactConstraints);
+    return target;
+  } catch {
+    const idealConstraints: ChromiumVideoTrackConstraints = {
+      width: { ideal: target.width },
+      height: { ideal: target.height },
+      frameRate: { ideal: config.fps, min: Math.min(30, config.fps) },
+      resizeMode: "none",
+    };
+    try {
+      await videoTrack.applyConstraints(idealConstraints);
+    } catch {
+      try {
+        await videoTrack.applyConstraints({
+          frameRate: { ideal: config.fps, max: config.fps },
+        });
+      } catch (err) {
+        console.warn("[ScreenCapture] Track constraint fallback failed:", err);
+      }
+    }
+    const after = videoTrack.getSettings();
+    return {
+      width: after.width ? Math.round(after.width) : target.width,
+      height: after.height ? Math.round(after.height) : target.height,
+    };
+  }
+}
+
 function isUserCancelDisplayPickerError(err: unknown): boolean {
   if (!(err instanceof DOMException) && !(err instanceof Error)) {
     return false;
@@ -333,28 +397,23 @@ function isUserCancelDisplayPickerError(err: unknown): boolean {
   return true;
 }
 
-/**
- * Запускает аппаратный захват окна игры или всего монитора через Windows Graphics Capture API.
- * В режиме "native" передает 1-в-1 без масштабирования и урезания соотношения сторон (16:10, 16:9, 21:9).
- * При сбое захвата системного звука (отдельное окно, WASAPI exclusive, старый WebView2)
- * автоматически переходит в режим видео без звука вместо падения с ошибкой.
- * Всегда задает contentHint = 'motion', исключая падение до 1–3 FPS на статичном рабочем столе.
- */
 export async function captureScreenStream(
   config: StreamQualityConfig
 ): Promise<CapturedScreenResult> {
   const safeConfig = sanitizeStreamConfig(config);
-  const targetHeight = getTargetHeight(safeConfig.resolution);
+  const preTarget = resolveLockedTargetDimensions(safeConfig.resolution);
 
-  const videoConstraints: MediaTrackConstraints =
-    targetHeight === null
+  const videoConstraints: ChromiumVideoTrackConstraints =
+    safeConfig.resolution === "native"
       ? {
-          frameRate: { ideal: safeConfig.fps, max: safeConfig.fps },
+          frameRate: { ideal: safeConfig.fps, min: safeConfig.fps },
+          resizeMode: "none",
         }
       : {
-          // Ограничиваем только высоту, чтобы WebView2 / WGC автоматически сохранял точные пропорции (16:10, 16:9, 21:9)
-          height: { ideal: targetHeight, max: targetHeight },
-          frameRate: { ideal: safeConfig.fps, max: safeConfig.fps },
+          width: { ideal: preTarget.width },
+          height: { ideal: preTarget.height },
+          frameRate: { ideal: safeConfig.fps, min: safeConfig.fps },
+          resizeMode: "none",
         };
 
   const baseOptions: ChromiumDisplayMediaOptions = {
@@ -395,6 +454,9 @@ export async function captureScreenStream(
         "[ScreenCapture] getDisplayMedia со звуком системы не удался, повтор без звука:",
         err
       );
+      blackBox.logEvent("SCREEN_CAPTURE_AUDIO_FALLBACK", {
+        error: err instanceof Error ? err.message : String(err),
+      });
       stream = await navigator.mediaDevices.getDisplayMedia(baseOptions);
       audioFallback = true;
     }
@@ -404,14 +466,7 @@ export async function captureScreenStream(
 
   const videoTrack = stream.getVideoTracks()[0];
   if (videoTrack) {
-    // Фиксируем motion, чтобы энкодер не ронял FPS до 1–3 при статичном рабочем столе
-    videoTrack.contentHint = "motion";
-
-    try {
-      await videoTrack.applyConstraints(videoConstraints);
-    } catch {
-      // Если выбранное окно имеет меньшее разрешение, сохраняем его без искажений
-    }
+    await applyLockedTrackConstraints(videoTrack, safeConfig);
   }
 
   return { stream, audioFallback };
@@ -458,10 +513,6 @@ function codecMimePriority(
   }
 }
 
-/**
- * Применяет выбранный порядок видеокодеков (GPU H264 / AV1+VP9 / CPU VP8)
- * к видеотрансиверу трансляции экрана через transceiver.setCodecPreferences(...).
- */
 export function applyVideoCodecPreferences(
   pc: RTCPeerConnection,
   sender: RTCRtpSender,
@@ -489,7 +540,6 @@ export function applyVideoCodecPreferences(
       codecMimePriority(a.mimeType, encoder) -
       codecMimePriority(b.mimeType, encoder);
     if (diff !== 0) return diff;
-    // Для H264 отдаём приоритет High / Constrained Baseline профилям (NVENC / VCN / QSV)
     if (
       a.mimeType.toLowerCase() === "video/h264" &&
       b.mimeType.toLowerCase() === "video/h264"
@@ -516,42 +566,20 @@ export function applyVideoCodecPreferences(
   }
 }
 
-/**
- * Применяет изменения FPS / разрешения прямо на активном видеотреке без пересоздания RTCPeerConnection.
- */
 export async function applyLiveScreenTrackConstraints(
   stream: MediaStream,
   config: StreamQualityConfig
-): Promise<void> {
+): Promise<{ width: number; height: number } | null> {
   const videoTrack = stream.getVideoTracks()[0];
-  if (!videoTrack || videoTrack.readyState !== "live") return;
-
-  videoTrack.contentHint = "motion";
-  const targetHeight = getTargetHeight(config.resolution);
-  const constraints: MediaTrackConstraints =
-    targetHeight === null
-      ? { frameRate: { ideal: config.fps, max: config.fps } }
-      : {
-          height: { ideal: targetHeight, max: targetHeight },
-          frameRate: { ideal: config.fps, max: config.fps },
-        };
-
-  try {
-    await videoTrack.applyConstraints(constraints);
-  } catch {
-    // Некоторые драйверы не поддерживают смену высоты на лету — применяем только FPS
-    await videoTrack
-      .applyConstraints({
-        frameRate: { ideal: config.fps, max: config.fps },
-      })
-      .catch(() => {});
-  }
+  if (!videoTrack || videoTrack.readyState !== "live") return null;
+  return applyLockedTrackConstraints(videoTrack, config);
 }
 
 /**
- * Применяет динамические параметры битрейта (720p: 1.5–4.5M, 1080p: 3–9M, 2K/Native: 4.5–15M при 60 FPS;
- * ×0.65 при 30 FPS) и жёсткий degradationPreference = 'maintain-framerate',
- * чтобы FPS держался стабильно 58–60 (или 30) без просадок.
+ * Применяет жёсткую фиксацию параметров энкодера (CBR-Lock):
+ * - scaleResolutionDownBy = 1.0 (запрет даунскейла при резких движениях)
+ * - minBitrate / maxBitrate: 20–25 Mbps (1080p/Native 60 FPS) или 12–15 Mbps (720p/30 FPS)
+ * - maxFramerate = config.fps, priority/networkPriority = "high", degradationPreference = "maintain-framerate"
  */
 export async function applyScreenVideoSenderParameters(
   sender: RTCRtpSender,
@@ -562,25 +590,22 @@ export async function applyScreenVideoSenderParameters(
     params.encodings = [{}];
   }
 
-  const dynamic = getDynamicStreamBitrates(config.resolution, config.fps);
-  const defaultMbps = Math.round((dynamic.maxBitrate / 1_000_000) * 10) / 10;
+  const cbr = getDynamicStreamBitrates(config.resolution, config.fps);
   const sliderBps = Math.round(config.bitrateMbps * 1_000_000);
-  // Используем точное значение из динамической таблицы, а если пользователь
-  // вручную скорректировал ползунок — уважаем его выбор в безопасных пределах.
-  const resolvedMaxBitrate =
-    Math.abs(config.bitrateMbps - defaultMbps) < 0.05
-      ? dynamic.maxBitrate
-      : Math.min(35_000_000, Math.max(dynamic.minBitrate + 500_000, sliderBps));
+  const resolvedMaxBitrate = Math.min(
+    35_000_000,
+    Math.max(cbr.maxBitrate, sliderBps)
+  );
+  const resolvedMinBitrate = Math.min(cbr.minBitrate, resolvedMaxBitrate - 500_000);
 
   const encoding = params.encodings[0] as ChromiumRtpEncodingParameters;
-  encoding.minBitrate = dynamic.minBitrate;
+  encoding.minBitrate = resolvedMinBitrate;
   encoding.maxBitrate = resolvedMaxBitrate;
   encoding.maxFramerate = config.fps;
-  encoding.scaleResolutionDownBy = 1;
+  encoding.scaleResolutionDownBy = 1.0;
   encoding.priority = "high";
   encoding.networkPriority = "high";
 
-  // В обоих режимах («Качество» и «Плавность») жёстко держим стабильный FPS
   params.degradationPreference = "maintain-framerate";
 
   try {
@@ -591,7 +616,40 @@ export async function applyScreenVideoSenderParameters(
       await sender.setParameters(params);
     } catch {
       delete encoding.minBitrate;
-      await sender.setParameters(params).catch(() => {});
+      try {
+        await sender.setParameters(params);
+      } catch (err) {
+        console.warn("[WebRTC] Failed to set screen video parameters:", err);
+      }
+    }
+  }
+}
+
+/**
+ * Максимальный сетевой приоритет для голоса микрофона, чтобы видеострим 20–25 Мбит/с
+ * никогда не вытеснял пакеты Opus в P2P/TURN канале.
+ */
+export async function applyVoiceSenderParameters(
+  sender: RTCRtpSender,
+  opusBitrateKbps: number
+): Promise<void> {
+  const params = sender.getParameters();
+  if (!params.encodings || params.encodings.length === 0) {
+    params.encodings = [{}];
+  }
+  const encoding = params.encodings[0] as ChromiumRtpEncodingParameters;
+  encoding.maxBitrate = Math.max(64_000, Math.min(160_000, opusBitrateKbps * 1_000));
+  encoding.priority = "high";
+  encoding.networkPriority = "high";
+
+  try {
+    await sender.setParameters(params);
+  } catch {
+    delete encoding.networkPriority;
+    try {
+      await sender.setParameters(params);
+    } catch (err) {
+      console.warn("[WebRTC] Failed to set voice sender priority:", err);
     }
   }
 }
@@ -603,12 +661,80 @@ export async function applyScreenAudioSenderParameters(
   if (!params.encodings || params.encodings.length === 0) {
     params.encodings = [{}];
   }
-  const encoding = params.encodings[0];
+  const encoding = params.encodings[0] as ChromiumRtpEncodingParameters;
   if (encoding) {
     encoding.maxBitrate = 192_000;
-    encoding.priority = "high";
+    encoding.priority = "medium";
+    encoding.networkPriority = "medium";
   }
-  await sender.setParameters(params).catch(() => {});
+  try {
+    await sender.setParameters(params);
+  } catch {
+    if (encoding) {
+      delete encoding.networkPriority;
+    }
+    try {
+      await sender.setParameters(params);
+    } catch (err) {
+      console.warn("[WebRTC] Failed to set screen audio parameters:", err);
+    }
+  }
+}
+
+/**
+ * Проверяет, не сбросил ли WebView2/WebRTC параметры фиксатора после Alt+Tab/сворачивания окон,
+ * и при обнаружении дрейфа мгновенно восстанавливает CBR-Lock и 60 FPS.
+ */
+export async function enforceScreenLockIfDrifted(
+  sender: RTCRtpSender,
+  config: StreamQualityConfig,
+  videoTrack: MediaStreamTrack | null,
+  lockedSize: { width: number; height: number } | null
+): Promise<boolean> {
+  let restored = false;
+
+  try {
+    const params = sender.getParameters();
+    const enc = params.encodings?.[0] as ChromiumRtpEncodingParameters | undefined;
+    const cbr = getDynamicStreamBitrates(config.resolution, config.fps);
+    const scaleDrifted =
+      enc?.scaleResolutionDownBy !== undefined && enc.scaleResolutionDownBy !== 1;
+    const fpsDrifted = enc?.maxFramerate !== config.fps;
+    const minDrifted =
+      enc?.minBitrate !== undefined && enc.minBitrate < cbr.minBitrate * 0.9;
+    const degDrifted = params.degradationPreference !== "maintain-framerate";
+
+    if (!enc || scaleDrifted || fpsDrifted || minDrifted || degDrifted) {
+      await applyScreenVideoSenderParameters(sender, config);
+      restored = true;
+    }
+  } catch (err) {
+    console.warn("[ScreenWatchdog] getParameters check warning:", err);
+  }
+
+  if (videoTrack && videoTrack.readyState === "live" && lockedSize) {
+    if (videoTrack.contentHint !== "motion") {
+      videoTrack.contentHint = "motion";
+    }
+    const settings = videoTrack.getSettings();
+    const widthDrifted =
+      typeof settings.width === "number" &&
+      Math.abs(settings.width - lockedSize.width) > 16;
+    const heightDrifted =
+      typeof settings.height === "number" &&
+      Math.abs(settings.height - lockedSize.height) > 16;
+    const trackFpsDrifted =
+      typeof settings.frameRate === "number" &&
+      settings.frameRate > 0 &&
+      settings.frameRate < config.fps - 6;
+
+    if (widthDrifted || heightDrifted || trackFpsDrifted) {
+      await applyLockedTrackConstraints(videoTrack, config, lockedSize);
+      restored = true;
+    }
+  }
+
+  return restored;
 }
 
 function normalizeCodecName(rawMime: string | undefined): string {
@@ -654,21 +780,18 @@ function detectHardwareMode(
   ) {
     return "GPU";
   }
-  // Фолбэк по кодеку, если implementation не раскрыт драйвером
   return codec === "VP8" ? "CPU" : "GPU";
 }
 
-/**
- * Собирает живую телеметрию стрима:
- * - Выбирает активный видео-RTP поток (макс. bytesSent / bytesReceived), чтобы неактивные трансиверы не зануляли счётчик
- * - Вычисляет реальный битрейт в Мбит/с: (deltaBytes * 8) / (deltaMs * 1000)
- * - Определяет активный кодек (H264/AV1/VP9/VP8) и режим GPU/CPU
- */
 export async function collectStreamTelemetry(
   pc: RTCPeerConnection,
   direction: "inbound" | "outbound",
   previous: StatsSnapshot | null
-): Promise<{ telemetry: StreamTelemetry; nextSnapshot: StatsSnapshot | null }> {
+): Promise<{
+  telemetry: StreamTelemetry;
+  qualityLimitationReason: string;
+  nextSnapshot: StatsSnapshot | null;
+}> {
   const stats = await pc.getStats();
   const codecs = new Map<string, string>();
   const localCandidates = new Map<string, string>();
@@ -680,6 +803,7 @@ export async function collectStreamTelemetry(
   let timestamp = 0;
   let codecId = "";
   let implementation = "";
+  let qualityLimitationReason = "none";
   let bestScore = -1;
   let rttMs = 0;
   let transportType: "p2p" | "turn" | "unknown" = "unknown";
@@ -711,7 +835,6 @@ export async function collectStreamTelemetry(
       const reportTs = Number(report.timestamp ?? 0);
       const isActive = report.active !== false;
 
-      // Отдаём приоритет активному видеопотоку с реальным трафиком и кадром
       const score =
         (isActive ? 1_000_000_000 : 0) +
         (reportWidth > 0 ? 100_000_000 : 0) +
@@ -730,6 +853,9 @@ export async function collectStreamTelemetry(
             ? report.decoderImplementation
             : report.encoderImplementation;
         implementation = typeof impl === "string" ? impl : "";
+        if (typeof report.qualityLimitationReason === "string") {
+          qualityLimitationReason = report.qualityLimitationReason;
+        }
       }
     }
 
@@ -775,6 +901,7 @@ export async function collectStreamTelemetry(
       rttMs,
       transportType,
     },
+    qualityLimitationReason,
     nextSnapshot: timestamp > 0 && bytes >= 0 ? { bytes, timestamp } : previous,
   };
 }

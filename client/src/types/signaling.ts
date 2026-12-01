@@ -11,6 +11,8 @@ export interface PeerProfile {
   nickname: string;
   avatarColor: string;
   avatarUrl?: string;
+  about?: string;
+  currentGame?: string | null;
   nostrPubkey?: string;
 }
 
@@ -43,6 +45,8 @@ export interface StatusBeaconPayload {
   avatarColor: string;
   avatarUrl?: string;
   avatarCleared?: boolean;
+  about?: string;
+  currentGame?: string | null;
   status: PresenceStatus;
   roomId: string | null;
   ts: number;
@@ -54,12 +58,14 @@ export type DirectSignalBody =
       from: PeerProfile;
       status: PresenceStatus;
       roomId: string | null;
+      currentGame?: string | null;
     }
   | {
       type: "presence_pong";
       from: PeerProfile;
       status: PresenceStatus;
       roomId: string | null;
+      currentGame?: string | null;
     }
   | {
       type: "call_incoming";
@@ -126,6 +132,7 @@ export type DirectSignalBody =
       nickname: string;
       avatarColor: string;
       avatarUrl: string | null;
+      about?: string;
     };
 
 export interface DirectSignalEnvelope {
@@ -153,6 +160,8 @@ export interface IncomingStatusBeacon {
   avatarColor: string;
   avatarUrl?: string;
   avatarCleared?: boolean;
+  about?: string;
+  currentGame?: string | null;
   status: PresenceStatus;
   roomId: string | null;
   ts: number;
@@ -163,6 +172,7 @@ export interface IncomingProfileMetadata {
   name?: string;
   picture?: string;
   pictureCleared?: boolean;
+  about?: string;
   andromedaId?: string;
   avatarColor?: string;
   updatedAt: number;
