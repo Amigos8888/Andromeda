@@ -6,10 +6,13 @@ import {
   Copy,
   Cpu,
   Eye,
+  EyeOff,
   Gamepad2,
   Globe,
+  KeyRound,
   Keyboard,
   Loader2,
+  LogOut,
   Mic,
   RefreshCw,
   RotateCcw,
@@ -42,7 +45,7 @@ import {
   processAvatarFile,
   uploadAvatarWithFallback,
 } from "../utils/avatar";
-import { AVATAR_PALETTE } from "../utils/identity";
+import { AVATAR_PALETTE, encodeNsec } from "../utils/identity";
 import { soundFX } from "../utils/sounds";
 import { audioEngine } from "../webrtc/audioEngine";
 import { STREAM_ENCODER_OPTIONS } from "../webrtc/screenCapture";
@@ -85,6 +88,7 @@ export function SettingsModal() {
   const capturingPttKey = useAppStore((s) => s.capturingPttKey);
 
   const setOpen = useAppStore((s) => s.setSettingsOpen);
+  const setLogoutConfirmOpen = useAppStore((s) => s.setLogoutConfirmOpen);
   const updateAudioSettings = useAppStore((s) => s.updateAudioSettings);
   const updateOverlaySettings = useAppStore((s) => s.updateOverlaySettings);
   const triggerOverlayTest = useAppStore((s) => s.triggerOverlayTest);
@@ -129,6 +133,8 @@ export function SettingsModal() {
     profile?.avatarColor ?? "#3b82f6"
   );
   const [copiedId, setCopiedId] = useState(false);
+  const [showRecoveryKey, setShowRecoveryKey] = useState(false);
+  const [copiedRecoveryKey, setCopiedRecoveryKey] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [memoryInfo, setMemoryInfo] = useState<ProcessMemoryInfo | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
@@ -262,7 +268,10 @@ export function SettingsModal() {
       const processed = await processAvatarFile(file);
       const { url, hosted, isAnimated } =
         await uploadAvatarWithFallback(processed);
-      setProfileAvatar(url);
+      setProfileAvatar(url, {
+        dataUrl: processed.dataUrl,
+        mimeType: processed.mimeType,
+      });
       const kb = Math.max(1, Math.round(processed.sizeBytes / 1024));
       pushToast(
         isAnimated
@@ -1363,6 +1372,98 @@ export function SettingsModal() {
                 </div>
               </div>
 
+              {/* Ключ восстановления аккаунта (nsec) и выход из профиля */}
+              <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                      <KeyRound className="h-3.5 w-3.5 text-amber-400" />
+                      Ключ восстановления аккаунта
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-zinc-500">
+                      Сохраните этот секретный ключ (nsec), чтобы войти в свой
+                      профиль с живой аватаркой и контактами на любом ПК. Никому
+                      его не передавайте.
+                    </p>
+                  </div>
+                </div>
+
+                {(() => {
+                  const nsec = encodeNsec(profile.nostrSecretKeyHex);
+                  return (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center gap-2">
+                        <input
+                          type={showRecoveryKey ? "text" : "password"}
+                          readOnly
+                          value={nsec}
+                          className="min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 font-mono text-[11px] text-zinc-200 outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowRecoveryKey((v) => !v)}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
+                        >
+                          {showRecoveryKey ? (
+                            <>
+                              <EyeOff className="h-3.5 w-3.5" />
+                              Скрыть
+                            </>
+                          ) : (
+                            <>
+                              <Eye className="h-3.5 w-3.5" />
+                              Показать
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(nsec);
+                            setCopiedRecoveryKey(true);
+                            pushToast(
+                              "Секретный ключ nsec скопирован",
+                              "success"
+                            );
+                            window.setTimeout(
+                              () => setCopiedRecoveryKey(false),
+                              2_000
+                            );
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
+                        >
+                          {copiedRecoveryKey ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-[#10b981]" />
+                              Скопирован
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" />
+                              Скопировать ключ
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between border-t border-white/[0.06] pt-3">
+                        <span className="text-[11px] text-zinc-500">
+                          Завершить текущую сессию на этом компьютере
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setLogoutConfirmOpen(true)}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/35 bg-red-500/15 px-3.5 py-2 text-xs font-semibold text-red-300 transition hover:bg-red-500/25 hover:text-red-200"
+                        >
+                          <LogOut className="h-3.5 w-3.5" />
+                          Выйти из профиля
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+
               <div className="flex items-center justify-between rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
                 <div className="flex items-center gap-3">
                   <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#10b981]/15 text-[#10b981]">
@@ -1438,7 +1539,7 @@ export function SettingsModal() {
                             ? "Установка обновления и перезапуск..."
                             : updateStatus === "error" && updateError
                               ? updateError
-                              : "Фоновая проверка при запуске и каждые 30 минут"}
+                              : "Фоновая проверка при запуске и каждые 15 минут"}
                 </div>
               </div>
             </div>

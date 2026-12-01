@@ -5,15 +5,18 @@ import {
   type RelayConnectionState,
 } from "../services/nostrSignaling";
 import {
+  clearPersistentAvatar,
   configureGameOverlay,
   emitGameOverlayState,
   focusMainWindow,
   isMainWindowForeground,
+  loadPersistentAvatar,
   onGameOverlayReady,
   onMainWindowVisibility,
   onPttKeyCaptured,
   onPttState,
   onTrayAction,
+  savePersistentAvatar,
   setGameOverlayVisible,
   setPttConfig,
   updateCallRuntimeState,
@@ -51,12 +54,18 @@ import {
   CALL_INVITE_TTL_MS,
   MAX_ROOM_PARTICIPANTS,
   type IncomingProfileMetadata,
+  type IncomingSelfContactsBackup,
   type IncomingStatusBeacon,
   type IncomingVerifiedSignal,
   type PresenceStatus,
   type RoomParticipant,
 } from "../types/signaling";
-import { ensureProfileKeys, generateUserProfile } from "../utils/identity";
+import {
+  createProfileFromSecretKey,
+  ensureProfileKeys,
+  generateUserProfile,
+  parseSecretKeyInput,
+} from "../utils/identity";
 import { soundFX } from "../utils/sounds";
 import { audioEngine } from "../webrtc/audioEngine";
 import { meshManager } from "../webrtc/meshManager";
@@ -82,7 +91,8 @@ const STORAGE_KEYS = {
 } as const;
 
 const PRESENCE_STALE_MS = 70_000;
-const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1_000;
+const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1_000; // Каждые 15 минут
+const STARTUP_UPDATE_CHECK_DELAY_MS = 3_000; // Через 3 секунды после запуска
 
 function readStorage<T>(key: string, fallback: T): T {
   try {
@@ -164,6 +174,7 @@ interface AppStoreState {
   dmReadyPeers: Record<string, boolean>;
 
   settingsOpen: boolean;
+  logoutConfirmOpen: boolean;
   streamConfigOpen: boolean;
   inviteModalOpen: boolean;
   capturingPttKey: boolean;
@@ -196,6 +207,8 @@ interface AppStoreState {
   setUpdateModalOpen: (open: boolean) => void;
 
   completeOnboarding: (nickname: string, avatarColor: string) => void;
+  loginWithSecretKey: (rawKey: string) => Promise<void>;
+  logoutProfile: () => Promise<void>;
   updateProfile: (
     nickname: string,
     avatarColor: string,
@@ -203,7 +216,10 @@ interface AppStoreState {
     avatarUrl?: string | null
   ) => void;
   setSelfStatus: (status: UserSelfStatus) => void;
-  setProfileAvatar: (avatarUrl: string | undefined) => void;
+  setProfileAvatar: (
+    avatarUrl: string | undefined,
+    persistMeta?: { dataUrl?: string | null; mimeType?: string | null }
+  ) => void;
   addFriend: (targetId: string) => void;
   removeFriend: (targetId: string) => void;
   setFriendVolume: (userId: string, volume: number) => void;
@@ -242,6 +258,7 @@ interface AppStoreState {
   sendChatFile: (file: File) => Promise<void>;
 
   setSettingsOpen: (open: boolean) => void;
+  setLogoutConfirmOpen: (open: boolean) => void;
   setStreamConfigOpen: (open: boolean) => void;
   setInviteModalOpen: (open: boolean) => void;
   setCapturingPttKey: (capturing: boolean) => void;
@@ -411,6 +428,8 @@ let overlayTestTimer: number | null = null;
 let lastOverlayVisible = false;
 let lastOverlayConfigKey = "";
 let lastOverlayPayloadSig = "";
+let notifiedUpdateVersion: string | null = null;
+let lastSelfProfileEventTs = 0;
 const ringTimeouts = new Map<string, number>();
 let incomingExpireTimer: number | null = null;
 
@@ -492,8 +511,10 @@ function syncGameOverlayNow(state: AppStoreState, force = false): void {
       state.mainWindowObscured);
 
   if (!shouldShow) {
-    if (force || lastOverlayVisible) {
+    // Не вызываем Tauri-команды несуществующего окна game-overlay при старте, пока оно не открывалось
+    if (lastOverlayVisible) {
       lastOverlayVisible = false;
+      lastOverlayConfigKey = "";
       lastOverlayPayloadSig = "";
       void setGameOverlayVisible(false);
     }
@@ -592,6 +613,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   dmReadyPeers: {},
 
   settingsOpen: false,
+  logoutConfirmOpen: false,
   streamConfigOpen: false,
   inviteModalOpen: false,
   capturingPttKey: false,
@@ -614,13 +636,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (get().initialized) return;
     set({ initialized: true });
 
-    // Читаем актуальную версию приложения из метаданных Tauri и запускаем тихие проверки OTA
+    // Читаем актуальную версию приложения из метаданных Tauri и запускаем тихие проверки OTA (3 сек + каждые 15 мин)
     void getCurrentAppVersion().then((version) => {
       set({ appVersion: version });
     });
     window.setTimeout(() => {
       void get().checkForUpdates(true);
-    }, 3_500);
+    }, STARTUP_UPDATE_CHECK_DELAY_MS);
     if (updateCheckTimer !== null) {
       window.clearInterval(updateCheckTimer);
     }
@@ -660,6 +682,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const unsubProfileMeta = nostrSignaling.onProfileMetadata((meta) => {
       handleIncomingProfileMetadata(meta, get, set);
     });
+
+    const unsubSelfProfileRestore = nostrSignaling.onSelfProfileRestore(
+      (meta) => {
+        handleSelfProfileRestore(meta, get, set);
+      }
+    );
+
+    const unsubSelfContactsRestore = nostrSignaling.onSelfContactsRestore(
+      (backup) => {
+        handleSelfContactsRestore(backup, get, set);
+      }
+    );
 
     const onBeforeUnload = () => {
       const st = get();
@@ -704,6 +738,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       unsubSignal,
       unsubStatus,
       unsubProfileMeta,
+      unsubSelfProfileRestore,
+      unsubSelfContactsRestore,
       unsubOverlayStore,
       () => window.removeEventListener("beforeunload", onBeforeUnload),
       () => window.removeEventListener("blur", onWindowBlur),
@@ -713,7 +749,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     void isMainWindowForeground().then((isFg) => {
       set({ mainWindowObscured: !isFg });
-      syncGameOverlayNow(get(), true);
     });
 
     void onMainWindowVisibility(({ obscured }) => {
@@ -774,7 +809,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }
     }, 10_000);
 
-    // Автоматический запуск бессерверной сети Nostr сразу «из коробки»
+    // Автоматический запуск бессерверной сети Nostr и восстановление вечной аватарки с диска
     const { profile, networkSettings, friends, selfStatus, activeRoomId } =
       get();
     if (profile) {
@@ -783,12 +818,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         profile,
         networkSettings.relays,
         friends,
-        resolvePublishedPresence(selfStatus, activeRoomId)
+        resolvePublishedPresence(selfStatus, activeRoomId),
+        { skipInitialProfilePublish: !profile.avatarUrl }
       );
+      void hydratePersistentAvatarOnStart(profile, get, set);
     }
   },
 
   completeOnboarding: (nickname, avatarColor) => {
+    lastSelfProfileEventTs = 0;
     const profile = generateUserProfile(nickname, avatarColor);
     writeStorage(STORAGE_KEYS.profile, profile);
     set({ profile });
@@ -802,6 +840,104 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     );
 
     get().pushToast(`Готово! Ваш ID: ${profile.userId}`, "success");
+  },
+
+  loginWithSecretKey: async (rawKey) => {
+    const { secretKeyHex, pubkey } = parseSecretKeyInput(rawKey);
+    lastSelfProfileEventTs = 0;
+
+    let profile = createProfileFromSecretKey(secretKeyHex, pubkey);
+    const savedAvatar = await loadPersistentAvatar(pubkey);
+    const restoredDiskAvatar =
+      savedAvatar?.hostedUrl || savedAvatar?.dataUrl || undefined;
+    if (restoredDiskAvatar) {
+      profile = { ...profile, avatarUrl: restoredDiskAvatar };
+    }
+
+    writeStorage(STORAGE_KEYS.profile, profile);
+    writeStorage(STORAGE_KEYS.friends, []);
+    set({
+      profile,
+      friends: [],
+      messagesByChannel: {},
+      unreadByChannel: {},
+      dmReadyPeers: {},
+    });
+
+    configureMeshForProfile(profile, get, set);
+    // НЕ перезаписываем существующий kind: 0 пустым профилем — сперва подтягиваем данные с релеев
+    nostrSignaling.start(
+      profile,
+      get().networkSettings.relays,
+      [],
+      resolvePublishedPresence(get().selfStatus, get().activeRoomId),
+      { skipInitialProfilePublish: true }
+    );
+
+    get().pushToast(
+      "Вход выполнен! Восстанавливаем профиль, аватар и контакты из Nostr...",
+      "success"
+    );
+  },
+
+  logoutProfile: async () => {
+    const currentProfile = get().profile;
+    if (get().activeRoomId) {
+      get().leaveCall();
+    }
+
+    if (overlayTestTimer !== null) {
+      window.clearInterval(overlayTestTimer);
+      overlayTestTimer = null;
+    }
+    if (lastOverlayVisible) {
+      lastOverlayVisible = false;
+      lastOverlayConfigKey = "";
+      lastOverlayPayloadSig = "";
+      void setGameOverlayVisible(false);
+    }
+
+    nostrSignaling.announceOfflineGracefully();
+    nostrSignaling.stop();
+    meshManager.destroy();
+
+    try {
+      localStorage.removeItem(STORAGE_KEYS.profile);
+      localStorage.removeItem(STORAGE_KEYS.legacyProfile);
+      localStorage.removeItem(STORAGE_KEYS.friends);
+      localStorage.removeItem(STORAGE_KEYS.legacyFriends);
+    } catch {
+      // Игнорируем
+    }
+
+    await clearPersistentAvatar(currentProfile?.nostrPubkey);
+    lastSelfProfileEventTs = 0;
+
+    set({
+      profile: null,
+      friends: [],
+      connectionState: "disconnected",
+      activeRoomId: null,
+      callStartedAt: null,
+      participants: [],
+      pendingCallTargets: [],
+      incomingCall: null,
+      localScreenStream: null,
+      remoteScreens: {},
+      focusedStreamPeerId: null,
+      chatOpen: false,
+      activeChatChannel: "call",
+      messagesByChannel: {},
+      unreadByChannel: {},
+      dmReadyPeers: {},
+      settingsOpen: false,
+      logoutConfirmOpen: false,
+      streamConfigOpen: false,
+      inviteModalOpen: false,
+      overlayTestSecondsLeft: 0,
+    });
+
+    get().pushToast("Вы вышли из профиля Andromeda", "info");
   },
 
   updateProfile: (nickname, avatarColor, status, avatarUrl) => {
@@ -872,7 +1008,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     );
   },
 
-  setProfileAvatar: (avatarUrl) => {
+  setProfileAvatar: (avatarUrl, persistMeta) => {
     const current = get().profile;
     if (!current) return;
     get().updateProfile(
@@ -881,6 +1017,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       undefined,
       avatarUrl ?? null
     );
+
+    if (avatarUrl) {
+      const isHttp = /^https?:\/\//i.test(avatarUrl);
+      void savePersistentAvatar({
+        pubkey: current.nostrPubkey,
+        hostedUrl: isHttp ? avatarUrl : null,
+        dataUrl: persistMeta?.dataUrl ?? (!isHttp ? avatarUrl : null),
+        mimeType: persistMeta?.mimeType ?? null,
+      });
+    } else {
+      void clearPersistentAvatar(current.nostrPubkey);
+    }
   },
 
   addFriend: (rawTargetId) => {
@@ -914,8 +1062,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     writeStorage(STORAGE_KEYS.friends, nextFriends);
     set({ friends: nextFriends });
 
-    // Подписываемся на статус и мгновенно отправляем зашифрованный запрос присутствия
+    // Подписываемся на статус, обновляем резервный список контактов (kind: 3) и опрашиваем друга
     nostrSignaling.syncFriends(nextFriends, true);
+    nostrSignaling.publishContactsList(nextFriends);
     get().pushToast(`Поиск ${targetId} в сети...`, "info");
   },
 
@@ -929,6 +1078,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         : prev.activeChatChannel,
     }));
     nostrSignaling.syncFriends(nextFriends, false);
+    nostrSignaling.publishContactsList(nextFriends);
   },
 
   setFriendVolume: (userId, volume) => {
@@ -1565,6 +1715,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   setSettingsOpen: (open) => set({ settingsOpen: open }),
+  setLogoutConfirmOpen: (open) => set({ logoutConfirmOpen: open }),
   setStreamConfigOpen: (open) => set({ streamConfigOpen: open }),
   setInviteModalOpen: (open) => set({ inviteModalOpen: open }),
   setCapturingPttKey: (capturing) => set({ capturingPttKey: capturing }),
@@ -1618,7 +1769,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           updateError: null,
         });
         if (!silent) {
+          notifiedUpdateVersion = update.version;
           get().pushToast(`Найдена новая версия v${update.version}`, "success");
+        } else if (notifiedUpdateVersion !== update.version) {
+          notifiedUpdateVersion = update.version;
+          get().pushToast(
+            `Доступно обновление Andromeda v${update.version}`,
+            "success"
+          );
         }
       } else {
         set({
@@ -1766,6 +1924,180 @@ function scheduleOutgoingRingTimeout(
   }, CALL_INVITE_TTL_MS);
 
   ringTimeouts.set(key, handle);
+}
+
+async function hydratePersistentAvatarOnStart(
+  profile: UserProfile,
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((state: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): Promise<void> {
+  const saved = await loadPersistentAvatar(profile.nostrPubkey);
+  const current = get().profile;
+  if (!current || current.nostrPubkey !== profile.nostrPubkey) return;
+
+  const diskAvatar = saved?.hostedUrl || saved?.dataUrl || undefined;
+  if (diskAvatar && !current.avatarUrl) {
+    const updated: UserProfile = { ...current, avatarUrl: diskAvatar };
+    writeStorage(STORAGE_KEYS.profile, updated);
+    set((prev) => ({
+      profile: updated,
+      participants: prev.participants.map((p) =>
+        sameId(p.userId, updated.userId)
+          ? { ...p, avatarUrl: updated.avatarUrl }
+          : p
+      ),
+    }));
+    const publishedStatus = resolvePublishedPresence(
+      get().selfStatus,
+      get().activeRoomId
+    );
+    nostrSignaling.updateProfile(
+      updated,
+      publishedStatus,
+      get().selfStatus === "invisible" ? null : get().activeRoomId,
+      false
+    );
+    return;
+  }
+
+  // Если аватарка есть в localStorage, но ещё не продублирована в app_config_dir() — сохраняем на диск
+  if (current.avatarUrl && !diskAvatar) {
+    const isHttp = /^https?:\/\//i.test(current.avatarUrl);
+    void savePersistentAvatar({
+      pubkey: current.nostrPubkey,
+      hostedUrl: isHttp ? current.avatarUrl : null,
+      dataUrl: !isHttp ? current.avatarUrl : null,
+      mimeType: null,
+    });
+  }
+}
+
+function handleSelfProfileRestore(
+  meta: IncomingProfileMetadata,
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((state: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): void {
+  const current = get().profile;
+  if (!current || current.nostrPubkey !== meta.pubkey) return;
+  if (meta.updatedAt < lastSelfProfileEventTs) return;
+  lastSelfProfileEventTs = meta.updatedAt;
+
+  // Защита: никогда не перезаписываем существующий аватар пустым полем из kind: 0
+  const nextAvatarUrl = meta.picture || current.avatarUrl;
+  const nextNickname = meta.name?.trim().slice(0, 24) || current.nickname;
+  const nextUserId = meta.andromedaId || current.userId;
+  const nextColor = meta.avatarColor || current.avatarColor;
+
+  const changed =
+    nextAvatarUrl !== current.avatarUrl ||
+    nextNickname !== current.nickname ||
+    nextUserId !== current.userId ||
+    nextColor !== current.avatarColor;
+  if (!changed) return;
+
+  const userIdChanged = !sameId(nextUserId, current.userId);
+  const updated: UserProfile = {
+    ...current,
+    userId: nextUserId,
+    nickname: nextNickname,
+    avatarColor: nextColor,
+    avatarUrl: nextAvatarUrl,
+  };
+
+  writeStorage(STORAGE_KEYS.profile, updated);
+  set((prev) => ({
+    profile: updated,
+    participants: prev.participants.map((p) =>
+      sameId(p.userId, current.userId)
+        ? {
+            ...p,
+            userId: updated.userId,
+            nickname: updated.nickname,
+            avatarColor: updated.avatarColor,
+            avatarUrl: updated.avatarUrl,
+          }
+        : p
+    ),
+  }));
+
+  if (meta.picture) {
+    const isHttp = /^https?:\/\//i.test(meta.picture);
+    void savePersistentAvatar({
+      pubkey: updated.nostrPubkey,
+      hostedUrl: isHttp ? meta.picture : null,
+      dataUrl: !isHttp ? meta.picture : null,
+      mimeType: null,
+    });
+  }
+
+  configureMeshForProfile(updated, get, set);
+  const published = resolvePublishedPresence(
+    get().selfStatus,
+    get().activeRoomId
+  );
+  if (userIdChanged) {
+    nostrSignaling.start(
+      updated,
+      get().networkSettings.relays,
+      get().friends,
+      published,
+      { skipInitialProfilePublish: true }
+    );
+  } else {
+    nostrSignaling.updateProfile(
+      updated,
+      published,
+      get().selfStatus === "invisible" ? null : get().activeRoomId,
+      false
+    );
+  }
+}
+
+function handleSelfContactsRestore(
+  backup: IncomingSelfContactsBackup,
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((state: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): void {
+  const current = get().profile;
+  if (!current || current.nostrPubkey !== backup.pubkey) return;
+
+  const existing = get().friends;
+  const merged = [...existing];
+  let addedAny = false;
+
+  for (const contact of backup.contacts) {
+    if (sameId(contact.userId, current.userId)) continue;
+    if (merged.some((f) => sameId(f.userId, contact.userId))) continue;
+    addedAny = true;
+    merged.push({
+      userId: contact.userId,
+      nickname: contact.nickname || (contact.userId.split("#")[0] ?? contact.userId),
+      avatarColor: contact.avatarColor ?? "#64748b",
+      nostrPubkey: contact.nostrPubkey,
+      status: "offline",
+      roomId: null,
+      known: Boolean(contact.nostrPubkey),
+      lastSeenAt: null,
+      volume: 100,
+    });
+  }
+
+  if (!addedAny) return;
+  writeStorage(STORAGE_KEYS.friends, merged);
+  set({ friends: merged });
+  nostrSignaling.syncFriends(merged, true);
 }
 
 function upsertFriendLivePresence(

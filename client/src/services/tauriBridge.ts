@@ -19,6 +19,21 @@ export interface MainWindowVisibilityEvent {
   obscured: boolean;
 }
 
+export interface PersistentAvatarSavePayload {
+  pubkey: string;
+  hostedUrl?: string | null;
+  dataUrl?: string | null;
+  mimeType?: string | null;
+}
+
+export interface PersistentAvatarRecord {
+  pubkey: string;
+  hostedUrl?: string | null;
+  dataUrl?: string | null;
+  mimeType?: string | null;
+  updatedAt: number;
+}
+
 export interface PttConfigResponse {
   enabled: boolean;
   vkCode: number;
@@ -125,7 +140,11 @@ export async function configureGameOverlay(
   config: OverlayWindowConfig
 ): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke("configure_game_overlay", { config });
+  try {
+    await invoke("configure_game_overlay", { config });
+  } catch (err) {
+    console.warn("[Overlay] configureGameOverlay skipped:", err);
+  }
 }
 
 export async function setGameOverlayVisible(
@@ -133,17 +152,62 @@ export async function setGameOverlayVisible(
   config?: OverlayWindowConfig
 ): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke("set_game_overlay_visible", {
-    visible,
-    config: config ?? null,
-  });
+  try {
+    await invoke("set_game_overlay_visible", {
+      visible,
+      config: config ?? null,
+    });
+  } catch (err) {
+    console.warn("[Overlay] setGameOverlayVisible skipped:", err);
+  }
 }
 
 export async function emitGameOverlayState(
   payload: GameOverlayPayload
 ): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke("emit_game_overlay_state", { payload });
+  try {
+    await invoke("emit_game_overlay_state", { payload });
+  } catch (err) {
+    console.warn("[Overlay] emitGameOverlayState skipped:", err);
+  }
+}
+
+export async function savePersistentAvatar(
+  payload: PersistentAvatarSavePayload
+): Promise<PersistentAvatarRecord | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<PersistentAvatarRecord>("save_persistent_avatar", {
+      payload,
+    });
+  } catch (err) {
+    console.warn("[Storage] savePersistentAvatar failed:", err);
+    return null;
+  }
+}
+
+export async function loadPersistentAvatar(
+  pubkey?: string
+): Promise<PersistentAvatarRecord | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<PersistentAvatarRecord | null>("load_persistent_avatar", {
+      pubkey: pubkey ?? null,
+    });
+  } catch (err) {
+    console.warn("[Storage] loadPersistentAvatar failed:", err);
+    return null;
+  }
+}
+
+export async function clearPersistentAvatar(pubkey?: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("clear_persistent_avatar", { pubkey: pubkey ?? null });
+  } catch (err) {
+    console.warn("[Storage] clearPersistentAvatar failed:", err);
+  }
 }
 
 export async function isMainWindowForeground(): Promise<boolean> {

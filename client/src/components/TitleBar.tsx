@@ -121,7 +121,7 @@ export function TitleBar() {
               <>
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#10b981]" />
                 <ArrowDownToLine className="h-3 w-3 text-[#10b981]" />
-                <span>Обновить v{updateVersion}</span>
+                <span>Доступно обновление v{updateVersion} — Обновить</span>
               </>
             )}
           </button>

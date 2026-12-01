@@ -15,9 +15,11 @@ import type {
   DirectSignalBody,
   DirectSignalEnvelope,
   IncomingProfileMetadata,
+  IncomingSelfContactsBackup,
   IncomingStatusBeacon,
   IncomingVerifiedSignal,
   PresenceStatus,
+  RestoredContactEntry,
   RTCIceCandidatePayload,
   SignalScope,
   StatusBeaconPayload,
@@ -26,9 +28,11 @@ import { isValidAvatarUrl } from "../utils/avatar";
 
 const SPARTA_EVENT_KIND = 24242; // NIP-01 Ephemeral Event (не хранится в БД релеев, мгновенный fan-out)
 const PROFILE_EVENT_KIND = 0; // NIP-01 Replaceable Metadata Event (picture / name)
+const CONTACTS_EVENT_KIND = 3; // NIP-02 Contact List (резервная копия списка друзей)
 const INBOX_SUB_ID = "sparta-inbox";
 const STATUS_SUB_ID = "sparta-status";
 const PROFILE_SUB_ID = "sparta-profiles";
+const SELF_RESTORE_SUB_ID = "sparta-self-restore";
 
 const PRESENCE_BEACON_INTERVAL_MS = 25_000;
 const ICE_BATCH_DELAY_MS = 140;
@@ -43,6 +47,7 @@ export type RelayConnectionState = "disconnected" | "connecting" | "connected";
 type SignalListener = (signal: IncomingVerifiedSignal) => void;
 type StatusBeaconListener = (beacon: IncomingStatusBeacon) => void;
 type ProfileMetadataListener = (meta: IncomingProfileMetadata) => void;
+type SelfContactsRestoreListener = (backup: IncomingSelfContactsBackup) => void;
 type RelayHealthListener = (
   state: RelayConnectionState,
   relays: RelayHealth[]
@@ -119,10 +124,13 @@ export class NostrSignalingTransport {
   private iceBatches = new Map<string, IceBatchBucket>();
   private beaconTimer: number | null = null;
   private running = false;
+  private skipInitialProfilePublish = false;
 
   private signalListeners = new Set<SignalListener>();
   private statusListeners = new Set<StatusBeaconListener>();
   private profileListeners = new Set<ProfileMetadataListener>();
+  private selfProfileRestoreListeners = new Set<ProfileMetadataListener>();
+  private selfContactsRestoreListeners = new Set<SelfContactsRestoreListener>();
   private healthListeners = new Set<RelayHealthListener>();
 
   public onSignal(listener: SignalListener): () => void {
@@ -143,6 +151,22 @@ export class NostrSignalingTransport {
     this.profileListeners.add(listener);
     return () => {
       this.profileListeners.delete(listener);
+    };
+  }
+
+  public onSelfProfileRestore(listener: ProfileMetadataListener): () => void {
+    this.selfProfileRestoreListeners.add(listener);
+    return () => {
+      this.selfProfileRestoreListeners.delete(listener);
+    };
+  }
+
+  public onSelfContactsRestore(
+    listener: SelfContactsRestoreListener
+  ): () => void {
+    this.selfContactsRestoreListeners.add(listener);
+    return () => {
+      this.selfContactsRestoreListeners.delete(listener);
     };
   }
 
@@ -174,7 +198,8 @@ export class NostrSignalingTransport {
     profile: UserProfile,
     relays: string[],
     initialFriends: Array<{ userId: string; nostrPubkey?: string }>,
-    initialSelfStatus: PresenceStatus = "online"
+    initialSelfStatus: PresenceStatus = "online",
+    options?: { skipInitialProfilePublish?: boolean }
   ): void {
     this.stop();
 
@@ -183,6 +208,9 @@ export class NostrSignalingTransport {
     this.selfInboxHash = inboxTagHash(profile.userId);
     this.selfStatusHash = statusTagHash(profile.userId);
     this.selfStatus = initialSelfStatus;
+    this.skipInitialProfilePublish = Boolean(
+      options?.skipInitialProfilePublish
+    );
     this.running = true;
 
     const cleanRelays = relays
@@ -214,7 +242,8 @@ export class NostrSignalingTransport {
   public updateProfile(
     profile: UserProfile,
     status: PresenceStatus,
-    roomId: string | null
+    roomId: string | null,
+    publishMetadata = true
   ): void {
     this.profile = profile;
     this.secretKey = hexToBytes(profile.nostrSecretKeyHex);
@@ -222,7 +251,10 @@ export class NostrSignalingTransport {
     this.selfStatusHash = statusTagHash(profile.userId);
     this.selfStatus = status;
     this.selfRoomId = roomId;
-    this.publishProfileMetadata();
+    if (publishMetadata) {
+      this.skipInitialProfilePublish = false;
+      this.publishProfileMetadata();
+    }
     this.publishOwnStatus(status, roomId);
   }
 
@@ -471,7 +503,8 @@ export class NostrSignalingTransport {
   }
 
   /**
-   * Публикует метаданные профиля Nostr (kind: 0) с полем picture (URL аватара/GIF или data-URL).
+   * Публикует метаданные профиля Nostr (kind: 0) с полем picture (URL аватара/GIF или data-URL),
+   * а также ID и цветом профиля для полного восстановления при входе по ключу nsec.
    */
   public publishProfileMetadata(): void {
     if (!this.profile || !this.secretKey || !this.running) return;
@@ -481,6 +514,8 @@ export class NostrSignalingTransport {
       display_name: this.profile.nickname,
       picture,
       about: "Andromeda P2P Messenger",
+      andromeda_id: this.profile.userId,
+      andromeda_color: this.profile.avatarColor,
     });
 
     const event = finalizeEvent(
@@ -489,6 +524,49 @@ export class NostrSignalingTransport {
         created_at: Math.floor(Date.now() / 1000),
         tags: [],
         content,
+      },
+      this.secretKey
+    );
+
+    this.broadcastEvent(event);
+  }
+
+  /**
+   * Публикует список контактов (NIP-02 kind: 3) для восстановления друзей при входе по nsec.
+   */
+  public publishContactsList(
+    friends: Array<{
+      userId: string;
+      nickname: string;
+      avatarColor: string;
+      nostrPubkey?: string;
+    }>
+  ): void {
+    if (!this.profile || !this.secretKey || !this.running) return;
+
+    const tags: string[][] = [];
+    for (const f of friends) {
+      if (f.nostrPubkey && f.nostrPubkey.length === 64) {
+        tags.push(["p", f.nostrPubkey, "", f.userId]);
+      }
+    }
+
+    const backupPayload = {
+      v: 1,
+      friends: friends.map((f) => ({
+        userId: f.userId,
+        nickname: f.nickname,
+        avatarColor: f.avatarColor,
+        nostrPubkey: f.nostrPubkey,
+      })),
+    };
+
+    const event = finalizeEvent(
+      {
+        kind: CONTACTS_EVENT_KIND,
+        created_at: Math.floor(Date.now() / 1000),
+        tags,
+        content: JSON.stringify(backupPayload),
       },
       this.secretKey
     );
@@ -624,13 +702,16 @@ export class NostrSignalingTransport {
       this.subscribeOwnInbox(ws);
       this.subscribeFriendStatuses(ws);
       this.subscribeFriendProfiles(ws);
+      this.subscribeSelfRestore(ws);
       this.emitHealth();
 
-      // Как только подключился релей — объявляем профиль (kind: 0), статус и опрашиваем друзей
+      // Как только подключился релей — объявляем профиль (если не ждём восстановление по nsec), статус и опрашиваем друзей
       if (wasFirstConnected) {
         window.setTimeout(() => {
           if (!this.running) return;
-          this.publishProfileMetadata();
+          if (!this.skipInitialProfilePublish) {
+            this.publishProfileMetadata();
+          }
           this.publishOwnStatus(this.selfStatus, this.selfRoomId);
           this.probeAllFriends();
         }, 250);
@@ -759,6 +840,25 @@ export class NostrSignalingTransport {
     }
   }
 
+  private subscribeSelfRestore(ws: WebSocket): void {
+    if (!this.profile?.nostrPubkey || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(
+        JSON.stringify([
+          "REQ",
+          SELF_RESTORE_SUB_ID,
+          {
+            kinds: [PROFILE_EVENT_KIND, CONTACTS_EVENT_KIND],
+            authors: [this.profile.nostrPubkey],
+            limit: 4,
+          },
+        ])
+      );
+    } catch {
+      // Игнорируем
+    }
+  }
+
   private broadcastEvent(event: NostrEvent): boolean {
     const serialized = JSON.stringify(["EVENT", event]);
     let sentCount = 0;
@@ -797,15 +897,25 @@ export class NostrSignalingTransport {
 
     if (!this.profile || !this.secretKey) return;
 
-    // Отбрасываем собственное эхо и дубликаты с других релеев
-    if (event.pubkey === this.profile.nostrPubkey) return;
     if (this.seenEventIds.has(event.id)) return;
     this.rememberSeenEventId(event.id);
 
-    // Обработка метаданных профиля (NIP-01 kind: 0 -> picture / name)
+    // Собственные события kind: 0 и kind: 3 используем для восстановления профиля/аватара/друзей с релеев
+    if (event.pubkey === this.profile.nostrPubkey) {
+      if (event.kind === PROFILE_EVENT_KIND) {
+        if (!verifyEvent(event)) return;
+        this.handleIncomingProfileMetadata(event, true);
+      } else if (event.kind === CONTACTS_EVENT_KIND) {
+        if (!verifyEvent(event)) return;
+        this.handleIncomingSelfContacts(event);
+      }
+      return;
+    }
+
+    // Обработка метаданных профиля друзей (NIP-01 kind: 0 -> picture / name)
     if (event.kind === PROFILE_EVENT_KIND) {
       if (!verifyEvent(event)) return;
-      this.handleIncomingProfileMetadata(event);
+      this.handleIncomingProfileMetadata(event, false);
       return;
     }
 
@@ -932,13 +1042,24 @@ export class NostrSignalingTransport {
     }
   }
 
-  private handleIncomingProfileMetadata(event: NostrEvent): void {
-    let parsed: { name?: unknown; display_name?: unknown; picture?: unknown };
+  private handleIncomingProfileMetadata(
+    event: NostrEvent,
+    isSelf = false
+  ): void {
+    let parsed: {
+      name?: unknown;
+      display_name?: unknown;
+      picture?: unknown;
+      andromeda_id?: unknown;
+      andromeda_color?: unknown;
+    };
     try {
       parsed = JSON.parse(event.content) as {
         name?: unknown;
         display_name?: unknown;
         picture?: unknown;
+        andromeda_id?: unknown;
+        andromeda_color?: unknown;
       };
     } catch {
       return;
@@ -956,19 +1077,107 @@ export class NostrSignalingTransport {
         : typeof parsed.name === "string" && parsed.name.trim()
           ? parsed.name.trim()
           : undefined;
+    const andromedaId =
+      typeof parsed.andromeda_id === "string" && parsed.andromeda_id.trim()
+        ? parsed.andromeda_id.trim()
+        : undefined;
+    const avatarColor =
+      typeof parsed.andromeda_color === "string" &&
+      /^#[0-9a-f]{6}$/i.test(parsed.andromeda_color.trim())
+        ? parsed.andromeda_color.trim()
+        : undefined;
 
-    if (!picture && !pictureCleared && !name) return;
+    if (!picture && !pictureCleared && !name && !andromedaId) return;
 
     const meta: IncomingProfileMetadata = {
       pubkey: event.pubkey,
       name,
       picture,
       pictureCleared,
+      andromedaId,
+      avatarColor,
       updatedAt: event.created_at * 1_000,
     };
 
-    for (const listener of this.profileListeners) {
+    const listeners = isSelf
+      ? this.selfProfileRestoreListeners
+      : this.profileListeners;
+    for (const listener of listeners) {
       listener(meta);
+    }
+  }
+
+  private handleIncomingSelfContacts(event: NostrEvent): void {
+    const restoredMap = new Map<string, RestoredContactEntry>();
+
+    // 1. Читаем JSON-бэкап друзей из content (если был сохранён Andromeda)
+    if (event.content && event.content.trim().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(event.content) as {
+          friends?: Array<{
+            userId?: unknown;
+            nickname?: unknown;
+            avatarColor?: unknown;
+            nostrPubkey?: unknown;
+          }>;
+        };
+        if (Array.isArray(parsed.friends)) {
+          for (const item of parsed.friends) {
+            if (typeof item?.userId !== "string" || !item.userId.trim()) {
+              continue;
+            }
+            const userId = item.userId.trim();
+            const norm = normalizeId(userId);
+            restoredMap.set(norm, {
+              userId,
+              nickname:
+                typeof item.nickname === "string" && item.nickname.trim()
+                  ? item.nickname.trim()
+                  : (userId.split("#")[0] ?? userId),
+              avatarColor:
+                typeof item.avatarColor === "string"
+                  ? item.avatarColor
+                  : undefined,
+              nostrPubkey:
+                typeof item.nostrPubkey === "string" &&
+                item.nostrPubkey.length === 64
+                  ? item.nostrPubkey
+                  : undefined,
+            });
+          }
+        }
+      } catch {
+        // Игнорируем не-JSON content сторонних Nostr-клиентов
+      }
+    }
+
+    // 2. Дополняем из стандартных тегов ["p", pubkey, relay, petname]
+    for (const tag of event.tags) {
+      if (tag[0] !== "p" || !tag[1] || tag[1].length !== 64) continue;
+      const pk = tag[1];
+      const petname = typeof tag[3] === "string" ? tag[3].trim() : "";
+      if (!petname) continue;
+      const norm = normalizeId(petname);
+      if (!restoredMap.has(norm)) {
+        restoredMap.set(norm, {
+          userId: petname,
+          nickname: petname.split("#")[0] ?? petname,
+          nostrPubkey: pk,
+        });
+      }
+    }
+
+    const contacts = Array.from(restoredMap.values());
+    if (contacts.length === 0) return;
+
+    const backup: IncomingSelfContactsBackup = {
+      pubkey: event.pubkey,
+      contacts,
+      updatedAt: event.created_at * 1_000,
+    };
+
+    for (const listener of this.selfContactsRestoreListeners) {
+      listener(backup);
     }
   }
 

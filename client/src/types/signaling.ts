@@ -160,5 +160,20 @@ export interface IncomingProfileMetadata {
   name?: string;
   picture?: string;
   pictureCleared?: boolean;
+  andromedaId?: string;
+  avatarColor?: string;
+  updatedAt: number;
+}
+
+export interface RestoredContactEntry {
+  userId: string;
+  nickname: string;
+  avatarColor?: string;
+  nostrPubkey?: string;
+}
+
+export interface IncomingSelfContactsBackup {
+  pubkey: string;
+  contacts: RestoredContactEntry[];
   updatedAt: number;
 }

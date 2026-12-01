@@ -4,6 +4,7 @@ import { ChatPanel } from "./components/ChatPanel";
 import { ControlDock } from "./components/ControlDock";
 import { IncomingCallModal } from "./components/IncomingCallModal";
 import { InviteModal } from "./components/InviteModal";
+import { LogoutConfirmModal } from "./components/LogoutConfirmModal";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
@@ -50,6 +51,7 @@ export function App() {
           <StreamConfigModal />
           <InviteModal />
           <SettingsModal />
+          <LogoutConfirmModal />
 
           {/* Компактные уведомления (Toasts) */}
           {toasts.length > 0 && (

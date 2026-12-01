@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Check,
   Copy,
+  LogOut,
   MessageSquare,
   Phone,
   Plus,
@@ -97,6 +98,7 @@ export function Sidebar() {
   const openDmChat = useAppStore((s) => s.openDmChat);
   const setSelfStatus = useAppStore((s) => s.setSelfStatus);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
+  const setLogoutConfirmOpen = useAppStore((s) => s.setLogoutConfirmOpen);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [addOpen, setAddOpen] = useState(false);
@@ -439,6 +441,19 @@ export function Sidebar() {
                   </button>
                 );
               })}
+
+              <div className="my-1 border-t border-white/[0.06]" />
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusMenuOpen(false);
+                  setLogoutConfirmOpen(true);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-xs font-medium text-red-400 transition hover:bg-red-500/15 hover:text-red-300"
+              >
+                <LogOut className="h-3.5 w-3.5 shrink-0" />
+                <span>Выйти из профиля</span>
+              </button>
             </div>
           )}
 

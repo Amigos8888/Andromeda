@@ -1,5 +1,8 @@
 use serde::Deserialize;
-use tauri::{App, AppHandle, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder,
+};
 
 pub const OVERLAY_LABEL: &str = "game-overlay";
 
@@ -13,6 +16,18 @@ pub struct OverlayWindowConfig {
     pub participant_count: usize,
 }
 
+fn compute_logical_dimensions(cfg: Option<&OverlayWindowConfig>) -> (f64, f64) {
+    let compact = cfg.map(|c| c.compact).unwrap_or(false);
+    let rows = cfg.map(|c| c.participant_count).unwrap_or(2).clamp(1, 6) as f64;
+    let logical_w = if compact { 264.0 } else { 316.0 };
+    let logical_h = if compact {
+        (rows * 46.0 + 36.0).clamp(96.0, 360.0)
+    } else {
+        (rows * 58.0 + 40.0).clamp(112.0, 440.0)
+    };
+    (logical_w, logical_h)
+}
+
 fn enforce_click_through_flags(overlay: &WebviewWindow) {
     let _ = overlay.set_ignore_cursor_events(true);
     let _ = overlay.set_always_on_top(true);
@@ -21,15 +36,10 @@ fn enforce_click_through_flags(overlay: &WebviewWindow) {
     let _ = overlay.set_shadow(false);
 }
 
-pub fn init_overlay_window(app: &App) {
-    if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
-        enforce_click_through_flags(&overlay);
-        let _ = overlay.hide();
-    }
-}
-
-pub fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) {
+fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) {
     enforce_click_through_flags(overlay);
+
+    let (logical_w, logical_h) = compute_logical_dimensions(Some(cfg));
 
     let monitor = overlay
         .primary_monitor()
@@ -38,6 +48,8 @@ pub fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) 
         .or_else(|| overlay.current_monitor().ok().flatten());
 
     let Some(monitor) = monitor else {
+        // Если монитор не определился — безопасно задаём логический размер без паники
+        let _ = overlay.set_size(Size::Logical(tauri::LogicalSize::new(logical_w, logical_h)));
         return;
     };
 
@@ -45,16 +57,8 @@ pub fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) 
     let mon_pos = monitor.position();
     let mon_size = monitor.size();
 
-    let rows = cfg.participant_count.clamp(1, 6) as f64;
-    let logical_w = if cfg.compact { 264.0 } else { 316.0 };
-    let logical_h = if cfg.compact {
-        (rows * 46.0 + 36.0).clamp(96.0, 360.0)
-    } else {
-        (rows * 58.0 + 40.0).clamp(112.0, 440.0)
-    };
-
-    let phys_w = (logical_w * scale).round() as u32;
-    let phys_h = (logical_h * scale).round() as u32;
+    let phys_w = (logical_w * scale).round().max(120.0) as u32;
+    let phys_h = (logical_h * scale).round().max(80.0) as u32;
     let _ = overlay.set_size(Size::Physical(PhysicalSize::new(phys_w, phys_h)));
 
     let margin_x = (cfg.offset_x.clamp(8, 128) as f64 * scale).round() as i32;
@@ -66,8 +70,14 @@ pub fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) 
     let win_h = phys_h as i32;
 
     let (x, y) = match cfg.corner.as_str() {
-        "top-right" => (mon_pos.x + (mon_w - win_w - margin_x).max(0), mon_pos.y + margin_y),
-        "bottom-left" => (mon_pos.x + margin_x, mon_pos.y + (mon_h - win_h - margin_y).max(0)),
+        "top-right" => (
+            mon_pos.x + (mon_w - win_w - margin_x).max(0),
+            mon_pos.y + margin_y,
+        ),
+        "bottom-left" => (
+            mon_pos.x + margin_x,
+            mon_pos.y + (mon_h - win_h - margin_y).max(0),
+        ),
         "bottom-right" => (
             mon_pos.x + (mon_w - win_w - margin_x).max(0),
             mon_pos.y + (mon_h - win_h - margin_y).max(0),
@@ -79,34 +89,96 @@ pub fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) 
     let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(x, y)));
 }
 
-pub fn configure_overlay(app: &AppHandle, cfg: &OverlayWindowConfig) {
+/**
+ * Ленивое создание прозрачного click-through окна game-overlay по требованию
+ * (только во время активного звонка или 5-сек теста).
+ * Копирует точные additionalBrowserArgs главного окна, чтобы WebView2 на Windows
+ * разделял общую среду без ошибки ERROR_INVALID_STATE (0x8007139F).
+ */
+fn ensure_overlay_window(
+    app: &AppHandle,
+    cfg: Option<&OverlayWindowConfig>,
+) -> Result<WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window(OVERLAY_LABEL) {
+        return Ok(existing);
+    }
+
+    let (logical_w, logical_h) = compute_logical_dimensions(cfg);
+
+    let mut builder = WebviewWindowBuilder::new(
+        app,
+        OVERLAY_LABEL,
+        WebviewUrl::App("index.html#/overlay".into()),
+    )
+    .title("Andromeda Overlay")
+    .inner_size(logical_w, logical_h)
+    .position(20.0, 20.0)
+    .visible(false)
+    .transparent(true)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .resizable(false)
+    .focused(false)
+    .focusable(false);
+
+    if let Some(args) = app
+        .config()
+        .app
+        .windows
+        .first()
+        .and_then(|w| w.additional_browser_args.as_deref())
+    {
+        builder = builder.additional_browser_args(args);
+    }
+
+    let overlay = builder
+        .build()
+        .map_err(|e| format!("Failed to create game-overlay window: {e}"))?;
+
+    enforce_click_through_flags(&overlay);
+    Ok(overlay)
+}
+
+pub fn configure_overlay(app: &AppHandle, cfg: &OverlayWindowConfig) -> Result<(), String> {
     if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
         apply_overlay_config(&overlay, cfg);
     }
+    Ok(())
 }
 
-pub fn set_overlay_visible(app: &AppHandle, visible: bool, cfg: Option<OverlayWindowConfig>) {
-    let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) else {
-        return;
-    };
-
+pub fn set_overlay_visible(
+    app: &AppHandle,
+    visible: bool,
+    cfg: Option<OverlayWindowConfig>,
+) -> Result<(), String> {
     if visible {
+        let overlay = ensure_overlay_window(app, cfg.as_ref())?;
         if let Some(ref config) = cfg {
             apply_overlay_config(&overlay, config);
         } else {
             enforce_click_through_flags(&overlay);
         }
         let _ = overlay.show();
-        // Повторно фиксируем click-through и always-on-top после показа окна в Windows
         enforce_click_through_flags(&overlay);
     } else {
-        let _ = overlay.hide();
+        close_overlay_window(app);
+    }
+    Ok(())
+}
+
+pub fn emit_overlay_state(app: &AppHandle, payload: serde_json::Value) {
+    if app.get_webview_window(OVERLAY_LABEL).is_some() {
+        let _ = app.emit_to(OVERLAY_LABEL, "game-overlay-state", payload);
     }
 }
 
 pub fn close_overlay_window(app: &AppHandle) {
     if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
-        let _ = overlay.destroy();
+        if overlay.close().is_err() {
+            let _ = overlay.destroy();
+        }
     }
 }
 

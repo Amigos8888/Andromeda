@@ -8,6 +8,7 @@ mod overlay;
 mod performance;
 mod ptt;
 mod state;
+mod storage;
 mod tray;
 
 use capture::CaptureSourcesResponse;
@@ -16,7 +17,12 @@ use performance::ProcessMemoryInfo;
 use serde::Serialize;
 use state::AppRuntimeState;
 use std::sync::{atomic::Ordering, Arc};
+use storage::{PersistentAvatarRecord, PersistentAvatarSavePayload};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+
+pub fn install_early_crash_logger() {
+    storage::install_early_crash_logger();
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,27 +110,48 @@ fn focus_main_window(app: AppHandle) {
 }
 
 #[tauri::command]
-fn configure_game_overlay(app: AppHandle, config: OverlayWindowConfig) {
-    overlay::configure_overlay(&app, &config);
+fn configure_game_overlay(app: AppHandle, config: OverlayWindowConfig) -> Result<(), String> {
+    overlay::configure_overlay(&app, &config)
 }
 
 #[tauri::command]
-fn set_game_overlay_visible(
+async fn set_game_overlay_visible(
     app: AppHandle,
     visible: bool,
     config: Option<OverlayWindowConfig>,
-) {
-    overlay::set_overlay_visible(&app, visible, config);
+) -> Result<(), String> {
+    overlay::set_overlay_visible(&app, visible, config)
 }
 
 #[tauri::command]
 fn emit_game_overlay_state(app: AppHandle, payload: serde_json::Value) {
-    let _ = app.emit_to(overlay::OVERLAY_LABEL, "game-overlay-state", payload);
+    overlay::emit_overlay_state(&app, payload);
 }
 
 #[tauri::command]
 fn is_main_window_foreground(app: AppHandle) -> bool {
     overlay::is_main_window_foreground(&app)
+}
+
+#[tauri::command]
+fn save_persistent_avatar(
+    app: AppHandle,
+    payload: PersistentAvatarSavePayload,
+) -> Result<PersistentAvatarRecord, String> {
+    storage::save_persistent_avatar(&app, payload)
+}
+
+#[tauri::command]
+fn load_persistent_avatar(
+    app: AppHandle,
+    pubkey: Option<String>,
+) -> Result<Option<PersistentAvatarRecord>, String> {
+    storage::load_persistent_avatar(&app, pubkey)
+}
+
+#[tauri::command]
+fn clear_persistent_avatar(app: AppHandle, pubkey: Option<String>) -> Result<(), String> {
+    storage::clear_persistent_avatar(&app, pubkey)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -133,7 +160,7 @@ pub fn run() {
     let hook_state = Arc::clone(&runtime_state);
     let close_state = Arc::clone(&runtime_state);
 
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             tray::restore_main_window(app);
         }))
@@ -141,20 +168,14 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .manage(runtime_state)
         .setup(move |app| {
-            tray::init_tray(app)?;
-            overlay::init_overlay_window(app);
+            storage::update_crash_logger_dir(app.handle());
+            if let Err(err) = tray::init_tray(app) {
+                storage::append_crash_log(&format!("Tray init warning: {err}"));
+            }
             ptt::start_ptt_listener(app.handle().clone(), Arc::clone(&hook_state));
             Ok(())
         })
         .on_window_event(move |window, event| {
-            if window.label() == overlay::OVERLAY_LABEL {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-                return;
-            }
-
             if window.label() != "main" {
                 return;
             }
@@ -211,7 +232,13 @@ pub fn run() {
             set_game_overlay_visible,
             emit_game_overlay_state,
             is_main_window_foreground,
+            save_persistent_avatar,
+            load_persistent_avatar,
+            clear_persistent_avatar,
         ])
-        .run(tauri::generate_context!())
-        .expect("Failed to launch Andromeda desktop application");
+        .run(tauri::generate_context!());
+
+    if let Err(err) = result {
+        storage::append_crash_log(&format!("Tauri runtime error: {err}"));
+    }
 }

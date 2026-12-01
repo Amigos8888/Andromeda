@@ -1,3 +1,4 @@
+import * as nip19 from "nostr-tools/nip19";
 import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { bytesToHex, hexToBytes } from "nostr-tools/utils";
 import type { UserProfile } from "../types/app";
@@ -74,9 +75,77 @@ export function ensureProfileKeys(raw: Partial<UserProfile>): UserProfile | null
     userId: raw.userId,
     nickname: raw.nickname,
     avatarColor: raw.avatarColor ?? "#3b82f6",
+    avatarUrl: raw.avatarUrl,
     nostrSecretKeyHex: secretHex,
     nostrPubkey: pubkey,
     createdAt: raw.createdAt ?? Date.now(),
+  };
+}
+
+export function encodeNsec(secretKeyHex: string): string {
+  try {
+    return nip19.nsecEncode(hexToBytes(secretKeyHex));
+  } catch {
+    return secretKeyHex;
+  }
+}
+
+export function parseSecretKeyInput(rawInput: string): {
+  secretKeyHex: string;
+  pubkey: string;
+  nsec: string;
+} {
+  const cleaned = rawInput.trim();
+  if (!cleaned) {
+    throw new Error("Введите секретный ключ nsec1... или 64-символьный hex");
+  }
+
+  let secretBytes: Uint8Array;
+  if (/^nsec1[0-9a-z]+$/i.test(cleaned)) {
+    try {
+      const decoded = nip19.decode(cleaned.toLowerCase());
+      if (decoded.type !== "nsec" || !(decoded.data instanceof Uint8Array)) {
+        throw new Error("Неверный формат ключа nsec");
+      }
+      secretBytes = decoded.data;
+    } catch {
+      throw new Error("Некорректный ключ nsec1... — проверьте правильность копирования");
+    }
+  } else if (/^[0-9a-f]{64}$/i.test(cleaned)) {
+    secretBytes = hexToBytes(cleaned.toLowerCase());
+  } else {
+    throw new Error(
+      "Ключ должен начинаться с nsec1... или состоять из 64 hex-символов"
+    );
+  }
+
+  try {
+    const secretKeyHex = bytesToHex(secretBytes);
+    const pubkey = getPublicKey(secretBytes);
+    const nsec = nip19.nsecEncode(secretBytes);
+    return { secretKeyHex, pubkey, nsec };
+  } catch {
+    throw new Error("Не удалось проверить криптографический ключ Nostr");
+  }
+}
+
+export function createProfileFromSecretKey(
+  secretKeyHex: string,
+  pubkey: string
+): UserProfile {
+  const numericSeed = Number.parseInt(pubkey.slice(0, 6), 16) || 1000;
+  const tagNum = 1000 + (numericSeed % 9000);
+  const color =
+    AVATAR_PALETTE[numericSeed % AVATAR_PALETTE.length] ?? "#3b82f6";
+  const defaultName = `User_${pubkey.slice(0, 6)}`;
+
+  return {
+    userId: `${defaultName}#${tagNum}`,
+    nickname: defaultName,
+    avatarColor: color,
+    nostrSecretKeyHex: secretKeyHex,
+    nostrPubkey: pubkey,
+    createdAt: Date.now(),
   };
 }
 

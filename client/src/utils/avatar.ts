@@ -215,11 +215,12 @@ export async function processAvatarFile(file: File): Promise<ProcessedAvatar> {
 
   // Живые GIF / анимированный WebP НЕ пропускаем через <canvas>, чтобы полностью сохранить анимацию
   if (isGif || isAnimWebp) {
+    const fullDataUrl = await blobToDataUrl(file);
     const compactDataUrl =
-      file.size <= ANIMATED_DATA_URL_MAX_BYTES ? await blobToDataUrl(file) : null;
+      file.size <= ANIMATED_DATA_URL_MAX_BYTES ? fullDataUrl : null;
     return {
       blob: file,
-      dataUrl: compactDataUrl,
+      dataUrl: fullDataUrl,
       compactDataUrl,
       mimeType: isGif ? "image/gif" : "image/webp",
       sizeBytes: file.size,

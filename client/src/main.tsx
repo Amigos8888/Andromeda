@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { GameOverlay } from "./components/GameOverlay";
 import "./index.css";
 
@@ -11,6 +12,14 @@ if (isOverlayRoute) {
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    {isOverlayRoute ? <GameOverlay /> : <App />}
+    {isOverlayRoute ? (
+      <ErrorBoundary mode="overlay">
+        <GameOverlay />
+      </ErrorBoundary>
+    ) : (
+      <ErrorBoundary mode="app">
+        <App />
+      </ErrorBoundary>
+    )}
   </React.StrictMode>
 );
