@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   CaptureSourcesResponse,
+  CustomGameBinding,
   GameOverlayPayload,
   HardwareProfileInfo,
   OverlayCorner,
@@ -280,6 +281,36 @@ export async function onGameActivityChanged(
   return listen<GameActivityEvent>("game-activity-changed", (event) =>
     handler(event.payload)
   );
+}
+
+export async function getCustomGameBindings(): Promise<CustomGameBinding[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<CustomGameBinding[]>("get_custom_game_bindings");
+  } catch (err) {
+    console.warn("[GameActivity] getCustomGameBindings failed:", err);
+    return [];
+  }
+}
+
+export async function saveCustomGameBinding(
+  exeName: string,
+  displayName: string
+): Promise<CustomGameBinding[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CustomGameBinding[]>("save_custom_game_binding", {
+    exeName,
+    displayName,
+  });
+}
+
+export async function removeCustomGameBinding(
+  exeName: string
+): Promise<CustomGameBinding[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CustomGameBinding[]>("remove_custom_game_binding", {
+    exeName,
+  });
 }
 
 export async function getHardwareProfile(): Promise<HardwareProfileInfo | null> {

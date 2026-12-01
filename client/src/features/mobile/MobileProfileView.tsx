@@ -382,12 +382,12 @@ export function MobileProfileView({
                   className="h-16 w-16 shrink-0 text-lg ring-2 ring-[#10b981]/60"
                 />
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="truncate text-sm font-semibold text-zinc-100">
-                      {nickname.trim() || profile.nickname}
-                    </span>
+                  <div className="truncate text-sm font-semibold text-zinc-100">
+                    {nickname.trim() || profile.nickname}
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5">
                     <CreatorBadge pubkey={profile.nostrPubkey} compact />
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#3b82f6]/30 bg-[#3b82f6]/10 px-1.5 py-0.5 text-[10px] text-blue-300">
+                    <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[#3b82f6]/30 bg-[#3b82f6]/10 px-1.5 py-0.5 text-[10px] leading-none text-blue-300">
                       <Sparkles className="h-2.5 w-2.5" />
                       GIF
                     </span>

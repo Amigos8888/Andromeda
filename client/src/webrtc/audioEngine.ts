@@ -932,6 +932,67 @@ export class AudioEngine {
     this.startVadLoop();
   }
 
+  public hasRemoteVoiceChain(peerId: string): boolean {
+    return this.remoteVoices.has(normalizePeerKey(peerId));
+  }
+
+  /**
+   * После успешного ICE Restart / смены сети проверяет живой AnalyserNode подсветки речи
+   * и гарантированно восстанавливает воспроизведение входящего <audio> элемента собеседника.
+   */
+  public async verifyRemoteVoicePlayback(peerId: string): Promise<void> {
+    await this.resumeContextIfNeeded();
+    const key = normalizePeerKey(peerId);
+    const chain = this.remoteVoices.get(key);
+    if (chain) {
+      const liveTrack =
+        chain.stream.getAudioTracks().find((t) => t.readyState === "live") ??
+        chain.stream.getAudioTracks()[0] ??
+        null;
+      const trackChanged =
+        liveTrack !== null &&
+        liveTrack.id.length > 0 &&
+        liveTrack.id !== chain.trackId;
+      const analyserMissing = !chain.analyser || !chain.source;
+
+      if (trackChanged || analyserMissing) {
+        await this.attachRemoteVoice(
+          chain.displayPeerId,
+          chain.stream,
+          chain.receiver
+        );
+      } else {
+        this.applyRemoteVoiceRouting(chain);
+        if (chain.audioEl.paused || chain.playbackBlocked) {
+          try {
+            await chain.audioEl.play();
+            chain.playbackBlocked = false;
+          } catch (err) {
+            chain.playbackBlocked = true;
+            console.warn(
+              `[AudioEngine][${peerId}] Remote voice play recovery warning:`,
+              err
+            );
+          }
+        }
+        this.startVadLoop();
+      }
+    }
+
+    const streamChain = this.remoteStreamAudios.get(key);
+    if (
+      streamChain &&
+      (streamChain.audioEl.paused || streamChain.playbackBlocked)
+    ) {
+      try {
+        await streamChain.audioEl.play();
+        streamChain.playbackBlocked = false;
+      } catch {
+        streamChain.playbackBlocked = true;
+      }
+    }
+  }
+
   public detachRemoteVoice(peerId: string): void {
     const key = normalizePeerKey(peerId);
     const chain = this.remoteVoices.get(key);

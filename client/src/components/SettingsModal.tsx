@@ -33,6 +33,7 @@ import {
 } from "../features/mobile/platform";
 import { CreatorBadge } from "../features/profile/CreatorBadge";
 import { DirectAvatarUrlInput } from "../features/profile/DirectAvatarUrlInput";
+import { GameActivityCard } from "../features/profile/GameActivityCard";
 import { NsecQrModal } from "../features/profile/NsecQrModal";
 import { MicTestCard } from "../features/voice/MicTestCard";
 import {
@@ -1331,18 +1332,18 @@ export function SettingsModal() {
                       <span className="absolute -bottom-0.5 -right-0.5 h-4 w-4 rounded-full border-2 border-[#14171c] bg-[#10b981]" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-sm font-semibold text-zinc-100">
-                          {nickname.trim() || profile.nickname}
-                        </span>
+                      <div className="truncate text-sm font-semibold text-zinc-100">
+                        {nickname.trim() || profile.nickname}
+                      </div>
+                      <div className="mt-0.5 truncate font-mono text-[11px] text-zinc-400">
+                        {profile.userId}
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                         <CreatorBadge pubkey={profile.nostrPubkey} compact />
-                        <span className="inline-flex items-center gap-1 rounded-md border border-[#3b82f6]/30 bg-[#3b82f6]/10 px-1.5 py-0.5 text-[10px] font-medium text-blue-300">
+                        <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[#3b82f6]/30 bg-[#3b82f6]/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-blue-300">
                           <Sparkles className="h-2.5 w-2.5" />
                           GIF / WebP / Фото
                         </span>
-                      </div>
-                      <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
-                        {profile.userId}
                       </div>
                       <p className="mt-1 text-[11px] text-zinc-500">
                         Загрузите любой GIF, анимированный WebP, PNG или JPG до
@@ -1589,6 +1590,8 @@ export function SettingsModal() {
                   );
                 })()}
               </div>
+
+              {!hideDesktopOnly && <GameActivityCard />}
 
               {!hideDesktopOnly && (
                 <div className="flex items-center justify-between rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">

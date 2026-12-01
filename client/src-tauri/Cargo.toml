@@ -1,6 +1,6 @@
 [package]
 name = "sparta"
-version = "1.2.0"
+version = "1.2.1"
 description = "Andromeda — Ultra-lightweight P2P Voice, 4K120 Screen Share & Chat Desktop Messenger"
 authors = ["Andromeda Team"]
 edition = "2021"

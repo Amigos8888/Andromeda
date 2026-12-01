@@ -2,7 +2,7 @@
 
 > **ОБЯЗАТЕЛЬНО К ПРОЧТЕНИЮ ПЕРЕД КАЖДЫМ ЗАДАНИЕМ.**
 > Этот документ (и его точная копия `.cursorrules`) является единым источником правил для всех будущих сессий ИИ и разработчиков в репозитории `d:\sparta\`.
-> Актуальная версия реестра: **`v1.2.0`**.
+> Актуальная версия реестра: **`v1.2.1`**.
 
 ---
 
@@ -23,7 +23,7 @@
   - `client/src/features/voice/` — голосовой чат, микрофон, нейросетевое шумоподавление RNNoise AI (`rnnoiseWorklet.ts`, `noiseSuppressor.ts`), проверка микрофона (`MicTestCard.tsx`), DSP-фильтры, Noise Gate, Push-to-Talk;
   - `client/src/features/video/` — демонстрация экрана, захват видео и системного звука, плеер и телеметрия;
   - `client/src/features/overlay/` — игровой оверлей (`game-overlay`), синхронизация состояния и виджет поверх игр;
-  - `client/src/features/profile/` — профиль, живые GIF/WebP аватарки, карточка друга (`FriendProfileModal.tsx`), SAO-бейджи (`saoBadges.ts`, `CreatorBadge.tsx`), ключи `nsec`, QR-код входа с телефона (`NsecQrModal.tsx`, `qrCodeEncoder.ts`), выход/вход, постоянное хранение в `AppData`;
+  - `client/src/features/profile/` — профиль, живые GIF/WebP аватарки, карточка друга (`FriendProfileModal.tsx`), блок игровой активности (`GameActivityCard.tsx`), SAO-бейджи (`saoBadges.ts`, `CreatorBadge.tsx`), ключи `nsec`, QR-код входа с телефона (`NsecQrModal.tsx`, `qrCodeEncoder.ts`), выход/вход, постоянное хранение в `AppData`;
   - `client/src/features/nostr/` — релеи Nostr, шифрование NIP-44, контакты (`kind: 3` / `kind: 30000`), синхронизация ПК+телефон (`multiDeviceSync.ts`), статусы, игровая активность, P2P-чат;
   - `client/src/features/mobile/` — определение Android и узкого экрана (`< 768px`), мобильная оболочка с нижней панелью вкладок (`MobileShell.tsx`, `MobileTabBar.tsx`, `MobileProfileView.tsx`, `platform.ts`);
   - `client/src/features/diagnostics/` — автономный «Чёрный ящик» (`blackBox.ts`), телеметрия железа/WebRTC/FPS и выгрузка `.zip`;
@@ -50,6 +50,7 @@
   - **Нейросетевое шумоподавление RNNoise AI (`@shiguredo/rnnoise-wasm`):** браузерный WebRTC `noiseSuppression` ВСЕГДА выключен (`noiseSuppression: false` в `getUserMedia`). Вместо него работает локальный WASM `AudioWorkletNode` (`rnnoiseWorklet.ts` + `noiseSuppressor.ts`, 480 сэмплов @ 48 кГц с нулевыми аллокациями в `process()` и ресемплингом для устройств не 48 кГц) внутри единого студийного DSP-тракта (`High-Pass 80 Hz -> RNNoise AI -> Плавный Noise Gate 180/120 мс -> Компрессор -24 dB / ratio 3`), общего для звонка и `MicTestCard.tsx`. При отсутствии `AudioWorklet`/WASM выполняется безопасный пропуск без фолбэка на браузерный WebRTC NS.
   - **Защита голоса в полноэкранных играх (`audioEngine.ts`):** во время звонка сохранять тихий keepalive-осциллятор (`20 Hz`, `0.00001`), 1-сек watchdog `AudioContext.state !== "running"`, автовосстановление трека микрофона (`track.onended` / `track.onmute` / `devicechange` → `voiceSender.replaceTrack`) без разрыва звонка и перезапуск `<audio>.play()` при фокусе/переподключении ICE.
   - **Гарантированный детектор речи собеседников (`audioEngine.ts` + `meshManager.ts`):** анализатор удалённого аудио привязан к `track.id` (пересоздаётся при повторных `ontrack`, ICE-restart и `addtrack`/`removetrack`), использует `await ctx.resume()` перед `MediaStreamAudioSourceNode` + `AnalyserNode(fftSize=256)` с тихим `vadSinkGain(0.00001)` + `RTCRtpReceiver.getSynchronizationSources()` `audioLevel`, порог `RMS >= 0.012`, удержание `250 мс`.
+  - **Железобетонный тихий автореконнект P2P (`meshManager.ts` + `audioEngine.ts`):** отслеживает `pc.iceConnectionState`, `pc.connectionState`, `window.online` и `navigator.connection.onchange`; при `disconnected > 2.5с` или немедленно при `failed` запускает тихий `pc.restartIce()` + `offer({ iceRestart: true })` (с откатом зависшего `have-local-offer`) без выброса из комнаты; защита от шторма — не чаще `1` раза в `4с` на пира, до `5` попыток с экспоненциальным backoff и автосбросом при `connected`; после восстановления проверяет `AnalyserNode` и `<audio>.play()` (`verifyRemoteVoicePlayback`) и пишет события `WEBRTC_ICE_RESTART_*` в «Чёрный ящик».
 - **Демонстрация экрана CBR-Lock 60 FPS (`screenCapture.ts`, `sdpUtils.ts`, `meshManager.ts`, `performance.rs`, `StreamPlayer.tsx`):**
   - Жёсткая фиксация разрешения (`applyLockedTrackConstraints`: `width/height: { exact }`, `frameRate: { ideal, min }`, `resizeMode: "none"`, `contentHint = "motion"`, с fallback на `ideal`), `scaleResolutionDownBy: 1.0`, `degradationPreference: "maintain-framerate"`.
   - Фиксатор битрейта CBR-Lock + SDP `a=fmtp` (`x-google-min/start/max-bitrate`) + 1.5-сек watchdog `screenWatchdogTimer`: `1080p/Native/2K/4K @ 60 FPS` → `min 20 / max 25 Мбит/с`; `720p` или `30 FPS` → `min 12 / max 15 Мбит/с`.
@@ -97,7 +98,7 @@
 
 ---
 
-## 5. Реестр уже реализованных функций и их расположения (на момент `v1.2.0`)
+## 5. Реестр уже реализованных функций и их расположения (на момент `v1.2.1`)
 
 ### 5.1. Верхняя системная панель окна (`TitleBar.tsx`)
 - **Слева:** логотип `Λ` и заголовок `Andromeda` (область перетаскивания окна `data-tauri-drag-region`).
@@ -164,12 +165,13 @@
    - Карточка живого превью профиля и загрузки аватара: кнопка **«Загрузить аватар / GIF»** (`GIF`, анимированный `WebP`, `PNG`, `JPG` до 3 МБ; цепочка серверов Blossom/NIP-96: `blossom.primal.net/upload` `kind: 24242` → `nostr.build/api/v2/nip96/upload` `kind: 27235` → `cdn.satellite.earth` → резервные узлы; локальное кэширование в `app_config_dir()` + Nostr `kind: 0`), кнопка **«Удалить аватар»** и поле **«Прямая ссылка на GIF / фото (необязательно)»** (`DirectAvatarUrlInput.tsx`).
    - Поле никнейма, поле **«О себе»** (сохраняется в Nostr `kind: 0`), палитра цвета аватарки и кнопка **«Сохранить профиль»**.
    - Карточка **«Ключ восстановления аккаунта»**: скрытое поле `nsec1...`, кнопки **«Показать / Скрыть»**, **«Скопировать ключ»**, на ПК кнопка **«Показать QR»** (открывает безопасное окно `NsecQrModal.tsx` с предупреждением безопасности и автоскрытием через 60 сек для входа с телефона) и красная кнопка **«Выйти из профиля»**.
+   - Карточка **«Игровая активность»** (`GameActivityCard.tsx`, только на ПК): текущая распознанная игра, тумблер показа статуса друзьям (`showGameActivity`), кнопка **«Добавить запущенное окно вручную»** со списком открытых окон и ручной привязкой/переименованием `.exe` (`custom_games.json`).
    - Карточка **«Ядро Rust / Tauri v2»**: текущее и пиковое ОЗУ оболочки, кнопка **«Очистить ОЗУ»** и кнопка **«Выгрузить чёрный ящик (.zip)»** (экспортирует `Andromeda-BlackBox-<label>-<timestamp>.zip` на Рабочий стол и открывает папку в Проводнике).
 - **Нижняя панель модального окна настроек:** текущая версия `Andromeda vX.X.X`, статус OTA-обновлений («Фоновая проверка при запуске и каждые 15 минут»), кнопка «Проверить обновления» или зелёная кнопка «Обновить vX.X.X».
 
 ### 5.6. Модальные окна и отдельные маршруты
 - **Экран авторизации / создания аккаунта (`OnboardingModal.tsx`):** показывается, когда `profile === null`; вкладки **«Создать новый профиль»** (генерация ключей + ник с пустым `placeholder=""` + цвет) и **«Войти по ключу»** (`nsec1...` / 64-hex с кнопкой **«Вставить ключ из буфера обмена»**, валидацией и автовосстановлением `kind: 0`, `kind: 3` / `kind: 30000` и локального аватара).
-- **Карточка профиля друга (`FriendProfileModal.tsx`):** крупный аватар/GIF, ник + SAO-бейдж, копируемый `npub1...`, статус / текущая игра / время последней активности (`lastSeenAt`), описание «О себе» из Nostr `kind: 0`, кнопки «Написать» и «Позвонить».
+- **Карточка профиля друга (`FriendProfileModal.tsx`):** крупный аватар/GIF, ник с корректным `truncate`, копируемый чистый тег `Ник#0000` (без технического блока `npub`), вынесенный на отдельную строку SAO-бейдж (`CreatorBadge.tsx`, без перекрытия с ником), статус / текущая игра / время последней активности (`lastSeenAt`), описание «О себе» из Nostr `kind: 0`, кнопки «Написать» и «Позвонить».
 - **Подтверждение выхода (`LogoutConfirmModal.tsx`):** предупреждение о сохранении `nsec`, быстрое копирование ключа и кнопка «Да, выйти».
 - **Настройка трансляции экрана (`StreamConfigModal.tsx`):** список экранов/окон Windows (WGC, `capture.rs`), умный выбор разрешения (`Нативное` первым, автоблокировка неподдерживаемых 1080p/2K/4K по физическому DPI монитора), выбор кодировщика GPU/CPU, выбор `60 / 30 FPS`, приоритет «Плавность / Качество», фиксатор битрейта **CBR-Lock** (`15–35 Мбит/с`) и галочка системного звука с автоматическим fallback без падения.
 - **Входящий звонок (`IncomingCallModal.tsx`):** живой аватар звонящего, рингтон (с учётом DND и громкости UI), кнопки «Принять» / «Отклонить».
@@ -186,7 +188,7 @@
   - `ptt.rs` — глобальный нативный Win32-хук клавиатуры и боковых кнопок мыши для Push-to-Talk поверх игр.
   - `capture.rs` — перечисление мониторов и окон Windows для захвата экрана.
   - `performance.rs` — повышение приоритета процесса (`HIGH_PRIORITY_CLASS` + отключение EcoQoS во время стрима, `ABOVE_NORMAL` в звонке) и оптимизация рабочего набора ОЗУ (`trim_working_set`).
-  - `game_activity.rs` — 10-сек сканер процессов Windows (40+ игр, фильтрация заголовков окон `javaw.exe` для Minecraft без ложных срабатываний на DuckDNS), событие `"game-activity-changed"`, Android-заглушка возвращает `None`.
+  - `game_activity.rs` — универсальный 4-уровневый детектор любых игр Windows раз в `10` сек: (0) ручные привязки `.exe` из `custom_games.json`, (1) Steam (`HKCU\Software\Valve\Steam\RunningAppID` + `libraryfolders.vdf` + `appmanifest_<AppID>.acf`), (2) сканирование игровых папок/лаунчеров с чтением PE-метаданных (`ProductName`/`FileDescription`) и фильтрацией античитов/хелперов + Minecraft Java, (3) детектор полноэкранных окон и DX11/DX12/Vulkan/OpenGL процессов (инди-игры/репаки со строгим белым списком неигровых программ + Alt+Tab sticky PID), событие `"game-activity-changed"`, Android-заглушка возвращает `None`.
   - `diagnostics.rs` — автономный «Чёрный ящик» (JSONL с `HARDWARE_PROFILE`, ротация 5 файлов / 15 МБ, скраббинг секретов, чистый Rust ZIP-экспортер `export_black_box_zip` на Рабочий стол + открытие в Проводнике).
   - `state.rs` — потокобезопасное состояние рантайма звонка, стрима и PTT.
 
@@ -197,7 +199,7 @@
 - **Сервисы:** `services/nostrSignaling.ts`, `services/tauriBridge.ts`, `services/updaterService.ts`
 - **Модули `features/`:**
   - `features/voice/rnnoiseWorklet.ts`, `features/voice/noiseSuppressor.ts`, `features/voice/MicTestCard.tsx`
-  - `features/profile/avatarUploader.ts`, `features/profile/DirectAvatarUrlInput.tsx`, `features/profile/localAvatarCache.ts`, `features/profile/NsecQrModal.tsx`, `features/profile/qrCodeEncoder.ts`, `features/profile/saoBadges.ts`, `features/profile/CreatorBadge.tsx`, `features/profile/FriendProfileModal.tsx`
+  - `features/profile/avatarUploader.ts`, `features/profile/DirectAvatarUrlInput.tsx`, `features/profile/localAvatarCache.ts`, `features/profile/NsecQrModal.tsx`, `features/profile/qrCodeEncoder.ts`, `features/profile/saoBadges.ts`, `features/profile/CreatorBadge.tsx`, `features/profile/FriendProfileModal.tsx`, `features/profile/GameActivityCard.tsx`
   - `features/nostr/multiDeviceSync.ts`
   - `features/diagnostics/blackBox.ts`
   - `features/mobile/platform.ts`, `features/mobile/MobileShell.tsx`, `features/mobile/MobileTabBar.tsx`, `features/mobile/MobileProfileView.tsx`

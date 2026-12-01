@@ -332,9 +332,9 @@ export function Sidebar() {
                   className="min-w-0 flex-1 text-left"
                   title={`Открыть профиль ${friend.nickname}`}
                 >
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
                     <span
-                      className={`truncate text-xs font-medium ${
+                      className={`min-w-0 max-w-full truncate text-xs font-medium ${
                         isOnline ? "text-zinc-100" : "text-zinc-500"
                       }`}
                     >
@@ -342,7 +342,7 @@ export function Sidebar() {
                     </span>
                     <CreatorBadge pubkey={friend.nostrPubkey} compact />
                     {unread > 0 && (
-                      <span className="rounded-full bg-[#3b82f6] px-1.5 py-0.2 text-[10px] font-semibold text-white">
+                      <span className="shrink-0 rounded-full bg-[#3b82f6] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white">
                         {unread}
                       </span>
                     )}
@@ -493,10 +493,12 @@ export function Sidebar() {
               <button
                 type="button"
                 onClick={() => setStatusMenuOpen((v) => !v)}
-                className="flex max-w-full items-center gap-1.5 text-left text-xs font-semibold text-zinc-100 transition hover:text-white"
+                className="flex w-full min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-left text-xs font-semibold text-zinc-100 transition hover:text-white"
                 title={`Статус: ${selfStatusTitle}`}
               >
-                <span className="truncate">{profile.nickname}</span>
+                <span className="min-w-0 max-w-full truncate">
+                  {profile.nickname}
+                </span>
                 <CreatorBadge pubkey={profile.nostrPubkey} compact />
               </button>
               <button

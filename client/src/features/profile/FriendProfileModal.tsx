@@ -1,17 +1,10 @@
 import { useEffect, useState } from "react";
-import {
-  Check,
-  Copy,
-  Gamepad2,
-  KeyRound,
-  MessageSquare,
-  Phone,
-  X,
-} from "lucide-react";
+import { Check, Copy, Gamepad2, MessageSquare, Phone, X } from "lucide-react";
 import { UserAvatar } from "../../components/UserAvatar";
 import type { FriendEntry } from "../../types/app";
-import { encodeNpub, formatLastSeen, shortenNpub } from "../../utils/identity";
+import { formatLastSeen } from "../../utils/identity";
 import { CreatorBadge } from "./CreatorBadge";
+import { getSaoRoleBadge } from "./saoBadges";
 
 interface FriendProfileModalProps {
   friend: FriendEntry | null;
@@ -65,7 +58,6 @@ export function FriendProfileModal({
   onCall,
   onCopied,
 }: FriendProfileModalProps) {
-  const [copiedNpub, setCopiedNpub] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
 
   useEffect(() => {
@@ -78,27 +70,14 @@ export function FriendProfileModal({
   }, [friend, onClose]);
 
   useEffect(() => {
-    setCopiedNpub(false);
     setCopiedId(false);
   }, [friend?.userId]);
 
   if (!friend) return null;
 
-  const npub = friend.nostrPubkey ? encodeNpub(friend.nostrPubkey) : "";
   const statusInfo = resolveStatusBadge(friend);
   const showGame = friend.status !== "offline" && Boolean(friend.currentGame);
-
-  const handleCopyNpub = async () => {
-    if (!npub) return;
-    try {
-      await navigator.clipboard.writeText(npub);
-      setCopiedNpub(true);
-      onCopied?.("Ключ npub скопирован");
-      window.setTimeout(() => setCopiedNpub(false), 1_600);
-    } catch {
-      onCopied?.("Не удалось скопировать npub");
-    }
-  };
+  const hasSaoBadge = Boolean(getSaoRoleBadge(friend.nostrPubkey));
 
   const handleCopyId = async () => {
     try {
@@ -153,27 +132,30 @@ export function FriendProfileModal({
             </div>
           </div>
 
-          <div className="mt-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="truncate text-base font-semibold text-zinc-100">
-                {friend.nickname}
-              </h3>
-              <CreatorBadge pubkey={friend.nostrPubkey} />
-            </div>
+          <div className="mt-3 min-w-0">
+            <h3 className="truncate text-base font-semibold leading-snug text-zinc-100">
+              {friend.nickname}
+            </h3>
 
             <button
               type="button"
               onClick={() => void handleCopyId()}
-              className="mt-0.5 inline-flex items-center gap-1.5 font-mono text-xs text-zinc-400 transition hover:text-zinc-200"
+              className="mt-0.5 inline-flex max-w-full items-center gap-1.5 font-mono text-xs text-zinc-400 transition hover:text-zinc-200"
               title="Скопировать ID друга"
             >
-              <span>{friend.userId}</span>
+              <span className="truncate">{friend.userId}</span>
               {copiedId ? (
-                <Check className="h-3 w-3 text-[#10b981]" />
+                <Check className="h-3 w-3 shrink-0 text-[#10b981]" />
               ) : (
-                <Copy className="h-3 w-3 opacity-60" />
+                <Copy className="h-3 w-3 shrink-0 opacity-60" />
               )}
             </button>
+
+            {hasSaoBadge && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <CreatorBadge pubkey={friend.nostrPubkey} />
+              </div>
+            )}
 
             {/* Статус и текущая игра */}
             <div className="mt-2.5 space-y-1.5">
@@ -185,7 +167,7 @@ export function FriendProfileModal({
               </div>
 
               {showGame && friend.currentGame && (
-                <div className="inline-flex items-center gap-1.5 rounded-lg border border-[#10b981]/30 bg-[#10b981]/10 px-2.5 py-1 text-xs font-medium text-emerald-200">
+                <div className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-[#10b981]/30 bg-[#10b981]/10 px-2.5 py-1 text-xs font-medium text-emerald-200">
                   <Gamepad2 className="h-3.5 w-3.5 shrink-0 text-[#10b981]" />
                   <span className="truncate">Играет в {friend.currentGame}</span>
                 </div>
@@ -204,38 +186,6 @@ export function FriendProfileModal({
                 : "Пользователь пока не заполнил описание профиля."}
             </p>
           </div>
-
-          {/* Публичный ключ npub */}
-          {npub && (
-            <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-[#0d0f12] px-3 py-2">
-              <div className="min-w-0">
-                <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-zinc-500">
-                  <KeyRound className="h-3 w-3 text-[#3b82f6]" />
-                  <span>Публичный ключ (npub)</span>
-                </div>
-                <div className="mt-0.5 truncate font-mono text-[11px] text-zinc-300">
-                  {shortenNpub(npub)}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleCopyNpub()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 transition hover:bg-white/[0.08]"
-              >
-                {copiedNpub ? (
-                  <>
-                    <Check className="h-3 w-3 text-[#10b981]" />
-                    Скопирован
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" />
-                    Копировать
-                  </>
-                )}
-              </button>
-            </div>
-          )}
 
           {/* Быстрые действия */}
           <div className="mt-4 grid grid-cols-2 gap-2.5">

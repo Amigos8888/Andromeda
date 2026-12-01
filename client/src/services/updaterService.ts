@@ -4,7 +4,7 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { isAndroidPlatform } from "../features/mobile/platform";
 import { isTauriRuntime } from "./tauriBridge";
 
-export const FALLBACK_APP_VERSION = "1.2.0";
+export const FALLBACK_APP_VERSION = "1.2.1";
 
 export interface UpdateDownloadProgress {
   percent: number;

@@ -205,6 +205,11 @@ export interface HardwareProfileInfo {
   appVersion: string;
 }
 
+export interface CustomGameBinding {
+  exeName: string;
+  displayName: string;
+}
+
 export interface GameOverlayPayload {
   settings: OverlaySettings;
   participants: OverlayParticipantItem[];

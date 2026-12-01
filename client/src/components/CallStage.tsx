@@ -422,11 +422,19 @@ export function CallStage({
                     } ${showStreamStage ? "h-11 w-11 text-sm" : "h-20 w-20 text-xl"}`}
                   />
 
-                  <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5">
-                    <span className="max-w-[140px] truncate text-sm font-medium text-zinc-100">
-                      {p.nickname}
-                      {isSelf ? " (Вы)" : ""}
-                    </span>
+                  <div className="mt-2.5 flex max-w-full flex-col items-center gap-1">
+                    <div className="flex max-w-full items-center justify-center gap-1.5">
+                      <span className="max-w-[160px] truncate text-sm font-medium text-zinc-100">
+                        {p.nickname}
+                        {isSelf ? " (Вы)" : ""}
+                      </span>
+                      {isMuted && (
+                        <MicOff className="h-3.5 w-3.5 shrink-0 text-red-400" />
+                      )}
+                      {isDeafened && (
+                        <HeadphoneOff className="h-3.5 w-3.5 shrink-0 text-red-400" />
+                      )}
+                    </div>
                     <CreatorBadge
                       pubkey={
                         isSelf
@@ -435,10 +443,6 @@ export function CallStage({
                       }
                       compact
                     />
-                    {isMuted && <MicOff className="h-3.5 w-3.5 text-red-400" />}
-                    {isDeafened && (
-                      <HeadphoneOff className="h-3.5 w-3.5 text-red-400" />
-                    )}
                   </div>
 
                   {canWatchStream && (

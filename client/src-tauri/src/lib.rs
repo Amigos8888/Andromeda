@@ -15,6 +15,7 @@ mod tray;
 
 use capture::CaptureSourcesResponse;
 use diagnostics::HardwareProfileInfo;
+use game_activity::CustomGameBinding;
 use overlay::OverlayWindowConfig;
 use performance::ProcessMemoryInfo;
 use serde::Serialize;
@@ -178,6 +179,28 @@ fn get_current_game() -> Option<String> {
 }
 
 #[tauri::command]
+fn get_custom_game_bindings(app: AppHandle) -> Vec<CustomGameBinding> {
+    game_activity::get_custom_game_bindings(&app)
+}
+
+#[tauri::command]
+fn save_custom_game_binding(
+    app: AppHandle,
+    exe_name: String,
+    display_name: String,
+) -> Result<Vec<CustomGameBinding>, String> {
+    game_activity::save_custom_game_binding(&app, exe_name, display_name)
+}
+
+#[tauri::command]
+fn remove_custom_game_binding(
+    app: AppHandle,
+    exe_name: String,
+) -> Result<Vec<CustomGameBinding>, String> {
+    game_activity::remove_custom_game_binding(&app, exe_name)
+}
+
+#[tauri::command]
 fn get_hardware_profile() -> HardwareProfileInfo {
     diagnostics::get_hardware_profile()
 }
@@ -294,6 +317,9 @@ pub fn run() {
             load_persistent_avatar,
             clear_persistent_avatar,
             get_current_game,
+            get_custom_game_bindings,
+            save_custom_game_binding,
+            remove_custom_game_binding,
             get_hardware_profile,
             append_diagnostic_event,
             export_black_box_zip,

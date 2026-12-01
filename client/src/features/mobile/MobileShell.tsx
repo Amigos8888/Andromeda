@@ -401,9 +401,9 @@ export function MobileShell() {
                       </div>
 
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
                           <span
-                            className={`truncate text-sm font-medium ${
+                            className={`min-w-0 max-w-full truncate text-sm font-medium ${
                               isOnline ? "text-zinc-100" : "text-zinc-400"
                             }`}
                           >
@@ -411,7 +411,7 @@ export function MobileShell() {
                           </span>
                           <CreatorBadge pubkey={friend.nostrPubkey} compact />
                           {unread > 0 && (
-                            <span className="rounded-full bg-[#3b82f6] px-2 py-0.5 text-[10px] font-bold text-white">
+                            <span className="shrink-0 rounded-full bg-[#3b82f6] px-2 py-0.5 text-[10px] font-bold leading-none text-white">
                               {unread}
                             </span>
                           )}

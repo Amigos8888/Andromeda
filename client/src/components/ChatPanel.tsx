@@ -163,8 +163,8 @@ export function ChatPanel({
                   className="h-8 w-8 text-xs"
                 />
                 <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="truncate text-xs font-semibold text-zinc-100">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                    <span className="min-w-0 max-w-full truncate text-xs font-semibold text-zinc-100">
                       {targetFriend.nickname}
                     </span>
                     <CreatorBadge pubkey={targetFriend.nostrPubkey} compact />

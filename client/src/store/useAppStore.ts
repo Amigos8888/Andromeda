@@ -103,6 +103,7 @@ const STORAGE_KEYS = {
   peerVolumes: "sparta:peerVolumes:v1",
   selfStatus: "sparta:selfStatus:v1",
   overlay: "sparta:overlay:v1",
+  showGameActivity: "sparta:showGameActivity:v1",
 } as const;
 
 const PRESENCE_STALE_MS = 70_000;
@@ -196,6 +197,7 @@ interface AppStoreState {
   profile: UserProfile | null;
   selfStatus: UserSelfStatus;
   selfCurrentGame: string | null;
+  showGameActivity: boolean;
   friends: FriendEntry[];
   audioSettings: AudioSettings;
   networkSettings: NetworkSettings;
@@ -276,6 +278,7 @@ interface AppStoreState {
     about?: string
   ) => void;
   setSelfStatus: (status: UserSelfStatus) => void;
+  setShowGameActivity: (enabled: boolean) => void;
   setProfileAvatar: (
     avatarUrl: string | undefined,
     persistMeta?: { dataUrl?: string | null; mimeType?: string | null }
@@ -481,6 +484,8 @@ function sanitizeOverlaySettings(
 const initialOverlay: OverlaySettings = sanitizeOverlaySettings(
   readStorage<Partial<OverlaySettings>>(STORAGE_KEYS.overlay, {})
 );
+const initialShowGameActivity: boolean =
+  readStorage<boolean>(STORAGE_KEYS.showGameActivity, true) !== false;
 
 let unlistenCleanup: Array<() => void> = [];
 let presenceSweepTimer: number | null = null;
@@ -695,6 +700,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   profile: initialProfile,
   selfStatus: initialSelfStatus,
   selfCurrentGame: null,
+  showGameActivity: initialShowGameActivity,
   friends: initialFriends,
   audioSettings: initialAudio,
   networkSettings: initialNetwork,
@@ -927,12 +933,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
       void getCurrentGame().then((game) => {
         set({ selfCurrentGame: game });
-        nostrSignaling.setCurrentGame(game);
+        nostrSignaling.setCurrentGame(get().showGameActivity ? game : null);
       });
 
       void onGameActivityChanged(({ game }) => {
         set({ selfCurrentGame: game });
-        nostrSignaling.setCurrentGame(game);
+        nostrSignaling.setCurrentGame(get().showGameActivity ? game : null);
       }).then((fn) => unlistenCleanup.push(fn));
     }
 
@@ -1173,11 +1179,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setSelfStatus: (status) => {
     writeStorage(STORAGE_KEYS.selfStatus, status);
     set({ selfStatus: status });
-    const published = resolvePublishedPresence(status, get().activeRoomId);
+    const st = get();
+    const published = resolvePublishedPresence(status, st.activeRoomId);
+    nostrSignaling.setCurrentGame(
+      status === "invisible" || !st.showGameActivity ? null : st.selfCurrentGame
+    );
     nostrSignaling.setSelfPresence(
       published,
-      status === "invisible" ? null : get().activeRoomId
+      status === "invisible" ? null : st.activeRoomId
     );
+  },
+
+  setShowGameActivity: (enabled) => {
+    writeStorage(STORAGE_KEYS.showGameActivity, enabled);
+    set({ showGameActivity: enabled });
+    const st = get();
+    const publishedGame =
+      enabled && st.selfStatus !== "invisible" ? st.selfCurrentGame : null;
+    nostrSignaling.setCurrentGame(publishedGame);
   },
 
   setProfileAvatar: (avatarUrl, persistMeta) => {
@@ -2587,7 +2606,10 @@ function handleIncomingSignal(
 
       // Мгновенно отвечаем своим публикуемым статусом (в режиме «Невидимый» -> offline)
       const myStatus = resolvePublishedPresence(st.selfStatus, st.activeRoomId);
-      const myGame = st.selfStatus === "invisible" ? null : st.selfCurrentGame;
+      const myGame =
+        st.selfStatus === "invisible" || !st.showGameActivity
+          ? null
+          : st.selfCurrentGame;
       nostrSignaling.sendDirect(
         fromId,
         {
