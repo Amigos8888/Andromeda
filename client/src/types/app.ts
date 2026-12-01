@@ -45,15 +45,21 @@ export interface NetworkSettings {
   forceRelay: boolean;
 }
 
-export type StreamResolution = "1080p" | "1440p" | "2160p";
+export type StreamResolution = "native" | "1080p" | "2k" | "4k" | "720p";
 export type StreamFps = 60 | 120;
 export type StreamPriority = "smoothness" | "clarity";
+export type StreamEncoderPreference =
+  | "auto"
+  | "gpu_h264"
+  | "gpu_av1_vp9"
+  | "cpu_vp8";
 
 export interface StreamQualityConfig {
   resolution: StreamResolution;
   fps: StreamFps;
-  bitrateMbps: number; // 10..35
+  bitrateMbps: number; // 3..35
   priority: StreamPriority;
+  encoder: StreamEncoderPreference;
   includeAudio: boolean;
 }
 
@@ -64,6 +70,7 @@ export interface StreamTelemetry {
   bitrateMbps: number;
   codec: string;
   implementation: string;
+  hardwareMode: "GPU" | "CPU";
   rttMs: number;
   transportType: "p2p" | "turn" | "unknown";
 }
@@ -191,9 +198,10 @@ export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
 };
 
 export const DEFAULT_STREAM_CONFIG: StreamQualityConfig = {
-  resolution: "1440p",
+  resolution: "native",
   fps: 60,
-  bitrateMbps: 18,
+  bitrateMbps: 10,
   priority: "smoothness",
+  encoder: "auto",
   includeAudio: true,
 };

@@ -175,28 +175,46 @@ export function StreamPlayer() {
         </div>
 
         <div className="pointer-events-auto flex items-center gap-2">
-          {telemetry && telemetry.width > 0 && (
-            <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 font-mono text-[11px] text-zinc-200 backdrop-blur-md">
-              <span>
-                {telemetry.width}×{telemetry.height}
-              </span>
-              <span className="text-zinc-500">•</span>
-              <span className="text-[#10b981]">{telemetry.fps} FPS</span>
-              <span className="text-zinc-500">•</span>
-              <span>{telemetry.bitrateMbps.toFixed(1)} Mbps</span>
-              <span className="text-zinc-500">•</span>
-              <span>{telemetry.codec}</span>
-              {telemetry.rttMs > 0 && (
-                <>
-                  <span className="text-zinc-500">•</span>
-                  <span>
-                    {telemetry.transportType === "turn" ? "TURN" : "P2P"}{" "}
-                    {telemetry.rttMs}ms
+          {telemetry &&
+            (telemetry.width > 0 ||
+              telemetry.fps > 0 ||
+              telemetry.bitrateMbps > 0) && (
+              <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 font-mono text-[11px] text-zinc-200 backdrop-blur-md">
+                {telemetry.width > 0 && telemetry.height > 0 && (
+                  <>
+                    <span>
+                      {telemetry.width}×{telemetry.height}
+                    </span>
+                    <span className="text-zinc-500">•</span>
+                  </>
+                )}
+                <span className="text-[#10b981]">{telemetry.fps} FPS</span>
+                <span className="text-zinc-500">•</span>
+                <span>{telemetry.bitrateMbps.toFixed(1)} Mbps</span>
+                <span className="text-zinc-500">•</span>
+                <span className="inline-flex items-center gap-1">
+                  <span>{telemetry.codec}</span>
+                  <span
+                    className={`rounded px-1 py-0.2 text-[9px] font-bold ${
+                      telemetry.hardwareMode === "GPU"
+                        ? "bg-[#10b981]/20 text-[#34d399]"
+                        : "bg-amber-500/20 text-amber-300"
+                    }`}
+                  >
+                    {telemetry.hardwareMode}
                   </span>
-                </>
-              )}
-            </div>
-          )}
+                </span>
+                {telemetry.rttMs > 0 && (
+                  <>
+                    <span className="text-zinc-500">•</span>
+                    <span>
+                      {telemetry.transportType === "turn" ? "TURN" : "P2P"}{" "}
+                      {telemetry.rttMs}ms
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
 
           <button
             type="button"

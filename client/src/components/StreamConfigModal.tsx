@@ -1,20 +1,28 @@
 import { useEffect, useState } from "react";
-import { AppWindow, Monitor, RefreshCw, Volume2, X, Zap } from "lucide-react";
+import {
+  AppWindow,
+  Cpu,
+  Monitor,
+  RefreshCw,
+  Volume2,
+  X,
+  Zap,
+} from "lucide-react";
 import { listCaptureSources } from "../services/tauriBridge";
 import { useAppStore } from "../store/useAppStore";
 import type {
   CaptureSourcesResponse,
+  StreamEncoderPreference,
   StreamFps,
   StreamPriority,
   StreamQualityConfig,
-  StreamResolution,
 } from "../types/app";
-
-const RESOLUTIONS: Array<{ id: StreamResolution; label: string; sub: string }> = [
-  { id: "1080p", label: "1080p", sub: "Full HD" },
-  { id: "1440p", label: "1440p", sub: "2K QHD" },
-  { id: "2160p", label: "2160p", sub: "4K UHD" },
-];
+import {
+  STREAM_ENCODER_OPTIONS,
+  getPhysicalScreenResolution,
+  getResolutionOptions,
+  sanitizeStreamConfig,
+} from "../webrtc/screenCapture";
 
 const FPS_OPTIONS: StreamFps[] = [60, 120];
 
@@ -22,9 +30,15 @@ export function StreamConfigModal() {
   const open = useAppStore((s) => s.streamConfigOpen);
   const savedConfig = useAppStore((s) => s.streamConfig);
   const setOpen = useAppStore((s) => s.setStreamConfigOpen);
+  const setStreamConfig = useAppStore((s) => s.setStreamConfig);
   const startScreenShare = useAppStore((s) => s.startScreenShare);
 
-  const [config, setConfig] = useState<StreamQualityConfig>(savedConfig);
+  const [config, setConfig] = useState<StreamQualityConfig>(() =>
+    sanitizeStreamConfig(savedConfig)
+  );
+  const [screenSize, setScreenSize] = useState(() =>
+    getPhysicalScreenResolution()
+  );
   const [sources, setSources] = useState<CaptureSourcesResponse>({
     monitors: [],
     windows: [],
@@ -43,21 +57,32 @@ export function StreamConfigModal() {
 
   useEffect(() => {
     if (!open) return;
-    setConfig(savedConfig);
+    const detected = getPhysicalScreenResolution();
+    setScreenSize(detected);
+    const validated = sanitizeStreamConfig(savedConfig);
+    setConfig(validated);
+    if (validated.resolution !== savedConfig.resolution) {
+      setStreamConfig({ resolution: validated.resolution });
+    }
     void refreshSources();
-  }, [open, savedConfig]);
+  }, [open, savedConfig, setStreamConfig]);
 
   if (!open) return null;
 
+  const resolutionOptions = getResolutionOptions(screenSize);
+  const selectedEncoderMeta =
+    STREAM_ENCODER_OPTIONS.find((opt) => opt.id === config.encoder) ??
+    STREAM_ENCODER_OPTIONS[0];
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-lg rounded-2xl border border-white/[0.08] bg-[#14171c] shadow-2xl">
+      <div className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#14171c] shadow-2xl">
         {/* Шапка */}
-        <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-4">
+        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.06] px-5 py-4">
           <div className="flex items-center gap-2.5">
             <Monitor className="h-4 w-4 text-[#3b82f6]" />
             <h2 className="text-sm font-semibold text-zinc-100">
-              Настройка трансляции экрана (WGC + NVENC)
+              Настройка трансляции экрана
             </h2>
           </div>
           <button
@@ -69,12 +94,12 @@ export function StreamConfigModal() {
           </button>
         </div>
 
-        <div className="space-y-5 p-5">
+        <div className="flex-1 space-y-5 overflow-y-auto p-5">
           {/* Обнаруженные окна игр и мониторы Windows */}
           <div>
             <div className="mb-2 flex items-center justify-between">
               <span className="text-xs font-medium text-zinc-400">
-                Обнаруженные экраны и окна игр (Windows Graphics Capture)
+                Обнаруженные экраны и окна игр (WGC)
               </span>
               <button
                 type="button"
@@ -87,7 +112,7 @@ export function StreamConfigModal() {
                 Обновить
               </button>
             </div>
-            <div className="max-h-28 space-y-1 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0d0f12] p-2 text-xs">
+            <div className="max-h-24 space-y-1 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0d0f12] p-2 text-xs">
               {sources.monitors.map((m) => (
                 <div
                   key={m.id}
@@ -102,7 +127,7 @@ export function StreamConfigModal() {
                   </span>
                 </div>
               ))}
-              {sources.windows.slice(0, 8).map((w) => (
+              {sources.windows.slice(0, 6).map((w) => (
                 <div
                   key={w.hwnd}
                   className="flex items-center justify-between rounded-lg px-2 py-1 text-zinc-300"
@@ -125,28 +150,89 @@ export function StreamConfigModal() {
             </div>
           </div>
 
-          {/* Разрешение */}
+          {/* Умный выбор разрешения с проверкой физического монитора */}
           <div>
-            <label className="mb-2 block text-xs font-medium text-zinc-300">
-              Разрешение
-            </label>
-            <div className="grid grid-cols-3 gap-2">
-              {RESOLUTIONS.map((r) => (
-                <button
-                  key={r.id}
-                  type="button"
-                  onClick={() => setConfig({ ...config, resolution: r.id })}
-                  className={`rounded-xl border px-3 py-2 text-left transition ${
-                    config.resolution === r.id
-                      ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
-                      : "border-white/[0.06] bg-[#0d0f12] text-zinc-400 hover:border-white/[0.12]"
-                  }`}
-                >
-                  <div className="text-xs font-semibold">{r.label}</div>
-                  <div className="text-[10px] opacity-75">{r.sub}</div>
-                </button>
-              ))}
+            <div className="mb-2 flex items-center justify-between">
+              <label className="text-xs font-medium text-zinc-300">
+                Разрешение трансляции
+              </label>
+              <span className="font-mono text-[11px] text-zinc-500">
+                Монитор: {screenSize.width}×{screenSize.height}
+              </span>
             </div>
+            <div className="space-y-1.5">
+              {resolutionOptions.map((r) => {
+                const isSelected = config.resolution === r.id;
+                return (
+                  <button
+                    key={r.id}
+                    type="button"
+                    disabled={!r.supported}
+                    title={r.disabledReason}
+                    onClick={() => {
+                      if (!r.supported) return;
+                      setConfig({
+                        ...config,
+                        resolution: r.id,
+                        bitrateMbps: r.defaultBitrateMbps,
+                      });
+                    }}
+                    className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left transition ${
+                      !r.supported
+                        ? "cursor-not-allowed border-white/[0.04] bg-[#0d0f12]/50 text-zinc-600 opacity-55"
+                        : isSelected
+                          ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
+                          : "border-white/[0.06] bg-[#0d0f12] text-zinc-300 hover:border-white/[0.14]"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 text-xs font-semibold">
+                        <span>{r.label}</span>
+                        {r.id === "native" && (
+                          <span className="rounded bg-[#10b981]/20 px-1.5 py-0.5 text-[10px] font-medium text-[#34d399]">
+                            Рекомендуется
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 text-[11px] opacity-75">
+                        {r.sub}
+                      </div>
+                    </div>
+                    <span className="ml-3 shrink-0 font-mono text-[11px] opacity-75">
+                      {r.supported ? `${r.defaultBitrateMbps} Mbps` : "Недоступно"}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Кодировщик трансляции (GPU / CPU) */}
+          <div className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
+            <label className="mb-2 flex items-center gap-2 text-xs font-medium text-zinc-200">
+              <Cpu className="h-3.5 w-3.5 text-[#10b981]" />
+              Кодировщик трансляции (GPU / CPU)
+            </label>
+            <select
+              value={config.encoder}
+              onChange={(e) => {
+                const nextEncoder = e.target.value as StreamEncoderPreference;
+                setConfig({ ...config, encoder: nextEncoder });
+                setStreamConfig({ encoder: nextEncoder });
+              }}
+              className="w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+            >
+              {STREAM_ENCODER_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            {selectedEncoderMeta && (
+              <p className="mt-1.5 text-[11px] text-zinc-500">
+                {selectedEncoderMeta.description}
+              </p>
+            )}
           </div>
 
           {/* Частота кадров и Приоритет */}
@@ -201,11 +287,11 @@ export function StreamConfigModal() {
             </div>
           </div>
 
-          {/* Битрейт 10–35 Mbps */}
+          {/* Битрейт 3–25 Mbps */}
           <div>
             <div className="mb-2 flex items-center justify-between text-xs">
               <span className="font-medium text-zinc-300">
-                Максимальный видеобитрейт
+                Целевой видеобитрейт (min 1.5 Mbps)
               </span>
               <span className="font-mono font-semibold text-[#3b82f6]">
                 {config.bitrateMbps} Мбит/с
@@ -213,8 +299,8 @@ export function StreamConfigModal() {
             </div>
             <input
               type="range"
-              min={10}
-              max={35}
+              min={3}
+              max={25}
               step={1}
               value={config.bitrateMbps}
               onChange={(e) =>
@@ -223,9 +309,9 @@ export function StreamConfigModal() {
               className="sparta-range w-full"
             />
             <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
-              <span>10 Mbps</span>
-              <span>20 Mbps (2K)</span>
-              <span>35 Mbps (4K 120)</span>
+              <span>6 Mbps (1080p)</span>
+              <span>10 Mbps (2K/Native)</span>
+              <span>15+ Mbps (4K)</span>
             </div>
           </div>
 
@@ -246,7 +332,7 @@ export function StreamConfigModal() {
           </label>
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-white/[0.06] px-5 py-3.5">
+        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-white/[0.06] px-5 py-3.5">
           <button
             type="button"
             onClick={() => setOpen(false)}

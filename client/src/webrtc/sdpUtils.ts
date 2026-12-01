@@ -1,7 +1,10 @@
+import type { StreamEncoderPreference } from "../types/app";
+
 export interface SdpTuningOptions {
   opusBitrateKbps: number;
   videoMaxBitrateMbps: number;
   preferHardwareVideoCodecs: boolean;
+  videoEncoderPreference?: StreamEncoderPreference;
 }
 
 interface CodecInfo {
@@ -106,25 +109,55 @@ function tuneAudioSection(
   return updated.join("\r\n");
 }
 
-function codecHardwarePriority(codec: CodecInfo): number {
+function codecHardwarePriority(
+  codec: CodecInfo,
+  encoder: StreamEncoderPreference = "auto"
+): number {
   const upper = codec.name.toUpperCase();
-  // H264 High / Constrained Baseline имеет повсеместный аппаратный NVENC/QSV/AMF encode & decode
-  if (upper === "H264") {
-    if (codec.fmtp.includes("profile-level-id=640")) return 0; // High profile (четкость 2K/4K)
-    if (codec.fmtp.includes("profile-level-id=42e0")) return 1; // Constrained Baseline
-    return 2;
+  const h264Rank = codec.fmtp.includes("profile-level-id=640")
+    ? 0
+    : codec.fmtp.includes("profile-level-id=42e0")
+      ? 1
+      : 2;
+
+  if (encoder === "gpu_h264") {
+    if (upper === "H264") return h264Rank;
+    if (upper === "AV1" || upper === "AV1X") return 10;
+    if (upper === "VP9") return 11;
+    if (upper === "VP8") return 12;
+    return 50;
   }
-  if (upper === "H265" || upper === "HEVC") return 3;
+
+  if (encoder === "gpu_av1_vp9") {
+    if (upper === "AV1" || upper === "AV1X") return 0;
+    if (upper === "VP9") return 1;
+    if (upper === "H264") return 10 + h264Rank;
+    if (upper === "VP8") return 15;
+    return 50;
+  }
+
+  if (encoder === "cpu_vp8") {
+    if (upper === "VP8") return 0;
+    if (upper === "VP9") return 10;
+    if (upper === "H264") return 11 + h264Rank;
+    if (upper === "AV1" || upper === "AV1X") return 15;
+    return 50;
+  }
+
+  // auto: H264 -> AV1 -> VP9 -> VP8
+  if (upper === "H264") return h264Rank;
   if (upper === "AV1" || upper === "AV1X") return 4;
   if (upper === "VP9") return 5;
   if (upper === "VP8") return 6;
+  if (upper === "H265" || upper === "HEVC") return 7;
   return 50;
 }
 
 function tuneVideoSection(
   section: string,
   maxBitrateMbps: number,
-  preferHardwareCodecs: boolean
+  preferHardwareCodecs: boolean,
+  encoder: StreamEncoderPreference = "auto"
 ): string {
   const lines = section.split("\r\n");
   const mLine = lines[0];
@@ -197,7 +230,8 @@ function tuneVideoSection(
     }
 
     primaryCodecs.sort(
-      (a, b) => codecHardwarePriority(a) - codecHardwarePriority(b)
+      (a, b) =>
+        codecHardwarePriority(a, encoder) - codecHardwarePriority(b, encoder)
     );
 
     const rebuilt: string[] = [];
@@ -272,7 +306,8 @@ export function tuneSdpForSparta(sdp: string, options: SdpTuningOptions): string
       return tuneVideoSection(
         section,
         options.videoMaxBitrateMbps,
-        options.preferHardwareVideoCodecs
+        options.preferHardwareVideoCodecs,
+        options.videoEncoderPreference ?? "auto"
       );
     }
     return section;

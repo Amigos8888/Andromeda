@@ -3,7 +3,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { isTauriRuntime } from "./tauriBridge";
 
-export const FALLBACK_APP_VERSION = "1.0.4";
+export const FALLBACK_APP_VERSION = "1.0.5";
 
 export interface UpdateDownloadProgress {
   percent: number;

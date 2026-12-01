@@ -25,9 +25,11 @@ import {
   DEFAULT_NETWORK_SETTINGS,
   DEFAULT_NOSTR_RELAYS,
   type ProcessMemoryInfo,
+  type StreamEncoderPreference,
 } from "../types/app";
 import { AVATAR_PALETTE } from "../utils/identity";
 import { audioEngine } from "../webrtc/audioEngine";
+import { STREAM_ENCODER_OPTIONS } from "../webrtc/screenCapture";
 
 type SettingsTab = "audio" | "network" | "profile";
 
@@ -35,12 +37,14 @@ export function SettingsModal() {
   const open = useAppStore((s) => s.settingsOpen);
   const profile = useAppStore((s) => s.profile);
   const audioSettings = useAppStore((s) => s.audioSettings);
+  const streamConfig = useAppStore((s) => s.streamConfig);
   const networkSettings = useAppStore((s) => s.networkSettings);
   const relays = useAppStore((s) => s.relays);
   const capturingPttKey = useAppStore((s) => s.capturingPttKey);
 
   const setOpen = useAppStore((s) => s.setSettingsOpen);
   const updateAudioSettings = useAppStore((s) => s.updateAudioSettings);
+  const setStreamConfig = useAppStore((s) => s.setStreamConfig);
   const updateNetworkSettings = useAppStore((s) => s.updateNetworkSettings);
   const updateProfile = useAppStore((s) => s.updateProfile);
   const setCapturingPttKey = useAppStore((s) => s.setCapturingPttKey);
@@ -246,7 +250,7 @@ export function SettingsModal() {
         <div className="flex shrink-0 gap-1 border-b border-white/[0.06] px-5 pt-2">
           {(
             [
-              { id: "audio", label: "Звук и Push-to-Talk", icon: Mic },
+              { id: "audio", label: "Звук, видео и PTT", icon: Mic },
               { id: "network", label: "Релеи Nostr и TURN", icon: Globe },
               { id: "profile", label: "Профиль и ОЗУ", icon: User },
             ] as const
@@ -499,6 +503,39 @@ export function SettingsModal() {
                     </div>
                   </div>
                 )}
+              </div>
+
+              {/* Кодировщик трансляции экрана (GPU / CPU) */}
+              <div className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
+                <div className="mb-2 flex items-center gap-2 text-xs font-medium text-zinc-100">
+                  <Cpu className="h-4 w-4 text-[#10b981]" />
+                  Кодировщик трансляции (GPU / CPU)
+                </div>
+                <select
+                  value={streamConfig.encoder}
+                  onChange={(e) => {
+                    setStreamConfig({
+                      encoder: e.target.value as StreamEncoderPreference,
+                    });
+                    pushToast("Кодировщик трансляции сохранён", "success");
+                  }}
+                  className="w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+                >
+                  {STREAM_ENCODER_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1.5 text-[11px] text-zinc-500">
+                  {
+                    (
+                      STREAM_ENCODER_OPTIONS.find(
+                        (opt) => opt.id === streamConfig.encoder
+                      ) ?? STREAM_ENCODER_OPTIONS[0]
+                    )?.description
+                  }
+                </p>
               </div>
             </div>
           )}

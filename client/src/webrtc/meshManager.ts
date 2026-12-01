@@ -19,6 +19,7 @@ import { P2PDataChannelSession } from "./dataChannel";
 import {
   applyScreenAudioSenderParameters,
   applyScreenVideoSenderParameters,
+  applyVideoCodecPreferences,
   captureScreenStream,
   collectStreamTelemetry,
   type StatsSnapshot,
@@ -89,7 +90,8 @@ interface ManagedPeer {
   iceRestartTimer: number | null;
   iceRestartAttempts: number;
   initialOfferFallbackTimer: number | null;
-  statsSnapshot: StatsSnapshot | null;
+  outboundStatsSnapshot: StatsSnapshot | null;
+  inboundStatsSnapshot: StatsSnapshot | null;
 }
 
 /**
@@ -750,9 +752,9 @@ export class WebRtcMeshManager {
       const res = await collectStreamTelemetry(
         firstPeer.pc,
         "outbound",
-        firstPeer.statsSnapshot
+        firstPeer.outboundStatsSnapshot
       );
-      firstPeer.statsSnapshot = res.nextSnapshot;
+      firstPeer.outboundStatsSnapshot = res.nextSnapshot;
       return res.telemetry;
     }
 
@@ -761,9 +763,9 @@ export class WebRtcMeshManager {
     const res = await collectStreamTelemetry(
       peer.pc,
       "inbound",
-      peer.statsSnapshot
+      peer.inboundStatsSnapshot
     );
-    peer.statsSnapshot = res.nextSnapshot;
+    peer.inboundStatsSnapshot = res.nextSnapshot;
     return res.telemetry;
   }
 
@@ -966,7 +968,8 @@ export class WebRtcMeshManager {
       iceRestartTimer: null,
       iceRestartAttempts: 0,
       initialOfferFallbackTimer: null,
-      statsSnapshot: null,
+      outboundStatsSnapshot: null,
+      inboundStatsSnapshot: null,
     };
 
     const key = peerKey(peerId);
@@ -1152,6 +1155,11 @@ export class WebRtcMeshManager {
           peer.screenVideoSender = null;
         }
         peer.screenVideoSender = peer.pc.addTrack(videoTrack, stream);
+        applyVideoCodecPreferences(
+          peer.pc,
+          peer.screenVideoSender,
+          config.encoder
+        );
         try {
           await applyScreenVideoSenderParameters(peer.screenVideoSender, config);
         } catch {
@@ -1219,8 +1227,9 @@ export class WebRtcMeshManager {
       const tunedSdp = offer.sdp
         ? tuneSdpForSparta(offer.sdp, {
             opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
-            videoMaxBitrateMbps: this.localScreenConfig?.bitrateMbps ?? 25,
+            videoMaxBitrateMbps: this.localScreenConfig?.bitrateMbps ?? 10,
             preferHardwareVideoCodecs: true,
+            videoEncoderPreference: this.localScreenConfig?.encoder ?? "auto",
           })
         : "";
 

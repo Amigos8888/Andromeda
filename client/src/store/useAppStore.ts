@@ -46,6 +46,10 @@ import { ensureProfileKeys, generateUserProfile } from "../utils/identity";
 import { soundFX } from "../utils/sounds";
 import { audioEngine } from "../webrtc/audioEngine";
 import { meshManager } from "../webrtc/meshManager";
+import {
+  getResolutionLabel,
+  sanitizeStreamConfig,
+} from "../webrtc/screenCapture";
 
 const STORAGE_KEYS = {
   profile: "sparta:profile:v2",
@@ -261,10 +265,19 @@ if (needsDefaultTurnMigration) {
   writeStorage(STORAGE_KEYS.network, initialNetwork);
 }
 
-const initialStream: StreamQualityConfig = {
+const rawStoredStream = readStorage<
+  Partial<Omit<StreamQualityConfig, "resolution">> & { resolution?: string }
+>(STORAGE_KEYS.stream, {});
+const initialStream: StreamQualityConfig = sanitizeStreamConfig({
   ...DEFAULT_STREAM_CONFIG,
-  ...readStorage<Partial<StreamQualityConfig>>(STORAGE_KEYS.stream, {}),
-};
+  ...rawStoredStream,
+});
+if (
+  rawStoredStream.resolution !== initialStream.resolution ||
+  rawStoredStream.encoder !== initialStream.encoder
+) {
+  writeStorage(STORAGE_KEYS.stream, initialStream);
+}
 const initialStreamVolume = readStorage<number>(STORAGE_KEYS.streamVolume, 100);
 const storedPeerVolumes = readStorage<Record<string, number>>(
   STORAGE_KEYS.peerVolumes,
@@ -649,7 +662,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   setStreamConfig: (patch) => {
-    const next: StreamQualityConfig = { ...get().streamConfig, ...patch };
+    const next = sanitizeStreamConfig({ ...get().streamConfig, ...patch });
     writeStorage(STORAGE_KEYS.stream, next);
     set({ streamConfig: next });
   },
@@ -981,9 +994,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   startScreenShare: async (config) => {
-    get().setStreamConfig(config);
+    const safeConfig = sanitizeStreamConfig(config);
+    get().setStreamConfig(safeConfig);
     try {
-      const stream = await meshManager.startScreenShare(config);
+      const stream = await meshManager.startScreenShare(safeConfig);
       set({
         localScreenStream: stream,
         focusedStreamPeerId: "__self__",
@@ -994,7 +1008,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       broadcastMediaStateToRoom(get());
 
       get().pushToast(
-        `Стрим запущен: ${config.resolution} @ ${config.fps} FPS (${config.bitrateMbps} Мбит/с)`,
+        `Стрим запущен: ${getResolutionLabel(safeConfig.resolution)} @ ${safeConfig.fps} FPS (${safeConfig.bitrateMbps} Мбит/с)`,
         "success"
       );
     } catch (err) {
