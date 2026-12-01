@@ -21,7 +21,11 @@ import {
   startPttKeyCapture,
 } from "../services/tauriBridge";
 import { useAppStore } from "../store/useAppStore";
-import { DEFAULT_NOSTR_RELAYS, type ProcessMemoryInfo } from "../types/app";
+import {
+  DEFAULT_NETWORK_SETTINGS,
+  DEFAULT_NOSTR_RELAYS,
+  type ProcessMemoryInfo,
+} from "../types/app";
 import { AVATAR_PALETTE } from "../utils/identity";
 import { audioEngine } from "../webrtc/audioEngine";
 
@@ -156,8 +160,36 @@ export function SettingsModal() {
 
   const handleResetRelays = () => {
     setRelaysText(DEFAULT_NOSTR_RELAYS.join("\n"));
-    updateNetworkSettings({ relays: [...DEFAULT_NOSTR_RELAYS] });
-    pushToast("Восстановлены стандартные Nostr-релеи", "info");
+    setTurnEnabled(DEFAULT_NETWORK_SETTINGS.turnEnabled);
+    setTurnUrls(DEFAULT_NETWORK_SETTINGS.turnUrls);
+    setTurnUsername(DEFAULT_NETWORK_SETTINGS.turnUsername);
+    setTurnCredential(DEFAULT_NETWORK_SETTINGS.turnCredential);
+    setForceRelay(DEFAULT_NETWORK_SETTINGS.forceRelay);
+    updateNetworkSettings({
+      relays: [...DEFAULT_NOSTR_RELAYS],
+      turnEnabled: DEFAULT_NETWORK_SETTINGS.turnEnabled,
+      turnUrls: DEFAULT_NETWORK_SETTINGS.turnUrls,
+      turnUsername: DEFAULT_NETWORK_SETTINGS.turnUsername,
+      turnCredential: DEFAULT_NETWORK_SETTINGS.turnCredential,
+      forceRelay: DEFAULT_NETWORK_SETTINGS.forceRelay,
+    });
+    pushToast("Восстановлены стандартные Nostr-релеи и Metered TURN", "info");
+  };
+
+  const handleResetTurn = () => {
+    setTurnEnabled(DEFAULT_NETWORK_SETTINGS.turnEnabled);
+    setTurnUrls(DEFAULT_NETWORK_SETTINGS.turnUrls);
+    setTurnUsername(DEFAULT_NETWORK_SETTINGS.turnUsername);
+    setTurnCredential(DEFAULT_NETWORK_SETTINGS.turnCredential);
+    setForceRelay(DEFAULT_NETWORK_SETTINGS.forceRelay);
+    updateNetworkSettings({
+      turnEnabled: DEFAULT_NETWORK_SETTINGS.turnEnabled,
+      turnUrls: DEFAULT_NETWORK_SETTINGS.turnUrls,
+      turnUsername: DEFAULT_NETWORK_SETTINGS.turnUsername,
+      turnCredential: DEFAULT_NETWORK_SETTINGS.turnCredential,
+      forceRelay: DEFAULT_NETWORK_SETTINGS.forceRelay,
+    });
+    pushToast("Восстановлен встроенный TURN-сервер Metered по умолчанию", "info");
   };
 
   const handleSaveProfile = () => {
@@ -536,17 +568,28 @@ export function SettingsModal() {
                 </div>
               </div>
 
-              {/* Резервный TURN (Symmetric NAT / мобильный интернет) */}
+              {/* Резервный TURN (Starlink / Symmetric NAT / мобильный интернет) */}
               <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
-                <div>
-                  <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
-                    <Shield className="h-3.5 w-3.5 text-[#3b82f6]" />
-                    Резервный TURN-сервер (для Symmetric NAT / мобильной сети)
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+                      <Shield className="h-3.5 w-3.5 text-[#3b82f6]" />
+                      Резервный TURN-сервер (Starlink / Symmetric NAT / мобильная сеть)
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-zinc-500">
+                      Включён по умолчанию (Metered TURN): сначала пробуется
+                      быстрый прямой P2P, а при блокировке NAT за 2.5 с
+                      автоматически подключается TURN-ретрансляция.
+                    </p>
                   </div>
-                  <p className="mt-0.5 text-[11px] text-zinc-500">
-                    По умолчанию используется прямой P2P через STUN (Google +
-                    Cloudflare). TURN нужен только при жестких роутерах.
-                  </p>
+                  <button
+                    type="button"
+                    onClick={handleResetTurn}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[11px] text-zinc-300 transition hover:bg-white/[0.07]"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    По умолчанию
+                  </button>
                 </div>
 
                 <label className="flex cursor-pointer items-center justify-between pt-1 text-xs text-zinc-200">

@@ -1,12 +1,13 @@
 import { nostrSignaling } from "../services/nostrSignaling";
-import type {
-  AudioSettings,
-  ChatMessage,
-  NetworkSettings,
-  PeerConnectionMeta,
-  RemoteScreenStream,
-  StreamQualityConfig,
-  StreamTelemetry,
+import {
+  DEFAULT_NETWORK_SETTINGS,
+  type AudioSettings,
+  type ChatMessage,
+  type NetworkSettings,
+  type PeerConnectionMeta,
+  type RemoteScreenStream,
+  type StreamQualityConfig,
+  type StreamTelemetry,
 } from "../types/app";
 import type {
   RTCIceCandidatePayload,
@@ -27,6 +28,7 @@ import { tuneSdpForSparta } from "./sdpUtils";
 const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
   {
     urls: [
+      "stun:stun.relay.metered.ca:80",
       "stun:stun.l.google.com:19302",
       "stun:stun1.l.google.com:19302",
       "stun:stun.cloudflare.com:3478",
@@ -34,6 +36,7 @@ const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
   },
 ];
 
+const TURN_FALLBACK_TIMEOUT_MS = 2_500;
 const ICE_RESTART_DELAY_MS = 3_000;
 const ICE_RESTART_RETRY_MS = 6_000;
 const MAX_ICE_RESTART_ATTEMPTS = 5;
@@ -83,6 +86,8 @@ interface ManagedPeer {
   remoteScreenAudioStreamId: string | null;
   iceRestartTimer: number | null;
   iceRestartAttempts: number;
+  directConnectTimer: number | null;
+  autoRelayFallback: boolean;
   statsSnapshot: StatsSnapshot | null;
 }
 
@@ -151,6 +156,11 @@ export class WebRtcMeshManager {
       const nextConfig = this.buildIceConfiguration();
       for (const peer of this.callPeers.values()) {
         if (peer.pc.signalingState === "closed") continue;
+        peer.autoRelayFallback = false;
+        if (peer.directConnectTimer !== null) {
+          window.clearTimeout(peer.directConnectTimer);
+          peer.directConnectTimer = null;
+        }
         try {
           peer.pc.setConfiguration(nextConfig);
         } catch (err) {
@@ -161,14 +171,25 @@ export class WebRtcMeshManager {
     }
   }
 
-  public buildIceConfiguration(): RTCConfiguration {
+  public buildIceConfiguration(forceRelayOverride = false): RTCConfiguration {
     const iceServers: RTCIceServer[] = [...DEFAULT_STUN_SERVERS];
     let hasCustomTurn = false;
 
-    // Объединяем базовые STUN-серверы и пользовательские TURN/STUN из настроек (Starlink / CGNAT / Symmetric NAT)
-    const net = this.networkSettings;
-    const rawTurnUrls = net?.turnUrls.trim() ?? "";
-    if (net && (net.turnEnabled || net.forceRelay) && rawTurnUrls.length > 0) {
+    // Объединяем базовые STUN-серверы и встроенный/пользовательский TURN (Metered / Starlink / CGNAT)
+    const net = this.networkSettings ?? DEFAULT_NETWORK_SETTINGS;
+    const rawTurnUrls =
+      net.turnUrls.trim() ||
+      (net.turnEnabled ? DEFAULT_NETWORK_SETTINGS.turnUrls : "");
+    const effectiveUsername =
+      net.turnUrls.trim().length > 0
+        ? net.turnUsername.trim()
+        : DEFAULT_NETWORK_SETTINGS.turnUsername;
+    const effectiveCredential =
+      net.turnUrls.trim().length > 0
+        ? net.turnCredential.trim()
+        : DEFAULT_NETWORK_SETTINGS.turnCredential;
+
+    if ((net.turnEnabled || net.forceRelay || forceRelayOverride) && rawTurnUrls.length > 0) {
       const parsedUrls = rawTurnUrls
         .split(/[\n,;]+/)
         .map((s) => s.trim().replace(/^['"]+|['"]+$/g, ""))
@@ -184,25 +205,30 @@ export class WebRtcMeshManager {
       if (turnUrls.length > 0) {
         hasCustomTurn = true;
         const turnEntry: RTCIceServer = { urls: turnUrls };
-        const username = net.turnUsername.trim();
-        const credential = net.turnCredential.trim();
-        if (username) {
-          turnEntry.username = username;
+        if (effectiveUsername) {
+          turnEntry.username = effectiveUsername;
         }
-        if (credential) {
-          turnEntry.credential = credential;
+        if (effectiveCredential) {
+          turnEntry.credential = effectiveCredential;
         }
         iceServers.push(turnEntry);
       }
     }
+
+    const useRelayOnly = (forceRelayOverride || net.forceRelay) && hasCustomTurn;
 
     return {
       iceServers,
       iceCandidatePoolSize: 4,
       bundlePolicy: "max-bundle",
       rtcpMuxPolicy: "require",
-      iceTransportPolicy: net?.forceRelay && hasCustomTurn ? "relay" : "all",
+      iceTransportPolicy: useRelayOnly ? "relay" : "all",
     };
+  }
+
+  private hasConfiguredTurn(): boolean {
+    const cfg = this.buildIceConfiguration(true);
+    return cfg.iceTransportPolicy === "relay";
   }
 
   public async enterCallRoom(
@@ -723,6 +749,8 @@ export class WebRtcMeshManager {
       remoteScreenAudioStreamId: null,
       iceRestartTimer: null,
       iceRestartAttempts: 0,
+      directConnectTimer: null,
+      autoRelayFallback: false,
       statsSnapshot: null,
     };
 
@@ -1069,6 +1097,16 @@ export class WebRtcMeshManager {
         ).catch(() => {});
       }
 
+      // Запускаем 2.5-секундный таймер автоперехода на TURN, как только завершён обмен Offer/Answer
+      if (
+        peer.scope === "call" &&
+        peer.pc.signalingState === "stable" &&
+        peer.pc.iceConnectionState !== "connected" &&
+        peer.pc.iceConnectionState !== "completed"
+      ) {
+        this.armDirectP2pTurnFallback(peer);
+      }
+
       // Если во время обмена SDP накопилось новое согласование (например, старт стрима или ICE restart) — запускаем немедленно
       if (peer.needsRenegotiation && peer.pc.signalingState === "stable") {
         const nextRestart = peer.pendingIceRestart;
@@ -1156,6 +1194,43 @@ export class WebRtcMeshManager {
     }
   }
 
+  /**
+   * При включенном резервном TURN сначала пытается установить быстрое прямое P2P-соединение.
+   * Если за 2.5 с прямой маршрут не прошёл (Starlink / CGNAT / мобильная сеть),
+   * автоматически переключает соединение на TURN-ретрансляцию без зависания в «Реконнект...».
+   */
+  private armDirectP2pTurnFallback(peer: ManagedPeer): void {
+    if (peer.scope !== "call") return;
+    if (peer.autoRelayFallback || peer.directConnectTimer !== null) return;
+    if (this.networkSettings?.forceRelay) return;
+    if (!this.hasConfiguredTurn()) return;
+
+    const delayMs = peer.polite
+      ? TURN_FALLBACK_TIMEOUT_MS + 400
+      : TURN_FALLBACK_TIMEOUT_MS;
+
+    peer.directConnectTimer = window.setTimeout(() => {
+      peer.directConnectTimer = null;
+      if (peer.pc.signalingState === "closed") return;
+
+      const state = peer.pc.iceConnectionState;
+      if (state === "connected" || state === "completed") {
+        return;
+      }
+
+      peer.autoRelayFallback = true;
+      try {
+        peer.pc.setConfiguration(this.buildIceConfiguration(true));
+      } catch (err) {
+        console.warn(
+          `Не удалось переключить ${peer.peerId} в режим TURN-ретрансляции:`,
+          err
+        );
+      }
+      void this.negotiateOffer(peer, true);
+    }, delayMs);
+  }
+
   private scheduleIceRestart(peer: ManagedPeer, delayMs: number): void {
     if (peer.iceRestartTimer !== null) return;
     if (peer.iceRestartAttempts >= MAX_ICE_RESTART_ATTEMPTS) return;
@@ -1167,6 +1242,14 @@ export class WebRtcMeshManager {
       const state = peer.pc.iceConnectionState;
       if (state === "disconnected" || state === "failed") {
         peer.iceRestartAttempts += 1;
+        if (!peer.autoRelayFallback && this.hasConfiguredTurn()) {
+          peer.autoRelayFallback = true;
+          try {
+            peer.pc.setConfiguration(this.buildIceConfiguration(true));
+          } catch {
+            // Игнорируем
+          }
+        }
         void this.negotiateOffer(peer, true);
         if (peer.iceRestartAttempts < MAX_ICE_RESTART_ATTEMPTS) {
           this.scheduleIceRestart(peer, ICE_RESTART_RETRY_MS);
@@ -1179,6 +1262,10 @@ export class WebRtcMeshManager {
     const iceState = peer.pc.iceConnectionState;
 
     if (iceState === "connected" || iceState === "completed") {
+      if (peer.directConnectTimer !== null) {
+        window.clearTimeout(peer.directConnectTimer);
+        peer.directConnectTimer = null;
+      }
       if (peer.iceRestartTimer !== null) {
         window.clearTimeout(peer.iceRestartTimer);
         peer.iceRestartTimer = null;
@@ -1195,6 +1282,11 @@ export class WebRtcMeshManager {
       return;
     }
 
+    if (iceState === "checking") {
+      this.armDirectP2pTurnFallback(peer);
+      return;
+    }
+
     if (iceState === "disconnected" || iceState === "failed") {
       if (peer.scope === "call") {
         this.callbacks?.onPeerMetaChange(peer.peerId, {
@@ -1202,6 +1294,10 @@ export class WebRtcMeshManager {
           rttMs: 0,
           transportType: "unknown",
         });
+      }
+      // Если прямой P2P ещё не падал на TURN — форсируем быстрый переход на TURN за 2.5 с
+      if (!peer.autoRelayFallback && this.hasConfiguredTurn()) {
+        this.armDirectP2pTurnFallback(peer);
       }
       // Автоматический ICE Restart через 3 секунды простоя в disconnected/failed (критично для Starlink / CGNAT)
       this.scheduleIceRestart(peer, ICE_RESTART_DELAY_MS);
@@ -1276,6 +1372,10 @@ export class WebRtcMeshManager {
   }
 
   private teardownPeer(peer: ManagedPeer): void {
+    if (peer.directConnectTimer !== null) {
+      window.clearTimeout(peer.directConnectTimer);
+      peer.directConnectTimer = null;
+    }
     if (peer.iceRestartTimer !== null) {
       window.clearTimeout(peer.iceRestartTimer);
       peer.iceRestartTimer = null;

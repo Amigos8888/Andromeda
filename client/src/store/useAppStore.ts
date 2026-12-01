@@ -239,6 +239,8 @@ const storedNetwork = readStorage<Partial<NetworkSettings>>(
   STORAGE_KEYS.network,
   {}
 );
+const storedTurnUrls = (storedNetwork.turnUrls ?? "").trim();
+const needsDefaultTurnMigration = storedTurnUrls.length === 0;
 const initialNetwork: NetworkSettings = {
   ...DEFAULT_NETWORK_SETTINGS,
   ...storedNetwork,
@@ -246,7 +248,18 @@ const initialNetwork: NetworkSettings = {
     Array.isArray(storedNetwork.relays) && storedNetwork.relays.length > 0
       ? storedNetwork.relays
       : [...DEFAULT_NOSTR_RELAYS],
+  ...(needsDefaultTurnMigration
+    ? {
+        turnEnabled: true,
+        turnUrls: DEFAULT_NETWORK_SETTINGS.turnUrls,
+        turnUsername: DEFAULT_NETWORK_SETTINGS.turnUsername,
+        turnCredential: DEFAULT_NETWORK_SETTINGS.turnCredential,
+      }
+    : {}),
 };
+if (needsDefaultTurnMigration) {
+  writeStorage(STORAGE_KEYS.network, initialNetwork);
+}
 
 const initialStream: StreamQualityConfig = {
   ...DEFAULT_STREAM_CONFIG,
