@@ -56,6 +56,7 @@ const STORAGE_KEYS = {
   network: "sparta:network:v2",
   stream: "sparta:stream:v1",
   streamVolume: "sparta:streamVolume:v1",
+  peerVolumes: "sparta:peerVolumes:v1",
 } as const;
 
 const PRESENCE_STALE_MS = 70_000;
@@ -79,8 +80,12 @@ function writeStorage(key: string, value: unknown): void {
   }
 }
 
+function normKey(id: string): string {
+  return id.trim().toLowerCase();
+}
+
 function sameId(a: string, b: string): boolean {
-  return a.trim().toLowerCase() === b.trim().toLowerCase();
+  return normKey(a) === normKey(b);
 }
 
 export interface ToastNotice {
@@ -111,10 +116,12 @@ interface AppStoreState {
   pttHeld: boolean;
   speakingPeers: Record<string, boolean>;
   peerMeta: Record<string, PeerConnectionMeta>;
+  peerVolumes: Record<string, number>;
 
   localScreenStream: MediaStream | null;
   remoteScreens: Record<string, RemoteScreenStream>;
   focusedStreamPeerId: string | null;
+  streamViewerVisible: boolean;
 
   chatOpen: boolean;
   activeChatChannel: string;
@@ -185,6 +192,8 @@ interface AppStoreState {
   startScreenShare: (config: StreamQualityConfig) => Promise<void>;
   stopScreenShare: () => void;
   setFocusedStreamPeerId: (peerId: string | null) => void;
+  openStreamViewer: (peerId: string) => void;
+  setStreamViewerVisible: (visible: boolean) => void;
 
   setChatOpen: (open: boolean) => void;
   openDmChat: (friendUserId: string) => void;
@@ -244,6 +253,22 @@ const initialStream: StreamQualityConfig = {
   ...readStorage<Partial<StreamQualityConfig>>(STORAGE_KEYS.stream, {}),
 };
 const initialStreamVolume = readStorage<number>(STORAGE_KEYS.streamVolume, 100);
+const storedPeerVolumes = readStorage<Record<string, number>>(
+  STORAGE_KEYS.peerVolumes,
+  {}
+);
+const initialPeerVolumes: Record<string, number> = {};
+for (const [k, v] of Object.entries(storedPeerVolumes)) {
+  if (typeof v === "number" && Number.isFinite(v)) {
+    initialPeerVolumes[normKey(k)] = Math.max(0, Math.min(200, Math.round(v)));
+  }
+}
+for (const f of initialFriends) {
+  const k = normKey(f.userId);
+  if (initialPeerVolumes[k] === undefined) {
+    initialPeerVolumes[k] = f.volume;
+  }
+}
 
 let unlistenCleanup: Array<() => void> = [];
 let presenceSweepTimer: number | null = null;
@@ -300,10 +325,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   pttHeld: false,
   speakingPeers: {},
   peerMeta: {},
+  peerVolumes: initialPeerVolumes,
 
   localScreenStream: null,
   remoteScreens: {},
   focusedStreamPeerId: null,
+  streamViewerVisible: true,
 
   chatOpen: false,
   activeChatChannel: "call",
@@ -348,11 +375,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       void get().checkForUpdates(true);
     }, UPDATE_CHECK_INTERVAL_MS);
 
-    const volMap: Record<string, number> = {};
-    for (const f of get().friends) {
-      volMap[f.userId] = f.volume;
-    }
-    audioEngine.hydratePeerVolumes(volMap);
+    audioEngine.hydratePeerVolumes(get().peerVolumes);
     audioEngine.setStreamVolume(get().streamVolume);
     audioEngine.updateSettings(get().audioSettings);
 
@@ -539,14 +562,26 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   setFriendVolume: (userId, volume) => {
+    const key = normKey(userId);
     const clamped = Math.max(0, Math.min(200, Math.round(volume)));
     audioEngine.setPeerVolume(userId, clamped);
 
-    const nextFriends = get().friends.map((f) =>
-      sameId(f.userId, userId) ? { ...f, volume: clamped } : f
-    );
-    writeStorage(STORAGE_KEYS.friends, nextFriends);
-    set({ friends: nextFriends });
+    const nextPeerVolumes = {
+      ...get().peerVolumes,
+      [key]: clamped,
+    };
+    writeStorage(STORAGE_KEYS.peerVolumes, nextPeerVolumes);
+
+    const hasFriend = get().friends.some((f) => sameId(f.userId, userId));
+    if (hasFriend) {
+      const nextFriends = get().friends.map((f) =>
+        sameId(f.userId, userId) ? { ...f, volume: clamped } : f
+      );
+      writeStorage(STORAGE_KEYS.friends, nextFriends);
+      set({ peerVolumes: nextPeerVolumes, friends: nextFriends });
+    } else {
+      set({ peerVolumes: nextPeerVolumes });
+    }
   },
 
   refreshFriendsPresence: () => {
@@ -617,6 +652,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const st = get();
     const profile = st.profile;
     if (!profile) return;
+
+    void audioEngine
+      .ensureContext(st.audioSettings.outputDeviceId)
+      .then(() => audioEngine.resumeContextIfNeeded());
 
     if (st.connectionState !== "connected") {
       st.pushToast("Идет подключение к релеям Nostr, подождите секунду...", "info");
@@ -727,6 +766,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const st = get();
     const { incomingCall, profile } = st;
     if (!incomingCall || !profile) return;
+
+    // Разблокируем AudioContext прямо внутри пользовательского клика «Принять»
+    void audioEngine
+      .ensureContext(st.audioSettings.outputDeviceId)
+      .then(() => audioEngine.resumeContextIfNeeded());
 
     clearIncomingExpireTimer();
     soundFX.stopRingtone();
@@ -871,6 +915,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       localScreenStream: null,
       remoteScreens: {},
       focusedStreamPeerId: null,
+      streamViewerVisible: true,
       pttHeld: false,
     });
   },
@@ -922,6 +967,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set({
         localScreenStream: stream,
         focusedStreamPeerId: "__self__",
+        streamViewerVisible: true,
         streamConfigOpen: false,
       });
 
@@ -958,6 +1004,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setFocusedStreamPeerId: (peerId) => {
     set({ focusedStreamPeerId: peerId });
+  },
+
+  openStreamViewer: (peerId) => {
+    const key = peerId === "__self__" ? "__self__" : normKey(peerId);
+    set({
+      focusedStreamPeerId: key,
+      streamViewerVisible: true,
+    });
+  },
+
+  setStreamViewerVisible: (visible) => {
+    set({ streamViewerVisible: visible });
   },
 
   setChatOpen: (open) => {
@@ -1623,26 +1681,61 @@ function configureMeshForProfile(
     networkSettings: get().networkSettings,
     callbacks: {
       onPeerMetaChange: (peerId, meta) => {
+        const key = normKey(peerId);
         set((prev) => ({
-          peerMeta: { ...prev.peerMeta, [peerId]: meta },
+          peerMeta: { ...prev.peerMeta, [key]: meta },
         }));
       },
       onRemoteScreenAdded: (screen) => {
-        set((prev) => ({
-          remoteScreens: { ...prev.remoteScreens, [screen.peerId]: screen },
-          focusedStreamPeerId: prev.focusedStreamPeerId ?? screen.peerId,
-        }));
+        const key = normKey(screen.peerId);
+        set((prev) => {
+          const matchedParticipant = prev.participants.find((p) =>
+            sameId(p.userId, screen.peerId)
+          );
+          const matchedFriend = prev.friends.find((f) =>
+            sameId(f.userId, screen.peerId)
+          );
+          const resolvedName =
+            matchedParticipant?.nickname ??
+            matchedFriend?.nickname ??
+            screen.peerName;
+          const isNewStream = !prev.remoteScreens[key];
+
+          return {
+            remoteScreens: {
+              ...prev.remoteScreens,
+              [key]: {
+                ...screen,
+                peerId: key,
+                peerName: resolvedName,
+              },
+            },
+            participants: prev.participants.map((p) =>
+              sameId(p.userId, screen.peerId)
+                ? { ...p, screenSharing: true }
+                : p
+            ),
+            focusedStreamPeerId: prev.focusedStreamPeerId ?? key,
+            streamViewerVisible: isNewStream
+              ? prev.streamViewerVisible || !prev.focusedStreamPeerId
+              : prev.streamViewerVisible,
+          };
+        });
       },
       onRemoteScreenRemoved: (peerId) => {
+        const key = normKey(peerId);
         set((prev) => {
           const next = { ...prev.remoteScreens };
-          delete next[peerId];
+          delete next[key];
           const fallback =
             Object.keys(next)[0] ?? (prev.localScreenStream ? "__self__" : null);
           return {
             remoteScreens: next,
+            participants: prev.participants.map((p) =>
+              sameId(p.userId, peerId) ? { ...p, screenSharing: false } : p
+            ),
             focusedStreamPeerId:
-              prev.focusedStreamPeerId === peerId
+              prev.focusedStreamPeerId === key
                 ? fallback
                 : prev.focusedStreamPeerId,
           };

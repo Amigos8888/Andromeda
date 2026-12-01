@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import {
   Check,
   Copy,
+  Eye,
+  EyeOff,
   HeadphoneOff,
   MessageSquare,
   MicOff,
@@ -15,6 +17,7 @@ import {
 } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
 import { formatCallDuration, getInitials } from "../utils/identity";
+import { audioEngine } from "../webrtc/audioEngine";
 import { StreamPlayer } from "./StreamPlayer";
 
 export function CallStage() {
@@ -31,13 +34,18 @@ export function CallStage() {
   const deafened = useAppStore((s) => s.deafened);
   const speakingPeers = useAppStore((s) => s.speakingPeers);
   const peerMeta = useAppStore((s) => s.peerMeta);
+  const peerVolumes = useAppStore((s) => s.peerVolumes);
 
   const localScreenStream = useAppStore((s) => s.localScreenStream);
   const remoteScreens = useAppStore((s) => s.remoteScreens);
+  const focusedStreamPeerId = useAppStore((s) => s.focusedStreamPeerId);
+  const streamViewerVisible = useAppStore((s) => s.streamViewerVisible);
   const chatOpen = useAppStore((s) => s.chatOpen);
   const unreadByChannel = useAppStore((s) => s.unreadByChannel);
 
   const setFriendVolume = useAppStore((s) => s.setFriendVolume);
+  const openStreamViewer = useAppStore((s) => s.openStreamViewer);
+  const setStreamViewerVisible = useAppStore((s) => s.setStreamViewerVisible);
   const setInviteModalOpen = useAppStore((s) => s.setInviteModalOpen);
   const cancelOutgoingTarget = useAppStore((s) => s.cancelOutgoingTarget);
   const openCallChat = useAppStore((s) => s.openCallChat);
@@ -167,7 +175,10 @@ export function CallStage() {
     );
   }
 
-  const gridColsClass = hasAnyStream
+  const showStreamStage = hasAnyStream && streamViewerVisible;
+  const activeStreamList = Object.values(remoteScreens);
+
+  const gridColsClass = showStreamStage
     ? "flex gap-2.5 overflow-x-auto pb-1"
     : participants.length + pendingCallTargets.length <= 2
       ? "grid grid-cols-2 gap-4 max-w-3xl mx-auto w-full"
@@ -190,6 +201,26 @@ export function CallStage() {
         </div>
 
         <div className="flex items-center gap-2">
+          {hasAnyStream && (
+            <button
+              type="button"
+              onClick={() => setStreamViewerVisible(!streamViewerVisible)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/25"
+            >
+              {streamViewerVisible ? (
+                <>
+                  <EyeOff className="h-3.5 w-3.5" />
+                  Скрыть стрим
+                </>
+              ) : (
+                <>
+                  <Eye className="h-3.5 w-3.5" />
+                  Показать стрим
+                </>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setInviteModalOpen(true)}
@@ -221,30 +252,66 @@ export function CallStage() {
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
-        {hasAnyStream && <StreamPlayer />}
+        {showStreamStage && <StreamPlayer />}
+
+        {hasAnyStream && !streamViewerVisible && (
+          <div className="mx-auto flex w-full max-w-3xl shrink-0 items-center justify-between gap-3 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-2.5">
+            <div className="flex items-center gap-2 text-xs text-emerald-200">
+              <Monitor className="h-4 w-4 text-emerald-400" />
+              <span>
+                {activeStreamList.length > 0
+                  ? `В эфире: ${activeStreamList.map((s) => s.peerName).join(", ")}`
+                  : "Идёт ваша трансляция экрана (окно просмотра скрыто)"}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStreamViewerVisible(true)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#10b981] px-3 py-1.5 text-xs font-semibold text-[#06150f] transition hover:bg-emerald-400"
+            >
+              <Eye className="h-3.5 w-3.5" />
+              Показать стрим
+            </button>
+          </div>
+        )}
 
         <div
           className={`${gridColsClass} ${
-            hasAnyStream ? "shrink-0" : "my-auto"
+            showStreamStage ? "shrink-0" : "my-auto"
           }`}
         >
           {participants.map((p) => {
+            const normId = p.userId.trim().toLowerCase();
             const isSelf =
               profile !== null &&
-              p.userId.toLowerCase() === profile.userId.toLowerCase();
+              normId === profile.userId.trim().toLowerCase();
             const isSpeaking = isSelf
               ? Boolean(speakingPeers["__self__"])
-              : Boolean(speakingPeers[p.userId]);
+              : Boolean(speakingPeers[normId] ?? speakingPeers[p.userId]);
             const isMuted = isSelf ? muted : p.muted;
             const isDeafened = isSelf ? deafened : p.deafened;
+            const remoteScreen = !isSelf
+              ? (remoteScreens[normId] ?? remoteScreens[p.userId] ?? null)
+              : null;
+            const canWatchStream = isSelf
+              ? Boolean(localScreenStream)
+              : Boolean(remoteScreen);
             const isStreaming = isSelf
               ? Boolean(localScreenStream)
-              : p.screenSharing || Boolean(remoteScreens[p.userId]);
-            const meta = peerMeta[p.userId];
+              : p.screenSharing || Boolean(remoteScreen);
+            const streamTargetKey = isSelf ? "__self__" : normId;
+            const isWatchingThisStream =
+              showStreamStage &&
+              (focusedStreamPeerId === streamTargetKey ||
+                (!focusedStreamPeerId &&
+                  activeStreamList[0]?.peerId === streamTargetKey));
+
+            const meta = peerMeta[normId] ?? peerMeta[p.userId];
             const friendRecord = friends.find(
-              (f) => f.userId.toLowerCase() === p.userId.toLowerCase()
+              (f) => f.userId.trim().toLowerCase() === normId
             );
-            const peerVolume = friendRecord?.volume ?? 100;
+            const peerVolume =
+              peerVolumes[normId] ?? friendRecord?.volume ?? 100;
 
             return (
               <div
@@ -252,17 +319,17 @@ export function CallStage() {
                 className={`relative flex flex-col items-center justify-between rounded-2xl border border-white/[0.06] bg-[#14171c] transition duration-150 ${
                   isSpeaking ? "speaking-card" : ""
                 } ${
-                  hasAnyStream
-                    ? "w-48 shrink-0 px-3 py-3"
-                    : "min-h-[210px] px-5 py-6"
+                  showStreamStage
+                    ? "w-56 shrink-0 px-3 py-3"
+                    : "min-h-[220px] px-5 py-6"
                 }`}
               >
-                <div className="flex w-full items-center justify-between text-[11px]">
+                <div className="flex w-full items-center justify-between gap-2 text-[11px]">
                   <div className="flex items-center gap-1.5">
                     {isStreaming && (
-                      <span className="inline-flex items-center gap-1 rounded-md bg-[#3b82f6]/15 px-1.5 py-0.5 font-medium text-blue-400">
-                        <Monitor className="h-3 w-3" />
-                        LIVE
+                      <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                        В эфире
                       </span>
                     )}
                   </div>
@@ -292,7 +359,7 @@ export function CallStage() {
                   <div
                     className={`flex items-center justify-center rounded-full font-semibold text-white transition-all duration-150 ${
                       isSpeaking ? "speaking-ring scale-[1.03]" : ""
-                    } ${hasAnyStream ? "h-11 w-11 text-sm" : "h-20 w-20 text-xl"}`}
+                    } ${showStreamStage ? "h-11 w-11 text-sm" : "h-20 w-20 text-xl"}`}
                     style={{ backgroundColor: p.avatarColor }}
                   >
                     {getInitials(p.nickname)}
@@ -308,17 +375,58 @@ export function CallStage() {
                       <HeadphoneOff className="h-3.5 w-3.5 text-red-400" />
                     )}
                   </div>
+
+                  {canWatchStream && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isWatchingThisStream) {
+                          setStreamViewerVisible(false);
+                        } else {
+                          openStreamViewer(streamTargetKey);
+                        }
+                      }}
+                      className={`relative z-20 mt-2 inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                        isWatchingThisStream
+                          ? "border border-white/10 bg-white/[0.06] text-zinc-200 hover:bg-white/[0.12]"
+                          : "bg-[#10b981] text-[#06150f] shadow-[0_0_12px_rgba(16,185,129,0.35)] hover:bg-emerald-400"
+                      }`}
+                    >
+                      {isWatchingThisStream ? (
+                        <>
+                          <EyeOff className="h-3 w-3" />
+                          Скрыть стрим
+                        </>
+                      ) : (
+                        <>
+                          <Monitor className="h-3 w-3" />
+                          Смотреть стрим
+                        </>
+                      )}
+                    </button>
+                  )}
                 </div>
 
                 {!isSelf ? (
-                  <div className="mt-2 flex w-full items-center gap-2 rounded-lg bg-[#0d0f12]/80 px-2.5 py-1.5">
+                  <div
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
+                      void audioEngine.resumeContextIfNeeded();
+                    }}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      void audioEngine.resumeContextIfNeeded();
+                    }}
+                    className="pointer-events-auto relative z-30 mt-2 flex w-full items-center gap-2 rounded-lg border border-white/[0.05] bg-[#0d0f12]/95 px-2.5 py-1.5"
+                  >
                     <button
                       type="button"
-                      onClick={() =>
-                        setFriendVolume(p.userId, peerVolume > 0 ? 0 : 100)
-                      }
+                      onClick={() => {
+                        void audioEngine.resumeContextIfNeeded();
+                        setFriendVolume(p.userId, peerVolume > 0 ? 0 : 100);
+                      }}
                       title="Заглушить / вернуть громкость"
-                      className="text-zinc-400 transition hover:text-zinc-100"
+                      className="shrink-0 text-zinc-400 transition hover:text-zinc-100"
                     >
                       {peerVolume === 0 ? (
                         <VolumeX className="h-3.5 w-3.5 text-red-400" />
@@ -330,14 +438,23 @@ export function CallStage() {
                       type="range"
                       min={0}
                       max={200}
-                      step={5}
+                      step={1}
                       value={peerVolume}
-                      onChange={(e) =>
-                        setFriendVolume(p.userId, Number(e.target.value))
-                      }
-                      className="sparta-range flex-1"
+                      aria-label={`Громкость ${p.nickname}`}
+                      onInput={(e) => {
+                        void audioEngine.resumeContextIfNeeded();
+                        setFriendVolume(
+                          p.userId,
+                          Number((e.target as HTMLInputElement).value)
+                        );
+                      }}
+                      onChange={(e) => {
+                        void audioEngine.resumeContextIfNeeded();
+                        setFriendVolume(p.userId, Number(e.target.value));
+                      }}
+                      className="sparta-range pointer-events-auto relative z-30 min-w-0 flex-1 cursor-pointer"
                     />
-                    <span className="w-8 text-right font-mono text-[10px] text-zinc-400">
+                    <span className="w-9 shrink-0 text-right font-mono text-[10px] text-zinc-300">
                       {peerVolume}%
                     </span>
                   </div>
@@ -361,9 +478,9 @@ export function CallStage() {
               <div
                 key={targetId}
                 className={`relative flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.1] bg-[#14171c]/50 ${
-                  hasAnyStream
-                    ? "w-48 shrink-0 px-3 py-3"
-                    : "min-h-[210px] px-5 py-6"
+                  showStreamStage
+                    ? "w-56 shrink-0 px-3 py-3"
+                    : "min-h-[220px] px-5 py-6"
                 }`}
               >
                 <button

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  EyeOff,
   Maximize2,
   Minimize2,
   Monitor,
@@ -9,6 +10,7 @@ import {
 } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
 import type { StreamTelemetry } from "../types/app";
+import { audioEngine } from "../webrtc/audioEngine";
 import { meshManager } from "../webrtc/meshManager";
 
 export function StreamPlayer() {
@@ -18,6 +20,7 @@ export function StreamPlayer() {
   const streamVolume = useAppStore((s) => s.streamVolume);
 
   const setFocusedStreamPeerId = useAppStore((s) => s.setFocusedStreamPeerId);
+  const setStreamViewerVisible = useAppStore((s) => s.setStreamViewerVisible);
   const setStreamVolume = useAppStore((s) => s.setStreamVolume);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -44,10 +47,26 @@ export function StreamPlayer() {
   useEffect(() => {
     const videoEl = videoRef.current;
     if (!videoEl || !activeStream) return;
+
+    const ensurePlay = () => {
+      videoEl.play().catch(() => {});
+    };
+
     videoEl.srcObject = activeStream;
     videoEl.muted = true; // Звук стрима идет через AudioEngine с отдельной громкостью 0–200%
-    videoEl.play().catch(() => {});
+    ensurePlay();
+
+    videoEl.addEventListener("loadedmetadata", ensurePlay);
+    const videoTracks = activeStream.getVideoTracks();
+    for (const track of videoTracks) {
+      track.addEventListener("unmute", ensurePlay);
+    }
+
     return () => {
+      videoEl.removeEventListener("loadedmetadata", ensurePlay);
+      for (const track of videoTracks) {
+        track.removeEventListener("unmute", ensurePlay);
+      }
       videoEl.srcObject = null;
     };
   }, [activeStream]);
@@ -135,9 +154,9 @@ export function StreamPlayer() {
         className="h-full w-full object-contain"
       />
 
-      {/* Верхняя панель: переключатель стримов и телеметрия */}
-      <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/80 via-black/35 to-transparent p-3 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
-        <div className="pointer-events-auto flex items-center gap-1.5">
+      {/* Верхняя панель: переключатель стримов, телеметрия и кнопка «Скрыть» */}
+      <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/40 to-transparent p-3 transition-opacity duration-200">
+        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
           {allStreamSources.map((src) => (
             <button
               key={src.id}
@@ -155,38 +174,59 @@ export function StreamPlayer() {
           ))}
         </div>
 
-        {telemetry && telemetry.width > 0 && (
-          <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 font-mono text-[11px] text-zinc-200 backdrop-blur-md">
-            <span>
-              {telemetry.width}×{telemetry.height}
-            </span>
-            <span className="text-zinc-500">•</span>
-            <span className="text-[#10b981]">{telemetry.fps} FPS</span>
-            <span className="text-zinc-500">•</span>
-            <span>{telemetry.bitrateMbps.toFixed(1)} Mbps</span>
-            <span className="text-zinc-500">•</span>
-            <span>{telemetry.codec}</span>
-            {telemetry.rttMs > 0 && (
-              <>
-                <span className="text-zinc-500">•</span>
-                <span>
-                  {telemetry.transportType === "turn" ? "TURN" : "P2P"}{" "}
-                  {telemetry.rttMs}ms
-                </span>
-              </>
-            )}
-          </div>
-        )}
+        <div className="pointer-events-auto flex items-center gap-2">
+          {telemetry && telemetry.width > 0 && (
+            <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 font-mono text-[11px] text-zinc-200 backdrop-blur-md">
+              <span>
+                {telemetry.width}×{telemetry.height}
+              </span>
+              <span className="text-zinc-500">•</span>
+              <span className="text-[#10b981]">{telemetry.fps} FPS</span>
+              <span className="text-zinc-500">•</span>
+              <span>{telemetry.bitrateMbps.toFixed(1)} Mbps</span>
+              <span className="text-zinc-500">•</span>
+              <span>{telemetry.codec}</span>
+              {telemetry.rttMs > 0 && (
+                <>
+                  <span className="text-zinc-500">•</span>
+                  <span>
+                    {telemetry.transportType === "turn" ? "TURN" : "P2P"}{" "}
+                    {telemetry.rttMs}ms
+                  </span>
+                </>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setStreamViewerVisible(false)}
+            title="Скрыть окно просмотра стрима"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 text-xs font-medium text-zinc-200 backdrop-blur-md transition hover:bg-black/90"
+          >
+            <EyeOff className="h-3.5 w-3.5" />
+            Скрыть
+          </button>
+        </div>
       </div>
 
       {/* Нижняя панель управления стримом: отдельный ползунок громкости, PiP и Fullscreen */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/85 via-black/40 to-transparent p-3 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
-        <div className="pointer-events-auto flex items-center gap-2.5 rounded-xl border border-white/10 bg-black/70 px-3 py-1.5 backdrop-blur-md">
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 transition-opacity duration-200">
+        <div
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            void audioEngine.resumeContextIfNeeded();
+          }}
+          className="pointer-events-auto relative z-30 flex items-center gap-2.5 rounded-xl border border-white/10 bg-black/75 px-3 py-1.5 backdrop-blur-md"
+        >
           {!isLocal ? (
             <>
               <button
                 type="button"
-                onClick={() => setStreamVolume(streamVolume > 0 ? 0 : 100)}
+                onClick={() => {
+                  void audioEngine.resumeContextIfNeeded();
+                  setStreamVolume(streamVolume > 0 ? 0 : 100);
+                }}
                 title="Громкость звука стрима"
                 className="text-zinc-300 transition hover:text-white"
               >
@@ -200,10 +240,18 @@ export function StreamPlayer() {
                 type="range"
                 min={0}
                 max={200}
-                step={5}
+                step={1}
                 value={streamVolume}
-                onChange={(e) => setStreamVolume(Number(e.target.value))}
-                className="sparta-range w-24"
+                aria-label="Громкость звука трансляции"
+                onInput={(e) => {
+                  void audioEngine.resumeContextIfNeeded();
+                  setStreamVolume(Number((e.target as HTMLInputElement).value));
+                }}
+                onChange={(e) => {
+                  void audioEngine.resumeContextIfNeeded();
+                  setStreamVolume(Number(e.target.value));
+                }}
+                className="sparta-range pointer-events-auto relative z-30 w-24 cursor-pointer"
               />
               <span className="w-9 text-right font-mono text-[11px] text-zinc-300">
                 {streamVolume}%
@@ -234,12 +282,18 @@ export function StreamPlayer() {
             type="button"
             onClick={() => void toggleFullscreen()}
             title={isFullscreen ? "Выйти из полного экрана" : "На весь экран"}
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-black/70 text-zinc-200 backdrop-blur-md transition hover:bg-black/90"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-black/70 px-2.5 text-xs font-medium text-zinc-200 backdrop-blur-md transition hover:bg-black/90"
           >
             {isFullscreen ? (
-              <Minimize2 className="h-4 w-4" />
+              <>
+                <Minimize2 className="h-3.5 w-3.5" />
+                <span>Свернуть</span>
+              </>
             ) : (
-              <Maximize2 className="h-4 w-4" />
+              <>
+                <Maximize2 className="h-3.5 w-3.5" />
+                <span>На весь экран</span>
+              </>
             )}
           </button>
         </div>

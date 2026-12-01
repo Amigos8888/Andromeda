@@ -31,6 +31,10 @@ const VAD_INTERVAL_MS = 35; // ~28 Гц — плавная обводка при
 const REMOTE_VAD_THRESHOLD_DB = -46;
 const VAD_HANG_MS = 220;
 
+function normalizePeerKey(peerId: string): string {
+  return peerId.trim().toLowerCase();
+}
+
 function computeRmsDb(samples: Float32Array): number {
   let sumSq = 0;
   for (let i = 0; i < samples.length; i += 1) {
@@ -116,7 +120,11 @@ export class AudioEngine {
     }
 
     if (this.ctx.state === "suspended") {
-      await this.ctx.resume();
+      try {
+        await this.ctx.resume();
+      } catch {
+        // Повторно активируем при следующем пользовательском действии
+      }
     }
 
     if (outputDeviceId) {
@@ -124,6 +132,31 @@ export class AudioEngine {
     }
 
     return this.ctx;
+  }
+
+  /**
+   * Явно возобновляет AudioContext (критично для WebView2 при входящих звонках
+   * и при перетаскивании ползунка громкости) и перезапускает muted-помпы потоков.
+   */
+  public async resumeContextIfNeeded(): Promise<void> {
+    if (this.ctx && this.ctx.state === "suspended") {
+      try {
+        await this.ctx.resume();
+      } catch {
+        // Игнорируем отказ до следующего клика
+      }
+    }
+
+    for (const chain of this.remoteVoices.values()) {
+      if (chain.pumpAudioEl.paused && chain.pumpAudioEl.srcObject) {
+        chain.pumpAudioEl.play().catch(() => {});
+      }
+    }
+    for (const chain of this.remoteStreamAudios.values()) {
+      if (chain.pumpAudioEl.paused && chain.pumpAudioEl.srcObject) {
+        chain.pumpAudioEl.play().catch(() => {});
+      }
+    }
   }
 
   /**
@@ -303,10 +336,14 @@ export class AudioEngine {
     peerId: string,
     stream: MediaStream
   ): Promise<void> {
-    this.detachRemoteVoice(peerId);
+    const key = normalizePeerKey(peerId);
+    this.detachRemoteVoice(key);
 
     const ctx = await this.ensureContext(this.settings?.outputDeviceId);
     if (!this.masterOutputGain) return;
+    if (ctx.state === "suspended") {
+      await ctx.resume().catch(() => {});
+    }
 
     // Workaround для бага Chromium/WebView2: без привязки к muted <audio>
     // createMediaStreamSource для удаленного WebRTC-потока выдает тишину.
@@ -315,12 +352,12 @@ export class AudioEngine {
     pumpEl.muted = true;
     pumpEl.autoplay = true;
     pumpEl.play().catch(() => {
-      // Autoplay разрешен флагом WebView2; в dev-браузере активируется при первом клике
+      // Autoplay разрешен флагом WebView2; дополнительно активируется при клике/движении ползунка
     });
 
     const source = ctx.createMediaStreamSource(stream);
     const gain = ctx.createGain();
-    const savedVol = this.peerVolumes.get(peerId) ?? 100;
+    const savedVol = this.peerVolumes.get(key) ?? 100;
     gain.gain.value = Math.max(0, Math.min(2, savedVol / 100));
 
     const analyser = ctx.createAnalyser();
@@ -331,8 +368,8 @@ export class AudioEngine {
     gain.connect(analyser);
     gain.connect(this.masterOutputGain);
 
-    this.remoteVoices.set(peerId, {
-      peerId,
+    this.remoteVoices.set(key, {
+      peerId: key,
       stream,
       pumpAudioEl: pumpEl,
       source,
@@ -347,7 +384,8 @@ export class AudioEngine {
   }
 
   public detachRemoteVoice(peerId: string): void {
-    const chain = this.remoteVoices.get(peerId);
+    const key = normalizePeerKey(peerId);
+    const chain = this.remoteVoices.get(key);
     if (!chain) return;
 
     chain.source.disconnect();
@@ -356,7 +394,7 @@ export class AudioEngine {
     chain.pumpAudioEl.pause();
     chain.pumpAudioEl.srcObject = null;
 
-    this.remoteVoices.delete(peerId);
+    this.remoteVoices.delete(key);
     this.emitSpeakingIfChanged();
 
     if (this.remoteVoices.size === 0 && !this.localAnalyser) {
@@ -368,18 +406,33 @@ export class AudioEngine {
    * Устанавливает индивидуальную громкость друга от 0% до 200%.
    */
   public setPeerVolume(peerId: string, volumePercent: number): void {
+    const key = normalizePeerKey(peerId);
     const clamped = Math.max(0, Math.min(200, Math.round(volumePercent)));
-    this.peerVolumes.set(peerId, clamped);
+    this.peerVolumes.set(key, clamped);
 
-    const chain = this.remoteVoices.get(peerId);
+    void this.resumeContextIfNeeded();
+
+    const chain = this.remoteVoices.get(key);
     if (chain && this.ctx) {
-      chain.gain.gain.setTargetAtTime(clamped / 100, this.ctx.currentTime, 0.015);
+      const targetGain = clamped / 100;
+      if (this.ctx.state === "running") {
+        chain.gain.gain.cancelScheduledValues(this.ctx.currentTime);
+        chain.gain.gain.setTargetAtTime(targetGain, this.ctx.currentTime, 0.015);
+      } else {
+        chain.gain.gain.value = targetGain;
+      }
     }
   }
 
   public hydratePeerVolumes(volumes: Record<string, number>): void {
     for (const [peerId, vol] of Object.entries(volumes)) {
-      this.setPeerVolume(peerId, vol);
+      const key = normalizePeerKey(peerId);
+      const clamped = Math.max(0, Math.min(200, Math.round(vol)));
+      this.peerVolumes.set(key, clamped);
+      const chain = this.remoteVoices.get(key);
+      if (chain && this.ctx) {
+        chain.gain.gain.value = clamped / 100;
+      }
     }
   }
 
@@ -390,10 +443,14 @@ export class AudioEngine {
     peerId: string,
     stream: MediaStream
   ): Promise<void> {
-    this.detachRemoteStreamAudio(peerId);
+    const key = normalizePeerKey(peerId);
+    this.detachRemoteStreamAudio(key);
 
     const ctx = await this.ensureContext(this.settings?.outputDeviceId);
     if (!this.masterOutputGain) return;
+    if (ctx.state === "suspended") {
+      await ctx.resume().catch(() => {});
+    }
 
     const pumpEl = document.createElement("audio");
     pumpEl.srcObject = stream;
@@ -408,8 +465,8 @@ export class AudioEngine {
     source.connect(gain);
     gain.connect(this.masterOutputGain);
 
-    this.remoteStreamAudios.set(peerId, {
-      peerId,
+    this.remoteStreamAudios.set(key, {
+      peerId: key,
       stream,
       pumpAudioEl: pumpEl,
       source,
@@ -418,27 +475,36 @@ export class AudioEngine {
   }
 
   public detachRemoteStreamAudio(peerId: string): void {
-    const chain = this.remoteStreamAudios.get(peerId);
+    const key = normalizePeerKey(peerId);
+    const chain = this.remoteStreamAudios.get(key);
     if (!chain) return;
 
     chain.source.disconnect();
     chain.gain.disconnect();
     chain.pumpAudioEl.pause();
     chain.pumpAudioEl.srcObject = null;
-    this.remoteStreamAudios.delete(peerId);
+    this.remoteStreamAudios.delete(key);
   }
 
   public setStreamVolume(volumePercent: number): void {
     const clamped = Math.max(0, Math.min(200, Math.round(volumePercent)));
     this.streamVolume = clamped;
 
+    void this.resumeContextIfNeeded();
+
     if (this.ctx) {
+      const targetGain = clamped / 100;
       for (const chain of this.remoteStreamAudios.values()) {
-        chain.gain.gain.setTargetAtTime(
-          clamped / 100,
-          this.ctx.currentTime,
-          0.015
-        );
+        if (this.ctx.state === "running") {
+          chain.gain.gain.cancelScheduledValues(this.ctx.currentTime);
+          chain.gain.gain.setTargetAtTime(
+            targetGain,
+            this.ctx.currentTime,
+            0.015
+          );
+        } else {
+          chain.gain.gain.value = targetGain;
+        }
       }
     }
   }

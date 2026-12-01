@@ -128,16 +128,30 @@ export function SettingsModal() {
       .map((s) => s.trim())
       .filter((s) => s.startsWith("wss://") || s.startsWith("ws://"));
 
+    const cleanedTurnUrls = turnUrls.trim();
+    const hasTurnUrl = cleanedTurnUrls
+      .split(/[\n,;]+/)
+      .map((s) => s.trim().replace(/^['"]+|['"]+$/g, ""))
+      .some((s) => /^turns?:/i.test(s));
+
+    if (forceRelay && !hasTurnUrl) {
+      pushToast(
+        "Для режима Starlink / Force TURN Relay укажите хотя бы один TURN URL (turn: или turns:)",
+        "error"
+      );
+      return;
+    }
+
     updateNetworkSettings({
       relays:
         parsedRelays.length > 0 ? parsedRelays : [...DEFAULT_NOSTR_RELAYS],
-      turnEnabled,
-      turnUrls: turnUrls.trim(),
+      turnEnabled: turnEnabled || forceRelay,
+      turnUrls: cleanedTurnUrls,
       turnUsername: turnUsername.trim(),
       turnCredential: turnCredential.trim(),
       forceRelay,
     });
-    pushToast("Настройки релеев и TURN сохранены", "success");
+    pushToast("Настройки релеев и TURN сохранены и применены", "success");
   };
 
   const handleResetRelays = () => {
@@ -586,13 +600,31 @@ export function SettingsModal() {
                   </div>
                 )}
 
-                <label className="flex cursor-pointer items-center justify-between border-t border-white/[0.06] pt-2.5 text-xs text-zinc-400">
-                  <span>Принудительный TURN Relay (скрыть IP / тест TURN)</span>
+                <label className="flex cursor-pointer items-start justify-between gap-3 border-t border-white/[0.06] pt-3 text-xs text-zinc-200">
+                  <div>
+                    <div className="font-medium text-zinc-200">
+                      Режим совместимости со Starlink / CGNAT (Force TURN Relay)
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-zinc-500">
+                      Принудительно передаёт{" "}
+                      <span className="font-mono text-zinc-400">
+                        iceTransportPolicy: &apos;relay&apos;
+                      </span>{" "}
+                      и маршрутизирует звонок через ваш TURN-сервер без потерь
+                      при смене спутника или Symmetric NAT.
+                    </p>
+                  </div>
                   <input
                     type="checkbox"
                     checked={forceRelay}
-                    onChange={(e) => setForceRelay(e.target.checked)}
-                    className="h-4 w-4 accent-amber-500"
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setForceRelay(next);
+                      if (next && !turnEnabled) {
+                        setTurnEnabled(true);
+                      }
+                    }}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-amber-500"
                   />
                 </label>
               </div>

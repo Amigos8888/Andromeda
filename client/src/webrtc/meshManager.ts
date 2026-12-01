@@ -34,6 +34,14 @@ const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
   },
 ];
 
+const ICE_RESTART_DELAY_MS = 3_000;
+const ICE_RESTART_RETRY_MS = 6_000;
+const MAX_ICE_RESTART_ATTEMPTS = 5;
+
+function peerKey(peerId: string): string {
+  return peerId.trim().toLowerCase();
+}
+
 export interface MeshManagerCallbacks {
   onPeerMetaChange: (peerId: string, meta: PeerConnectionMeta) => void;
   onRemoteScreenAdded: (screen: RemoteScreenStream) => void;
@@ -60,6 +68,9 @@ interface ManagedPeer {
   makingOffer: boolean;
   ignoreOffer: boolean;
   isSettingRemoteAnswerPending: boolean;
+  suppressNegotiation: boolean;
+  needsRenegotiation: boolean;
+  pendingIceRestart: boolean;
   pendingIceCandidates: RTCIceCandidateInit[];
   dataChannel: RTCDataChannel | null;
   dataSession: P2PDataChannelSession | null;
@@ -71,6 +82,7 @@ interface ManagedPeer {
   remoteScreenStream: MediaStream | null;
   remoteScreenAudioStreamId: string | null;
   iceRestartTimer: number | null;
+  iceRestartAttempts: number;
   statsSnapshot: StatsSnapshot | null;
 }
 
@@ -122,27 +134,65 @@ export class WebRtcMeshManager {
     audioSettings: AudioSettings,
     networkSettings: NetworkSettings
   ): void {
+    const prevNet = this.networkSettings;
     this.audioSettings = audioSettings;
     this.networkSettings = networkSettings;
     audioEngine.updateSettings(audioSettings);
+
+    const iceConfigChanged =
+      prevNet !== null &&
+      (prevNet.turnEnabled !== networkSettings.turnEnabled ||
+        prevNet.turnUrls !== networkSettings.turnUrls ||
+        prevNet.turnUsername !== networkSettings.turnUsername ||
+        prevNet.turnCredential !== networkSettings.turnCredential ||
+        prevNet.forceRelay !== networkSettings.forceRelay);
+
+    if (iceConfigChanged && this.callPeers.size > 0) {
+      const nextConfig = this.buildIceConfiguration();
+      for (const peer of this.callPeers.values()) {
+        if (peer.pc.signalingState === "closed") continue;
+        try {
+          peer.pc.setConfiguration(nextConfig);
+        } catch (err) {
+          console.warn(`Не удалось обновить ICE-конфигурацию для ${peer.peerId}:`, err);
+        }
+        void this.negotiateOffer(peer, true);
+      }
+    }
   }
 
   public buildIceConfiguration(): RTCConfiguration {
     const iceServers: RTCIceServer[] = [...DEFAULT_STUN_SERVERS];
+    let hasCustomTurn = false;
 
-    // Резервный TURN-сервер из настроек пользователя (Metered.ca / Cloudflare TURN / coturn)
+    // Объединяем базовые STUN-серверы и пользовательские TURN/STUN из настроек (Starlink / CGNAT / Symmetric NAT)
     const net = this.networkSettings;
-    if (net?.turnEnabled && net.turnUrls.trim()) {
-      const urls = net.turnUrls
-        .split(/[\n,]+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
-      if (urls.length > 0) {
-        iceServers.push({
-          urls,
-          username: net.turnUsername.trim() || undefined,
-          credential: net.turnCredential.trim() || undefined,
-        });
+    const rawTurnUrls = net?.turnUrls.trim() ?? "";
+    if (net && (net.turnEnabled || net.forceRelay) && rawTurnUrls.length > 0) {
+      const parsedUrls = rawTurnUrls
+        .split(/[\n,;]+/)
+        .map((s) => s.trim().replace(/^['"]+|['"]+$/g, ""))
+        .filter((s) => /^(turn|turns|stun|stuns):/i.test(s));
+
+      const turnUrls = parsedUrls.filter((u) => /^turns?:/i.test(u));
+      const customStunUrls = parsedUrls.filter((u) => /^stuns?:/i.test(u));
+
+      if (customStunUrls.length > 0) {
+        iceServers.push({ urls: customStunUrls });
+      }
+
+      if (turnUrls.length > 0) {
+        hasCustomTurn = true;
+        const turnEntry: RTCIceServer = { urls: turnUrls };
+        const username = net.turnUsername.trim();
+        const credential = net.turnCredential.trim();
+        if (username) {
+          turnEntry.username = username;
+        }
+        if (credential) {
+          turnEntry.credential = credential;
+        }
+        iceServers.push(turnEntry);
       }
     }
 
@@ -151,7 +201,7 @@ export class WebRtcMeshManager {
       iceCandidatePoolSize: 4,
       bundlePolicy: "max-bundle",
       rtcpMuxPolicy: "require",
-      iceTransportPolicy: net?.forceRelay ? "relay" : "all",
+      iceTransportPolicy: net?.forceRelay && hasCustomTurn ? "relay" : "all",
     };
   }
 
@@ -188,13 +238,14 @@ export class WebRtcMeshManager {
   }
 
   public removeCallPeer(peerId: string): void {
-    const peer = this.callPeers.get(peerId);
+    const key = peerKey(peerId);
+    const peer = this.callPeers.get(key);
     if (!peer) return;
     this.teardownPeer(peer);
-    this.callPeers.delete(peerId);
-    audioEngine.detachRemoteVoice(peerId);
-    audioEngine.detachRemoteStreamAudio(peerId);
-    this.callbacks?.onRemoteScreenRemoved(peerId);
+    this.callPeers.delete(key);
+    audioEngine.detachRemoteVoice(peer.peerId);
+    audioEngine.detachRemoteStreamAudio(peer.peerId);
+    this.callbacks?.onRemoteScreenRemoved(peer.peerId);
   }
 
   public leaveCallRoom(): void {
@@ -254,7 +305,7 @@ export class WebRtcMeshManager {
     }
 
     for (const peer of this.callPeers.values()) {
-      await this.attachLocalScreenToPeer(peer, stream, config);
+      await this.attachLocalScreenToPeer(peer, stream, config, true);
     }
 
     return stream;
@@ -268,23 +319,35 @@ export class WebRtcMeshManager {
     this.localScreenConfig = null;
 
     for (const peer of this.callPeers.values()) {
-      if (peer.screenVideoSender) {
-        try {
-          peer.pc.removeTrack(peer.screenVideoSender);
-        } catch {
-          // Игнорируем
+      let removedAny = false;
+      peer.suppressNegotiation = true;
+      try {
+        if (peer.screenVideoSender) {
+          try {
+            peer.pc.removeTrack(peer.screenVideoSender);
+            removedAny = true;
+          } catch {
+            // Игнорируем
+          }
+          peer.screenVideoSender = null;
         }
-        peer.screenVideoSender = null;
-      }
-      if (peer.screenAudioSender) {
-        try {
-          peer.pc.removeTrack(peer.screenAudioSender);
-        } catch {
-          // Игнорируем
+        if (peer.screenAudioSender) {
+          try {
+            peer.pc.removeTrack(peer.screenAudioSender);
+            removedAny = true;
+          } catch {
+            // Игнорируем
+          }
+          peer.screenAudioSender = null;
         }
-        peer.screenAudioSender = null;
+      } finally {
+        peer.suppressNegotiation = false;
       }
+
       peer.dataSession?.sendStreamMeta(null, false);
+      if (removedAny && peer.pc.signalingState !== "closed") {
+        void this.negotiateOffer(peer);
+      }
     }
 
     for (const track of stream.getTracks()) {
@@ -303,7 +366,8 @@ export class WebRtcMeshManager {
   ): void {
     if (peerId.toLowerCase() === this.localUserId.toLowerCase()) return;
 
-    const existing = this.dmPeers.get(peerId);
+    const key = peerKey(peerId);
+    const existing = this.dmPeers.get(key);
     if (
       existing &&
       existing.pc.connectionState !== "failed" &&
@@ -314,7 +378,7 @@ export class WebRtcMeshManager {
 
     if (existing) {
       this.teardownPeer(existing);
-      this.dmPeers.delete(peerId);
+      this.dmPeers.delete(key);
     }
 
     if (initiateSignal) {
@@ -333,9 +397,10 @@ export class WebRtcMeshManager {
   }
 
   public isDmConnected(peerId: string): boolean {
-    const callPeer = this.callPeers.get(peerId);
+    const key = peerKey(peerId);
+    const callPeer = this.callPeers.get(key);
     if (callPeer?.dataSession?.isOpen()) return true;
-    const dmPeer = this.dmPeers.get(peerId);
+    const dmPeer = this.dmPeers.get(key);
     return Boolean(dmPeer?.dataSession?.isOpen());
   }
 
@@ -534,7 +599,7 @@ export class WebRtcMeshManager {
       return res.telemetry;
     }
 
-    const peer = this.callPeers.get(peerId);
+    const peer = this.callPeers.get(peerKey(peerId));
     if (!peer) return null;
     const res = await collectStreamTelemetry(
       peer.pc,
@@ -556,11 +621,12 @@ export class WebRtcMeshManager {
   private resolveDirectDataSession(
     peerId: string
   ): P2PDataChannelSession | null {
-    const dmPeer = this.dmPeers.get(peerId);
+    const key = peerKey(peerId);
+    const dmPeer = this.dmPeers.get(key);
     if (dmPeer?.dataSession?.isOpen()) {
       return dmPeer.dataSession;
     }
-    const callPeer = this.callPeers.get(peerId);
+    const callPeer = this.callPeers.get(key);
     if (callPeer?.dataSession?.isOpen()) {
       return callPeer.dataSession;
     }
@@ -572,14 +638,15 @@ export class WebRtcMeshManager {
     peerId: string,
     peerName: string
   ): ManagedPeer {
-    const existing = this.callPeers.get(peerId);
+    const key = peerKey(peerId);
+    const existing = this.callPeers.get(key);
     if (existing && existing.roomId === roomId) {
       existing.peerName = peerName;
       return existing;
     }
     if (existing) {
       this.teardownPeer(existing);
-      this.callPeers.delete(peerId);
+      this.callPeers.delete(key);
     }
     return this.createPeerConnection("call", peerId, peerName, roomId);
   }
@@ -589,12 +656,13 @@ export class WebRtcMeshManager {
     peerId: string,
     roomId?: string
   ): ManagedPeer | undefined {
+    const key = peerKey(peerId);
     if (scope === "call") {
-      const peer = this.callPeers.get(peerId);
+      const peer = this.callPeers.get(key);
       if (peer && peer.roomId === roomId) return peer;
       return undefined;
     }
-    return this.dmPeers.get(peerId);
+    return this.dmPeers.get(key);
   }
 
   private getOrCreatePeerForSignal(
@@ -609,7 +677,8 @@ export class WebRtcMeshManager {
       return this.ensureCallPeer(roomId, peerId, peerId.split("#")[0] ?? peerId);
     }
 
-    const existing = this.dmPeers.get(peerId);
+    const key = peerKey(peerId);
+    const existing = this.dmPeers.get(key);
     if (existing) return existing;
     return this.createPeerConnection(
       "dm",
@@ -639,6 +708,9 @@ export class WebRtcMeshManager {
       makingOffer: false,
       ignoreOffer: false,
       isSettingRemoteAnswerPending: false,
+      suppressNegotiation: false,
+      needsRenegotiation: false,
+      pendingIceRestart: false,
       pendingIceCandidates: [],
       dataChannel: null,
       dataSession: null,
@@ -650,13 +722,15 @@ export class WebRtcMeshManager {
       remoteScreenStream: null,
       remoteScreenAudioStreamId: null,
       iceRestartTimer: null,
+      iceRestartAttempts: 0,
       statsSnapshot: null,
     };
 
+    const key = peerKey(peerId);
     if (scope === "call") {
-      this.callPeers.set(peerId, managed);
+      this.callPeers.set(key, managed);
     } else {
-      this.dmPeers.set(peerId, managed);
+      this.dmPeers.set(key, managed);
     }
 
     if (!polite) {
@@ -681,12 +755,14 @@ export class WebRtcMeshManager {
         void this.attachLocalScreenToPeer(
           managed,
           this.localScreenStream,
-          this.localScreenConfig
+          this.localScreenConfig,
+          false
         );
       }
     }
 
     pc.onnegotiationneeded = () => {
+      if (managed.suppressNegotiation) return;
       void this.negotiateOffer(managed);
     };
 
@@ -734,17 +810,17 @@ export class WebRtcMeshManager {
         );
       },
       onStreamMeta: (peerId, screenStreamId, hasAudio) => {
-        const target = this.callPeers.get(peerId);
+        const target = this.callPeers.get(peerKey(peerId));
         if (!target) return;
         target.expectedScreenStreamId = screenStreamId;
         if (!screenStreamId) {
           target.remoteScreenStream = null;
           target.remoteScreenAudioStreamId = null;
-          audioEngine.detachRemoteStreamAudio(peerId);
-          this.callbacks?.onRemoteScreenRemoved(peerId);
+          audioEngine.detachRemoteStreamAudio(target.peerId);
+          this.callbacks?.onRemoteScreenRemoved(target.peerId);
         } else if (target.remoteScreenStream) {
           this.callbacks?.onRemoteScreenAdded({
-            peerId,
+            peerId: target.peerId,
             peerName: target.peerName,
             stream: target.remoteScreenStream,
             hasAudio:
@@ -778,33 +854,59 @@ export class WebRtcMeshManager {
   private async attachLocalScreenToPeer(
     peer: ManagedPeer,
     stream: MediaStream,
-    config: StreamQualityConfig
+    config: StreamQualityConfig,
+    triggerRenegotiation = true
   ): Promise<void> {
+    if (peer.pc.signalingState === "closed") return;
+
     const videoTrack = stream.getVideoTracks()[0];
     const audioTrack = stream.getAudioTracks()[0];
 
     peer.dataSession?.sendStreamMeta(stream.id, Boolean(audioTrack));
 
-    if (videoTrack) {
-      if (peer.screenVideoSender) {
-        await peer.screenVideoSender.replaceTrack(videoTrack).catch(() => {});
-      } else {
+    // Подавляем промежуточные onnegotiationneeded, чтобы добавить видео+аудио единым Offer
+    peer.suppressNegotiation = true;
+    try {
+      if (videoTrack) {
+        if (peer.screenVideoSender) {
+          try {
+            peer.pc.removeTrack(peer.screenVideoSender);
+          } catch {
+            // Игнорируем
+          }
+          peer.screenVideoSender = null;
+        }
         peer.screenVideoSender = peer.pc.addTrack(videoTrack, stream);
+        try {
+          await applyScreenVideoSenderParameters(peer.screenVideoSender, config);
+        } catch {
+          // Применим параметры повторно после установки Answer
+        }
       }
-      if (peer.screenVideoSender) {
-        await applyScreenVideoSenderParameters(peer.screenVideoSender, config);
+
+      if (audioTrack) {
+        if (peer.screenAudioSender) {
+          try {
+            peer.pc.removeTrack(peer.screenAudioSender);
+          } catch {
+            // Игнорируем
+          }
+          peer.screenAudioSender = null;
+        }
+        peer.screenAudioSender = peer.pc.addTrack(audioTrack, stream);
+        try {
+          await applyScreenAudioSenderParameters(peer.screenAudioSender);
+        } catch {
+          // Игнорируем
+        }
       }
+    } finally {
+      peer.suppressNegotiation = false;
     }
 
-    if (audioTrack) {
-      if (peer.screenAudioSender) {
-        await peer.screenAudioSender.replaceTrack(audioTrack).catch(() => {});
-      } else {
-        peer.screenAudioSender = peer.pc.addTrack(audioTrack, stream);
-      }
-      if (peer.screenAudioSender) {
-        await applyScreenAudioSenderParameters(peer.screenAudioSender);
-      }
+    // Явное повторное согласование SDP (createOffer -> setLocalDescription -> отправка offer через Nostr)
+    if (triggerRenegotiation && (videoTrack || audioTrack)) {
+      await this.negotiateOffer(peer);
     }
   }
 
@@ -812,10 +914,25 @@ export class WebRtcMeshManager {
     peer: ManagedPeer,
     iceRestart = false
   ): Promise<void> {
-    if (peer.makingOffer) return;
+    if (peer.pc.signalingState === "closed") return;
+
+    // Если сейчас уже идёт SDP-обмен — ставим в очередь, а не теряем renegotiation
+    if (peer.makingOffer || peer.pc.signalingState !== "stable") {
+      peer.needsRenegotiation = true;
+      if (iceRestart) {
+        peer.pendingIceRestart = true;
+      }
+      return;
+    }
+
     try {
       peer.makingOffer = true;
-      const offer = await peer.pc.createOffer({ iceRestart });
+      peer.needsRenegotiation = false;
+      peer.pendingIceRestart = false;
+
+      const offer = await peer.pc.createOffer(
+        iceRestart ? { iceRestart: true } : undefined
+      );
       const tunedSdp = offer.sdp
         ? tuneSdpForSparta(offer.sdp, {
             opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
@@ -824,7 +941,16 @@ export class WebRtcMeshManager {
           })
         : "";
 
-      await peer.pc.setLocalDescription({ type: "offer", sdp: tunedSdp });
+      try {
+        await peer.pc.setLocalDescription({ type: "offer", sdp: tunedSdp });
+      } catch (sdpErr) {
+        // Если libwebrtc отклонил модифицированный SDP — применяем оригинальный offer без потери стрима
+        console.warn(
+          `Fallback на оригинальный SDP offer для ${peer.peerId}:`,
+          sdpErr
+        );
+        await peer.pc.setLocalDescription(offer);
+      }
 
       if (peer.pc.localDescription?.sdp) {
         nostrSignaling.sendDirect(peer.peerId, {
@@ -841,6 +967,12 @@ export class WebRtcMeshManager {
       console.warn(`Ошибка генерации WebRTC offer для ${peer.peerId}:`, err);
     } finally {
       peer.makingOffer = false;
+      if (peer.needsRenegotiation && peer.pc.signalingState === "stable") {
+        const nextRestart = peer.pendingIceRestart;
+        peer.needsRenegotiation = false;
+        peer.pendingIceRestart = false;
+        void this.negotiateOffer(peer, nextRestart);
+      }
     }
   }
 
@@ -848,6 +980,8 @@ export class WebRtcMeshManager {
     peer: ManagedPeer,
     description: RTCSessionDescriptionPayload
   ): Promise<void> {
+    if (peer.pc.signalingState === "closed") return;
+
     try {
       const readyForOffer =
         !peer.makingOffer &&
@@ -868,10 +1002,21 @@ export class WebRtcMeshManager {
         preferHardwareVideoCodecs: true,
       });
 
-      await peer.pc.setRemoteDescription({
-        type: description.type,
-        sdp: tunedRemoteSdp,
-      });
+      try {
+        await peer.pc.setRemoteDescription({
+          type: description.type,
+          sdp: tunedRemoteSdp,
+        });
+      } catch (remoteErr) {
+        console.warn(
+          `Fallback на оригинальный удаленный SDP от ${peer.peerId}:`,
+          remoteErr
+        );
+        await peer.pc.setRemoteDescription({
+          type: description.type,
+          sdp: description.sdp,
+        });
+      }
       peer.isSettingRemoteAnswerPending = false;
 
       if (peer.pendingIceCandidates.length > 0) {
@@ -890,10 +1035,19 @@ export class WebRtcMeshManager {
               preferHardwareVideoCodecs: true,
             })
           : "";
-        await peer.pc.setLocalDescription({
-          type: "answer",
-          sdp: tunedAnswer,
-        });
+
+        try {
+          await peer.pc.setLocalDescription({
+            type: "answer",
+            sdp: tunedAnswer,
+          });
+        } catch (ansErr) {
+          console.warn(
+            `Fallback на оригинальный SDP answer для ${peer.peerId}:`,
+            ansErr
+          );
+          await peer.pc.setLocalDescription(answer);
+        }
 
         if (peer.pc.localDescription?.sdp) {
           nostrSignaling.sendDirect(peer.peerId, {
@@ -912,7 +1066,15 @@ export class WebRtcMeshManager {
         await applyScreenVideoSenderParameters(
           peer.screenVideoSender,
           this.localScreenConfig
-        );
+        ).catch(() => {});
+      }
+
+      // Если во время обмена SDP накопилось новое согласование (например, старт стрима или ICE restart) — запускаем немедленно
+      if (peer.needsRenegotiation && peer.pc.signalingState === "stable") {
+        const nextRestart = peer.pendingIceRestart;
+        peer.needsRenegotiation = false;
+        peer.pendingIceRestart = false;
+        void this.negotiateOffer(peer, nextRestart);
       }
     } catch (err) {
       peer.isSettingRemoteAnswerPending = false;
@@ -927,11 +1089,32 @@ export class WebRtcMeshManager {
       peer.expectedScreenStreamId = stream.id;
       peer.remoteScreenStream = stream;
 
-      event.track.onended = () => {
+      const emitScreen = () => {
+        if (peer.remoteScreenStream?.id !== stream.id) return;
+        this.callbacks?.onRemoteScreenAdded({
+          peerId: peer.peerId,
+          peerName: peer.peerName,
+          stream,
+          hasAudio:
+            stream.getAudioTracks().length > 0 ||
+            peer.remoteScreenAudioStreamId === stream.id,
+        });
+      };
+
+      const clearScreen = () => {
         if (peer.remoteScreenStream?.id === stream.id) {
           peer.remoteScreenStream = null;
+          peer.remoteScreenAudioStreamId = null;
           audioEngine.detachRemoteStreamAudio(peer.peerId);
           this.callbacks?.onRemoteScreenRemoved(peer.peerId);
+        }
+      };
+
+      event.track.onended = clearScreen;
+      event.track.onunmute = emitScreen;
+      stream.onremovetrack = (removeEv) => {
+        if (removeEv.track.kind === "video") {
+          clearScreen();
         }
       };
 
@@ -942,14 +1125,7 @@ export class WebRtcMeshManager {
         void audioEngine.attachRemoteStreamAudio(peer.peerId, stream);
       }
 
-      this.callbacks?.onRemoteScreenAdded({
-        peerId: peer.peerId,
-        peerName: peer.peerName,
-        stream,
-        hasAudio:
-          stream.getAudioTracks().length > 0 ||
-          peer.remoteScreenAudioStreamId === stream.id,
-      });
+      emitScreen();
       return;
     }
 
@@ -980,15 +1156,35 @@ export class WebRtcMeshManager {
     }
   }
 
+  private scheduleIceRestart(peer: ManagedPeer, delayMs: number): void {
+    if (peer.iceRestartTimer !== null) return;
+    if (peer.iceRestartAttempts >= MAX_ICE_RESTART_ATTEMPTS) return;
+
+    peer.iceRestartTimer = window.setTimeout(() => {
+      peer.iceRestartTimer = null;
+      if (peer.pc.signalingState === "closed") return;
+
+      const state = peer.pc.iceConnectionState;
+      if (state === "disconnected" || state === "failed") {
+        peer.iceRestartAttempts += 1;
+        void this.negotiateOffer(peer, true);
+        if (peer.iceRestartAttempts < MAX_ICE_RESTART_ATTEMPTS) {
+          this.scheduleIceRestart(peer, ICE_RESTART_RETRY_MS);
+        }
+      }
+    }, delayMs);
+  }
+
   private handleIceStateChange(peer: ManagedPeer): void {
     const iceState = peer.pc.iceConnectionState;
 
-    if (peer.iceRestartTimer !== null) {
-      window.clearTimeout(peer.iceRestartTimer);
-      peer.iceRestartTimer = null;
-    }
-
     if (iceState === "connected" || iceState === "completed") {
+      if (peer.iceRestartTimer !== null) {
+        window.clearTimeout(peer.iceRestartTimer);
+        peer.iceRestartTimer = null;
+      }
+      peer.iceRestartAttempts = 0;
+
       if (peer.scope === "call") {
         this.callbacks?.onPeerMetaChange(peer.peerId, {
           state: "connected",
@@ -999,40 +1195,16 @@ export class WebRtcMeshManager {
       return;
     }
 
-    if (iceState === "disconnected") {
+    if (iceState === "disconnected" || iceState === "failed") {
       if (peer.scope === "call") {
         this.callbacks?.onPeerMetaChange(peer.peerId, {
-          state: "reconnecting",
+          state: iceState === "disconnected" ? "reconnecting" : "failed",
           rttMs: 0,
           transportType: "unknown",
         });
       }
-      peer.iceRestartTimer = window.setTimeout(() => {
-        peer.iceRestartTimer = null;
-        if (
-          peer.pc.iceConnectionState === "disconnected" ||
-          peer.pc.iceConnectionState === "failed"
-        ) {
-          void this.negotiateOffer(peer, true);
-        }
-      }, 3_500);
-      return;
-    }
-
-    if (iceState === "failed") {
-      if (peer.scope === "call") {
-        this.callbacks?.onPeerMetaChange(peer.peerId, {
-          state: "failed",
-          rttMs: 0,
-          transportType: "unknown",
-        });
-      }
-      peer.iceRestartTimer = window.setTimeout(() => {
-        peer.iceRestartTimer = null;
-        if (peer.pc.iceConnectionState === "failed") {
-          void this.negotiateOffer(peer, true);
-        }
-      }, 1_200);
+      // Автоматический ICE Restart через 3 секунды простоя в disconnected/failed (критично для Starlink / CGNAT)
+      this.scheduleIceRestart(peer, ICE_RESTART_DELAY_MS);
     }
   }
 
