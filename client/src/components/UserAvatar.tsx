@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { getInitials } from "../utils/identity";
+import { useResolvedAvatarSrc } from "../features/profile/localAvatarCache";
 import { isValidAvatarUrl } from "../utils/avatar";
+import { getInitials } from "../utils/identity";
 
 interface UserAvatarProps {
   nickname: string;
@@ -15,13 +16,14 @@ export function UserAvatar({
   avatarUrl,
   className = "h-8 w-8 text-xs",
 }: UserAvatarProps) {
+  const resolvedSrc = useResolvedAvatarSrc(avatarUrl);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     setFailed(false);
-  }, [avatarUrl]);
+  }, [resolvedSrc]);
 
-  const showImage = isValidAvatarUrl(avatarUrl) && !failed;
+  const showImage = isValidAvatarUrl(resolvedSrc) && !failed;
 
   return (
     <div
@@ -30,7 +32,7 @@ export function UserAvatar({
     >
       {showImage ? (
         <img
-          src={avatarUrl}
+          src={resolvedSrc}
           alt={nickname}
           loading="eager"
           decoding="auto"

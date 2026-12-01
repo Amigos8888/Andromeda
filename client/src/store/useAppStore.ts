@@ -1,5 +1,11 @@
 import type { Update } from "@tauri-apps/plugin-updater";
 import { create } from "zustand";
+import { fetchImageForLocalCache } from "../features/profile/avatarUploader";
+import {
+  clearLocalAvatarCache,
+  getCachedLocalAvatar,
+  setLocalAvatarCache,
+} from "../features/profile/localAvatarCache";
 import {
   nostrSignaling,
   type RelayConnectionState,
@@ -440,7 +446,9 @@ function buildOverlayPayload(state: AppStoreState): GameOverlayPayload {
   if (isTestMode) {
     const selfName = state.profile?.nickname ?? "Вы";
     const selfColor = state.profile?.avatarColor ?? "#3b82f6";
-    const selfAvatar = state.profile?.avatarUrl;
+    const selfAvatar =
+      getCachedLocalAvatar(state.profile?.avatarUrl) ??
+      state.profile?.avatarUrl;
     participants = [
       {
         userId: "__overlay_test_self__",
@@ -485,7 +493,8 @@ function buildOverlayPayload(state: AppStoreState): GameOverlayPayload {
         nickname: p.nickname,
         avatarColor: p.avatarColor,
         avatarUrl: isSelf
-          ? state.profile?.avatarUrl
+          ? (getCachedLocalAvatar(state.profile?.avatarUrl) ??
+            state.profile?.avatarUrl)
           : (p.avatarUrl ?? friendRecord?.avatarUrl),
         muted: isSelf ? state.muted : p.muted,
         deafened: isSelf ? state.deafened : p.deafened,
@@ -852,6 +861,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       savedAvatar?.hostedUrl || savedAvatar?.dataUrl || undefined;
     if (restoredDiskAvatar) {
       profile = { ...profile, avatarUrl: restoredDiskAvatar };
+      if (savedAvatar?.dataUrl) {
+        setLocalAvatarCache(restoredDiskAvatar, savedAvatar.dataUrl);
+      }
     }
 
     writeStorage(STORAGE_KEYS.profile, profile);
@@ -910,6 +922,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       // Игнорируем
     }
 
+    clearLocalAvatarCache();
     await clearPersistentAvatar(currentProfile?.nostrPubkey);
     lastSelfProfileEventTs = 0;
 
@@ -1020,13 +1033,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     if (avatarUrl) {
       const isHttp = /^https?:\/\//i.test(avatarUrl);
+      const localDataUrl = persistMeta?.dataUrl ?? (!isHttp ? avatarUrl : null);
+      if (localDataUrl) {
+        setLocalAvatarCache(avatarUrl, localDataUrl);
+      }
       void savePersistentAvatar({
         pubkey: current.nostrPubkey,
         hostedUrl: isHttp ? avatarUrl : null,
-        dataUrl: persistMeta?.dataUrl ?? (!isHttp ? avatarUrl : null),
+        dataUrl: localDataUrl,
         mimeType: persistMeta?.mimeType ?? null,
       });
     } else {
+      clearLocalAvatarCache();
       void clearPersistentAvatar(current.nostrPubkey);
     }
   },
@@ -1940,6 +1958,12 @@ async function hydratePersistentAvatarOnStart(
   if (!current || current.nostrPubkey !== profile.nostrPubkey) return;
 
   const diskAvatar = saved?.hostedUrl || saved?.dataUrl || undefined;
+  if (saved?.dataUrl) {
+    setLocalAvatarCache(
+      saved.hostedUrl || current.avatarUrl || saved.dataUrl,
+      saved.dataUrl
+    );
+  }
   if (diskAvatar && !current.avatarUrl) {
     const updated: UserProfile = { ...current, avatarUrl: diskAvatar };
     writeStorage(STORAGE_KEYS.profile, updated);
@@ -1964,15 +1988,29 @@ async function hydratePersistentAvatarOnStart(
     return;
   }
 
-  // Если аватарка есть в localStorage, но ещё не продублирована в app_config_dir() — сохраняем на диск
-  if (current.avatarUrl && !diskAvatar) {
+  // Если аватарка есть по https://, но локального бинарного кэша ещё нет — докэшируем в app_config_dir()
+  if (current.avatarUrl && !saved?.dataUrl) {
     const isHttp = /^https?:\/\//i.test(current.avatarUrl);
-    void savePersistentAvatar({
-      pubkey: current.nostrPubkey,
-      hostedUrl: isHttp ? current.avatarUrl : null,
-      dataUrl: !isHttp ? current.avatarUrl : null,
-      mimeType: null,
-    });
+    if (isHttp) {
+      const cached = await fetchImageForLocalCache(current.avatarUrl);
+      if (cached) {
+        setLocalAvatarCache(current.avatarUrl, cached.dataUrl);
+      }
+      void savePersistentAvatar({
+        pubkey: current.nostrPubkey,
+        hostedUrl: current.avatarUrl,
+        dataUrl: cached?.dataUrl ?? null,
+        mimeType: cached?.mimeType ?? null,
+      });
+    } else {
+      setLocalAvatarCache(current.avatarUrl, current.avatarUrl);
+      void savePersistentAvatar({
+        pubkey: current.nostrPubkey,
+        hostedUrl: null,
+        dataUrl: current.avatarUrl,
+        mimeType: null,
+      });
+    }
   }
 }
 
@@ -2029,13 +2067,29 @@ function handleSelfProfileRestore(
   }));
 
   if (meta.picture) {
-    const isHttp = /^https?:\/\//i.test(meta.picture);
-    void savePersistentAvatar({
-      pubkey: updated.nostrPubkey,
-      hostedUrl: isHttp ? meta.picture : null,
-      dataUrl: !isHttp ? meta.picture : null,
-      mimeType: null,
-    });
+    const pictureUrl = meta.picture;
+    const isHttp = /^https?:\/\//i.test(pictureUrl);
+    if (isHttp) {
+      void fetchImageForLocalCache(pictureUrl).then((cached) => {
+        if (cached) {
+          setLocalAvatarCache(pictureUrl, cached.dataUrl);
+        }
+        void savePersistentAvatar({
+          pubkey: updated.nostrPubkey,
+          hostedUrl: pictureUrl,
+          dataUrl: cached?.dataUrl ?? null,
+          mimeType: cached?.mimeType ?? null,
+        });
+      });
+    } else {
+      setLocalAvatarCache(pictureUrl, pictureUrl);
+      void savePersistentAvatar({
+        pubkey: updated.nostrPubkey,
+        hostedUrl: null,
+        dataUrl: pictureUrl,
+        mimeType: null,
+      });
+    }
   }
 
   configureMeshForProfile(updated, get, set);

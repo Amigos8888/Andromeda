@@ -139,7 +139,7 @@ export function OnboardingModal() {
                 autoFocus
                 value={nickname}
                 onChange={(e) => setNickname(e.target.value)}
-                placeholder="Например, Rustem или Алекс"
+                placeholder=""
                 className="w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6]"
               />
             </div>

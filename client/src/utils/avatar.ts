@@ -1,7 +1,12 @@
+import {
+  uploadAvatarToMediaChain,
+  type AvatarUploadResult,
+} from "../features/profile/avatarUploader";
+
 /**
  * Обработка пользовательских аватаров (живые GIF / анимированный WebP и фото PNG/JPG/WebP):
  * - Живые GIF и анимированный WebP (до 3 МБ) НЕ проходят через <canvas>, чтобы сохранить все кадры анимации,
- *   и загружаются напрямую на медиа-хостинг Nostr (nostr.build / void.cat) с fallback data-URL до 250 КБ.
+ *   и загружаются через цепочку Blossom / NIP-96 / Nostr с fallback data-URL до 250 КБ.
  * - Статичные фото (PNG / JPG / статичный WebP) обрезаются в квадрат 256×256 px и сжимаются до ~70 КБ.
  */
 
@@ -11,7 +16,6 @@ const FALLBACK_DATA_URL_SIZE = 128;
 const FALLBACK_DATA_URL_MAX_BYTES = 26_000;
 export const MAX_AVATAR_FILE_BYTES = 3 * 1024 * 1024; // 3 МБ
 const ANIMATED_DATA_URL_MAX_BYTES = 250 * 1024; // 250 КБ
-const UPLOAD_TIMEOUT_MS = 15_000;
 
 export interface ProcessedAvatar {
   blob: Blob;
@@ -20,14 +24,6 @@ export interface ProcessedAvatar {
   mimeType: string;
   sizeBytes: number;
   isAnimated: boolean;
-}
-
-function getExtensionFromMime(mimeType: string): string {
-  const lower = mimeType.toLowerCase();
-  if (lower.includes("gif")) return "gif";
-  if (lower.includes("webp")) return "webp";
-  if (lower.includes("png")) return "png";
-  return "jpg";
 }
 
 function inferAvatarMimeType(file: File): string {
@@ -259,123 +255,30 @@ export async function processAvatarFile(file: File): Promise<ProcessedAvatar> {
   };
 }
 
-async function fetchWithTimeout(
-  url: string,
-  init: RequestInit,
-  timeoutMs = UPLOAD_TIMEOUT_MS
-): Promise<Response> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
-    window.clearTimeout(timer);
-  }
-}
-
-async function tryUploadNostrBuild(
-  blob: Blob,
-  mimeType: string
-): Promise<string | null> {
-  try {
-    const ext = getExtensionFromMime(mimeType);
-    const form = new FormData();
-    form.append("file", blob, `avatar.${ext}`);
-    const res = await fetchWithTimeout(
-      "https://nostr.build/api/v2/upload/files",
-      {
-        method: "POST",
-        body: form,
-      }
-    );
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      status?: string;
-      data?: Array<{ url?: string }> | { url?: string };
-    };
-    const url = Array.isArray(json.data) ? json.data[0]?.url : json.data?.url;
-    if (typeof url === "string" && /^https?:\/\//i.test(url)) {
-      return url;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-async function tryUploadVoidCat(
-  blob: Blob,
-  mimeType: string
-): Promise<string | null> {
-  try {
-    const res = await fetchWithTimeout("https://void.cat/upload", {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "V-Content-Type": mimeType,
-      },
-      body: blob,
-    });
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      ok?: boolean;
-      file?: { id?: string };
-    };
-    if (json.ok && json.file?.id) {
-      return `https://void.cat/d/${json.file.id}`;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 export function isValidAvatarUrl(url?: string): url is string {
   if (!url || typeof url !== "string") return false;
   const trimmed = url.trim();
   return (
-    /^https?:\/\//i.test(trimmed) || /^data:image\/(webp|jpeg|jpg|png|gif);base64,/i.test(trimmed)
+    /^https?:\/\//i.test(trimmed) ||
+    /^data:image\/(webp|jpeg|jpg|png|gif);base64,/i.test(trimmed)
   );
 }
 
 /**
- * Загружает аватар (оригинальный GIF/анимированный WebP или сжатый 256×256 WebP/JPEG)
- * на nostr.build -> void.cat; при недоступности хостингов использует fallback data-URL
- * (для анимированных файлов — до 250 КБ).
+ * Загружает аватар через резервную цепочку Blossom / NIP-96 / Nostr
+ * (blossom.primal.net -> nostr.build NIP-96 -> cdn.satellite.earth -> резервы).
  */
 export async function uploadAvatarWithFallback(
-  processed: ProcessedAvatar
-): Promise<{ url: string; hosted: boolean; isAnimated: boolean }> {
-  const nostrBuildUrl = await tryUploadNostrBuild(
-    processed.blob,
-    processed.mimeType
-  );
-  if (nostrBuildUrl) {
-    return {
-      url: nostrBuildUrl,
-      hosted: true,
+  processed: ProcessedAvatar,
+  secretKeyHex?: string
+): Promise<AvatarUploadResult> {
+  return uploadAvatarToMediaChain(
+    {
+      blob: processed.blob,
+      mimeType: processed.mimeType,
+      compactDataUrl: processed.compactDataUrl,
       isAnimated: processed.isAnimated,
-    };
-  }
-
-  const voidCatUrl = await tryUploadVoidCat(processed.blob, processed.mimeType);
-  if (voidCatUrl) {
-    return {
-      url: voidCatUrl,
-      hosted: true,
-      isAnimated: processed.isAnimated,
-    };
-  }
-
-  if (processed.compactDataUrl) {
-    return {
-      url: processed.compactDataUrl,
-      hosted: false,
-      isAnimated: processed.isAnimated,
-    };
-  }
-
-  throw new Error(
-    "Медиа-хостинг Nostr временно недоступен, а размер GIF превышает 250 КБ для локального fallback. Выберите GIF до 250 КБ или повторите попытку чуть позже."
+    },
+    secretKeyHex
   );
 }

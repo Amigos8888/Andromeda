@@ -25,6 +25,7 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import { DirectAvatarUrlInput } from "../features/profile/DirectAvatarUrlInput";
 import {
   cancelPttKeyCapture,
   getProcessMemoryMb,
@@ -266,8 +267,8 @@ export function SettingsModal() {
     setUploadingAvatar(true);
     try {
       const processed = await processAvatarFile(file);
-      const { url, hosted, isAnimated } =
-        await uploadAvatarWithFallback(processed);
+      const { url, hosted, provider, isAnimated } =
+        await uploadAvatarWithFallback(processed, profile?.nostrSecretKeyHex);
       setProfileAvatar(url, {
         dataUrl: processed.dataUrl,
         mimeType: processed.mimeType,
@@ -276,10 +277,10 @@ export function SettingsModal() {
       pushToast(
         isAnimated
           ? hosted
-            ? `Живой GIF-аватар загружен (${kb} КБ) и синхронизирован`
+            ? `Живой GIF-аватар загружен (${kb} КБ, ${provider}) и синхронизирован`
             : `Живой GIF-аватар сохранён (data-URL ${kb} КБ)`
           : hosted
-            ? `Аватар загружен (256×256, ${kb} КБ)`
+            ? `Аватар загружен (256×256, ${kb} КБ, ${provider})`
             : "Аватар сохранён (сжатый data-URL)",
         "success"
       );
@@ -1325,6 +1326,16 @@ export function SettingsModal() {
                       </button>
                     )}
                   </div>
+
+                  {/* Резервное поле для прямой https:// ссылки на GIF или фото */}
+                  <DirectAvatarUrlInput
+                    currentAvatarUrl={profile.avatarUrl}
+                    disabled={uploadingAvatar}
+                    onApplyUrl={(url, persistMeta) =>
+                      setProfileAvatar(url, persistMeta)
+                    }
+                    onNotify={pushToast}
+                  />
                 </div>
 
                 <div>
