@@ -220,6 +220,10 @@ export class NostrSignalingTransport {
     this.knownPubkeys.set(normalizeId(userId), pubkey);
   }
 
+  public getPeerPubkey(userId: string): string | undefined {
+    return this.knownPubkeys.get(normalizeId(userId));
+  }
+
   public syncFriends(
     friends: Array<{ userId: string; nostrPubkey?: string }>,
     probeNew = true
@@ -363,6 +367,33 @@ export class NostrSignalingTransport {
       bucket.timer = window.setTimeout(() => {
         this.flushIceBucket(key);
       }, ICE_BATCH_DELAY_MS);
+    }
+  }
+
+  /**
+   * Немедленно отправляет накопленные ICE-кандидаты (вызывается при event.candidate === null,
+   * чтобы поздние TURN relay-кандидаты уходили без задержки батчинга).
+   */
+  public flushIceCandidates(
+    scope: SignalScope,
+    roomId: string | undefined,
+    targetId: string
+  ): void {
+    const key = `${scope}:${roomId ?? ""}:${normalizeId(targetId)}`;
+    this.flushIceBucket(key);
+  }
+
+  /**
+   * Очищает незавершенные батчи ICE-кандидатов при выходе из звонка,
+   * чтобы кандидаты от старого соединения не утекли при перезвоне.
+   */
+  public clearIceBuckets(roomId?: string): void {
+    for (const [key, bucket] of Array.from(this.iceBatches.entries())) {
+      if (roomId && bucket.roomId !== roomId) continue;
+      if (bucket.timer !== null) {
+        window.clearTimeout(bucket.timer);
+      }
+      this.iceBatches.delete(key);
     }
   }
 

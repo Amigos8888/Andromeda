@@ -707,30 +707,33 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     nostrSignaling.setSelfPresence("in_call", roomId);
     void updateCallRuntimeState(true, get().muted, get().deafened);
-    void meshManager.enterCallRoom(roomId, [selfParticipant]);
     soundFX.startDialtone();
 
     const expiresAt = now + CALL_INVITE_TTL_MS;
-    for (const targetId of targets) {
-      const friend = get().friends.find((f) => sameId(f.userId, targetId));
-      nostrSignaling.sendDirect(
-        targetId,
-        {
-          type: "call_incoming",
-          roomId,
-          from: {
-            userId: profile.userId,
-            nickname: profile.nickname,
-            avatarColor: profile.avatarColor,
-            nostrPubkey: profile.nostrPubkey,
+    // Захватываем локальный микрофон ДО отправки приглашений, чтобы к моменту ответа трек уже был готов
+    void meshManager.enterCallRoom(roomId, [selfParticipant]).then(() => {
+      if (get().activeRoomId !== roomId) return;
+      for (const targetId of targets) {
+        const friend = get().friends.find((f) => sameId(f.userId, targetId));
+        nostrSignaling.sendDirect(
+          targetId,
+          {
+            type: "call_incoming",
+            roomId,
+            from: {
+              userId: profile.userId,
+              nickname: profile.nickname,
+              avatarColor: profile.avatarColor,
+              nostrPubkey: profile.nostrPubkey,
+            },
+            participants: [selfParticipant],
+            expiresAt,
           },
-          participants: [selfParticipant],
-          expiresAt,
-        },
-        friend?.nostrPubkey
-      );
-      scheduleOutgoingRingTimeout(roomId, targetId, get, set);
-    }
+          friend?.nostrPubkey
+        );
+        scheduleOutgoingRingTimeout(roomId, targetId, get, set);
+      }
+    });
   },
 
   inviteToCall: (targetId) => {
@@ -826,20 +829,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     void updateCallRuntimeState(true, get().muted, get().deafened);
     soundFX.playPeerJoined();
 
-    // Сообщаем всем участникам комнаты о присоединении и поднимаем WebRTC Mesh
-    for (const peer of existingPeers) {
-      nostrSignaling.sendDirect(
-        peer.userId,
-        {
-          type: "call_accept",
-          roomId: incomingCall.roomId,
-          peer: selfParticipant,
-        },
-        peer.nostrPubkey
-      );
-    }
-
-    void meshManager.enterCallRoom(incomingCall.roomId, allParticipants);
+    // Строго сначала захватываем микрофон и поднимаем локальные RTCPeerConnection,
+    // и только затем отправляем call_accept, исключая гонку Offer/Answer до getUserMedia
+    void meshManager
+      .enterCallRoom(incomingCall.roomId, allParticipants)
+      .then(() => {
+        if (get().activeRoomId !== incomingCall.roomId) return;
+        for (const peer of existingPeers) {
+          nostrSignaling.sendDirect(
+            peer.userId,
+            {
+              type: "call_accept",
+              roomId: incomingCall.roomId,
+              peer: selfParticipant,
+            },
+            peer.nostrPubkey
+          );
+        }
+      });
   },
 
   declineIncomingCall: () => {
@@ -1594,7 +1601,9 @@ function handleIncomingSignal(
       meshManager.removeCallPeer(fromId);
 
       set((prev) => {
+        const key = normKey(fromId);
         const nextMeta = { ...prev.peerMeta };
+        delete nextMeta[key];
         delete nextMeta[fromId];
         return {
           participants: prev.participants.filter(

@@ -577,9 +577,10 @@ export function SettingsModal() {
                       Резервный TURN-сервер (Starlink / Symmetric NAT / мобильная сеть)
                     </div>
                     <p className="mt-0.5 text-[11px] text-zinc-500">
-                      Включён по умолчанию (Metered TURN): сначала пробуется
-                      быстрый прямой P2P, а при блокировке NAT за 2.5 с
-                      автоматически подключается TURN-ретрансляция.
+                      Включён по умолчанию (Metered TURN): WebRTC параллельно
+                      собирает прямые P2P и TURN-кандидаты, выбирая быстрый
+                      маршрут в локальной сети или надёжный TURN за Starlink /
+                      CGNAT.
                     </p>
                   </div>
                   <button

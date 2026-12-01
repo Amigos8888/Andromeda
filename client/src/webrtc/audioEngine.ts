@@ -6,22 +6,26 @@ interface SinkableAudioContext extends AudioContext {
 
 interface RemoteAudioNodeChain {
   peerId: string;
+  displayPeerId: string;
   stream: MediaStream;
-  pumpAudioEl: HTMLAudioElement;
-  source: MediaStreamAudioSourceNode;
-  gain: GainNode;
-  analyser: AnalyserNode;
+  audioEl: HTMLAudioElement;
+  source: MediaStreamAudioSourceNode | null;
+  gain: GainNode | null;
+  analyser: AnalyserNode | null;
   buffer: Float32Array<ArrayBuffer>;
   speaking: boolean;
   lastVoiceAt: number;
+  playbackBlocked: boolean;
 }
 
 interface RemoteStreamAudioChain {
   peerId: string;
+  displayPeerId: string;
   stream: MediaStream;
-  pumpAudioEl: HTMLAudioElement;
-  source: MediaStreamAudioSourceNode;
-  gain: GainNode;
+  audioEl: HTMLAudioElement;
+  source: MediaStreamAudioSourceNode | null;
+  gain: GainNode | null;
+  playbackBlocked: boolean;
 }
 
 type SpeakingListener = (speakingMap: Record<string, boolean>) => void;
@@ -89,6 +93,131 @@ export class AudioEngine {
   private speakingListeners = new Set<SpeakingListener>();
   private micLevelListeners = new Set<MicLevelListener>();
   private lastEmittedSpeakingSignature = "";
+  private audioMountRoot: HTMLDivElement | null = null;
+  private unlockHooksInstalled = false;
+
+  private ensureAudioMountRoot(): HTMLDivElement | null {
+    if (typeof document === "undefined" || !document.body) return null;
+    if (this.audioMountRoot && this.audioMountRoot.isConnected) {
+      return this.audioMountRoot;
+    }
+    const existing = document.getElementById(
+      "andromeda-audio-root"
+    ) as HTMLDivElement | null;
+    if (existing) {
+      this.audioMountRoot = existing;
+      return existing;
+    }
+    const root = document.createElement("div");
+    root.id = "andromeda-audio-root";
+    root.setAttribute("aria-hidden", "true");
+    root.style.display = "none";
+    document.body.appendChild(root);
+    this.audioMountRoot = root;
+    return root;
+  }
+
+  private installAutoplayUnlockHooks(): void {
+    if (this.unlockHooksInstalled || typeof window === "undefined") return;
+    this.unlockHooksInstalled = true;
+
+    const handleUserGesture = () => {
+      if (this.remoteVoices.size === 0 && this.remoteStreamAudios.size === 0) {
+        return;
+      }
+      const needsUnlock =
+        this.ctx?.state === "suspended" ||
+        Array.from(this.remoteVoices.values()).some(
+          (c) => c.playbackBlocked || c.audioEl.paused
+        ) ||
+        Array.from(this.remoteStreamAudios.values()).some(
+          (c) => c.playbackBlocked || c.audioEl.paused
+        );
+      if (needsUnlock) {
+        void this.resumeContextIfNeeded();
+      }
+    };
+
+    window.addEventListener("pointerdown", handleUserGesture, {
+      capture: true,
+      passive: true,
+    });
+    window.addEventListener("keydown", handleUserGesture, {
+      capture: true,
+      passive: true,
+    });
+  }
+
+  private async applyElementSink(
+    el: HTMLAudioElement,
+    deviceId?: string
+  ): Promise<void> {
+    if (typeof el.setSinkId !== "function") return;
+    const target = !deviceId || deviceId === "default" ? "" : deviceId;
+    try {
+      await el.setSinkId(target);
+    } catch {
+      // Некоторые аудиодрайверы Windows не поддерживают динамический setSinkId
+    }
+  }
+
+  private applyRemoteVoiceRouting(chain: RemoteAudioNodeChain): void {
+    const vol = this.peerVolumes.get(chain.peerId) ?? 100;
+    const clamped = Math.max(0, Math.min(200, Math.round(vol)));
+    const canUseWebAudioBoost =
+      clamped > 100 &&
+      Boolean(chain.gain) &&
+      Boolean(this.ctx) &&
+      this.ctx?.state === "running";
+
+    if (canUseWebAudioBoost && chain.gain && this.ctx) {
+      // Режим усиления 101%–200%: единый тракт через Web Audio GainNode (без наложения и эха)
+      chain.audioEl.muted = true;
+      chain.audioEl.volume = 1;
+      chain.gain.gain.cancelScheduledValues(this.ctx.currentTime);
+      chain.gain.gain.setTargetAtTime(clamped / 100, this.ctx.currentTime, 0.015);
+    } else {
+      // Режим 0%–100% (по умолчанию при старте звонка): прямой нативный <audio> в DOM
+      // Полностью исключает баг тишины MediaStreamAudioSourceNode / suspended AudioContext в WebView2
+      chain.audioEl.muted = this.deafened;
+      chain.audioEl.volume = Math.min(1, clamped / 100);
+      if (chain.gain && this.ctx) {
+        if (this.ctx.state === "running") {
+          chain.gain.gain.cancelScheduledValues(this.ctx.currentTime);
+          chain.gain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.015);
+        } else {
+          chain.gain.gain.value = 0;
+        }
+      }
+    }
+  }
+
+  private applyRemoteStreamAudioRouting(chain: RemoteStreamAudioChain): void {
+    const clamped = Math.max(0, Math.min(200, Math.round(this.streamVolume)));
+    const canUseWebAudioBoost =
+      clamped > 100 &&
+      Boolean(chain.gain) &&
+      Boolean(this.ctx) &&
+      this.ctx?.state === "running";
+
+    if (canUseWebAudioBoost && chain.gain && this.ctx) {
+      chain.audioEl.muted = true;
+      chain.audioEl.volume = 1;
+      chain.gain.gain.cancelScheduledValues(this.ctx.currentTime);
+      chain.gain.gain.setTargetAtTime(clamped / 100, this.ctx.currentTime, 0.015);
+    } else {
+      chain.audioEl.muted = this.deafened;
+      chain.audioEl.volume = Math.min(1, clamped / 100);
+      if (chain.gain && this.ctx) {
+        if (this.ctx.state === "running") {
+          chain.gain.gain.cancelScheduledValues(this.ctx.currentTime);
+          chain.gain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.015);
+        } else {
+          chain.gain.gain.value = 0;
+        }
+      }
+    }
+  }
 
   public onSpeakingChange(listener: SpeakingListener): () => void {
     this.speakingListeners.add(listener);
@@ -105,10 +234,13 @@ export class AudioEngine {
   }
 
   public async ensureContext(outputDeviceId?: string): Promise<AudioContext> {
+    this.installAutoplayUnlockHooks();
+
     if (!this.ctx) {
+      // Используем нативную частоту дискретизации WASAPI (без принудительного 48kHz,
+      // чтобы избежать зависаний на Bluetooth-гарнитурах и USB-ЦАП в Windows)
       const ctx = new AudioContext({
         latencyHint: "interactive",
-        sampleRate: 48_000,
       }) as SinkableAudioContext;
 
       const master = ctx.createGain();
@@ -135,8 +267,8 @@ export class AudioEngine {
   }
 
   /**
-   * Явно возобновляет AudioContext (критично для WebView2 при входящих звонках
-   * и при перетаскивании ползунка громкости) и перезапускает muted-помпы потоков.
+   * Явно возобновляет AudioContext и перезапускает play() на всех активных <audio>
+   * элементах, если WebView2 заблокировал автостарт звука.
    */
   public async resumeContextIfNeeded(): Promise<void> {
     if (this.ctx && this.ctx.state === "suspended") {
@@ -148,23 +280,63 @@ export class AudioEngine {
     }
 
     for (const chain of this.remoteVoices.values()) {
-      if (chain.pumpAudioEl.paused && chain.pumpAudioEl.srcObject) {
-        chain.pumpAudioEl.play().catch(() => {});
+      this.applyRemoteVoiceRouting(chain);
+      if (chain.audioEl.srcObject && (chain.audioEl.paused || chain.playbackBlocked)) {
+        chain.audioEl
+          .play()
+          .then(() => {
+            if (chain.playbackBlocked) {
+              chain.playbackBlocked = false;
+              console.info(
+                `[WebRTC][${chain.displayPeerId}] ontrack audio play ok (unlocked after gesture)`
+              );
+            }
+          })
+          .catch(() => {
+            chain.playbackBlocked = true;
+          });
       }
     }
+
     for (const chain of this.remoteStreamAudios.values()) {
-      if (chain.pumpAudioEl.paused && chain.pumpAudioEl.srcObject) {
-        chain.pumpAudioEl.play().catch(() => {});
+      this.applyRemoteStreamAudioRouting(chain);
+      if (chain.audioEl.srcObject && (chain.audioEl.paused || chain.playbackBlocked)) {
+        chain.audioEl
+          .play()
+          .then(() => {
+            chain.playbackBlocked = false;
+          })
+          .catch(() => {
+            chain.playbackBlocked = true;
+          });
       }
     }
   }
 
   /**
    * Захватывает микрофон и собирает DSP-цепочку, возвращая готовый MediaStream для WebRTC.
+   * При reuseIfActive=true возвращает уже активный живой поток (общий для всех 6 пиров комнаты).
    */
-  public async startMicrophone(settings: AudioSettings): Promise<MediaStream> {
+  public async startMicrophone(
+    settings: AudioSettings,
+    reuseIfActive = false
+  ): Promise<MediaStream> {
     this.settings = settings;
     const ctx = await this.ensureContext(settings.outputDeviceId);
+
+    if (reuseIfActive && this.processedMicStream && this.rawMicStream) {
+      const liveTrack = this.rawMicStream.getAudioTracks()[0];
+      const outTrack = this.processedMicStream.getAudioTracks()[0];
+      if (
+        liveTrack &&
+        liveTrack.readyState === "live" &&
+        outTrack &&
+        outTrack.readyState === "live"
+      ) {
+        this.applyTransmissionGate();
+        return this.processedMicStream;
+      }
+    }
 
     this.stopMicrophone();
 
@@ -295,6 +467,12 @@ export class AudioEngine {
         0.015
       );
     }
+    for (const chain of this.remoteVoices.values()) {
+      this.applyRemoteVoiceRouting(chain);
+    }
+    for (const chain of this.remoteStreamAudios.values()) {
+      this.applyRemoteStreamAudioRouting(chain);
+    }
     this.applyTransmissionGate();
   }
 
@@ -330,55 +508,86 @@ export class AudioEngine {
   }
 
   /**
-   * Подключает голосовой поток удаленного друга через индивидуальный GainNode (0%–200%) и VAD.
+   * Подключает голосовой поток удаленного друга к выделенному DOM-элементу <audio autoPlay playsInline>
+   * + анализатор VAD + Web Audio GainNode для буста громкости выше 100% (до 200%).
    */
   public async attachRemoteVoice(
     peerId: string,
     stream: MediaStream
   ): Promise<void> {
+    this.installAutoplayUnlockHooks();
     const key = normalizePeerKey(peerId);
     this.detachRemoteVoice(key);
 
-    const ctx = await this.ensureContext(this.settings?.outputDeviceId);
-    if (!this.masterOutputGain) return;
-    if (ctx.state === "suspended") {
-      await ctx.resume().catch(() => {});
+    // 1. Выделенный DOM-элемент <audio autoPlay playsInline> для этого конкретного peerId
+    const audioEl = document.createElement("audio");
+    audioEl.autoplay = true;
+    audioEl.setAttribute("autoplay", "");
+    audioEl.setAttribute("playsinline", "");
+    audioEl.dataset.peerId = peerId;
+    audioEl.srcObject = stream;
+
+    const mountRoot = this.ensureAudioMountRoot();
+    mountRoot?.appendChild(audioEl);
+
+    await this.applyElementSink(audioEl, this.settings?.outputDeviceId);
+
+    // 2. Web Audio ветка (VAD для зеленой обводки + GainNode для буста 101%–200%)
+    let source: MediaStreamAudioSourceNode | null = null;
+    let gain: GainNode | null = null;
+    let analyser: AnalyserNode | null = null;
+    try {
+      const ctx = await this.ensureContext(this.settings?.outputDeviceId);
+      if (this.masterOutputGain) {
+        source = ctx.createMediaStreamSource(stream);
+        gain = ctx.createGain();
+        gain.gain.value = 0;
+
+        analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        analyser.smoothingTimeConstant = 0.35;
+
+        source.connect(analyser);
+        source.connect(gain);
+        gain.connect(this.masterOutputGain);
+      }
+    } catch (err) {
+      console.warn(
+        `[WebRTC][${peerId}] AudioContext недоступен, используем прямой <audio>:`,
+        err
+      );
     }
 
-    // Workaround для бага Chromium/WebView2: без привязки к muted <audio>
-    // createMediaStreamSource для удаленного WebRTC-потока выдает тишину.
-    const pumpEl = document.createElement("audio");
-    pumpEl.srcObject = stream;
-    pumpEl.muted = true;
-    pumpEl.autoplay = true;
-    pumpEl.play().catch(() => {
-      // Autoplay разрешен флагом WebView2; дополнительно активируется при клике/движении ползунка
-    });
-
-    const source = ctx.createMediaStreamSource(stream);
-    const gain = ctx.createGain();
-    const savedVol = this.peerVolumes.get(key) ?? 100;
-    gain.gain.value = Math.max(0, Math.min(2, savedVol / 100));
-
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 512;
-    analyser.smoothingTimeConstant = 0.35;
-
-    source.connect(gain);
-    gain.connect(analyser);
-    gain.connect(this.masterOutputGain);
-
-    this.remoteVoices.set(key, {
+    const chain: RemoteAudioNodeChain = {
       peerId: key,
+      displayPeerId: peerId,
       stream,
-      pumpAudioEl: pumpEl,
+      audioEl,
       source,
       gain,
       analyser,
       buffer: new Float32Array(512),
       speaking: false,
       lastVoiceAt: 0,
-    });
+      playbackBlocked: false,
+    };
+
+    this.remoteVoices.set(key, chain);
+    this.applyRemoteVoiceRouting(chain);
+
+    try {
+      await audioEl.play();
+      chain.playbackBlocked = false;
+      console.info(
+        `[WebRTC][${peerId}] ontrack audio play ok (vol=${this.peerVolumes.get(key) ?? 100}%, muted=${audioEl.muted})`
+      );
+    } catch (err) {
+      chain.playbackBlocked = true;
+      console.warn(
+        `[WebRTC][${peerId}] ontrack audio play blocked (will auto-retry on user gesture):`,
+        err
+      );
+    }
 
     this.startVadLoop();
   }
@@ -388,11 +597,12 @@ export class AudioEngine {
     const chain = this.remoteVoices.get(key);
     if (!chain) return;
 
-    chain.source.disconnect();
-    chain.gain.disconnect();
-    chain.analyser.disconnect();
-    chain.pumpAudioEl.pause();
-    chain.pumpAudioEl.srcObject = null;
+    chain.source?.disconnect();
+    chain.gain?.disconnect();
+    chain.analyser?.disconnect();
+    chain.audioEl.pause();
+    chain.audioEl.srcObject = null;
+    chain.audioEl.remove();
 
     this.remoteVoices.delete(key);
     this.emitSpeakingIfChanged();
@@ -410,18 +620,11 @@ export class AudioEngine {
     const clamped = Math.max(0, Math.min(200, Math.round(volumePercent)));
     this.peerVolumes.set(key, clamped);
 
-    void this.resumeContextIfNeeded();
-
     const chain = this.remoteVoices.get(key);
-    if (chain && this.ctx) {
-      const targetGain = clamped / 100;
-      if (this.ctx.state === "running") {
-        chain.gain.gain.cancelScheduledValues(this.ctx.currentTime);
-        chain.gain.gain.setTargetAtTime(targetGain, this.ctx.currentTime, 0.015);
-      } else {
-        chain.gain.gain.value = targetGain;
-      }
+    if (chain) {
+      this.applyRemoteVoiceRouting(chain);
     }
+    void this.resumeContextIfNeeded();
   }
 
   public hydratePeerVolumes(volumes: Record<string, number>): void {
@@ -430,8 +633,8 @@ export class AudioEngine {
       const clamped = Math.max(0, Math.min(200, Math.round(vol)));
       this.peerVolumes.set(key, clamped);
       const chain = this.remoteVoices.get(key);
-      if (chain && this.ctx) {
-        chain.gain.gain.value = clamped / 100;
+      if (chain) {
+        this.applyRemoteVoiceRouting(chain);
       }
     }
   }
@@ -443,35 +646,56 @@ export class AudioEngine {
     peerId: string,
     stream: MediaStream
   ): Promise<void> {
+    this.installAutoplayUnlockHooks();
     const key = normalizePeerKey(peerId);
     this.detachRemoteStreamAudio(key);
 
-    const ctx = await this.ensureContext(this.settings?.outputDeviceId);
-    if (!this.masterOutputGain) return;
-    if (ctx.state === "suspended") {
-      await ctx.resume().catch(() => {});
+    const audioEl = document.createElement("audio");
+    audioEl.autoplay = true;
+    audioEl.setAttribute("autoplay", "");
+    audioEl.setAttribute("playsinline", "");
+    audioEl.dataset.peerStreamId = peerId;
+    audioEl.srcObject = stream;
+
+    const mountRoot = this.ensureAudioMountRoot();
+    mountRoot?.appendChild(audioEl);
+
+    await this.applyElementSink(audioEl, this.settings?.outputDeviceId);
+
+    let source: MediaStreamAudioSourceNode | null = null;
+    let gain: GainNode | null = null;
+    try {
+      const ctx = await this.ensureContext(this.settings?.outputDeviceId);
+      if (this.masterOutputGain) {
+        source = ctx.createMediaStreamSource(stream);
+        gain = ctx.createGain();
+        gain.gain.value = 0;
+        source.connect(gain);
+        gain.connect(this.masterOutputGain);
+      }
+    } catch {
+      // Fallback на прямой <audio>
     }
 
-    const pumpEl = document.createElement("audio");
-    pumpEl.srcObject = stream;
-    pumpEl.muted = true;
-    pumpEl.autoplay = true;
-    pumpEl.play().catch(() => {});
-
-    const source = ctx.createMediaStreamSource(stream);
-    const gain = ctx.createGain();
-    gain.gain.value = Math.max(0, Math.min(2, this.streamVolume / 100));
-
-    source.connect(gain);
-    gain.connect(this.masterOutputGain);
-
-    this.remoteStreamAudios.set(key, {
+    const chain: RemoteStreamAudioChain = {
       peerId: key,
+      displayPeerId: peerId,
       stream,
-      pumpAudioEl: pumpEl,
+      audioEl,
       source,
       gain,
-    });
+      playbackBlocked: false,
+    };
+
+    this.remoteStreamAudios.set(key, chain);
+    this.applyRemoteStreamAudioRouting(chain);
+
+    try {
+      await audioEl.play();
+      chain.playbackBlocked = false;
+    } catch {
+      chain.playbackBlocked = true;
+    }
   }
 
   public detachRemoteStreamAudio(peerId: string): void {
@@ -479,10 +703,11 @@ export class AudioEngine {
     const chain = this.remoteStreamAudios.get(key);
     if (!chain) return;
 
-    chain.source.disconnect();
-    chain.gain.disconnect();
-    chain.pumpAudioEl.pause();
-    chain.pumpAudioEl.srcObject = null;
+    chain.source?.disconnect();
+    chain.gain?.disconnect();
+    chain.audioEl.pause();
+    chain.audioEl.srcObject = null;
+    chain.audioEl.remove();
     this.remoteStreamAudios.delete(key);
   }
 
@@ -490,32 +715,26 @@ export class AudioEngine {
     const clamped = Math.max(0, Math.min(200, Math.round(volumePercent)));
     this.streamVolume = clamped;
 
-    void this.resumeContextIfNeeded();
-
-    if (this.ctx) {
-      const targetGain = clamped / 100;
-      for (const chain of this.remoteStreamAudios.values()) {
-        if (this.ctx.state === "running") {
-          chain.gain.gain.cancelScheduledValues(this.ctx.currentTime);
-          chain.gain.gain.setTargetAtTime(
-            targetGain,
-            this.ctx.currentTime,
-            0.015
-          );
-        } else {
-          chain.gain.gain.value = targetGain;
-        }
-      }
+    for (const chain of this.remoteStreamAudios.values()) {
+      this.applyRemoteStreamAudioRouting(chain);
     }
+    void this.resumeContextIfNeeded();
   }
 
   public async setOutputDevice(deviceId: string): Promise<void> {
-    if (!this.ctx || typeof this.ctx.setSinkId !== "function") return;
-    try {
-      const target = !deviceId || deviceId === "default" ? "" : deviceId;
-      await this.ctx.setSinkId(target);
-    } catch {
-      // Некоторые аудиодрайверы Windows не поддерживают динамический setSinkId
+    const target = !deviceId || deviceId === "default" ? "" : deviceId;
+    if (this.ctx && typeof this.ctx.setSinkId === "function") {
+      try {
+        await this.ctx.setSinkId(target);
+      } catch {
+        // Некоторые аудиодрайверы Windows не поддерживают динамический setSinkId
+      }
+    }
+    for (const chain of this.remoteVoices.values()) {
+      await this.applyElementSink(chain.audioEl, deviceId);
+    }
+    for (const chain of this.remoteStreamAudios.values()) {
+      await this.applyElementSink(chain.audioEl, deviceId);
     }
   }
 
@@ -621,6 +840,7 @@ export class AudioEngine {
 
     // 2. Удаленные друзья: VAD для зеленой обводки
     for (const chain of this.remoteVoices.values()) {
+      if (!chain.analyser) continue;
       chain.analyser.getFloatTimeDomainData(chain.buffer);
       const db = computeRmsDb(chain.buffer);
       if (db >= REMOTE_VAD_THRESHOLD_DB) {

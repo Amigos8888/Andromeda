@@ -36,10 +36,11 @@ const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
   },
 ];
 
-const TURN_FALLBACK_TIMEOUT_MS = 2_500;
-const ICE_RESTART_DELAY_MS = 3_000;
+const ICE_RESTART_FAILED_DELAY_MS = 3_000;
+const ICE_RESTART_DISCONNECTED_DELAY_MS = 5_000;
 const ICE_RESTART_RETRY_MS = 6_000;
-const MAX_ICE_RESTART_ATTEMPTS = 5;
+const MAX_ICE_RESTART_ATTEMPTS = 4;
+const POLITE_INITIAL_OFFER_FALLBACK_MS = 1_100;
 
 function peerKey(peerId: string): string {
   return peerId.trim().toLowerCase();
@@ -70,10 +71,11 @@ interface ManagedPeer {
   polite: boolean;
   makingOffer: boolean;
   ignoreOffer: boolean;
-  isSettingRemoteAnswerPending: boolean;
+  isSettingRemoteDescription: boolean;
   suppressNegotiation: boolean;
   needsRenegotiation: boolean;
   pendingIceRestart: boolean;
+  signalingChain: Promise<void>;
   pendingIceCandidates: RTCIceCandidateInit[];
   dataChannel: RTCDataChannel | null;
   dataSession: P2PDataChannelSession | null;
@@ -86,8 +88,7 @@ interface ManagedPeer {
   remoteScreenAudioStreamId: string | null;
   iceRestartTimer: number | null;
   iceRestartAttempts: number;
-  directConnectTimer: number | null;
-  autoRelayFallback: boolean;
+  initialOfferFallbackTimer: number | null;
   statsSnapshot: StatsSnapshot | null;
 }
 
@@ -112,6 +113,10 @@ export class WebRtcMeshManager {
 
   private callPeers = new Map<string, ManagedPeer>();
   private dmPeers = new Map<string, ManagedPeer>();
+  private earlyIceCandidates = new Map<string, RTCIceCandidateInit[]>();
+  private callSessionEpoch = 0;
+  private localMicPromise: Promise<MediaStream | null> | null = null;
+  private localMicEpoch = -1;
 
   private localScreenStream: MediaStream | null = null;
   private localScreenConfig: StreamQualityConfig | null = null;
@@ -156,22 +161,20 @@ export class WebRtcMeshManager {
       const nextConfig = this.buildIceConfiguration();
       for (const peer of this.callPeers.values()) {
         if (peer.pc.signalingState === "closed") continue;
-        peer.autoRelayFallback = false;
-        if (peer.directConnectTimer !== null) {
-          window.clearTimeout(peer.directConnectTimer);
-          peer.directConnectTimer = null;
-        }
         try {
           peer.pc.setConfiguration(nextConfig);
         } catch (err) {
-          console.warn(`Не удалось обновить ICE-конфигурацию для ${peer.peerId}:`, err);
+          console.warn(
+            `[WebRTC][${peer.peerId}] Не удалось обновить ICE-конфигурацию:`,
+            err
+          );
         }
-        void this.negotiateOffer(peer, true);
+        void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true));
       }
     }
   }
 
-  public buildIceConfiguration(forceRelayOverride = false): RTCConfiguration {
+  public buildIceConfiguration(): RTCConfiguration {
     const iceServers: RTCIceServer[] = [...DEFAULT_STUN_SERVERS];
     let hasCustomTurn = false;
 
@@ -189,7 +192,7 @@ export class WebRtcMeshManager {
         ? net.turnCredential.trim()
         : DEFAULT_NETWORK_SETTINGS.turnCredential;
 
-    if ((net.turnEnabled || net.forceRelay || forceRelayOverride) && rawTurnUrls.length > 0) {
+    if ((net.turnEnabled || net.forceRelay) && rawTurnUrls.length > 0) {
       const parsedUrls = rawTurnUrls
         .split(/[\n,;]+/)
         .map((s) => s.trim().replace(/^['"]+|['"]+$/g, ""))
@@ -215,34 +218,104 @@ export class WebRtcMeshManager {
       }
     }
 
-    const useRelayOnly = (forceRelayOverride || net.forceRelay) && hasCustomTurn;
+    const useRelayOnly = net.forceRelay && hasCustomTurn;
 
     return {
       iceServers,
-      iceCandidatePoolSize: 4,
+      iceCandidatePoolSize: 6,
       bundlePolicy: "max-bundle",
       rtcpMuxPolicy: "require",
       iceTransportPolicy: useRelayOnly ? "relay" : "all",
     };
   }
 
-  private hasConfiguredTurn(): boolean {
-    const cfg = this.buildIceConfiguration(true);
-    return cfg.iceTransportPolicy === "relay";
+  private earlyIceKey(
+    scope: SignalScope,
+    roomId: string | undefined,
+    peerId: string
+  ): string {
+    return `${scope}:${roomId ?? ""}:${peerKey(peerId)}`;
+  }
+
+  private takeEarlyIceCandidates(
+    scope: SignalScope,
+    roomId: string | undefined,
+    peerId: string
+  ): RTCIceCandidateInit[] {
+    const key = this.earlyIceKey(scope, roomId, peerId);
+    const list = this.earlyIceCandidates.get(key);
+    if (!list || list.length === 0) return [];
+    this.earlyIceCandidates.delete(key);
+    return list;
+  }
+
+  /**
+   * Гарантирует однократный захват локального микрофона на всю комнату (до 6 пиров)
+   * строго ДО создания любого Offer/Answer. Все пиры переиспользуют один MediaStream.
+   */
+  public async ensureLocalMicReady(
+    expectedEpoch = this.callSessionEpoch
+  ): Promise<MediaStream | null> {
+    const existing = audioEngine.getProcessedMicStream();
+    if (
+      existing &&
+      existing.getAudioTracks().some((t) => t.readyState === "live")
+    ) {
+      return existing;
+    }
+
+    if (this.localMicPromise && this.localMicEpoch === expectedEpoch) {
+      return this.localMicPromise;
+    }
+
+    if (!this.audioSettings) {
+      return null;
+    }
+
+    const settings = this.audioSettings;
+    this.localMicEpoch = expectedEpoch;
+    this.localMicPromise = (async () => {
+      try {
+        const stream = await audioEngine.startMicrophone(settings, true);
+        if (this.callSessionEpoch !== expectedEpoch) {
+          audioEngine.stopMicrophone();
+          return null;
+        }
+        console.info(
+          `[WebRTC][room] localStream ready (tracks=${stream.getAudioTracks().length}, id=${stream.id})`
+        );
+        return stream;
+      } catch (err) {
+        console.warn(
+          "[WebRTC][room] Не удалось захватить микрофон, вход в режиме слушателя:",
+          err
+        );
+        return null;
+      } finally {
+        if (this.localMicEpoch === expectedEpoch) {
+          this.localMicPromise = null;
+        }
+      }
+    })();
+
+    return this.localMicPromise;
   }
 
   public async enterCallRoom(
     roomId: string,
     peers: Array<{ userId: string; nickname: string }>
   ): Promise<void> {
-    this.activeRoomId = roomId;
+    if (this.activeRoomId !== roomId) {
+      this.callSessionEpoch += 1;
+      this.activeRoomId = roomId;
+    }
+    const epoch = this.callSessionEpoch;
 
-    if (this.audioSettings) {
-      try {
-        await audioEngine.startMicrophone(this.audioSettings);
-      } catch (err) {
-        console.warn("Не удалось захватить микрофон, вход в режиме слушателя:", err);
-      }
+    // Строго захватываем микрофон ДО создания любых RTCPeerConnection и Offer/Answer
+    await this.ensureLocalMicReady(epoch);
+
+    if (this.callSessionEpoch !== epoch || this.activeRoomId !== roomId) {
+      return;
     }
 
     for (const peer of peers) {
@@ -260,12 +333,25 @@ export class WebRtcMeshManager {
     ) {
       return;
     }
-    this.ensureCallPeer(this.activeRoomId, peerId, peerName);
+    const roomId = this.activeRoomId;
+    const epoch = this.callSessionEpoch;
+
+    void this.ensureLocalMicReady(epoch).then(() => {
+      if (this.callSessionEpoch !== epoch || this.activeRoomId !== roomId) {
+        return;
+      }
+      this.ensureCallPeer(roomId, peerId, peerName);
+    });
   }
 
   public removeCallPeer(peerId: string): void {
     const key = peerKey(peerId);
     const peer = this.callPeers.get(key);
+    if (this.activeRoomId) {
+      this.earlyIceCandidates.delete(
+        this.earlyIceKey("call", this.activeRoomId, peerId)
+      );
+    }
     if (!peer) return;
     this.teardownPeer(peer);
     this.callPeers.delete(key);
@@ -275,6 +361,11 @@ export class WebRtcMeshManager {
   }
 
   public leaveCallRoom(): void {
+    const prevRoomId = this.activeRoomId;
+    this.callSessionEpoch += 1;
+    this.localMicPromise = null;
+    this.localMicEpoch = -1;
+
     this.stopScreenShare();
     this.stopConnectionStatsMonitor();
 
@@ -282,6 +373,8 @@ export class WebRtcMeshManager {
       this.teardownPeer(peer);
     }
     this.callPeers.clear();
+    this.earlyIceCandidates.clear();
+    nostrSignaling.clearIceBuckets(prevRoomId ?? undefined);
     this.activeRoomId = null;
 
     audioEngine.stopMicrophone();
@@ -372,7 +465,7 @@ export class WebRtcMeshManager {
 
       peer.dataSession?.sendStreamMeta(null, false);
       if (removedAny && peer.pc.signalingState !== "closed") {
-        void this.negotiateOffer(peer);
+        void this.enqueueSignaling(peer, () => this.negotiateOffer(peer));
       }
     }
 
@@ -562,9 +655,21 @@ export class WebRtcMeshManager {
     roomId: string | undefined,
     sdp: RTCSessionDescriptionPayload
   ): Promise<void> {
+    if (scope === "call") {
+      if (!this.activeRoomId || roomId !== this.activeRoomId) return;
+      const epoch = this.callSessionEpoch;
+      // Критично: гарантируем захват локального микрофона ДО создания peer и createAnswer()
+      await this.ensureLocalMicReady(epoch);
+      if (this.callSessionEpoch !== epoch || this.activeRoomId !== roomId) {
+        return;
+      }
+    }
+
     const peer = this.getOrCreatePeerForSignal(scope, fromId, roomId);
     if (!peer) return;
-    await this.processRemoteDescription(peer, sdp);
+    await this.enqueueSignaling(peer, () =>
+      this.processRemoteDescription(peer, sdp)
+    );
   }
 
   public async handleRemoteAnswer(
@@ -575,7 +680,9 @@ export class WebRtcMeshManager {
   ): Promise<void> {
     const peer = this.getPeerByScope(scope, fromId, roomId);
     if (!peer) return;
-    await this.processRemoteDescription(peer, sdp);
+    await this.enqueueSignaling(peer, () =>
+      this.processRemoteDescription(peer, sdp)
+    );
   }
 
   public async handleRemoteIceBatch(
@@ -584,18 +691,39 @@ export class WebRtcMeshManager {
     roomId: string | undefined,
     candidates: RTCIceCandidatePayload[]
   ): Promise<void> {
-    const peer = this.getOrCreatePeerForSignal(scope, fromId, roomId);
-    if (!peer) return;
+    if (candidates.length === 0) return;
 
-    for (const candidate of candidates) {
-      const init: RTCIceCandidateInit = {
-        candidate: candidate.candidate,
-        sdpMid: candidate.sdpMid ?? undefined,
-        sdpMLineIndex: candidate.sdpMLineIndex ?? undefined,
-        usernameFragment: candidate.usernameFragment ?? undefined,
-      };
+    if (scope === "call" && (!this.activeRoomId || roomId !== this.activeRoomId)) {
+      return;
+    }
 
-      if (!peer.pc.remoteDescription) {
+    const normalizedBatch: RTCIceCandidateInit[] = candidates.map((c) => ({
+      candidate: c.candidate,
+      sdpMid: c.sdpMid ?? undefined,
+      sdpMLineIndex: c.sdpMLineIndex ?? undefined,
+      usernameFragment: c.usernameFragment ?? undefined,
+    }));
+
+    const peer = this.getPeerByScope(scope, fromId, roomId);
+    if (!peer) {
+      // Пир ещё не создан (например, идёт getUserMedia или Offer в пути) —
+      // буферизуем в изолированную очередь, НЕ создавая преждевременный RTCPeerConnection без микрофона
+      const earlyKey = this.earlyIceKey(scope, roomId, fromId);
+      const existing = this.earlyIceCandidates.get(earlyKey) ?? [];
+      existing.push(...normalizedBatch);
+      this.earlyIceCandidates.set(earlyKey, existing);
+      console.info(
+        `[WebRTC][${fromId}] buffered ${normalizedBatch.length} early ICE candidates (total=${existing.length})`
+      );
+      return;
+    }
+
+    for (const init of normalizedBatch) {
+      if (
+        !peer.pc.remoteDescription ||
+        peer.isSettingRemoteDescription ||
+        peer.pc.signalingState === "closed"
+      ) {
         peer.pendingIceCandidates.push(init);
         continue;
       }
@@ -603,7 +731,10 @@ export class WebRtcMeshManager {
       try {
         await peer.pc.addIceCandidate(init);
       } catch {
-        // Кандидат устарел — игнорируем
+        // Если SDP в процессе смены (rollback/renegotiation), сохраняем в очередь вместо отбрасывания
+        if ((peer.pc.signalingState as RTCSignalingState) !== "closed") {
+          peer.pendingIceCandidates.push(init);
+        }
       }
     }
   }
@@ -714,15 +845,99 @@ export class WebRtcMeshManager {
     );
   }
 
+  private computeIsPolite(peerId: string): boolean {
+    const remotePubkey = nostrSignaling.getPeerPubkey(peerId);
+    if (
+      this.localNostrPubkey.length === 64 &&
+      remotePubkey &&
+      remotePubkey.length === 64
+    ) {
+      return this.localNostrPubkey.toLowerCase() < remotePubkey.toLowerCase();
+    }
+    // Детерминированное сравнение без зависимости от локали ОС
+    return this.localUserId.trim().toLowerCase() < peerId.trim().toLowerCase();
+  }
+
+  private enqueueSignaling(
+    peer: ManagedPeer,
+    task: () => Promise<void>
+  ): Promise<void> {
+    const run = peer.signalingChain
+      .catch(() => {})
+      .then(async () => {
+        if (peer.pc.signalingState === "closed") return;
+        await task();
+      });
+    peer.signalingChain = run;
+    return run;
+  }
+
+  /**
+   * Гарантирует привязку единого локального аудиотрека и явное направление sendrecv
+   * на аудиотрансивере до вызова createOffer() / createAnswer().
+   */
+  private ensureLocalAudioTrackAttached(peer: ManagedPeer): void {
+    if (peer.scope !== "call" || peer.pc.signalingState === "closed") return;
+
+    const micStream = audioEngine.getProcessedMicStream();
+    const micTrack = micStream
+      ?.getAudioTracks()
+      .find((t) => t.readyState === "live");
+
+    if (micStream && micTrack) {
+      if (!peer.voiceSender) {
+        // Проверяем, нет ли уже свободного audio-трансивера (например, созданного remote offer)
+        const existingAudioTransceiver = peer.pc
+          .getTransceivers()
+          .find(
+            (t) =>
+              t.receiver.track?.kind === "audio" &&
+              t.sender !== peer.screenAudioSender &&
+              !t.sender.track
+          );
+        if (existingAudioTransceiver) {
+          void existingAudioTransceiver.sender.replaceTrack(micTrack).catch(() => {});
+          existingAudioTransceiver.direction = "sendrecv";
+          peer.voiceSender = existingAudioTransceiver.sender;
+        } else {
+          peer.voiceSender = peer.pc.addTrack(micTrack, micStream);
+        }
+      }
+
+      // Явно фиксируем двустороннее направление sendrecv на голосовом трансивере
+      for (const transceiver of peer.pc.getTransceivers()) {
+        if (transceiver.sender === peer.voiceSender) {
+          if (transceiver.direction !== "sendrecv") {
+            transceiver.direction = "sendrecv";
+          }
+          break;
+        }
+      }
+    } else {
+      // Режим слушателя (микрофон недоступен): гарантируем хотя бы recvonly audio-трансивер
+      const hasAudioTransceiver = peer.pc
+        .getTransceivers()
+        .some((t) => t.receiver.track?.kind === "audio");
+      if (!hasAudioTransceiver) {
+        try {
+          peer.pc.addTransceiver("audio", { direction: "recvonly" });
+        } catch {
+          // Игнорируем
+        }
+      }
+    }
+  }
+
   private createPeerConnection(
     scope: SignalScope,
     peerId: string,
     peerName: string,
     roomId?: string
   ): ManagedPeer {
-    const pc = new RTCPeerConnection(this.buildIceConfiguration());
-    const polite =
-      this.localUserId.toLowerCase().localeCompare(peerId.toLowerCase()) < 0;
+    const iceConfig = this.buildIceConfiguration();
+    const pc = new RTCPeerConnection(iceConfig);
+    const polite = this.computeIsPolite(peerId);
+    const earlyCandidates = this.takeEarlyIceCandidates(scope, roomId, peerId);
 
     const managed: ManagedPeer = {
       peerId,
@@ -733,11 +948,12 @@ export class WebRtcMeshManager {
       polite,
       makingOffer: false,
       ignoreOffer: false,
-      isSettingRemoteAnswerPending: false,
-      suppressNegotiation: false,
+      isSettingRemoteDescription: false,
+      suppressNegotiation: true,
       needsRenegotiation: false,
       pendingIceRestart: false,
-      pendingIceCandidates: [],
+      signalingChain: Promise.resolve(),
+      pendingIceCandidates: [...earlyCandidates],
       dataChannel: null,
       dataSession: null,
       voiceSender: null,
@@ -749,8 +965,7 @@ export class WebRtcMeshManager {
       remoteScreenAudioStreamId: null,
       iceRestartTimer: null,
       iceRestartAttempts: 0,
-      directConnectTimer: null,
-      autoRelayFallback: false,
+      initialOfferFallbackTimer: null,
       statsSnapshot: null,
     };
 
@@ -760,6 +975,10 @@ export class WebRtcMeshManager {
     } else {
       this.dmPeers.set(key, managed);
     }
+
+    console.info(
+      `[WebRTC][${peerId}] peer created (scope=${scope}, polite=${polite}, policy=${iceConfig.iceTransportPolicy}, earlyIce=${earlyCandidates.length})`
+    );
 
     if (!polite) {
       const dcLabel =
@@ -773,11 +992,7 @@ export class WebRtcMeshManager {
     }
 
     if (scope === "call") {
-      const micStream = audioEngine.getProcessedMicStream();
-      const micTrack = micStream?.getAudioTracks()[0];
-      if (micStream && micTrack) {
-        managed.voiceSender = pc.addTrack(micTrack, micStream);
-      }
+      this.ensureLocalAudioTrackAttached(managed);
 
       if (this.localScreenStream && this.localScreenConfig) {
         void this.attachLocalScreenToPeer(
@@ -789,13 +1004,16 @@ export class WebRtcMeshManager {
       }
     }
 
-    pc.onnegotiationneeded = () => {
-      if (managed.suppressNegotiation) return;
-      void this.negotiateOffer(managed);
-    };
-
     pc.onicecandidate = (event) => {
-      if (!event.candidate) return;
+      if (!event.candidate) {
+        // Сбор ICE-кандидатов завершён: немедленно отправляем остаток батча (включая поздние TURN relay-кандидаты)
+        nostrSignaling.flushIceCandidates(
+          managed.scope,
+          managed.roomId,
+          managed.peerId
+        );
+        return;
+      }
       nostrSignaling.queueIceCandidate(
         managed.scope,
         managed.roomId,
@@ -816,6 +1034,35 @@ export class WebRtcMeshManager {
     pc.ontrack = (event) => {
       this.handleRemoteTrack(managed, event);
     };
+
+    pc.onnegotiationneeded = () => {
+      if (managed.suppressNegotiation) return;
+      void this.enqueueSignaling(managed, () => this.negotiateOffer(managed));
+    };
+
+    managed.suppressNegotiation = false;
+
+    // Стартовое согласование без встречного glare:
+    // Impolite-пир сразу отправляет Offer; Polite-пир ждёт Offer (с резервным таймером на случай потери пакета).
+    if (!polite) {
+      void this.enqueueSignaling(managed, () => this.negotiateOffer(managed));
+    } else if (scope === "call") {
+      managed.initialOfferFallbackTimer = window.setTimeout(() => {
+        managed.initialOfferFallbackTimer = null;
+        if (
+          managed.pc.signalingState === "stable" &&
+          !managed.pc.remoteDescription &&
+          !managed.pc.localDescription
+        ) {
+          console.info(
+            `[WebRTC][${managed.peerId}] polite fallback: initiating Offer after wait`
+          );
+          void this.enqueueSignaling(managed, () =>
+            this.negotiateOffer(managed)
+          );
+        }
+      }, POLITE_INITIAL_OFFER_FALLBACK_MS);
+    }
 
     return managed;
   }
@@ -934,7 +1181,7 @@ export class WebRtcMeshManager {
 
     // Явное повторное согласование SDP (createOffer -> setLocalDescription -> отправка offer через Nostr)
     if (triggerRenegotiation && (videoTrack || audioTrack)) {
-      await this.negotiateOffer(peer);
+      await this.enqueueSignaling(peer, () => this.negotiateOffer(peer));
     }
   }
 
@@ -943,6 +1190,11 @@ export class WebRtcMeshManager {
     iceRestart = false
   ): Promise<void> {
     if (peer.pc.signalingState === "closed") return;
+
+    if (peer.initialOfferFallbackTimer !== null) {
+      window.clearTimeout(peer.initialOfferFallbackTimer);
+      peer.initialOfferFallbackTimer = null;
+    }
 
     // Если сейчас уже идёт SDP-обмен — ставим в очередь, а не теряем renegotiation
     if (peer.makingOffer || peer.pc.signalingState !== "stable") {
@@ -958,6 +1210,9 @@ export class WebRtcMeshManager {
       peer.needsRenegotiation = false;
       peer.pendingIceRestart = false;
 
+      // Проверяем, что локальный аудиотрек привязан с направлением sendrecv до createOffer()
+      this.ensureLocalAudioTrackAttached(peer);
+
       const offer = await peer.pc.createOffer(
         iceRestart ? { iceRestart: true } : undefined
       );
@@ -972,9 +1227,8 @@ export class WebRtcMeshManager {
       try {
         await peer.pc.setLocalDescription({ type: "offer", sdp: tunedSdp });
       } catch (sdpErr) {
-        // Если libwebrtc отклонил модифицированный SDP — применяем оригинальный offer без потери стрима
         console.warn(
-          `Fallback на оригинальный SDP offer для ${peer.peerId}:`,
+          `[WebRTC][${peer.peerId}] Fallback на оригинальный SDP offer:`,
           sdpErr
         );
         await peer.pc.setLocalDescription(offer);
@@ -990,16 +1244,24 @@ export class WebRtcMeshManager {
             sdp: peer.pc.localDescription.sdp,
           },
         });
+        console.info(
+          `[WebRTC][${peer.peerId}] Offer sent (iceRestart=${iceRestart}, hasVoice=${Boolean(peer.voiceSender)})`
+        );
       }
     } catch (err) {
-      console.warn(`Ошибка генерации WebRTC offer для ${peer.peerId}:`, err);
+      console.warn(
+        `[WebRTC][${peer.peerId}] Ошибка генерации WebRTC offer:`,
+        err
+      );
     } finally {
       peer.makingOffer = false;
       if (peer.needsRenegotiation && peer.pc.signalingState === "stable") {
         const nextRestart = peer.pendingIceRestart;
         peer.needsRenegotiation = false;
         peer.pendingIceRestart = false;
-        void this.negotiateOffer(peer, nextRestart);
+        void this.enqueueSignaling(peer, () =>
+          this.negotiateOffer(peer, nextRestart)
+        );
       }
     }
   }
@@ -1010,19 +1272,42 @@ export class WebRtcMeshManager {
   ): Promise<void> {
     if (peer.pc.signalingState === "closed") return;
 
+    if (peer.initialOfferFallbackTimer !== null) {
+      window.clearTimeout(peer.initialOfferFallbackTimer);
+      peer.initialOfferFallbackTimer = null;
+    }
+
     try {
-      const readyForOffer =
-        !peer.makingOffer &&
-        (peer.pc.signalingState === "stable" ||
-          peer.isSettingRemoteAnswerPending);
-      const offerCollision = description.type === "offer" && !readyForOffer;
+      const offerCollision =
+        description.type === "offer" &&
+        (peer.makingOffer || peer.pc.signalingState !== "stable");
 
       peer.ignoreOffer = !peer.polite && offerCollision;
       if (peer.ignoreOffer) {
+        console.info(
+          `[WebRTC][${peer.peerId}] glare: impolite peer ignoring colliding Offer (state=${peer.pc.signalingState})`
+        );
         return;
       }
 
-      peer.isSettingRemoteAnswerPending = description.type === "answer";
+      if (offerCollision && peer.polite && peer.pc.signalingState !== "stable") {
+        console.info(
+          `[WebRTC][${peer.peerId}] glare: polite peer rolling back local Offer (state=${peer.pc.signalingState})`
+        );
+        await peer.pc.setLocalDescription({ type: "rollback" });
+      }
+
+      if (
+        description.type === "answer" &&
+        peer.pc.signalingState !== "have-local-offer"
+      ) {
+        console.warn(
+          `[WebRTC][${peer.peerId}] ignoring unexpected Answer in signalingState=${peer.pc.signalingState}`
+        );
+        return;
+      }
+
+      peer.isSettingRemoteDescription = true;
 
       const tunedRemoteSdp = tuneSdpForSparta(description.sdp, {
         opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
@@ -1037,7 +1322,7 @@ export class WebRtcMeshManager {
         });
       } catch (remoteErr) {
         console.warn(
-          `Fallback на оригинальный удаленный SDP от ${peer.peerId}:`,
+          `[WebRTC][${peer.peerId}] Fallback на оригинальный удаленный SDP:`,
           remoteErr
         );
         await peer.pc.setRemoteDescription({
@@ -1045,16 +1330,37 @@ export class WebRtcMeshManager {
           sdp: description.sdp,
         });
       }
-      peer.isSettingRemoteAnswerPending = false;
+      peer.isSettingRemoteDescription = false;
+      console.info(
+        `[WebRTC][${peer.peerId}] remoteDescription set (type=${description.type})`
+      );
 
-      if (peer.pendingIceCandidates.length > 0) {
-        const queued = peer.pendingIceCandidates.splice(0);
+      // Строго после setRemoteDescription применяем все отложенные ICE-кандидаты (включая ранние TURN relay)
+      const earlyCandidates = this.takeEarlyIceCandidates(
+        peer.scope,
+        peer.roomId,
+        peer.peerId
+      );
+      const queued = [...earlyCandidates, ...peer.pendingIceCandidates.splice(0)];
+      if (queued.length > 0) {
+        let applied = 0;
         for (const cand of queued) {
-          await peer.pc.addIceCandidate(cand).catch(() => {});
+          try {
+            await peer.pc.addIceCandidate(cand);
+            applied += 1;
+          } catch {
+            // Устаревший кандидат от отката — пропускаем
+          }
         }
+        console.info(
+          `[WebRTC][${peer.peerId}] flushed ${applied}/${queued.length} ICE candidates`
+        );
       }
 
       if (description.type === "offer") {
+        // Гарантируем локальный микрофон и направление sendrecv строго ДО createAnswer()
+        this.ensureLocalAudioTrackAttached(peer);
+
         const answer = await peer.pc.createAnswer();
         const tunedAnswer = answer.sdp
           ? tuneSdpForSparta(answer.sdp, {
@@ -1071,7 +1377,7 @@ export class WebRtcMeshManager {
           });
         } catch (ansErr) {
           console.warn(
-            `Fallback на оригинальный SDP answer для ${peer.peerId}:`,
+            `[WebRTC][${peer.peerId}] Fallback на оригинальный SDP answer:`,
             ansErr
           );
           await peer.pc.setLocalDescription(answer);
@@ -1087,6 +1393,9 @@ export class WebRtcMeshManager {
               sdp: peer.pc.localDescription.sdp,
             },
           });
+          console.info(
+            `[WebRTC][${peer.peerId}] Answer sent (hasVoice=${Boolean(peer.voiceSender)})`
+          );
         }
       }
 
@@ -1097,26 +1406,18 @@ export class WebRtcMeshManager {
         ).catch(() => {});
       }
 
-      // Запускаем 2.5-секундный таймер автоперехода на TURN, как только завершён обмен Offer/Answer
-      if (
-        peer.scope === "call" &&
-        peer.pc.signalingState === "stable" &&
-        peer.pc.iceConnectionState !== "connected" &&
-        peer.pc.iceConnectionState !== "completed"
-      ) {
-        this.armDirectP2pTurnFallback(peer);
-      }
-
-      // Если во время обмена SDP накопилось новое согласование (например, старт стрима или ICE restart) — запускаем немедленно
+      // Если во время обмена SDP накопилось новое согласование (например, старт стрима) — запускаем
       if (peer.needsRenegotiation && peer.pc.signalingState === "stable") {
         const nextRestart = peer.pendingIceRestart;
         peer.needsRenegotiation = false;
         peer.pendingIceRestart = false;
-        void this.negotiateOffer(peer, nextRestart);
+        void this.enqueueSignaling(peer, () =>
+          this.negotiateOffer(peer, nextRestart)
+        );
       }
     } catch (err) {
-      peer.isSettingRemoteAnswerPending = false;
-      console.warn(`Ошибка обработки SDP от ${peer.peerId}:`, err);
+      peer.isSettingRemoteDescription = false;
+      console.warn(`[WebRTC][${peer.peerId}] Ошибка обработки SDP:`, err);
     }
   }
 
@@ -1176,6 +1477,14 @@ export class WebRtcMeshManager {
         (peer.remoteVoiceStreamId !== null &&
           peer.remoteVoiceStreamId !== stream.id);
 
+      console.info(
+        `[WebRTC][${peer.peerId}] ontrack audio received (streamId=${stream.id}, screenAudio=${isScreenAudio}, muted=${event.track.muted})`
+      );
+
+      event.track.onunmute = () => {
+        void audioEngine.resumeContextIfNeeded();
+      };
+
       if (isScreenAudio) {
         peer.remoteScreenAudioStreamId = stream.id;
         void audioEngine.attachRemoteStreamAudio(peer.peerId, stream);
@@ -1194,43 +1503,6 @@ export class WebRtcMeshManager {
     }
   }
 
-  /**
-   * При включенном резервном TURN сначала пытается установить быстрое прямое P2P-соединение.
-   * Если за 2.5 с прямой маршрут не прошёл (Starlink / CGNAT / мобильная сеть),
-   * автоматически переключает соединение на TURN-ретрансляцию без зависания в «Реконнект...».
-   */
-  private armDirectP2pTurnFallback(peer: ManagedPeer): void {
-    if (peer.scope !== "call") return;
-    if (peer.autoRelayFallback || peer.directConnectTimer !== null) return;
-    if (this.networkSettings?.forceRelay) return;
-    if (!this.hasConfiguredTurn()) return;
-
-    const delayMs = peer.polite
-      ? TURN_FALLBACK_TIMEOUT_MS + 400
-      : TURN_FALLBACK_TIMEOUT_MS;
-
-    peer.directConnectTimer = window.setTimeout(() => {
-      peer.directConnectTimer = null;
-      if (peer.pc.signalingState === "closed") return;
-
-      const state = peer.pc.iceConnectionState;
-      if (state === "connected" || state === "completed") {
-        return;
-      }
-
-      peer.autoRelayFallback = true;
-      try {
-        peer.pc.setConfiguration(this.buildIceConfiguration(true));
-      } catch (err) {
-        console.warn(
-          `Не удалось переключить ${peer.peerId} в режим TURN-ретрансляции:`,
-          err
-        );
-      }
-      void this.negotiateOffer(peer, true);
-    }, delayMs);
-  }
-
   private scheduleIceRestart(peer: ManagedPeer, delayMs: number): void {
     if (peer.iceRestartTimer !== null) return;
     if (peer.iceRestartAttempts >= MAX_ICE_RESTART_ATTEMPTS) return;
@@ -1242,15 +1514,10 @@ export class WebRtcMeshManager {
       const state = peer.pc.iceConnectionState;
       if (state === "disconnected" || state === "failed") {
         peer.iceRestartAttempts += 1;
-        if (!peer.autoRelayFallback && this.hasConfiguredTurn()) {
-          peer.autoRelayFallback = true;
-          try {
-            peer.pc.setConfiguration(this.buildIceConfiguration(true));
-          } catch {
-            // Игнорируем
-          }
-        }
-        void this.negotiateOffer(peer, true);
+        console.info(
+          `[WebRTC][${peer.peerId}] scheduling ICE restart #${peer.iceRestartAttempts} (state=${state})`
+        );
+        void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true));
         if (peer.iceRestartAttempts < MAX_ICE_RESTART_ATTEMPTS) {
           this.scheduleIceRestart(peer, ICE_RESTART_RETRY_MS);
         }
@@ -1260,12 +1527,9 @@ export class WebRtcMeshManager {
 
   private handleIceStateChange(peer: ManagedPeer): void {
     const iceState = peer.pc.iceConnectionState;
+    console.info(`[WebRTC][${peer.peerId}] iceConnectionState -> ${iceState}`);
 
     if (iceState === "connected" || iceState === "completed") {
-      if (peer.directConnectTimer !== null) {
-        window.clearTimeout(peer.directConnectTimer);
-        peer.directConnectTimer = null;
-      }
       if (peer.iceRestartTimer !== null) {
         window.clearTimeout(peer.iceRestartTimer);
         peer.iceRestartTimer = null;
@@ -1282,25 +1546,27 @@ export class WebRtcMeshManager {
       return;
     }
 
-    if (iceState === "checking") {
-      this.armDirectP2pTurnFallback(peer);
-      return;
-    }
-
-    if (iceState === "disconnected" || iceState === "failed") {
+    if (iceState === "disconnected") {
       if (peer.scope === "call") {
         this.callbacks?.onPeerMetaChange(peer.peerId, {
-          state: iceState === "disconnected" ? "reconnecting" : "failed",
+          state: "reconnecting",
           rttMs: 0,
           transportType: "unknown",
         });
       }
-      // Если прямой P2P ещё не падал на TURN — форсируем быстрый переход на TURN за 2.5 с
-      if (!peer.autoRelayFallback && this.hasConfiguredTurn()) {
-        this.armDirectP2pTurnFallback(peer);
+      this.scheduleIceRestart(peer, ICE_RESTART_DISCONNECTED_DELAY_MS);
+      return;
+    }
+
+    if (iceState === "failed") {
+      if (peer.scope === "call") {
+        this.callbacks?.onPeerMetaChange(peer.peerId, {
+          state: "failed",
+          rttMs: 0,
+          transportType: "unknown",
+        });
       }
-      // Автоматический ICE Restart через 3 секунды простоя в disconnected/failed (критично для Starlink / CGNAT)
-      this.scheduleIceRestart(peer, ICE_RESTART_DELAY_MS);
+      this.scheduleIceRestart(peer, ICE_RESTART_FAILED_DELAY_MS);
     }
   }
 
@@ -1372,14 +1638,15 @@ export class WebRtcMeshManager {
   }
 
   private teardownPeer(peer: ManagedPeer): void {
-    if (peer.directConnectTimer !== null) {
-      window.clearTimeout(peer.directConnectTimer);
-      peer.directConnectTimer = null;
+    if (peer.initialOfferFallbackTimer !== null) {
+      window.clearTimeout(peer.initialOfferFallbackTimer);
+      peer.initialOfferFallbackTimer = null;
     }
     if (peer.iceRestartTimer !== null) {
       window.clearTimeout(peer.iceRestartTimer);
       peer.iceRestartTimer = null;
     }
+    peer.pendingIceCandidates.length = 0;
     peer.dataSession?.dispose();
     peer.dataSession = null;
     if (peer.dataChannel) {
