@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import {
   ArrowRight,
+  ClipboardPaste,
   Eye,
   EyeOff,
   KeyRound,
@@ -16,6 +17,7 @@ type AuthMode = "create" | "login";
 export function OnboardingModal() {
   const completeOnboarding = useAppStore((s) => s.completeOnboarding);
   const loginWithSecretKey = useAppStore((s) => s.loginWithSecretKey);
+  const pushToast = useAppStore((s) => s.pushToast);
 
   const [mode, setMode] = useState<AuthMode>("create");
   const [nickname, setNickname] = useState("");
@@ -49,8 +51,26 @@ export function OnboardingModal() {
     }
   };
 
+  const handlePasteKey = async () => {
+    setLoginError(null);
+    try {
+      const text = await navigator.clipboard.readText();
+      const cleaned = text.trim();
+      if (!cleaned) {
+        pushToast("Буфер обмена пуст", "info");
+        return;
+      }
+      setSecretKeyInput(cleaned);
+      pushToast("Ключ вставлен из буфера обмена", "success");
+    } catch {
+      setLoginError(
+        "Нет доступа к буферу обмена — вставьте ключ вручную в поле выше"
+      );
+    }
+  };
+
   return (
-    <div className="flex flex-1 items-center justify-center bg-[#0d0f12] p-6">
+    <div className="safe-area-top safe-area-bottom flex flex-1 items-center justify-center overflow-y-auto bg-[#0d0f12] p-4 md:p-6">
       <div className="w-full max-w-md rounded-2xl border border-white/[0.06] bg-[#14171c] p-7 shadow-2xl">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#10b981] to-[#3b82f6] text-base font-bold text-white shadow-sm">
@@ -198,6 +218,14 @@ export function OnboardingModal() {
                   )}
                 </button>
               </div>
+              <button
+                type="button"
+                onClick={() => void handlePasteKey()}
+                className="mt-2 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] md:min-h-0"
+              >
+                <ClipboardPaste className="h-3.5 w-3.5 text-[#3b82f6]" />
+                <span>Вставить ключ из буфера обмена</span>
+              </button>
               {loginError && (
                 <p className="mt-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-[11px] text-red-300">
                   {loginError}

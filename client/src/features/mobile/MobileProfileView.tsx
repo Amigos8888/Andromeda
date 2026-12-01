@@ -1,0 +1,906 @@
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import {
+  Bell,
+  Check,
+  Copy,
+  Eye,
+  EyeOff,
+  Globe,
+  KeyRound,
+  Loader2,
+  LogOut,
+  Mic,
+  RefreshCw,
+  RotateCcw,
+  Shield,
+  Sparkles,
+  Trash2,
+  Upload,
+  User,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
+import { UserAvatar } from "../../components/UserAvatar";
+import { useAppStore } from "../../store/useAppStore";
+import {
+  DEFAULT_NETWORK_SETTINGS,
+  DEFAULT_NOSTR_RELAYS,
+  type UserSelfStatus,
+} from "../../types/app";
+import {
+  processAvatarFile,
+  uploadAvatarWithFallback,
+} from "../../utils/avatar";
+import { AVATAR_PALETTE, encodeNsec } from "../../utils/identity";
+import { soundFX } from "../../utils/sounds";
+import { audioEngine } from "../../webrtc/audioEngine";
+import { DirectAvatarUrlInput } from "../profile/DirectAvatarUrlInput";
+
+type MobileProfileSection = "profile" | "audio" | "network";
+
+const SELF_STATUS_OPTIONS: Array<{
+  id: UserSelfStatus;
+  label: string;
+  desc: string;
+  dotClass: string;
+}> = [
+  {
+    id: "online",
+    label: "В сети",
+    desc: "Обычный режим со звуком",
+    dotClass: "bg-[#10b981]",
+  },
+  {
+    id: "dnd",
+    label: "Не беспокоить",
+    desc: "Тихий режим без звуков",
+    dotClass: "bg-red-500",
+  },
+  {
+    id: "invisible",
+    label: "Невидимый / Офлайн",
+    desc: "Для друзей вы «Не в сети»",
+    dotClass: "bg-zinc-500",
+  },
+];
+
+interface MobileProfileViewProps {
+  initialSection?: MobileProfileSection;
+}
+
+/**
+ * Полноэкранная вкладка «Профиль / Настройки» для мобильного интерфейса (< 768px).
+ * Чисто десктопные функции (Игровой оверлей, Демонстрация экрана ПК, Win32 PTT,
+ * Автозапуск с Windows и Windows RAM-тример) полностью скрыты.
+ */
+export function MobileProfileView({
+  initialSection = "profile",
+}: MobileProfileViewProps) {
+  const profile = useAppStore((s) => s.profile);
+  const appVersion = useAppStore((s) => s.appVersion);
+  const selfStatus = useAppStore((s) => s.selfStatus);
+  const audioSettings = useAppStore((s) => s.audioSettings);
+  const networkSettings = useAppStore((s) => s.networkSettings);
+  const relays = useAppStore((s) => s.relays);
+
+  const setSelfStatus = useAppStore((s) => s.setSelfStatus);
+  const updateProfile = useAppStore((s) => s.updateProfile);
+  const setProfileAvatar = useAppStore((s) => s.setProfileAvatar);
+  const updateAudioSettings = useAppStore((s) => s.updateAudioSettings);
+  const updateNetworkSettings = useAppStore((s) => s.updateNetworkSettings);
+  const setLogoutConfirmOpen = useAppStore((s) => s.setLogoutConfirmOpen);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [section, setSection] = useState<MobileProfileSection>(initialSection);
+  const [nickname, setNickname] = useState(profile?.nickname ?? "");
+  const [avatarColor, setAvatarColor] = useState(
+    profile?.avatarColor ?? "#3b82f6"
+  );
+  const [copiedId, setCopiedId] = useState(false);
+  const [showRecoveryKey, setShowRecoveryKey] = useState(false);
+  const [copiedKey, setCopiedKey] = useState(false);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
+  const [micLevelDb, setMicLevelDb] = useState(-100);
+
+  const [relaysText, setRelaysText] = useState(
+    networkSettings.relays.join("\n")
+  );
+  const [turnEnabled, setTurnEnabled] = useState(networkSettings.turnEnabled);
+  const [turnUrls, setTurnUrls] = useState(networkSettings.turnUrls);
+  const [turnUsername, setTurnUsername] = useState(
+    networkSettings.turnUsername
+  );
+  const [turnCredential, setTurnCredential] = useState(
+    networkSettings.turnCredential
+  );
+  const [forceRelay, setForceRelay] = useState(networkSettings.forceRelay);
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
+
+  useEffect(() => {
+    setNickname(profile?.nickname ?? "");
+    setAvatarColor(profile?.avatarColor ?? "#3b82f6");
+  }, [profile]);
+
+  useEffect(() => {
+    setRelaysText(networkSettings.relays.join("\n"));
+    setTurnEnabled(networkSettings.turnEnabled);
+    setTurnUrls(networkSettings.turnUrls);
+    setTurnUsername(networkSettings.turnUsername);
+    setTurnCredential(networkSettings.turnCredential);
+    setForceRelay(networkSettings.forceRelay);
+  }, [networkSettings]);
+
+  const loadAudioDevices = async () => {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      setInputs(devices.filter((d) => d.kind === "audioinput"));
+    } catch {
+      // Игнорируем до первого разрешения микрофона
+    }
+  };
+
+  useEffect(() => {
+    if (section !== "audio") return;
+    void loadAudioDevices();
+    const unsub = audioEngine.onMicLevel((db) => setMicLevelDb(db));
+    return () => unsub();
+  }, [section]);
+
+  if (!profile) return null;
+
+  const nsec = encodeNsec(profile.nostrSecretKeyHex);
+  const micPercent = Math.max(
+    0,
+    Math.min(100, Math.round(((micLevelDb + 75) / 65) * 100))
+  );
+
+  const handleCopyId = async () => {
+    try {
+      await navigator.clipboard.writeText(profile.userId);
+      setCopiedId(true);
+      pushToast(`ID ${profile.userId} скопирован`, "success");
+      window.setTimeout(() => setCopiedId(false), 1_600);
+    } catch {
+      pushToast("Не удалось скопировать ID", "error");
+    }
+  };
+
+  const handleSaveProfile = () => {
+    if (nickname.trim().length < 2) {
+      pushToast("Никнейм должен содержать минимум 2 символа", "error");
+      return;
+    }
+    updateProfile(nickname, avatarColor);
+    pushToast("Профиль обновлён и синхронизирован по Nostr", "success");
+  };
+
+  const handleAvatarFileSelected = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setUploadingAvatar(true);
+    try {
+      const processed = await processAvatarFile(file);
+      const { url, hosted, provider, isAnimated } =
+        await uploadAvatarWithFallback(processed, profile.nostrSecretKeyHex);
+      setProfileAvatar(url, {
+        dataUrl: processed.dataUrl,
+        mimeType: processed.mimeType,
+      });
+      const kb = Math.max(1, Math.round(processed.sizeBytes / 1024));
+      pushToast(
+        isAnimated
+          ? hosted
+            ? `Живой GIF-аватар загружен (${kb} КБ, ${provider})`
+            : `Живой GIF-аватар сохранён (${kb} КБ)`
+          : hosted
+            ? `Аватар загружен (${kb} КБ, ${provider})`
+            : "Аватар сохранён",
+        "success"
+      );
+    } catch (err) {
+      pushToast(
+        err instanceof Error ? err.message : "Не удалось загрузить аватар",
+        "error"
+      );
+    } finally {
+      setUploadingAvatar(false);
+    }
+  };
+
+  const handleSaveNetwork = () => {
+    const parsedRelays = relaysText
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.startsWith("wss://") || s.startsWith("ws://"));
+
+    const cleanedTurnUrls = turnUrls.trim();
+    const hasTurnUrl = cleanedTurnUrls
+      .split(/[\n,;]+/)
+      .map((s) => s.trim().replace(/^['"]+|['"]+$/g, ""))
+      .some((s) => /^turns?:/i.test(s));
+
+    if (forceRelay && !hasTurnUrl) {
+      pushToast(
+        "Для режима Force TURN Relay укажите хотя бы один TURN URL",
+        "error"
+      );
+      return;
+    }
+
+    updateNetworkSettings({
+      relays:
+        parsedRelays.length > 0 ? parsedRelays : [...DEFAULT_NOSTR_RELAYS],
+      turnEnabled: turnEnabled || forceRelay,
+      turnUrls: cleanedTurnUrls,
+      turnUsername: turnUsername.trim(),
+      turnCredential: turnCredential.trim(),
+      forceRelay,
+    });
+    pushToast("Настройки Nostr и TURN сохранены", "success");
+  };
+
+  const handleResetNetwork = () => {
+    setRelaysText(DEFAULT_NOSTR_RELAYS.join("\n"));
+    setTurnEnabled(DEFAULT_NETWORK_SETTINGS.turnEnabled);
+    setTurnUrls(DEFAULT_NETWORK_SETTINGS.turnUrls);
+    setTurnUsername(DEFAULT_NETWORK_SETTINGS.turnUsername);
+    setTurnCredential(DEFAULT_NETWORK_SETTINGS.turnCredential);
+    setForceRelay(DEFAULT_NETWORK_SETTINGS.forceRelay);
+    updateNetworkSettings({
+      relays: [...DEFAULT_NOSTR_RELAYS],
+      turnEnabled: DEFAULT_NETWORK_SETTINGS.turnEnabled,
+      turnUrls: DEFAULT_NETWORK_SETTINGS.turnUrls,
+      turnUsername: DEFAULT_NETWORK_SETTINGS.turnUsername,
+      turnCredential: DEFAULT_NETWORK_SETTINGS.turnCredential,
+      forceRelay: DEFAULT_NETWORK_SETTINGS.forceRelay,
+    });
+    pushToast("Восстановлены стандартные релеи Nostr и Metered TURN", "info");
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col bg-[#0d0f12]">
+      {/* Верхняя шапка с safe-area-top */}
+      <header className="safe-area-top shrink-0 border-b border-white/[0.06] bg-[#14171c]">
+        <div className="flex items-center justify-between px-4 py-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <UserAvatar
+              nickname={profile.nickname}
+              avatarColor={profile.avatarColor}
+              avatarUrl={profile.avatarUrl}
+              className="h-10 w-10 text-sm ring-2 ring-[#10b981]/60"
+            />
+            <div className="min-w-0">
+              <div className="truncate text-sm font-semibold text-zinc-100">
+                {profile.nickname}
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleCopyId()}
+                className="flex items-center gap-1 font-mono text-[11px] text-zinc-400 active:text-zinc-200"
+              >
+                <span className="truncate">{profile.userId}</span>
+                {copiedId ? (
+                  <Check className="h-3 w-3 shrink-0 text-[#10b981]" />
+                ) : (
+                  <Copy className="h-3 w-3 shrink-0" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-1 font-mono text-[10px] text-zinc-400">
+            v{appVersion}
+          </span>
+        </div>
+
+        {/* Переключатель подразделов настроек */}
+        <div className="grid grid-cols-3 gap-1.5 px-3 pb-3">
+          {(
+            [
+              { id: "profile", label: "Профиль", icon: User },
+              { id: "audio", label: "Звук", icon: Mic },
+              { id: "network", label: "Сеть", icon: Globe },
+            ] as const
+          ).map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setSection(id)}
+              className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl text-xs font-medium transition ${
+                section === id
+                  ? "bg-[#3b82f6] text-white shadow"
+                  : "border border-white/[0.06] bg-[#0d0f12] text-zinc-400"
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+      </header>
+
+      {/* Контент выбранного подраздела */}
+      <div className="flex-1 space-y-4 overflow-y-auto p-4">
+        {section === "profile" && (
+          <>
+            {/* Статус в сети */}
+            <div className="space-y-2 rounded-2xl border border-white/[0.06] bg-[#14171c] p-3.5">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                Статус в сети
+              </div>
+              <div className="space-y-1.5">
+                {SELF_STATUS_OPTIONS.map((opt) => {
+                  const active = selfStatus === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSelfStatus(opt.id)}
+                      className={`flex min-h-[48px] w-full items-center gap-3 rounded-xl border px-3 py-2 text-left transition ${
+                        active
+                          ? "border-[#3b82f6]/50 bg-[#3b82f6]/15 text-zinc-100"
+                          : "border-white/[0.06] bg-[#0d0f12] text-zinc-300"
+                      }`}
+                    >
+                      <span
+                        className={`h-3 w-3 shrink-0 rounded-full ${opt.dotClass}`}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium">{opt.label}</div>
+                        <div className="text-[11px] text-zinc-500">
+                          {opt.desc}
+                        </div>
+                      </div>
+                      {active && (
+                        <Check className="h-4 w-4 shrink-0 text-[#10b981]" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Профиль и живой GIF-аватар */}
+            <div className="space-y-4 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
+              <div className="flex items-center gap-3.5">
+                <UserAvatar
+                  nickname={nickname || profile.nickname}
+                  avatarColor={avatarColor}
+                  avatarUrl={profile.avatarUrl}
+                  className="h-16 w-16 shrink-0 text-lg ring-2 ring-[#10b981]/60"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-sm font-semibold text-zinc-100">
+                      {nickname.trim() || profile.nickname}
+                    </span>
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#3b82f6]/30 bg-[#3b82f6]/10 px-1.5 py-0.5 text-[10px] text-blue-300">
+                      <Sparkles className="h-2.5 w-2.5" />
+                      GIF
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-zinc-500">
+                    Единый аккаунт с ПК — аватар, ник и друзья синхронизируются
+                    через Nostr.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <input
+                  ref={avatarInputRef}
+                  type="file"
+                  accept="image/gif,image/webp,image/png,image/jpeg"
+                  onChange={(e) => void handleAvatarFileSelected(e)}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={uploadingAvatar}
+                  onClick={() => avatarInputRef.current?.click()}
+                  className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#3b82f6] px-3.5 text-xs font-semibold text-white transition active:bg-blue-500 disabled:opacity-50"
+                >
+                  {uploadingAvatar ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Загрузка...
+                    </>
+                  ) : (
+                    <>
+                      <Upload className="h-4 w-4" />
+                      Загрузить аватар / GIF
+                    </>
+                  )}
+                </button>
+                {profile.avatarUrl && (
+                  <button
+                    type="button"
+                    disabled={uploadingAvatar}
+                    onClick={() => {
+                      setProfileAvatar(undefined);
+                      pushToast("Аватар удалён", "info");
+                    }}
+                    className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 text-xs font-medium text-red-300"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    Удалить
+                  </button>
+                )}
+              </div>
+
+              <DirectAvatarUrlInput
+                currentAvatarUrl={profile.avatarUrl}
+                disabled={uploadingAvatar}
+                onApplyUrl={(url, persistMeta) =>
+                  setProfileAvatar(url, persistMeta)
+                }
+                onNotify={pushToast}
+              />
+
+              <div>
+                <label className="mb-1.5 block text-xs text-zinc-400">
+                  Отображаемый никнейм
+                </label>
+                <input
+                  type="text"
+                  value={nickname}
+                  maxLength={24}
+                  onChange={(e) => setNickname(e.target.value)}
+                  className="min-h-[44px] w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3.5 text-sm text-zinc-100 outline-none focus:border-[#3b82f6]"
+                />
+              </div>
+
+              <div>
+                <label className="mb-2 block text-xs text-zinc-400">
+                  Цвет аватарки
+                </label>
+                <div className="flex flex-wrap gap-2.5">
+                  {AVATAR_PALETTE.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => setAvatarColor(c)}
+                      className={`h-8 w-8 rounded-full transition ${
+                        avatarColor === c
+                          ? "scale-110 ring-2 ring-white ring-offset-2 ring-offset-[#14171c]"
+                          : "opacity-80"
+                      }`}
+                      style={{ backgroundColor: c }}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleSaveProfile}
+                className="flex min-h-[44px] w-full items-center justify-center rounded-xl bg-[#3b82f6] text-xs font-semibold text-white transition active:bg-blue-500"
+              >
+                Сохранить профиль
+              </button>
+            </div>
+
+            {/* Ключ nsec и выход */}
+            <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
+              <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                <KeyRound className="h-4 w-4 text-amber-400" />
+                Ключ восстановления аккаунта (nsec)
+              </div>
+              <p className="text-[11px] leading-relaxed text-zinc-500">
+                Используйте этот секретный ключ для единого входа на ПК и
+                телефоне. Никому его не пересылайте.
+              </p>
+
+              <input
+                type={showRecoveryKey ? "text" : "password"}
+                readOnly
+                value={nsec}
+                className="min-h-[44px] w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 font-mono text-xs text-zinc-200 outline-none"
+              />
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowRecoveryKey((v) => !v)}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] text-xs font-medium text-zinc-200"
+                >
+                  {showRecoveryKey ? (
+                    <>
+                      <EyeOff className="h-4 w-4" />
+                      Скрыть
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="h-4 w-4" />
+                      Показать
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(nsec);
+                    setCopiedKey(true);
+                    pushToast("Секретный ключ nsec скопирован", "success");
+                    window.setTimeout(() => setCopiedKey(false), 2_000);
+                  }}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] text-xs font-medium text-zinc-200"
+                >
+                  {copiedKey ? (
+                    <>
+                      <Check className="h-4 w-4 text-[#10b981]" />
+                      Скопирован
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-4 w-4" />
+                      Копировать
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setLogoutConfirmOpen(true)}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-red-500/35 bg-red-500/15 text-xs font-semibold text-red-300"
+              >
+                <LogOut className="h-4 w-4" />
+                Выйти из профиля
+              </button>
+            </div>
+          </>
+        )}
+
+        {section === "audio" && (
+          <>
+            {/* Микрофон */}
+            <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-semibold text-zinc-200">
+                  Микрофон устройства
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void loadAudioDevices()}
+                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/[0.06] bg-[#0d0f12] text-zinc-400"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <select
+                value={audioSettings.inputDeviceId}
+                onChange={(e) =>
+                  void updateAudioSettings(
+                    { inputDeviceId: e.target.value },
+                    true
+                  )
+                }
+                className="min-h-[44px] w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+              >
+                <option value="default">По умолчанию (система)</option>
+                {inputs.map((d) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.label || `Микрофон (${d.deviceId.slice(0, 6)})`}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Звуки интерфейса */}
+            <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
+              <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                <Bell className="h-4 w-4 text-[#3b82f6]" />
+                Звуки интерфейса Andromeda
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  void updateAudioSettings({
+                    uiSoundsMuted: !audioSettings.uiSoundsMuted,
+                  })
+                }
+                className={`flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border text-xs font-medium ${
+                  audioSettings.uiSoundsMuted
+                    ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                    : "border-white/[0.08] bg-[#0d0f12] text-zinc-200"
+                }`}
+              >
+                {audioSettings.uiSoundsMuted ? (
+                  <>
+                    <VolumeX className="h-4 w-4" />
+                    Звуки интерфейса отключены
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="h-4 w-4 text-[#10b981]" />
+                    Отключить все звуки интерфейса
+                  </>
+                )}
+              </button>
+
+              <div className="space-y-2 border-t border-white/[0.06] pt-3">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-zinc-400">Громкость звуков</span>
+                  <span className="font-mono text-zinc-200">
+                    {audioSettings.uiSoundsMuted
+                      ? "Выкл"
+                      : `${audioSettings.uiSoundsVolume}%`}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={audioSettings.uiSoundsVolume}
+                  onChange={(e) => {
+                    const nextVol = Number(e.target.value);
+                    void updateAudioSettings({
+                      uiSoundsVolume: nextVol,
+                      ...(audioSettings.uiSoundsMuted && nextVol > 0
+                        ? { uiSoundsMuted: false }
+                        : {}),
+                    });
+                  }}
+                  className="sparta-range w-full"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const played = soundFX.playTestSound();
+                    if (!played) {
+                      pushToast("Звуки интерфейса отключены", "info");
+                    }
+                  }}
+                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/[0.08] bg-[#0d0f12] text-xs font-medium text-zinc-200"
+                >
+                  <Volume2 className="h-4 w-4 text-[#3b82f6]" />
+                  Проверить звук
+                </button>
+              </div>
+            </div>
+
+            {/* Битрейт голоса Opus */}
+            <div className="space-y-2.5 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
+              <div className="text-xs font-semibold text-zinc-200">
+                Битрейт голоса (Opus, 48 kHz, FEC)
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {([64, 96, 128] as const).map((kbps) => (
+                  <button
+                    key={kbps}
+                    type="button"
+                    onClick={() =>
+                      void updateAudioSettings({ opusBitrateKbps: kbps })
+                    }
+                    className={`min-h-[44px] rounded-xl border font-mono text-xs font-medium ${
+                      audioSettings.opusBitrateKbps === kbps
+                        ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
+                        : "border-white/[0.06] bg-[#0d0f12] text-zinc-400"
+                    }`}
+                  >
+                    {kbps} kbps
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* DSP */}
+            <div className="space-y-2 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                Обработка голоса (DSP)
+              </div>
+              {(
+                [
+                  {
+                    key: "noiseSuppression",
+                    label: "Шумоподавление (WebRTC NS)",
+                    restart: true,
+                  },
+                  {
+                    key: "echoCancellation",
+                    label: "Эхоподавление (AEC)",
+                    restart: true,
+                  },
+                  {
+                    key: "autoGainControl",
+                    label: "Авторегулировка усиления (AGC)",
+                    restart: true,
+                  },
+                  {
+                    key: "noiseGateEnabled",
+                    label: "Студийный Noise Gate + High-Pass 80 Hz",
+                    restart: false,
+                  },
+                ] as const
+              ).map((item) => (
+                <label
+                  key={item.key}
+                  className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 text-xs text-zinc-200"
+                >
+                  <span>{item.label}</span>
+                  <input
+                    type="checkbox"
+                    checked={audioSettings[item.key]}
+                    onChange={(e) =>
+                      void updateAudioSettings(
+                        { [item.key]: e.target.checked },
+                        item.restart
+                      )
+                    }
+                    className="h-5 w-5 shrink-0 accent-[#10b981]"
+                  />
+                </label>
+              ))}
+
+              {audioSettings.noiseGateEnabled && (
+                <div className="border-t border-white/[0.06] pt-3">
+                  <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                    <span className="text-zinc-400">Порог Noise Gate</span>
+                    <span className="font-mono text-zinc-300">
+                      {audioSettings.noiseGateThresholdDb} dB
+                    </span>
+                  </div>
+                  <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
+                    <div
+                      className="h-full bg-[#10b981] transition-all duration-75"
+                      style={{ width: `${micPercent}%` }}
+                    />
+                  </div>
+                  <input
+                    type="range"
+                    min={-70}
+                    max={-20}
+                    step={1}
+                    value={audioSettings.noiseGateThresholdDb}
+                    onChange={(e) =>
+                      void updateAudioSettings({
+                        noiseGateThresholdDb: Number(e.target.value),
+                      })
+                    }
+                    className="sparta-range w-full"
+                  />
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {section === "network" && (
+          <>
+            {/* Релеи Nostr */}
+            <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-zinc-200">
+                  Релеи Nostr (NIP-44 E2E)
+                </div>
+                <button
+                  type="button"
+                  onClick={handleResetNetwork}
+                  className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] text-zinc-300"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Сброс
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                {relays.map((r) => (
+                  <div
+                    key={r.url}
+                    className="flex items-center justify-between rounded-xl border border-white/[0.05] bg-[#0d0f12] px-3 py-2 text-xs"
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          r.status === "connected"
+                            ? "bg-[#10b981]"
+                            : r.status === "connecting"
+                              ? "animate-pulse bg-amber-400"
+                              : "bg-zinc-600"
+                        }`}
+                      />
+                      <span className="truncate font-mono text-zinc-300">
+                        {r.url.replace("wss://", "")}
+                      </span>
+                    </span>
+                    <span className="ml-2 shrink-0 font-mono text-[11px] text-zinc-500">
+                      {r.latencyMs !== null ? `${r.latencyMs}ms` : "—"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              <textarea
+                rows={3}
+                value={relaysText}
+                onChange={(e) => setRelaysText(e.target.value)}
+                className="w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 py-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-[#3b82f6]"
+              />
+            </div>
+
+            {/* TURN */}
+            <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
+              <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+                <Shield className="h-4 w-4 text-[#3b82f6]" />
+                TURN-сервер (Мобильный интернет / CGNAT)
+              </div>
+              <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 text-xs text-zinc-200">
+                <span>Включить резервный TURN (Metered)</span>
+                <input
+                  type="checkbox"
+                  checked={turnEnabled}
+                  onChange={(e) => setTurnEnabled(e.target.checked)}
+                  className="h-5 w-5 shrink-0 accent-[#3b82f6]"
+                />
+              </label>
+
+              {turnEnabled && (
+                <div className="space-y-2.5">
+                  <textarea
+                    rows={2}
+                    value={turnUrls}
+                    onChange={(e) => setTurnUrls(e.target.value)}
+                    className="w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 py-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-[#3b82f6]"
+                  />
+                  <input
+                    type="text"
+                    value={turnUsername}
+                    onChange={(e) => setTurnUsername(e.target.value)}
+                    placeholder="Username"
+                    className="min-h-[44px] w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 font-mono text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+                  />
+                  <input
+                    type="password"
+                    value={turnCredential}
+                    onChange={(e) => setTurnCredential(e.target.value)}
+                    placeholder="Credential"
+                    className="min-h-[44px] w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 font-mono text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+                  />
+                </div>
+              )}
+
+              <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 border-t border-white/[0.06] pt-3 text-xs text-zinc-200">
+                <div>
+                  <div className="font-medium">
+                    Режим совместимости 4G/5G / Starlink (Force TURN)
+                  </div>
+                  <div className="text-[11px] text-zinc-500">
+                    Принудительно направляет медиа через TURN-ретранслятор
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={forceRelay}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setForceRelay(next);
+                    if (next && !turnEnabled) setTurnEnabled(true);
+                  }}
+                  className="h-5 w-5 shrink-0 accent-amber-500"
+                />
+              </label>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleSaveNetwork}
+              className="flex min-h-[44px] w-full items-center justify-center rounded-xl bg-[#3b82f6] text-xs font-semibold text-white transition active:bg-blue-500"
+            >
+              Сохранить настройки сети
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

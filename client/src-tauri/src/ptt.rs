@@ -1,12 +1,17 @@
+#[cfg(not(target_os = "android"))]
 use crate::state::AppRuntimeState;
+#[cfg(not(target_os = "android"))]
 use serde::Serialize;
+#[cfg(not(target_os = "android"))]
 use std::sync::{
     atomic::Ordering,
     mpsc::{self, SyncSender},
     Arc, OnceLock,
 };
+#[cfg(not(target_os = "android"))]
 use tauri::{AppHandle, Emitter};
 
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PttStatePayload {
@@ -14,6 +19,7 @@ pub struct PttStatePayload {
     pub vk_code: u32,
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PttKeyCapturedPayload {
@@ -21,17 +27,20 @@ pub struct PttKeyCapturedPayload {
     pub label: String,
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Copy)]
 enum HookEvent {
     PttState { active: bool, vk_code: u32 },
     KeyCaptured { vk_code: u32 },
 }
 
+#[cfg(not(target_os = "android"))]
 struct PttHookContext {
     state: Arc<AppRuntimeState>,
     tx: SyncSender<HookEvent>,
 }
 
+#[cfg(not(target_os = "android"))]
 static HOOK_CTX: OnceLock<PttHookContext> = OnceLock::new();
 
 /// Преобразует Win32 Virtual-Key код в понятное пользователю название клавиши.
@@ -85,11 +94,12 @@ pub fn vk_code_to_label(vk: u32) -> String {
 
 /// Проверяет, подходит ли виртуальный код для назначения на Push-to-Talk.
 /// Блокируем левую/правую кнопку мыши и Esc, чтобы пользователь случайно не сломал управление.
+#[cfg(all(windows, not(target_os = "android")))]
 fn is_bindable_vk(vk: u32) -> bool {
     !matches!(vk, 0x00 | 0x01 | 0x02 | 0x1B | 0x5B | 0x5C)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(target_os = "android")))]
 fn process_input_edge(vk_code: u32, is_down: bool) {
     let Some(ctx) = HOOK_CTX.get() else {
         return;
@@ -197,6 +207,7 @@ unsafe extern "system" fn mouse_hook_proc(
 
 /// Запускает выделенный поток Win32 Low-Level Hooks для Push-to-Talk поверх полноэкранных игр.
 /// Потребление CPU в ожидании: 0.00% (поток спит в блокирующем вызове GetMessageW).
+#[cfg(not(target_os = "android"))]
 pub fn start_ptt_listener(app_handle: AppHandle, state: Arc<AppRuntimeState>) {
     let (tx, rx) = mpsc::sync_channel::<HookEvent>(64);
 

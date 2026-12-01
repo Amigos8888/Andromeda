@@ -8,10 +8,12 @@ import {
   Square,
   X,
 } from "lucide-react";
+import { isAndroidPlatform } from "../features/mobile/platform";
 import { isTauriRuntime } from "../services/tauriBridge";
 import { useAppStore } from "../store/useAppStore";
 
 export function TitleBar() {
+  const isAndroid = isAndroidPlatform();
   const availableUpdate = useAppStore((s) => s.availableUpdate);
   const updateStatus = useAppStore((s) => s.updateStatus);
   const updateVersion = useAppStore((s) => s.updateVersion);
@@ -21,7 +23,7 @@ export function TitleBar() {
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || isAndroid) return;
     const win = getCurrentWindow();
     let active = true;
     let unlisten: (() => void) | null = null;
@@ -53,7 +55,11 @@ export function TitleBar() {
       active = false;
       unlisten?.();
     };
-  }, []);
+  }, [isAndroid]);
+
+  if (isAndroid) {
+    return null;
+  }
 
   const handleMinimize = () => {
     if (!isTauriRuntime()) return;

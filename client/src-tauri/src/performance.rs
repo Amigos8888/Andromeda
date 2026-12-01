@@ -8,7 +8,7 @@ pub struct ProcessMemoryInfo {
 }
 
 /// Высвобождает неиспользуемые страницы памяти процесса (минимальное ОЗУ в трее).
-#[cfg(windows)]
+#[cfg(all(windows, not(target_os = "android")))]
 pub fn trim_working_set() -> bool {
     use windows_sys::Win32::System::{
         ProcessStatus::EmptyWorkingSet, Threading::GetCurrentProcess,
@@ -17,14 +17,14 @@ pub fn trim_working_set() -> bool {
     unsafe { EmptyWorkingSet(GetCurrentProcess()) != 0 }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(all(windows, not(target_os = "android"))))]
 pub fn trim_working_set() -> bool {
     false
 }
 
 /// Устанавливает приоритет процесса: во время активного звонка — ABOVE_NORMAL,
 /// чтобы звук и Opus не заикались при 100% загрузке CPU/GPU тяжелыми играми.
-#[cfg(windows)]
+#[cfg(all(windows, not(target_os = "android")))]
 pub fn set_call_priority(in_call: bool) -> bool {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS,
@@ -40,13 +40,13 @@ pub fn set_call_priority(in_call: bool) -> bool {
     unsafe { SetPriorityClass(GetCurrentProcess(), class) != 0 }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(all(windows, not(target_os = "android"))))]
 pub fn set_call_priority(_in_call: bool) -> bool {
     false
 }
 
 /// Возвращает текущее потребление физической ОЗУ процессом Rust-оболочки (в МБ).
-#[cfg(windows)]
+#[cfg(all(windows, not(target_os = "android")))]
 pub fn query_process_memory() -> ProcessMemoryInfo {
     use std::mem::size_of;
     use windows_sys::Win32::System::{
@@ -80,7 +80,7 @@ pub fn query_process_memory() -> ProcessMemoryInfo {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(all(windows, not(target_os = "android"))))]
 pub fn query_process_memory() -> ProcessMemoryInfo {
     ProcessMemoryInfo {
         working_set_mb: 0.0,

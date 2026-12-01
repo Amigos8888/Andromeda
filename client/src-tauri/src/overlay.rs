@@ -1,13 +1,18 @@
 use serde::Deserialize;
+use tauri::AppHandle;
+
+#[cfg(not(target_os = "android"))]
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder,
+    Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
 };
 
+#[cfg(not(target_os = "android"))]
 pub const OVERLAY_LABEL: &str = "game-overlay";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub struct OverlayWindowConfig {
     pub corner: String,
     pub offset_x: i32,
@@ -16,6 +21,7 @@ pub struct OverlayWindowConfig {
     pub participant_count: usize,
 }
 
+#[cfg(not(target_os = "android"))]
 fn compute_logical_dimensions(cfg: Option<&OverlayWindowConfig>) -> (f64, f64) {
     let compact = cfg.map(|c| c.compact).unwrap_or(false);
     let rows = cfg.map(|c| c.participant_count).unwrap_or(2).clamp(1, 6) as f64;
@@ -28,6 +34,7 @@ fn compute_logical_dimensions(cfg: Option<&OverlayWindowConfig>) -> (f64, f64) {
     (logical_w, logical_h)
 }
 
+#[cfg(not(target_os = "android"))]
 fn enforce_click_through_flags(overlay: &WebviewWindow) {
     let _ = overlay.set_ignore_cursor_events(true);
     let _ = overlay.set_always_on_top(true);
@@ -36,6 +43,7 @@ fn enforce_click_through_flags(overlay: &WebviewWindow) {
     let _ = overlay.set_shadow(false);
 }
 
+#[cfg(not(target_os = "android"))]
 fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) {
     enforce_click_through_flags(overlay);
 
@@ -95,6 +103,7 @@ fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) {
  * Копирует точные additionalBrowserArgs главного окна, чтобы WebView2 на Windows
  * разделял общую среду без ошибки ERROR_INVALID_STATE (0x8007139F).
  */
+#[cfg(not(target_os = "android"))]
 fn ensure_overlay_window(
     app: &AppHandle,
     cfg: Option<&OverlayWindowConfig>,
@@ -141,6 +150,7 @@ fn ensure_overlay_window(
     Ok(overlay)
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn configure_overlay(app: &AppHandle, cfg: &OverlayWindowConfig) -> Result<(), String> {
     if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
         apply_overlay_config(&overlay, cfg);
@@ -148,6 +158,12 @@ pub fn configure_overlay(app: &AppHandle, cfg: &OverlayWindowConfig) -> Result<(
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+pub fn configure_overlay(_app: &AppHandle, _cfg: &OverlayWindowConfig) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn set_overlay_visible(
     app: &AppHandle,
     visible: bool,
@@ -168,12 +184,26 @@ pub fn set_overlay_visible(
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+pub fn set_overlay_visible(
+    _app: &AppHandle,
+    _visible: bool,
+    _cfg: Option<OverlayWindowConfig>,
+) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn emit_overlay_state(app: &AppHandle, payload: serde_json::Value) {
     if app.get_webview_window(OVERLAY_LABEL).is_some() {
         let _ = app.emit_to(OVERLAY_LABEL, "game-overlay-state", payload);
     }
 }
 
+#[cfg(target_os = "android")]
+pub fn emit_overlay_state(_app: &AppHandle, _payload: serde_json::Value) {}
+
+#[cfg(not(target_os = "android"))]
 pub fn close_overlay_window(app: &AppHandle) {
     if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
         if overlay.close().is_err() {
@@ -182,6 +212,7 @@ pub fn close_overlay_window(app: &AppHandle) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn is_main_window_foreground(app: &AppHandle) -> bool {
     let Some(main_win) = app.get_webview_window("main") else {
         return false;
@@ -190,4 +221,9 @@ pub fn is_main_window_foreground(app: &AppHandle) -> bool {
     let minimized = main_win.is_minimized().unwrap_or(false);
     let focused = main_win.is_focused().unwrap_or(false);
     visible && !minimized && focused
+}
+
+#[cfg(target_os = "android")]
+pub fn is_main_window_foreground(_app: &AppHandle) -> bool {
+    true
 }

@@ -68,6 +68,7 @@ export interface MeshManagerCallbacks {
 interface ManagedPeer {
   peerId: string;
   peerName: string;
+  remoteDeviceId?: string;
   scope: SignalScope;
   roomId?: string;
   pc: RTCPeerConnection;
@@ -330,7 +331,11 @@ export class WebRtcMeshManager {
     this.startConnectionStatsMonitor();
   }
 
-  public addCallPeer(peerId: string, peerName: string): void {
+  public addCallPeer(
+    peerId: string,
+    peerName: string,
+    remoteDeviceId?: string
+  ): void {
     if (
       !this.activeRoomId ||
       peerId.toLowerCase() === this.localUserId.toLowerCase()
@@ -344,7 +349,10 @@ export class WebRtcMeshManager {
       if (this.callSessionEpoch !== epoch || this.activeRoomId !== roomId) {
         return;
       }
-      this.ensureCallPeer(roomId, peerId, peerName);
+      const peer = this.ensureCallPeer(roomId, peerId, peerName);
+      if (remoteDeviceId) {
+        peer.remoteDeviceId = remoteDeviceId;
+      }
     });
   }
 
@@ -679,8 +687,12 @@ export class WebRtcMeshManager {
     scope: SignalScope,
     fromId: string,
     roomId: string | undefined,
-    sdp: RTCSessionDescriptionPayload
+    sdp: RTCSessionDescriptionPayload,
+    fromDeviceId?: string
   ): Promise<void> {
+    if (fromId.trim().toLowerCase() === this.localUserId.trim().toLowerCase()) {
+      return;
+    }
     if (scope === "call") {
       if (!this.activeRoomId || roomId !== this.activeRoomId) return;
       const epoch = this.callSessionEpoch;
@@ -693,6 +705,12 @@ export class WebRtcMeshManager {
 
     const peer = this.getOrCreatePeerForSignal(scope, fromId, roomId);
     if (!peer) return;
+    if (fromDeviceId) {
+      if (peer.remoteDeviceId && peer.remoteDeviceId !== fromDeviceId) {
+        return;
+      }
+      peer.remoteDeviceId = fromDeviceId;
+    }
     await this.enqueueSignaling(peer, () =>
       this.processRemoteDescription(peer, sdp)
     );
@@ -702,10 +720,20 @@ export class WebRtcMeshManager {
     scope: SignalScope,
     fromId: string,
     roomId: string | undefined,
-    sdp: RTCSessionDescriptionPayload
+    sdp: RTCSessionDescriptionPayload,
+    fromDeviceId?: string
   ): Promise<void> {
+    if (fromId.trim().toLowerCase() === this.localUserId.trim().toLowerCase()) {
+      return;
+    }
     const peer = this.getPeerByScope(scope, fromId, roomId);
     if (!peer) return;
+    if (fromDeviceId) {
+      if (peer.remoteDeviceId && peer.remoteDeviceId !== fromDeviceId) {
+        return;
+      }
+      peer.remoteDeviceId = fromDeviceId;
+    }
     await this.enqueueSignaling(peer, () =>
       this.processRemoteDescription(peer, sdp)
     );
@@ -715,9 +743,13 @@ export class WebRtcMeshManager {
     scope: SignalScope,
     fromId: string,
     roomId: string | undefined,
-    candidates: RTCIceCandidatePayload[]
+    candidates: RTCIceCandidatePayload[],
+    fromDeviceId?: string
   ): Promise<void> {
     if (candidates.length === 0) return;
+    if (fromId.trim().toLowerCase() === this.localUserId.trim().toLowerCase()) {
+      return;
+    }
 
     if (scope === "call" && (!this.activeRoomId || roomId !== this.activeRoomId)) {
       return;
@@ -741,6 +773,13 @@ export class WebRtcMeshManager {
       console.info(
         `[WebRTC][${fromId}] buffered ${normalizedBatch.length} early ICE candidates (total=${existing.length})`
       );
+      return;
+    }
+    if (
+      fromDeviceId &&
+      peer.remoteDeviceId &&
+      peer.remoteDeviceId !== fromDeviceId
+    ) {
       return;
     }
 
@@ -1050,7 +1089,8 @@ export class WebRtcMeshManager {
           sdpMid: event.candidate.sdpMid,
           sdpMLineIndex: event.candidate.sdpMLineIndex,
           usernameFragment: event.candidate.usernameFragment,
-        }
+        },
+        managed.remoteDeviceId
       );
     };
 
@@ -1271,15 +1311,20 @@ export class WebRtcMeshManager {
       }
 
       if (peer.pc.localDescription?.sdp) {
-        nostrSignaling.sendDirect(peer.peerId, {
-          type: "rtc_offer",
-          scope: peer.scope,
-          roomId: peer.roomId,
-          sdp: {
-            type: "offer",
-            sdp: peer.pc.localDescription.sdp,
+        nostrSignaling.sendDirect(
+          peer.peerId,
+          {
+            type: "rtc_offer",
+            scope: peer.scope,
+            roomId: peer.roomId,
+            sdp: {
+              type: "offer",
+              sdp: peer.pc.localDescription.sdp,
+            },
           },
-        });
+          undefined,
+          peer.remoteDeviceId
+        );
         console.info(
           `[WebRTC][${peer.peerId}] Offer sent (iceRestart=${iceRestart}, hasVoice=${Boolean(peer.voiceSender)})`
         );
@@ -1426,15 +1471,20 @@ export class WebRtcMeshManager {
         }
 
         if (peer.pc.localDescription?.sdp) {
-          nostrSignaling.sendDirect(peer.peerId, {
-            type: "rtc_answer",
-            scope: peer.scope,
-            roomId: peer.roomId,
-            sdp: {
-              type: "answer",
-              sdp: peer.pc.localDescription.sdp,
+          nostrSignaling.sendDirect(
+            peer.peerId,
+            {
+              type: "rtc_answer",
+              scope: peer.scope,
+              roomId: peer.roomId,
+              sdp: {
+                type: "answer",
+                sdp: peer.pc.localDescription.sdp,
+              },
             },
-          });
+            undefined,
+            peer.remoteDeviceId
+          );
           console.info(
             `[WebRTC][${peer.peerId}] Answer sent (hasVoice=${Boolean(peer.voiceSender)})`
           );

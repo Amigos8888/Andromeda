@@ -7,10 +7,12 @@ import {
   type FormEvent,
 } from "react";
 import {
+  ArrowLeft,
   Download,
   FileText,
   Lock,
   Paperclip,
+  Phone,
   Send,
   X,
 } from "lucide-react";
@@ -19,7 +21,17 @@ import { formatBytes, formatTimeShort } from "../utils/identity";
 import { meshManager } from "../webrtc/meshManager";
 import { UserAvatar } from "./UserAvatar";
 
-export function ChatPanel() {
+interface ChatPanelProps {
+  mobileFullscreen?: boolean;
+  onMobileBack?: () => void;
+  onMobileCall?: () => void;
+}
+
+export function ChatPanel({
+  mobileFullscreen = false,
+  onMobileBack,
+  onMobileCall,
+}: ChatPanelProps = {}) {
   const profile = useAppStore((s) => s.profile);
   const friends = useAppStore((s) => s.friends);
   const activeRoomId = useAppStore((s) => s.activeRoomId);
@@ -46,7 +58,7 @@ export function ChatPanel() {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, activeChatChannel, chatOpen]);
 
-  if (!chatOpen) {
+  if (!chatOpen && !mobileFullscreen) {
     return null;
   }
 
@@ -112,13 +124,29 @@ export function ChatPanel() {
         }}
         onDragLeave={() => setDragging(false)}
         onDrop={handleDrop}
-        className={`relative flex h-full w-[320px] shrink-0 flex-col border-l border-white/[0.06] bg-[#14171c] ${
-          dragging ? "ring-2 ring-inset ring-[#3b82f6]" : ""
-        }`}
+        className={`relative flex flex-col bg-[#14171c] ${
+          mobileFullscreen
+            ? "min-h-0 w-full flex-1"
+            : "h-full w-[320px] shrink-0 border-l border-white/[0.06]"
+        } ${dragging ? "ring-2 ring-inset ring-[#3b82f6]" : ""}`}
       >
         {/* Шапка чата */}
-        <div className="flex h-14 shrink-0 items-center justify-between border-b border-white/[0.06] px-4">
+        <div
+          className={`flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] ${
+            mobileFullscreen ? "safe-area-top min-h-[60px] px-3 py-2" : "h-14 px-4"
+          }`}
+        >
           <div className="flex min-w-0 items-center gap-2.5">
+            {mobileFullscreen && onMobileBack && (
+              <button
+                type="button"
+                onClick={onMobileBack}
+                className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-zinc-100 active:bg-white/[0.1]"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                <span>Назад</span>
+              </button>
+            )}
             {!isCallChannel && targetFriend && (
               <UserAvatar
                 nickname={targetFriend.nickname}
@@ -134,7 +162,7 @@ export function ChatPanel() {
                     ? "Чат звонка"
                     : targetFriend?.nickname ?? activeChatChannel}
                 </span>
-                {activeRoomId && !isCallChannel && (
+                {!mobileFullscreen && activeRoomId && !isCallChannel && (
                   <button
                     type="button"
                     onClick={openCallChat}
@@ -145,8 +173,8 @@ export function ChatPanel() {
                 )}
               </div>
               <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-500">
-                <Lock className="h-3 w-3 text-[#10b981]" />
-                <span>
+                <Lock className="h-3 w-3 shrink-0 text-[#10b981]" />
+                <span className="truncate">
                   {isP2pReady
                     ? "P2P DataChannel активен"
                     : isCallChannel
@@ -159,14 +187,27 @@ export function ChatPanel() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setChatOpen(false)}
-            title="Свернуть чат"
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          {mobileFullscreen ? (
+            onMobileCall && !isCallChannel ? (
+              <button
+                type="button"
+                onClick={onMobileCall}
+                title="Позвонить"
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 text-[#10b981] active:bg-[#10b981]/25"
+              >
+                <Phone className="h-5 w-5" />
+              </button>
+            ) : null
+          ) : (
+            <button
+              type="button"
+              onClick={() => setChatOpen(false)}
+              title="Свернуть чат"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
         </div>
 
         {/* Сообщения */}
@@ -225,7 +266,9 @@ export function ChatPanel() {
                     </div>
 
                     <div
-                      className={`max-w-[235px] rounded-2xl border px-3 py-2 text-xs leading-relaxed ${
+                      className={`${
+                        mobileFullscreen ? "max-w-[82vw]" : "max-w-[235px]"
+                      } rounded-2xl border px-3 py-2 text-xs leading-relaxed ${
                         isSelf
                           ? "border-[#3b82f6]/30 bg-[#3b82f6]/15 text-zinc-100"
                           : "border-white/[0.06] bg-[#0d0f12] text-zinc-200"
@@ -322,7 +365,9 @@ export function ChatPanel() {
         {/* Поле ввода */}
         <form
           onSubmit={handleSubmit}
-          className="flex shrink-0 items-center gap-2 border-t border-white/[0.06] p-3"
+          className={`flex shrink-0 items-center gap-2 border-t border-white/[0.06] p-3 ${
+            mobileFullscreen ? "safe-area-bottom" : ""
+          }`}
         >
           <input
             ref={fileInputRef}
@@ -341,7 +386,9 @@ export function ChatPanel() {
             type="button"
             onClick={() => fileInputRef.current?.click()}
             title="Отправить файл (P2P до 256 МБ)"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/[0.06] bg-[#0d0f12] text-zinc-400 transition hover:text-zinc-100"
+            className={`flex shrink-0 items-center justify-center rounded-xl border border-white/[0.06] bg-[#0d0f12] text-zinc-400 transition hover:text-zinc-100 ${
+              mobileFullscreen ? "h-11 w-11" : "h-9 w-9"
+            }`}
           >
             <Paperclip className="h-4 w-4" />
           </button>
@@ -351,14 +398,22 @@ export function ChatPanel() {
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onPaste={handlePaste}
-            placeholder="Сообщение или Ctrl+V скрин..."
-            className="h-9 min-w-0 flex-1 rounded-xl border border-white/[0.06] bg-[#0d0f12] px-3 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6]"
+            placeholder={
+              mobileFullscreen
+                ? "Написать сообщение..."
+                : "Сообщение или Ctrl+V скрин..."
+            }
+            className={`min-w-0 flex-1 rounded-xl border border-white/[0.06] bg-[#0d0f12] px-3 text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6] ${
+              mobileFullscreen ? "h-11 text-sm" : "h-9 text-xs"
+            }`}
           />
 
           <button
             type="submit"
             disabled={!draft.trim()}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#3b82f6] text-white transition hover:bg-blue-500 disabled:opacity-40"
+            className={`flex shrink-0 items-center justify-center rounded-xl bg-[#3b82f6] text-white transition hover:bg-blue-500 disabled:opacity-40 ${
+              mobileFullscreen ? "h-11 w-11" : "h-9 w-9"
+            }`}
           >
             <Send className="h-4 w-4" />
           </button>

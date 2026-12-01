@@ -1,16 +1,21 @@
+#[cfg(not(target_os = "android"))]
 use serde::Serialize;
+#[cfg(not(target_os = "android"))]
 use tauri::{
     menu::{MenuBuilder, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    App, AppHandle, Emitter, Manager,
+    App, Emitter, Manager,
 };
+use tauri::AppHandle;
 
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TrayActionPayload {
     action: &'static str,
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn restore_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -24,6 +29,10 @@ pub fn restore_main_window(app: &AppHandle) {
     );
 }
 
+#[cfg(target_os = "android")]
+pub fn restore_main_window(_app: &AppHandle) {}
+
+#[cfg(not(target_os = "android"))]
 pub fn init_tray(app: &App) -> tauri::Result<()> {
     let handle = app.handle();
 

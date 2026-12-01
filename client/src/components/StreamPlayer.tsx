@@ -192,7 +192,7 @@ export function StreamPlayer() {
       />
 
       {/* Верхняя панель: переключатель стримов, телеметрия и кнопка «Скрыть» */}
-      <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/40 to-transparent p-3 transition-opacity duration-200">
+      <div className="pointer-events-none absolute inset-x-0 top-0 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/40 to-transparent p-3 transition-opacity duration-200 md:flex-nowrap">
         <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
           {allStreamSources.map((src) => (
             <button
@@ -216,7 +216,7 @@ export function StreamPlayer() {
             (telemetry.width > 0 ||
               telemetry.fps > 0 ||
               telemetry.bitrateMbps > 0) && (
-              <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 font-mono text-[11px] text-zinc-200 backdrop-blur-md">
+              <div className="hidden items-center gap-2 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 font-mono text-[11px] text-zinc-200 backdrop-blur-md md:flex">
                 {telemetry.width > 0 && telemetry.height > 0 && (
                   <>
                     <span>
@@ -266,7 +266,7 @@ export function StreamPlayer() {
       </div>
 
       {/* Нижняя панель управления стримом: отдельный ползунок громкости, PiP и Fullscreen */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 transition-opacity duration-200">
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 transition-opacity duration-200 md:flex-nowrap">
         <div
           onPointerDown={(e) => {
             e.stopPropagation();

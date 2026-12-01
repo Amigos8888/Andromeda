@@ -7,6 +7,11 @@ import {
 } from "nostr-tools/pure";
 import { bytesToHex, hexToBytes, utf8Encoder } from "nostr-tools/utils";
 import {
+  CURRENT_DEVICE_ID,
+  type SelfDeviceSyncAction,
+  type SelfDeviceSyncPayload,
+} from "../features/nostr/multiDeviceSync";
+import {
   DEFAULT_NOSTR_RELAYS,
   type RelayHealth,
   type UserProfile,
@@ -29,6 +34,8 @@ import { isValidAvatarUrl } from "../utils/avatar";
 const SPARTA_EVENT_KIND = 24242; // NIP-01 Ephemeral Event (не хранится в БД релеев, мгновенный fan-out)
 const PROFILE_EVENT_KIND = 0; // NIP-01 Replaceable Metadata Event (picture / name)
 const CONTACTS_EVENT_KIND = 3; // NIP-02 Contact List (резервная копия списка друзей)
+const CONTACTS_SET_EVENT_KIND = 30000; // NIP-51 Follow Set (доп. резервная копия списка друзей)
+const CONTACTS_SET_D_TAG = "andromeda-friends";
 const INBOX_SUB_ID = "sparta-inbox";
 const STATUS_SUB_ID = "sparta-status";
 const PROFILE_SUB_ID = "sparta-profiles";
@@ -48,6 +55,7 @@ type SignalListener = (signal: IncomingVerifiedSignal) => void;
 type StatusBeaconListener = (beacon: IncomingStatusBeacon) => void;
 type ProfileMetadataListener = (meta: IncomingProfileMetadata) => void;
 type SelfContactsRestoreListener = (backup: IncomingSelfContactsBackup) => void;
+type SelfDeviceSyncListener = (sync: SelfDeviceSyncPayload) => void;
 type RelayHealthListener = (
   state: RelayConnectionState,
   relays: RelayHealth[]
@@ -67,6 +75,7 @@ interface IceBatchBucket {
   scope: SignalScope;
   roomId?: string;
   targetId: string;
+  targetDeviceId?: string;
   candidates: RTCIceCandidatePayload[];
   timer: number | null;
 }
@@ -132,6 +141,7 @@ export class NostrSignalingTransport {
   private profileListeners = new Set<ProfileMetadataListener>();
   private selfProfileRestoreListeners = new Set<ProfileMetadataListener>();
   private selfContactsRestoreListeners = new Set<SelfContactsRestoreListener>();
+  private selfDeviceSyncListeners = new Set<SelfDeviceSyncListener>();
   private healthListeners = new Set<RelayHealthListener>();
 
   public onSignal(listener: SignalListener): () => void {
@@ -168,6 +178,13 @@ export class NostrSignalingTransport {
     this.selfContactsRestoreListeners.add(listener);
     return () => {
       this.selfContactsRestoreListeners.delete(listener);
+    };
+  }
+
+  public onSelfDeviceSync(listener: SelfDeviceSyncListener): () => void {
+    this.selfDeviceSyncListeners.add(listener);
+    return () => {
+      this.selfDeviceSyncListeners.delete(listener);
     };
   }
 
@@ -393,7 +410,8 @@ export class NostrSignalingTransport {
   public sendDirect(
     targetId: string,
     body: DirectSignalBody,
-    explicitPubkey?: string
+    explicitPubkey?: string,
+    targetDeviceId?: string
   ): boolean {
     if (!this.profile || !this.secretKey || !this.running) return false;
 
@@ -401,10 +419,14 @@ export class NostrSignalingTransport {
     if (normTarget === normalizeId(this.profile.userId)) return false;
 
     const targetPubkey = explicitPubkey ?? this.knownPubkeys.get(normTarget);
+    if (targetPubkey && targetPubkey === this.profile.nostrPubkey) return false;
+
     const envelope: DirectSignalEnvelope = {
       v: 2,
       fromId: this.profile.userId,
       toId: targetId,
+      fromDeviceId: CURRENT_DEVICE_ID,
+      ...(targetDeviceId ? { toDeviceId: targetDeviceId } : {}),
       ts: Date.now(),
       body,
     };
@@ -447,7 +469,8 @@ export class NostrSignalingTransport {
     scope: SignalScope,
     roomId: string | undefined,
     targetId: string,
-    candidate: RTCIceCandidatePayload
+    candidate: RTCIceCandidatePayload,
+    targetDeviceId?: string
   ): void {
     const key = `${scope}:${roomId ?? ""}:${normalizeId(targetId)}`;
     let bucket = this.iceBatches.get(key);
@@ -456,10 +479,13 @@ export class NostrSignalingTransport {
         scope,
         roomId,
         targetId,
+        targetDeviceId,
         candidates: [],
         timer: null,
       };
       this.iceBatches.set(key, bucket);
+    } else if (targetDeviceId) {
+      bucket.targetDeviceId = targetDeviceId;
     }
 
     bucket.candidates.push(candidate);
@@ -573,6 +599,61 @@ export class NostrSignalingTransport {
     );
 
     this.broadcastEvent(event);
+
+    // Дополнительно публикуем NIP-51 kind: 30000 (Follow Set) для синхронизации между ПК и телефоном
+    const setEvent = finalizeEvent(
+      {
+        kind: CONTACTS_SET_EVENT_KIND,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [["d", CONTACTS_SET_D_TAG], ...tags],
+        content: JSON.stringify(backupPayload),
+      },
+      this.secretKey
+    );
+
+    this.broadcastEvent(setEvent);
+  }
+
+  /**
+   * Синхронизирует состояние звонка между несколькими устройствами одного аккаунта npub
+   * (например, ПК + телефон), чтобы при ответе на первом второе мгновенно остановило звонок.
+   */
+  public publishSelfDeviceSync(
+    action: SelfDeviceSyncAction,
+    roomId: string
+  ): boolean {
+    if (!this.profile || !this.secretKey || !this.running || !this.selfInboxHash) {
+      return false;
+    }
+
+    const payload: SelfDeviceSyncPayload = {
+      kind: "self_device_sync",
+      deviceId: CURRENT_DEVICE_ID,
+      action,
+      roomId,
+      ts: Date.now(),
+    };
+
+    const convKey = nip44.getConversationKey(
+      this.secretKey,
+      this.profile.nostrPubkey
+    );
+    const ciphertext = nip44.encrypt(JSON.stringify(payload), convKey);
+
+    const event = finalizeEvent(
+      {
+        kind: SPARTA_EVENT_KIND,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [
+          ["p", this.selfInboxHash],
+          ["enc", "self_sync"],
+        ],
+        content: ciphertext,
+      },
+      this.secretKey
+    );
+
+    return this.broadcastEvent(event);
   }
 
   public publishOwnStatus(
@@ -656,6 +737,7 @@ export class NostrSignalingTransport {
       managed.status = "disconnected";
     }
     this.relays.clear();
+    this.seenEventIds.clear();
     this.emitHealth();
   }
 
@@ -670,12 +752,17 @@ export class NostrSignalingTransport {
 
     if (bucket.candidates.length === 0) return;
 
-    this.sendDirect(bucket.targetId, {
-      type: "rtc_ice_batch",
-      scope: bucket.scope,
-      roomId: bucket.roomId,
-      candidates: bucket.candidates,
-    });
+    this.sendDirect(
+      bucket.targetId,
+      {
+        type: "rtc_ice_batch",
+        scope: bucket.scope,
+        roomId: bucket.roomId,
+        candidates: bucket.candidates,
+      },
+      undefined,
+      bucket.targetDeviceId
+    );
   }
 
   private connectRelay(managed: ManagedRelaySocket): void {
@@ -857,9 +944,13 @@ export class NostrSignalingTransport {
           "REQ",
           SELF_RESTORE_SUB_ID,
           {
-            kinds: [PROFILE_EVENT_KIND, CONTACTS_EVENT_KIND],
+            kinds: [
+              PROFILE_EVENT_KIND,
+              CONTACTS_EVENT_KIND,
+              CONTACTS_SET_EVENT_KIND,
+            ],
             authors: [this.profile.nostrPubkey],
-            limit: 4,
+            limit: 8,
           },
         ])
       );
@@ -909,14 +1000,34 @@ export class NostrSignalingTransport {
     if (this.seenEventIds.has(event.id)) return;
     this.rememberSeenEventId(event.id);
 
-    // Собственные события kind: 0 и kind: 3 используем для восстановления профиля/аватара/друзей с релеев
+    // Собственные события:
+    // - kind: 0 и kind: 3 / 30000 используем для восстановления профиля/аватара/друзей
+    // - kind: 24242 с enc=self_sync используем только для меж-устройственной синхронизации звонков
+    // - ВСЕ остальные эхо-сигналы (WebRTC Offer/Answer/ICE, статусы) от собственного pubkey строго игнорируем
     if (event.pubkey === this.profile.nostrPubkey) {
       if (event.kind === PROFILE_EVENT_KIND) {
         if (!verifyEvent(event)) return;
         this.handleIncomingProfileMetadata(event, true);
-      } else if (event.kind === CONTACTS_EVENT_KIND) {
+      } else if (
+        event.kind === CONTACTS_EVENT_KIND ||
+        event.kind === CONTACTS_SET_EVENT_KIND
+      ) {
+        if (event.kind === CONTACTS_SET_EVENT_KIND) {
+          const dTag = event.tags.find((t) => t[0] === "d")?.[1];
+          if (dTag && dTag !== CONTACTS_SET_D_TAG) return;
+        }
         if (!verifyEvent(event)) return;
         this.handleIncomingSelfContacts(event);
+      } else if (event.kind === SPARTA_EVENT_KIND) {
+        const encTag = event.tags.find((t) => t[0] === "enc")?.[1];
+        if (encTag === "self_sync") {
+          const nowSec = Math.floor(Date.now() / 1000);
+          if (Math.abs(nowSec - event.created_at) <= EVENT_MAX_AGE_SEC) {
+            if (verifyEvent(event)) {
+              this.handleIncomingSelfDeviceSync(event);
+            }
+          }
+        }
       }
       return;
     }
@@ -953,11 +1064,52 @@ export class NostrSignalingTransport {
     }
   }
 
+  private handleIncomingSelfDeviceSync(event: NostrEvent): void {
+    if (!this.profile || !this.secretKey) return;
+
+    let plaintext: string;
+    try {
+      const convKey = nip44.getConversationKey(
+        this.secretKey,
+        this.profile.nostrPubkey
+      );
+      plaintext = nip44.decrypt(event.content, convKey);
+    } catch {
+      return;
+    }
+
+    let payload: SelfDeviceSyncPayload;
+    try {
+      payload = JSON.parse(plaintext) as SelfDeviceSyncPayload;
+    } catch {
+      return;
+    }
+
+    if (
+      payload.kind !== "self_device_sync" ||
+      typeof payload.deviceId !== "string" ||
+      typeof payload.roomId !== "string"
+    ) {
+      return;
+    }
+
+    // Игнорируем собственное эхо от этого же устройства
+    if (payload.deviceId === CURRENT_DEVICE_ID) {
+      return;
+    }
+
+    for (const listener of this.selfDeviceSyncListeners) {
+      listener(payload);
+    }
+  }
+
   private handleIncomingDirectEvent(
     event: NostrEvent,
     encMode: "nip44" | "id"
   ): void {
     if (!this.profile || !this.secretKey) return;
+    // Защита от эхо-сигналов собственного аккаунта
+    if (event.pubkey === this.profile.nostrPubkey) return;
 
     let plaintext: string;
     try {
@@ -986,12 +1138,24 @@ export class NostrSignalingTransport {
       return;
     }
 
+    // Дополнительная защита от эхо (один и тот же ID или deviceId) и адресации на другое наше устройство
+    if (normalizeId(envelope.fromId) === normalizeId(this.profile.userId)) {
+      return;
+    }
+    if (envelope.fromDeviceId && envelope.fromDeviceId === CURRENT_DEVICE_ID) {
+      return;
+    }
+    if (envelope.toDeviceId && envelope.toDeviceId !== CURRENT_DEVICE_ID) {
+      return;
+    }
+
     // Сохраняем реальный публичный ключ отправителя для последующего ECDH NIP-44
     this.knownPubkeys.set(normalizeId(envelope.fromId), event.pubkey);
 
     const verified: IncomingVerifiedSignal = {
       fromId: envelope.fromId,
       fromPubkey: event.pubkey,
+      fromDeviceId: envelope.fromDeviceId,
       encryptedMode: encMode,
       body: envelope.body,
     };

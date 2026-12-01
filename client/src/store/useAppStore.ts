@@ -1,5 +1,10 @@
 import type { Update } from "@tauri-apps/plugin-updater";
 import { create } from "zustand";
+import { isAndroidPlatform } from "../features/mobile/platform";
+import {
+  multiDeviceCallGuard,
+  type SelfDeviceSyncPayload,
+} from "../features/nostr/multiDeviceSync";
 import { fetchImageForLocalCache } from "../features/profile/avatarUploader";
 import {
   clearLocalAvatarCache,
@@ -590,6 +595,7 @@ function computeFastOverlaySig(
 }
 
 function syncGameOverlayNow(state: AppStoreState, force = false): void {
+  if (isAndroidPlatform()) return;
   const isTestMode = state.overlayTestSecondsLeft > 0;
   const shouldShow =
     isTestMode ||
@@ -725,23 +731,26 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (get().initialized) return;
     set({ initialized: true });
 
-    // Читаем актуальную версию приложения из метаданных Tauri и запускаем тихие проверки OTA (3 сек + каждые 15 мин)
+    // Читаем актуальную версию приложения из метаданных Tauri и запускаем тихие проверки OTA (3 сек + каждые 15 мин) только на ПК
     void getCurrentAppVersion().then((version) => {
       set({ appVersion: version });
     });
-    if (startupUpdateTimer !== null) {
-      window.clearTimeout(startupUpdateTimer);
+    const isAndroid = isAndroidPlatform();
+    if (!isAndroid) {
+      if (startupUpdateTimer !== null) {
+        window.clearTimeout(startupUpdateTimer);
+      }
+      startupUpdateTimer = window.setTimeout(() => {
+        startupUpdateTimer = null;
+        void get().checkForUpdates(true);
+      }, STARTUP_UPDATE_CHECK_DELAY_MS);
+      if (updateCheckTimer !== null) {
+        window.clearInterval(updateCheckTimer);
+      }
+      updateCheckTimer = window.setInterval(() => {
+        void get().checkForUpdates(true);
+      }, UPDATE_CHECK_INTERVAL_MS);
     }
-    startupUpdateTimer = window.setTimeout(() => {
-      startupUpdateTimer = null;
-      void get().checkForUpdates(true);
-    }, STARTUP_UPDATE_CHECK_DELAY_MS);
-    if (updateCheckTimer !== null) {
-      window.clearInterval(updateCheckTimer);
-    }
-    updateCheckTimer = window.setInterval(() => {
-      void get().checkForUpdates(true);
-    }, UPDATE_CHECK_INTERVAL_MS);
 
     audioEngine.hydratePeerVolumes(get().peerVolumes);
     audioEngine.setStreamVolume(get().streamVolume);
@@ -751,10 +760,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       get().audioSettings.uiSoundsMuted
     );
 
-    void setPttConfig(
-      get().audioSettings.pttEnabled,
-      get().audioSettings.pttVkCode
-    );
+    if (!isAndroid) {
+      void setPttConfig(
+        get().audioSettings.pttEnabled,
+        get().audioSettings.pttVkCode
+      );
+    }
 
     const unsubVad = audioEngine.onSpeakingChange((speakingMap) => {
       set({ speakingPeers: speakingMap });
@@ -787,6 +798,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         handleSelfContactsRestore(backup, get, set);
       }
     );
+
+    const unsubSelfDeviceSync = nostrSignaling.onSelfDeviceSync((sync) => {
+      handleSelfDeviceSync(sync, get, set);
+    });
 
     const onBeforeUnload = () => {
       const st = get();
@@ -833,6 +848,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       unsubProfileMeta,
       unsubSelfProfileRestore,
       unsubSelfContactsRestore,
+      unsubSelfDeviceSync,
       unsubOverlayStore,
       () => window.removeEventListener("beforeunload", onBeforeUnload),
       () => window.removeEventListener("blur", onWindowBlur),
@@ -840,44 +856,46 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       () => document.removeEventListener("visibilitychange", onVisibilityChange),
     ];
 
-    void isMainWindowForeground().then((isFg) => {
-      set({ mainWindowObscured: !isFg });
-    });
-
-    void onMainWindowVisibility(({ obscured }) => {
-      set({ mainWindowObscured: obscured });
-    }).then((fn) => unlistenCleanup.push(fn));
-
-    void onGameOverlayReady(() => {
-      syncGameOverlayNow(get(), true);
-    }).then((fn) => unlistenCleanup.push(fn));
-
-    void onPttState(({ active }) => {
-      const st = get();
-      if (!st.audioSettings.pttEnabled) return;
-      set({ pttHeld: active });
-      audioEngine.setPttActive(active);
-      if (st.activeRoomId) {
-        soundFX.playPttClick(active);
-      }
-    }).then((fn) => unlistenCleanup.push(fn));
-
-    void onPttKeyCaptured(({ vkCode, label }) => {
-      set({ capturingPttKey: false });
-      void get().updateAudioSettings({
-        pttVkCode: vkCode,
-        pttKeyLabel: label,
+    if (!isAndroid) {
+      void isMainWindowForeground().then((isFg) => {
+        set({ mainWindowObscured: !isFg });
       });
-      get().pushToast(`Клавиша Push-to-Talk: ${label}`, "success");
-    }).then((fn) => unlistenCleanup.push(fn));
 
-    void onTrayAction(({ action }) => {
-      if (action === "toggle_mute") {
-        get().toggleMute();
-      } else if (action === "toggle_deafen") {
-        get().toggleDeafen();
-      }
-    }).then((fn) => unlistenCleanup.push(fn));
+      void onMainWindowVisibility(({ obscured }) => {
+        set({ mainWindowObscured: obscured });
+      }).then((fn) => unlistenCleanup.push(fn));
+
+      void onGameOverlayReady(() => {
+        syncGameOverlayNow(get(), true);
+      }).then((fn) => unlistenCleanup.push(fn));
+
+      void onPttState(({ active }) => {
+        const st = get();
+        if (!st.audioSettings.pttEnabled) return;
+        set({ pttHeld: active });
+        audioEngine.setPttActive(active);
+        if (st.activeRoomId) {
+          soundFX.playPttClick(active);
+        }
+      }).then((fn) => unlistenCleanup.push(fn));
+
+      void onPttKeyCaptured(({ vkCode, label }) => {
+        set({ capturingPttKey: false });
+        void get().updateAudioSettings({
+          pttVkCode: vkCode,
+          pttKeyLabel: label,
+        });
+        get().pushToast(`Клавиша Push-to-Talk: ${label}`, "success");
+      }).then((fn) => unlistenCleanup.push(fn));
+
+      void onTrayAction(({ action }) => {
+        if (action === "toggle_mute") {
+          get().toggleMute();
+        } else if (action === "toggle_deafen") {
+          get().toggleDeafen();
+        }
+      }).then((fn) => unlistenCleanup.push(fn));
+    }
 
     // Периодическая проверка устаревших онлайн-статусов (если друг резко потерял интернет)
     if (presenceSweepTimer !== null) {
@@ -1013,6 +1031,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
 
     clearLocalAvatarCache();
+    multiDeviceCallGuard.clear();
     await clearPersistentAvatar(currentProfile?.nostrPubkey);
     lastSelfProfileEventTs = 0;
 
@@ -1390,6 +1409,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       activeChatChannel: "call",
     });
 
+    nostrSignaling.publishSelfDeviceSync("call_started", roomId);
     nostrSignaling.setSelfPresence(
       resolvePublishedPresence(get().selfStatus, roomId),
       get().selfStatus === "invisible" ? null : roomId
@@ -1482,6 +1502,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     soundFX.stopRingtone();
     set({ incomingCall: null });
 
+    // Мгновенно уведомляем другие наши устройства (ПК / телефон), чтобы они остановили звонок
+    nostrSignaling.publishSelfDeviceSync("call_answered", incomingCall.roomId);
+
     if (st.activeRoomId && st.activeRoomId !== incomingCall.roomId) {
       st.leaveCall();
     }
@@ -1551,6 +1574,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     soundFX.stopRingtone();
     set({ incomingCall: null });
 
+    nostrSignaling.publishSelfDeviceSync("call_declined", incomingCall.roomId);
+
     for (const peer of incomingCall.participants) {
       if (profile && sameId(peer.userId, profile.userId)) continue;
       nostrSignaling.sendDirect(
@@ -1596,6 +1621,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     soundFX.playPeerLeft();
 
     if (activeRoomId) {
+      nostrSignaling.publishSelfDeviceSync("call_ended", activeRoomId);
       for (const peer of participants) {
         if (profile && sameId(peer.userId, profile.userId)) continue;
         nostrSignaling.sendDirect(
@@ -2384,6 +2410,59 @@ function handleIncomingStatusBeacon(
   );
 }
 
+function handleSelfDeviceSync(
+  sync: SelfDeviceSyncPayload,
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((state: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): void {
+  multiDeviceCallGuard.recordRemoteDeviceAction(sync.action, sync.roomId);
+  const st = get();
+
+  if (sync.action === "call_answered" || sync.action === "call_started") {
+    if (st.incomingCall?.roomId === sync.roomId) {
+      clearIncomingExpireTimer();
+      soundFX.stopRingtone();
+      set({ incomingCall: null });
+      st.pushToast("Звонок принят на другом вашем устройстве", "info");
+    }
+
+    // Если оба устройства успели принять вызов почти одновременно —
+    // мягко отключаем текущее локально БЕЗ отправки room_leave собеседникам
+    if (st.activeRoomId === sync.roomId) {
+      clearAllRingTimeouts();
+      soundFX.stopDialtone();
+      meshManager.leaveCallRoom();
+      void updateCallRuntimeState(false, st.muted, st.deafened);
+      set({
+        activeRoomId: null,
+        callStartedAt: null,
+        participants: [],
+        pendingCallTargets: [],
+        peerMeta: {},
+        localScreenStream: null,
+        remoteScreens: {},
+        focusedStreamPeerId: null,
+        streamViewerVisible: true,
+        pttHeld: false,
+      });
+      st.pushToast("Звонок активен на другом вашем устройстве", "info");
+    }
+    return;
+  }
+
+  if (sync.action === "call_declined") {
+    if (st.incomingCall?.roomId === sync.roomId) {
+      clearIncomingExpireTimer();
+      soundFX.stopRingtone();
+      set({ incomingCall: null });
+    }
+  }
+}
+
 function handleIncomingSignal(
   signal: IncomingVerifiedSignal,
   get: () => AppStoreState,
@@ -2393,10 +2472,15 @@ function handleIncomingSignal(
       | ((state: AppStoreState) => Partial<AppStoreState>)
   ) => void
 ): void {
-  const { fromId, fromPubkey, body } = signal;
+  const { fromId, fromPubkey, fromDeviceId, body } = signal;
   const st = get();
   const profile = st.profile;
   if (!profile) return;
+
+  // Строгая защита от эхо-сигналов от собственного pubkey или собственного ID
+  if (fromPubkey === profile.nostrPubkey || sameId(fromId, profile.userId)) {
+    return;
+  }
 
   switch (body.type) {
     case "presence_probe": {
@@ -2456,6 +2540,7 @@ function handleIncomingSignal(
     case "call_incoming": {
       if (Date.now() > body.expiresAt) return;
       if (st.activeRoomId === body.roomId) return;
+      if (multiDeviceCallGuard.isRoomHandledByOtherDevice(body.roomId)) return;
 
       clearIncomingExpireTimer();
       // В режиме «Не беспокоить» входящий звонок принимается в тихом режиме (без рингтона)
@@ -2520,7 +2605,11 @@ function handleIncomingSignal(
         ),
       }));
 
-      meshManager.addCallPeer(peerWithKey.userId, peerWithKey.nickname);
+      meshManager.addCallPeer(
+        peerWithKey.userId,
+        peerWithKey.nickname,
+        fromDeviceId
+      );
 
       // Синхронизируем полный список участников на случай одновременного входа 2 друзей
       nostrSignaling.sendDirect(
@@ -2624,7 +2713,8 @@ function handleIncomingSignal(
         body.scope,
         fromId,
         body.roomId,
-        body.sdp
+        body.sdp,
+        fromDeviceId
       );
       return;
     }
@@ -2634,7 +2724,8 @@ function handleIncomingSignal(
         body.scope,
         fromId,
         body.roomId,
-        body.sdp
+        body.sdp,
+        fromDeviceId
       );
       return;
     }
@@ -2644,7 +2735,8 @@ function handleIncomingSignal(
         body.scope,
         fromId,
         body.roomId,
-        body.candidates
+        body.candidates,
+        fromDeviceId
       );
       return;
     }

@@ -48,7 +48,7 @@ export function IncomingCallModal() {
           <button
             type="button"
             onClick={declineIncomingCall}
-            className="flex items-center justify-center gap-2 rounded-xl border border-red-500/30 bg-red-500/15 py-2.5 text-xs font-semibold text-red-400 transition hover:bg-red-500/25"
+            className="flex min-h-[48px] items-center justify-center gap-2 rounded-xl border border-red-500/30 bg-red-500/15 py-2.5 text-xs font-semibold text-red-400 transition hover:bg-red-500/25 md:min-h-0"
           >
             <PhoneOff className="h-4 w-4" />
             Отклонить
@@ -57,7 +57,7 @@ export function IncomingCallModal() {
           <button
             type="button"
             onClick={acceptIncomingCall}
-            className="flex items-center justify-center gap-2 rounded-xl bg-[#10b981] py-2.5 text-xs font-semibold text-black transition hover:bg-emerald-400"
+            className="flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-[#10b981] py-2.5 text-xs font-semibold text-black transition hover:bg-emerald-400 md:min-h-0"
           >
             <Phone className="h-4 w-4" />
             Принять

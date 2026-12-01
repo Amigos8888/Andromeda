@@ -96,3 +96,12 @@ input[type="range"].sparta-range::-webkit-slider-thumb:hover {
   box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.25),
     0 0 24px rgba(16, 185, 129, 0.08);
 }
+
+/* Безопасные отступы выреза камеры и нижней полосы жестов смартфонов (Android / iOS) */
+.safe-area-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-area-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}

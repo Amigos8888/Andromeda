@@ -7,9 +7,15 @@ import {
   MonitorOff,
   PhoneOff,
 } from "lucide-react";
+import { useHideDesktopOnlyFeatures } from "../features/mobile/platform";
 import { useAppStore } from "../store/useAppStore";
 
-export function ControlDock() {
+interface ControlDockProps {
+  mobileMode?: boolean;
+}
+
+export function ControlDock({ mobileMode = false }: ControlDockProps = {}) {
+  const hideDesktopOnly = useHideDesktopOnlyFeatures() || mobileMode;
   const activeRoomId = useAppStore((s) => s.activeRoomId);
   const muted = useAppStore((s) => s.muted);
   const deafened = useAppStore((s) => s.deafened);
@@ -26,27 +32,33 @@ export function ControlDock() {
   const isStreaming = Boolean(localScreenStream);
 
   return (
-    <footer className="flex h-[72px] shrink-0 items-center justify-center border-t border-white/[0.06] bg-[#14171c]/90 px-4 backdrop-blur-md">
-      <div className="flex items-center gap-2.5">
+    <footer
+      className={`flex shrink-0 items-center justify-center border-t border-white/[0.06] bg-[#14171c]/90 px-4 backdrop-blur-md ${
+        mobileMode ? "safe-area-bottom min-h-[76px] py-3" : "h-[72px]"
+      }`}
+    >
+      <div className={`flex items-center ${mobileMode ? "gap-3" : "gap-2.5"}`}>
         {/* Микрофон + индикатор Push-to-Talk */}
         <button
           type="button"
           onClick={toggleMute}
           title={muted ? "Включить микрофон" : "Выключить микрофон"}
-          className={`relative flex h-11 items-center gap-2 rounded-xl border px-3.5 text-xs font-medium transition ${
+          className={`relative flex items-center justify-center gap-2 rounded-xl border text-xs font-medium transition ${
+            mobileMode ? "h-12 min-w-[48px] px-4" : "h-11 px-3.5"
+          } ${
             muted
               ? "border-red-500/30 bg-red-500/15 text-red-400 hover:bg-red-500/20"
-              : audioSettings.pttEnabled && pttHeld
+              : !hideDesktopOnly && audioSettings.pttEnabled && pttHeld
                 ? "border-[#10b981]/50 bg-[#10b981]/20 text-[#10b981]"
                 : "border-white/[0.08] bg-[#1b1f27] text-zinc-200 hover:bg-[#222732]"
           }`}
         >
           {muted ? (
-            <MicOff className="h-4 w-4" />
+            <MicOff className={mobileMode ? "h-5 w-5" : "h-4 w-4"} />
           ) : (
-            <Mic className="h-4 w-4" />
+            <Mic className={mobileMode ? "h-5 w-5" : "h-4 w-4"} />
           )}
-          {audioSettings.pttEnabled && !muted && (
+          {!hideDesktopOnly && audioSettings.pttEnabled && !muted && (
             <span
               className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
                 pttHeld
@@ -64,55 +76,59 @@ export function ControlDock() {
           type="button"
           onClick={toggleDeafen}
           title={deafened ? "Включить звук" : "Отключить звук (Deafen)"}
-          className={`flex h-11 w-11 items-center justify-center rounded-xl border transition ${
+          className={`flex items-center justify-center rounded-xl border transition ${
+            mobileMode ? "h-12 w-12" : "h-11 w-11"
+          } ${
             deafened
               ? "border-red-500/30 bg-red-500/15 text-red-400 hover:bg-red-500/20"
               : "border-white/[0.08] bg-[#1b1f27] text-zinc-200 hover:bg-[#222732]"
           }`}
         >
           {deafened ? (
-            <HeadphoneOff className="h-4 w-4" />
+            <HeadphoneOff className={mobileMode ? "h-5 w-5" : "h-4 w-4"} />
           ) : (
-            <Headphones className="h-4 w-4" />
+            <Headphones className={mobileMode ? "h-5 w-5" : "h-4 w-4"} />
           )}
         </button>
 
-        {/* Стрим экрана до 4K 60 FPS */}
-        <button
-          type="button"
-          disabled={!activeRoomId}
-          onClick={() => {
-            if (isStreaming) {
-              stopScreenShare();
-            } else {
-              setStreamConfigOpen(true);
+        {/* Стрим экрана до 4K 60 FPS (скрыт на Android и в мобильном режиме) */}
+        {!hideDesktopOnly && (
+          <button
+            type="button"
+            disabled={!activeRoomId}
+            onClick={() => {
+              if (isStreaming) {
+                stopScreenShare();
+              } else {
+                setStreamConfigOpen(true);
+              }
+            }}
+            title={
+              !activeRoomId
+                ? "Доступно во время звонка"
+                : isStreaming
+                  ? "Остановить демонстрацию экрана"
+                  : "Демонстрация экрана (60 / 30 FPS)"
             }
-          }}
-          title={
-            !activeRoomId
-              ? "Доступно во время звонка"
-              : isStreaming
-                ? "Остановить демонстрацию экрана"
-                : "Демонстрация экрана (60 / 30 FPS)"
-          }
-          className={`flex h-11 items-center gap-2 rounded-xl border px-4 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
-            isStreaming
-              ? "border-[#3b82f6]/40 bg-[#3b82f6] text-white hover:bg-blue-500"
-              : "border-white/[0.08] bg-[#1b1f27] text-zinc-200 hover:bg-[#222732]"
-          }`}
-        >
-          {isStreaming ? (
-            <>
-              <MonitorOff className="h-4 w-4" />
-              <span>Стоп стрим</span>
-            </>
-          ) : (
-            <>
-              <Monitor className="h-4 w-4" />
-              <span>Стрим экрана</span>
-            </>
-          )}
-        </button>
+            className={`flex h-11 items-center gap-2 rounded-xl border px-4 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              isStreaming
+                ? "border-[#3b82f6]/40 bg-[#3b82f6] text-white hover:bg-blue-500"
+                : "border-white/[0.08] bg-[#1b1f27] text-zinc-200 hover:bg-[#222732]"
+            }`}
+          >
+            {isStreaming ? (
+              <>
+                <MonitorOff className="h-4 w-4" />
+                <span>Стоп стрим</span>
+              </>
+            ) : (
+              <>
+                <Monitor className="h-4 w-4" />
+                <span>Стрим экрана</span>
+              </>
+            )}
+          </button>
+        )}
 
         {/* Завершить вызов */}
         {activeRoomId && (
@@ -120,9 +136,13 @@ export function ControlDock() {
             type="button"
             onClick={leaveCall}
             title="Завершить вызов"
-            className="ml-2 flex h-11 items-center gap-2 rounded-xl bg-red-600 px-4 text-xs font-semibold text-white transition hover:bg-red-500"
+            className={`flex items-center justify-center gap-2 rounded-xl bg-red-600 font-semibold text-white transition hover:bg-red-500 ${
+              mobileMode
+                ? "ml-1 h-12 min-w-[48px] px-5 text-sm"
+                : "ml-2 h-11 px-4 text-xs"
+            }`}
           >
-            <PhoneOff className="h-4 w-4" />
+            <PhoneOff className={mobileMode ? "h-5 w-5" : "h-4 w-4"} />
             <span>Выйти</span>
           </button>
         )}

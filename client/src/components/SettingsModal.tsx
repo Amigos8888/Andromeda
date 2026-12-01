@@ -14,6 +14,7 @@ import {
   Loader2,
   LogOut,
   Mic,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Shield,
@@ -25,7 +26,12 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import {
+  isAndroidPlatform,
+  useHideDesktopOnlyFeatures,
+} from "../features/mobile/platform";
 import { DirectAvatarUrlInput } from "../features/profile/DirectAvatarUrlInput";
+import { NsecQrModal } from "../features/profile/NsecQrModal";
 import {
   cancelPttKeyCapture,
   getProcessMemoryMb,
@@ -110,6 +116,8 @@ export function SettingsModal() {
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
 
   const [tab, setTab] = useState<SettingsTab>("audio");
+  const isAndroid = isAndroidPlatform();
+  const hideDesktopOnly = useHideDesktopOnlyFeatures();
   const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
   const [outputs, setOutputs] = useState<MediaDeviceInfo[]>([]);
   const [micLevelDb, setMicLevelDb] = useState(-100);
@@ -136,6 +144,7 @@ export function SettingsModal() {
   const [copiedId, setCopiedId] = useState(false);
   const [showRecoveryKey, setShowRecoveryKey] = useState(false);
   const [copiedRecoveryKey, setCopiedRecoveryKey] = useState(false);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [memoryInfo, setMemoryInfo] = useState<ProcessMemoryInfo | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
@@ -156,7 +165,14 @@ export function SettingsModal() {
   };
 
   useEffect(() => {
+    if (hideDesktopOnly && tab === "overlay") {
+      setTab("audio");
+    }
+  }, [hideDesktopOnly, tab]);
+
+  useEffect(() => {
     if (!open) {
+      setQrModalOpen(false);
       if (capturingPttKey) {
         setCapturingPttKey(false);
         void cancelPttKeyCapture();
@@ -342,9 +358,21 @@ export function SettingsModal() {
             {(
               [
                 { id: "audio", label: "Звук и уведомления", icon: Mic },
-                { id: "overlay", label: "Игровой оверлей", icon: Gamepad2 },
+                ...(hideDesktopOnly
+                  ? []
+                  : ([
+                      {
+                        id: "overlay",
+                        label: "Игровой оверлей",
+                        icon: Gamepad2,
+                      },
+                    ] as const)),
                 { id: "network", label: "Релеи Nostr и TURN", icon: Globe },
-                { id: "profile", label: "Профиль и ОЗУ", icon: User },
+                {
+                  id: "profile",
+                  label: hideDesktopOnly ? "Профиль" : "Профиль и ОЗУ",
+                  icon: User,
+                },
               ] as const
             ).map(({ id, label, icon: Icon }) => (
               <button
@@ -627,112 +655,119 @@ export function SettingsModal() {
                 )}
               </div>
 
-              <div className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
-                <label className="flex cursor-pointer items-center justify-between">
-                  <div>
-                    <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
-                      <Keyboard className="h-4 w-4 text-[#3b82f6]" />
-                      Режим Push-to-Talk (нативный Win32-хук поверх игр)
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-zinc-500">
-                      Работает в полноэкранных DirectX/Vulkan играх, поддерживает
-                      Mouse4/Mouse5 и Alt/Ctrl/CapsLock
-                    </p>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={audioSettings.pttEnabled}
-                    onChange={(e) =>
-                      void updateAudioSettings({ pttEnabled: e.target.checked })
-                    }
-                    className="h-4 w-4 accent-[#3b82f6]"
-                  />
-                </label>
-
-                {audioSettings.pttEnabled && (
-                  <div className="mt-3.5 space-y-3 border-t border-white/[0.06] pt-3.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs text-zinc-300">
-                        Клавиша активации
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void handleTogglePttCapture()}
-                        className={`rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition ${
-                          capturingPttKey
-                            ? "animate-pulse border-[#10b981] bg-[#10b981]/20 text-[#10b981]"
-                            : "border-white/[0.1] bg-[#14171c] text-zinc-100 hover:border-[#3b82f6]"
-                        }`}
-                      >
-                        {capturingPttKey
-                          ? "Нажмите любую клавишу / Mouse4..."
-                          : audioSettings.pttKeyLabel}
-                      </button>
-                    </div>
-
-                    <div>
-                      <div className="mb-1 flex justify-between text-[11px]">
-                        <span className="text-zinc-400">
-                          Задержка отпускания (чтобы не обрезать конец слова)
-                        </span>
-                        <span className="font-mono text-zinc-300">
-                          {audioSettings.pttReleaseDelayMs} мс
-                        </span>
+              {!hideDesktopOnly && (
+                <>
+                  <div className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
+                    <label className="flex cursor-pointer items-center justify-between">
+                      <div>
+                        <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
+                          <Keyboard className="h-4 w-4 text-[#3b82f6]" />
+                          Режим Push-to-Talk (нативный Win32-хук поверх игр)
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-zinc-500">
+                          Работает в полноэкранных DirectX/Vulkan играх,
+                          поддерживает Mouse4/Mouse5 и Alt/Ctrl/CapsLock
+                        </p>
                       </div>
                       <input
-                        type="range"
-                        min={0}
-                        max={400}
-                        step={20}
-                        value={audioSettings.pttReleaseDelayMs}
+                        type="checkbox"
+                        checked={audioSettings.pttEnabled}
                         onChange={(e) =>
                           void updateAudioSettings({
-                            pttReleaseDelayMs: Number(e.target.value),
+                            pttEnabled: e.target.checked,
                           })
                         }
-                        className="sparta-range w-full"
+                        className="h-4 w-4 accent-[#3b82f6]"
                       />
-                    </div>
-                  </div>
-                )}
-              </div>
+                    </label>
 
-              {/* Кодировщик трансляции экрана (GPU / CPU) */}
-              <div className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
-                <div className="mb-2 flex items-center gap-2 text-xs font-medium text-zinc-100">
-                  <Cpu className="h-4 w-4 text-[#10b981]" />
-                  Кодировщик трансляции (GPU / CPU)
-                </div>
-                <select
-                  value={streamConfig.encoder}
-                  onChange={(e) => {
-                    setStreamConfig({
-                      encoder: e.target.value as StreamEncoderPreference,
-                    });
-                    pushToast("Кодировщик трансляции сохранён", "success");
-                  }}
-                  className="w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
-                >
-                  {STREAM_ENCODER_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-                <p className="mt-1.5 text-[11px] text-zinc-500">
-                  {
-                    (
-                      STREAM_ENCODER_OPTIONS.find(
-                        (opt) => opt.id === streamConfig.encoder
-                      ) ?? STREAM_ENCODER_OPTIONS[0]
-                    )?.description
-                  }
-                </p>
-              </div>
+                    {audioSettings.pttEnabled && (
+                      <div className="mt-3.5 space-y-3 border-t border-white/[0.06] pt-3.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs text-zinc-300">
+                            Клавиша активации
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleTogglePttCapture()}
+                            className={`rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition ${
+                              capturingPttKey
+                                ? "animate-pulse border-[#10b981] bg-[#10b981]/20 text-[#10b981]"
+                                : "border-white/[0.1] bg-[#14171c] text-zinc-100 hover:border-[#3b82f6]"
+                            }`}
+                          >
+                            {capturingPttKey
+                              ? "Нажмите любую клавишу / Mouse4..."
+                              : audioSettings.pttKeyLabel}
+                          </button>
+                        </div>
+
+                        <div>
+                          <div className="mb-1 flex justify-between text-[11px]">
+                            <span className="text-zinc-400">
+                              Задержка отпускания (чтобы не обрезать конец
+                              слова)
+                            </span>
+                            <span className="font-mono text-zinc-300">
+                              {audioSettings.pttReleaseDelayMs} мс
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={400}
+                            step={20}
+                            value={audioSettings.pttReleaseDelayMs}
+                            onChange={(e) =>
+                              void updateAudioSettings({
+                                pttReleaseDelayMs: Number(e.target.value),
+                              })
+                            }
+                            className="sparta-range w-full"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Кодировщик трансляции экрана (GPU / CPU) */}
+                  <div className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
+                    <div className="mb-2 flex items-center gap-2 text-xs font-medium text-zinc-100">
+                      <Cpu className="h-4 w-4 text-[#10b981]" />
+                      Кодировщик трансляции (GPU / CPU)
+                    </div>
+                    <select
+                      value={streamConfig.encoder}
+                      onChange={(e) => {
+                        setStreamConfig({
+                          encoder: e.target.value as StreamEncoderPreference,
+                        });
+                        pushToast("Кодировщик трансляции сохранён", "success");
+                      }}
+                      className="w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+                    >
+                      {STREAM_ENCODER_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="mt-1.5 text-[11px] text-zinc-500">
+                      {
+                        (
+                          STREAM_ENCODER_OPTIONS.find(
+                            (opt) => opt.id === streamConfig.encoder
+                          ) ?? STREAM_ENCODER_OPTIONS[0]
+                        )?.description
+                      }
+                    </p>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
-          {tab === "overlay" && (
+          {!hideDesktopOnly && tab === "overlay" && (
             <div className="space-y-4">
               {/* Главный тумблер + кнопка теста 5 сек */}
               <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
@@ -1457,6 +1492,27 @@ export function SettingsModal() {
                         </button>
                       </div>
 
+                      {!hideDesktopOnly && (
+                        <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/20 bg-amber-500/[0.06] px-3 py-2.5">
+                          <div className="min-w-0 text-[11px] text-zinc-300">
+                            <span className="font-medium text-amber-200">
+                              Вход с телефона (Android):
+                            </span>{" "}
+                            <span className="text-zinc-400">
+                              откройте защищённый QR-код ключа nsec
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setQrModalOpen(true)}
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25"
+                          >
+                            <QrCode className="h-3.5 w-3.5" />
+                            Показать QR
+                          </button>
+                        </div>
+                      )}
+
                       <div className="flex items-center justify-between border-t border-white/[0.06] pt-3">
                         <span className="text-[11px] text-zinc-500">
                           Завершить текущую сессию на этом компьютере
@@ -1470,42 +1526,55 @@ export function SettingsModal() {
                           Выйти из профиля
                         </button>
                       </div>
+
+                      <NsecQrModal
+                        open={qrModalOpen}
+                        nsec={nsec}
+                        userId={profile.userId}
+                        onClose={() => setQrModalOpen(false)}
+                        onCopySuccess={() =>
+                          pushToast("Секретный ключ nsec скопирован", "success")
+                        }
+                      />
                     </div>
                   );
                 })()}
               </div>
 
-              <div className="flex items-center justify-between rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#10b981]/15 text-[#10b981]">
-                    <Cpu className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs font-semibold text-zinc-200">
-                      Ядро Rust / Tauri v2
+              {!hideDesktopOnly && (
+                <div className="flex items-center justify-between rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#10b981]/15 text-[#10b981]">
+                      <Cpu className="h-4 w-4" />
                     </div>
-                    <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
-                      {memoryInfo && memoryInfo.workingSetMb > 0
-                        ? `Текущее ОЗУ оболочки: ${memoryInfo.workingSetMb} МБ (пик ${memoryInfo.peakWorkingSetMb} МБ)`
-                        : "Нативная оптимизация памяти активна в .exe"}
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-200">
+                        Ядро Rust / Tauri v2
+                      </div>
+                      <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
+                        {memoryInfo && memoryInfo.workingSetMb > 0
+                          ? `Текущее ОЗУ оболочки: ${memoryInfo.workingSetMb} МБ (пик ${memoryInfo.peakWorkingSetMb} МБ)`
+                          : "Нативная оптимизация памяти активна в .exe"}
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <button
-                  type="button"
-                  onClick={() => void handleOptimizeRam()}
-                  className="rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
-                >
-                  Очистить ОЗУ
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleOptimizeRam()}
+                    className="rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
+                  >
+                    Очистить ОЗУ
+                  </button>
+                </div>
+              )}
             </div>
           )}
           </div>
         </div>
 
-        {/* Нижняя панель версии и автообновления (OTA) */}
+        {/* Нижняя панель версии и автообновления (OTA, только на ПК) */}
+        {!isAndroid && (
         <div className="shrink-0 border-t border-white/[0.06] bg-[#0d0f12]/80 px-5 py-3">
           <div className="flex items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2.5">
@@ -1605,6 +1674,7 @@ export function SettingsModal() {
             </div>
           )}
         </div>
+        )}
       </div>
     </div>
   );

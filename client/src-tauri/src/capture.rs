@@ -28,7 +28,7 @@ pub struct CaptureSourcesResponse {
 }
 
 /// Возвращает список активных мониторов и видимых окон игр/приложений для панели выбора стрима.
-#[cfg(windows)]
+#[cfg(all(windows, not(target_os = "android")))]
 pub fn enumerate_capture_sources() -> CaptureSourcesResponse {
     CaptureSourcesResponse {
         monitors: enumerate_monitors(),
@@ -36,7 +36,7 @@ pub fn enumerate_capture_sources() -> CaptureSourcesResponse {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(all(windows, not(target_os = "android"))))]
 pub fn enumerate_capture_sources() -> CaptureSourcesResponse {
     CaptureSourcesResponse {
         monitors: Vec::new(),
@@ -44,7 +44,7 @@ pub fn enumerate_capture_sources() -> CaptureSourcesResponse {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(target_os = "android")))]
 fn enumerate_monitors() -> Vec<CaptureMonitor> {
     use windows_sys::Win32::{
         Foundation::{BOOL, LPARAM, RECT, TRUE},
@@ -107,7 +107,7 @@ fn enumerate_monitors() -> Vec<CaptureMonitor> {
     monitors
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(target_os = "android")))]
 fn enumerate_windows() -> Vec<CaptureWindow> {
     use std::ffi::c_void;
     use windows_sys::Win32::{

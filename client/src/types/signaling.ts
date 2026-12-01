@@ -132,6 +132,8 @@ export interface DirectSignalEnvelope {
   v: 2;
   fromId: string;
   toId: string;
+  fromDeviceId?: string;
+  toDeviceId?: string;
   ts: number;
   body: DirectSignalBody;
 }
@@ -139,6 +141,7 @@ export interface DirectSignalEnvelope {
 export interface IncomingVerifiedSignal {
   fromId: string;
   fromPubkey: string;
+  fromDeviceId?: string;
   encryptedMode: "nip44" | "id";
   body: DirectSignalBody;
 }

@@ -23,8 +23,9 @@
   - `client/src/features/voice/` — голосовой чат, микрофон, DSP-фильтры, Noise Gate, Push-to-Talk;
   - `client/src/features/video/` — демонстрация экрана, захват видео и системного звука, плеер и телеметрия;
   - `client/src/features/overlay/` — игровой оверлей (`game-overlay`), синхронизация состояния и виджет поверх игр;
-  - `client/src/features/profile/` — профиль, живые GIF/WebP аватарки, ключи `nsec`, выход/вход, постоянное хранение в `AppData`;
-  - `client/src/features/nostr/` — релеи Nostr, шифрование NIP-44, контакты (`kind: 3`), статусы, P2P-чат;
+  - `client/src/features/profile/` — профиль, живые GIF/WebP аватарки, ключи `nsec`, QR-код входа с телефона (`NsecQrModal.tsx`, `qrCodeEncoder.ts`), выход/вход, постоянное хранение в `AppData`;
+  - `client/src/features/nostr/` — релеи Nostr, шифрование NIP-44, контакты (`kind: 3` / `kind: 30000`), синхронизация ПК+телефон (`multiDeviceSync.ts`), статусы, P2P-чат;
+  - `client/src/features/mobile/` — определение Android и узкого экрана (`< 768px`), мобильная оболочка с нижней панелью вкладок (`MobileShell.tsx`, `MobileTabBar.tsx`, `MobileProfileView.tsx`, `platform.ts`);
   - `client/src/features/updater/` — проверка, загрузка и установка OTA-обновлений с GitHub Releases.
 - **Запрещено без необходимости перемещать уже работающие старые файлы** (`client/src/components/`, `client/src/webrtc/`, `client/src/services/`, `client/src/utils/`), чтобы не ломать импорты и не вносить регрессии.
 - **Все новые функции и крупные доработки** обязательно оформлять как отдельные изолированные модули/компоненты внутри соответствующей папки `client/src/features/<module>/` и подключать в существующий UI минимальным кодом интеграции.
@@ -51,14 +52,19 @@
   - `DEFAULT_TURN_USERNAME`: `162a94bdeef2d2fea750a067`
   - `DEFAULT_TURN_CREDENTIAL`: `eIlaKVtLBOCkjaW9`
   - `turnEnabled: true` по умолчанию. Запрещено удалять или очищать эти реквизиты.
-- **Сеть Nostr (`client/src/services/nostrSignaling.ts`, `client/src/types/app.ts`):**
-  - Шифрование NIP-44 v2 (`secp256k1`), метаданные профиля `kind: 0`, резервный список контактов `kind: 3`, эфемерный сигналинг `kind: 24242` и 6 проверенных релеев (`wss://nostr.mom`, `wss://nos.lol`, `wss://relay.angor.io`, `wss://relay.nostr.net`, `wss://nostr.bitcoiner.social`, `wss://offchain.pub`).
+- **Сеть Nostr (`client/src/services/nostrSignaling.ts`, `client/src/features/nostr/multiDeviceSync.ts`, `client/src/types/app.ts`):**
+  - Шифрование NIP-44 v2 (`secp256k1`), метаданные профиля `kind: 0`, резервный список контактов `kind: 3` + `kind: 30000` (`["d", "andromeda-friends"]`), эфемерный сигналинг `kind: 24242` и 6 проверенных релеев (`wss://nostr.mom`, `wss://nos.lol`, `wss://relay.angor.io`, `wss://relay.nostr.net`, `wss://nostr.bitcoiner.social`, `wss://offchain.pub`).
+  - **Многоустройственная защита (ПК + Android на одном `npub`):** эхо-сигналы от собственного `pubkey` и собственного `CURRENT_DEVICE_ID` строго игнорируются; синхронизация ответа/отклонения вызова между своими устройствами идёт по самошифрованному каналу `enc: "self_sync"`, а WebRTC Offer/Answer/ICE пинятся на `fromDeviceId` / `toDeviceId` без конфликтов.
 - **Игровой оверлей (`game-overlay`) — КРИТИЧНО ДЛЯ ЗАПУСКА НА WINDOWS:**
   - В `client/src-tauri/tauri.conf.json` в массиве `"windows"` должно быть **ТОЛЬКО одно статическое окно `"main"`**.
   - **НИКОГДА не добавлять `"game-overlay"` в статический `"windows"` в `tauri.conf.json`** (иначе WebView2 на Windows падает при старте с `ERROR_INVALID_STATE / 0x8007139F`).
   - Окно `game-overlay` создаётся исключительно **лениво и динамически** в `client/src-tauri/src/overlay.rs` через `WebviewWindowBuilder::new(...)` внутри `async fn set_game_overlay_visible` с копированием `additionalBrowserArgs` от `"main"`, только во время активного звонка (когда главное окно не в фокусе/свёрнуто) или 5-сек теста, и закрывается при выходе из звонка.
-  - В `client/src-tauri/capabilities/default.json` сохранять `"windows": ["main", "game-overlay"]`.
+  - В `client/src-tauri/capabilities/default.json` сохранять `"platforms": ["linux", "macOS", "windows"]` и `"windows": ["main", "game-overlay"]`; для Android использовать отдельный `client/src-tauri/capabilities/mobile.json` (`"platforms": ["android", "iOS"]`, `"windows": ["main"]`).
+  - Десктопные модули/плагины Rust (`overlay.rs`, `tray.rs`, `ptt.rs`, `single-instance`, `updater`, `process`, Windows API) и зависимости в `Cargo.toml` всегда изолировать через `#[cfg(not(target_os = "android"))]` с безопасными no-op заглушками для Android.
   - В `client/src/main.tsx` оба маршрута (`<App />` и `<GameOverlay />`) всегда обёрнуты в `<ErrorBoundary>`.
+- **Заморозка десктопа (`>= 768px`) и мобильный режим (`< 768px` / Android):**
+  - На экранах `>= 768px` (на ПК) дизайн, расположение кнопок и поведение десктопной версии неизменны.
+  - На Android и экранах `< 768px` чисто десктопные функции (Игровой оверлей, Демонстрация экрана ПК, Win32 Push-to-Talk, Автозапуск с Windows, Windows RAM-тример, десктопный OTA) скрыты, при этом просмотр чужих стримов и голосовые/видеозвонки работают полностью.
 - **Профиль, живые GIF-аватарки и `nsec`:**
   - Живые `.gif` и анимированные `.webp` (до `3 МБ`) НЕ пропускать через `<canvas>` (иначе пропадёт анимация); статичные фото (`PNG`/`JPG`/статичный `WebP`) обрезать до `256×256` (~70 КБ).
   - Постоянное хранение файла аватара и метаданных (`pubkey`, `hostedUrl`, `dataUrl`) в `app_config_dir()` через Rust-команды `save_persistent_avatar` / `load_persistent_avatar` / `clear_persistent_avatar` + сохранение `avatarUrl` в `ensureProfileKeys` (`identity.ts`).
@@ -139,12 +145,12 @@
    - Постоянный ID (`Ник#1234`) с кнопкой копирования и публичный ключ `secp256k1`.
    - Карточка живого превью профиля и загрузки аватара: кнопка **«Загрузить аватар / GIF»** (`GIF`, анимированный `WebP`, `PNG`, `JPG` до 3 МБ; цепочка серверов Blossom/NIP-96: `blossom.primal.net/upload` `kind: 24242` → `nostr.build/api/v2/nip96/upload` `kind: 27235` → `cdn.satellite.earth` → резервные узлы; локальное кэширование в `app_config_dir()` + Nostr `kind: 0`), кнопка **«Удалить аватар»** и поле **«Прямая ссылка на GIF / фото (необязательно)»** (`DirectAvatarUrlInput.tsx`).
    - Поле никнейма, палитра цвета аватарки и кнопка **«Сохранить профиль»**.
-   - Карточка **«Ключ восстановления аккаунта»**: скрытое поле `nsec1...`, кнопки **«Показать / Скрыть»**, **«Скопировать ключ»** и красная кнопка **«Выйти из профиля»**.
+   - Карточка **«Ключ восстановления аккаунта»**: скрытое поле `nsec1...`, кнопки **«Показать / Скрыть»**, **«Скопировать ключ»**, на ПК кнопка **«Показать QR»** (открывает безопасное окно `NsecQrModal.tsx` с предупреждением безопасности и автоскрытием через 60 сек для входа с телефона) и красная кнопка **«Выйти из профиля»**.
    - Карточка **«Ядро Rust / Tauri v2»**: текущее и пиковое ОЗУ оболочки + кнопка **«Очистить ОЗУ»**.
 - **Нижняя панель модального окна настроек:** текущая версия `Andromeda vX.X.X`, статус OTA-обновлений («Фоновая проверка при запуске и каждые 15 минут»), кнопка «Проверить обновления» или зелёная кнопка «Обновить vX.X.X».
 
 ### 5.6. Модальные окна и отдельные маршруты
-- **Экран авторизации / создания аккаунта (`OnboardingModal.tsx`):** показывается, когда `profile === null`; вкладки **«Создать новый профиль»** (генерация ключей + ник с пустым `placeholder=""` + цвет) и **«Войти по ключу»** (`nsec1...` / 64-hex с валидацией и автовосстановлением `kind: 0`, `kind: 3` и локального аватара).
+- **Экран авторизации / создания аккаунта (`OnboardingModal.tsx`):** показывается, когда `profile === null`; вкладки **«Создать новый профиль»** (генерация ключей + ник с пустым `placeholder=""` + цвет) и **«Войти по ключу»** (`nsec1...` / 64-hex с кнопкой **«Вставить ключ из буфера обмена»**, валидацией и автовосстановлением `kind: 0`, `kind: 3` / `kind: 30000` и локального аватара).
 - **Подтверждение выхода (`LogoutConfirmModal.tsx`):** предупреждение о сохранении `nsec`, быстрое копирование ключа и кнопка «Да, выйти».
 - **Настройка трансляции экрана (`StreamConfigModal.tsx`):** список экранов/окон Windows (WGC, `capture.rs`), умный выбор разрешения (`Нативное` первым, автоблокировка неподдерживаемых 1080p/2K/4K по физическому DPI монитора), выбор кодировщика GPU/CPU, выбор `60 / 30 FPS`, приоритет «Плавность / Качество», динамический ползунок битрейта и галочка системного звука с автоматическим fallback без падения.
 - **Входящий звонок (`IncomingCallModal.tsx`):** живой аватар звонящего, рингтон (с учётом DND и громкости UI), кнопки «Принять» / «Отклонить».
@@ -168,6 +174,15 @@
 - **Глобальное состояние и типы:** `store/useAppStore.ts`, `types/app.ts`, `types/signaling.ts`
 - **WebRTC (голос, видео, P2P чат):** `webrtc/meshManager.ts`, `webrtc/audioEngine.ts`, `webrtc/screenCapture.ts`, `webrtc/sdpUtils.ts`, `webrtc/dataChannel.ts`
 - **Сервисы:** `services/nostrSignaling.ts`, `services/tauriBridge.ts`, `services/updaterService.ts`
-- **Модули `features/`:** `features/profile/avatarUploader.ts`, `features/profile/DirectAvatarUrlInput.tsx`, `features/profile/localAvatarCache.ts`
+- **Модули `features/`:**
+  - `features/profile/avatarUploader.ts`, `features/profile/DirectAvatarUrlInput.tsx`, `features/profile/localAvatarCache.ts`, `features/profile/NsecQrModal.tsx`, `features/profile/qrCodeEncoder.ts`
+  - `features/nostr/multiDeviceSync.ts`
+  - `features/mobile/platform.ts`, `features/mobile/MobileShell.tsx`, `features/mobile/MobileTabBar.tsx`, `features/mobile/MobileProfileView.tsx`
 - **Утилиты:** `utils/avatar.ts`, `utils/identity.ts`, `utils/sounds.ts`
 - **UI-компоненты:** `TitleBar.tsx`, `Sidebar.tsx`, `CallStage.tsx`, `ControlDock.tsx`, `ChatPanel.tsx`, `StreamPlayer.tsx`, `StreamConfigModal.tsx`, `SettingsModal.tsx`, `OnboardingModal.tsx`, `LogoutConfirmModal.tsx`, `IncomingCallModal.tsx`, `InviteModal.tsx`, `UpdateModal.tsx`, `GameOverlay.tsx`, `UserAvatar.tsx`, `ErrorBoundary.tsx`
+
+### 5.9. Мобильный интерфейс и подготовка под Android (`< 768px`, `features/mobile/`, `src-tauri/`)
+- **Адаптивная навигация (`MobileShell.tsx`, `MobileTabBar.tsx`):** на экранах `< 768px` вместо одновременного показа боковой и правой панелей работает нижняя панель вкладок **«Друзья»**, **«Чаты / Звонок»**, **«Профиль / Настройки»**; нажатие на друга открывает полноэкранный чат/звонок с крупной кнопкой **«← Назад»**.
+- **Сенсорная эргономика и отступы:** кнопки управления звонком увеличены до `>= 44×44px` (`48×48px`), подключены `viewport-fit=cover` и безопасные отступы смартфона (`env(safe-area-inset-top)`, `env(safe-area-inset-bottom)`).
+- **Скрытие десктопных функций на Android / `< 768px`:** скрыты «Игровой оверлей», «Демонстрация экрана ПК» (просмотр чужих стримов и звонки сохранены), Win32 Push-to-Talk, «Автозапуск с Windows», Windows RAM-тример и десктопный OTA.
+- **Изоляция Rust-ядра под Android (`src-tauri/`):** зависимости в `Cargo.toml` разделены на кроссплатформенные и `[target.'cfg(not(target_os = "android"))'.dependencies]`; модули `overlay.rs`, `tray.rs`, `ptt.rs`, `capture.rs`, `performance.rs`, `state.rs` и `lib.rs` изолированы через `#[cfg(not(target_os = "android"))]` с безопасными заглушками для Android; добавлен `capabilities/mobile.json`.

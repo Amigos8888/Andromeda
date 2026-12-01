@@ -1,6 +1,7 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
+import { isAndroidPlatform } from "../features/mobile/platform";
 import { isTauriRuntime } from "./tauriBridge";
 
 export const FALLBACK_APP_VERSION = "1.1.2";
@@ -24,7 +25,7 @@ export async function getCurrentAppVersion(): Promise<string> {
 }
 
 export async function checkForAppUpdate(): Promise<Update | null> {
-  if (!isTauriRuntime()) {
+  if (!isTauriRuntime() || isAndroidPlatform()) {
     return null;
   }
   return check({ timeout: 15_000 });

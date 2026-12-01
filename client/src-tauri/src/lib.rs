@@ -1,4 +1,4 @@
-#[cfg(all(not(debug_assertions), dev))]
+#[cfg(all(not(debug_assertions), dev, not(target_os = "android")))]
 compile_error!(
     "Release sparta.exe must be built via `npm run tauri build` so ../dist is embedded instead of devUrl localhost"
 );
@@ -18,12 +18,16 @@ use serde::Serialize;
 use state::AppRuntimeState;
 use std::sync::{atomic::Ordering, Arc};
 use storage::{PersistentAvatarRecord, PersistentAvatarSavePayload};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, State};
+
+#[cfg(not(target_os = "android"))]
+use tauri::{Emitter, Manager, WindowEvent};
 
 pub fn install_early_crash_logger() {
     storage::install_early_crash_logger();
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MainWindowVisibilityPayload {
@@ -156,69 +160,86 @@ fn clear_persistent_avatar(app: AppHandle, pubkey: Option<String>) -> Result<(),
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "android")]
+    storage::install_early_crash_logger();
+
     let runtime_state = Arc::new(AppRuntimeState::new());
-    let hook_state = Arc::clone(&runtime_state);
-    let close_state = Arc::clone(&runtime_state);
 
-    let result = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            tray::restore_main_window(app);
-        }))
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
-        .manage(runtime_state)
-        .setup(move |app| {
-            storage::update_crash_logger_dir(app.handle());
-            if let Err(err) = tray::init_tray(app) {
-                storage::append_crash_log(&format!("Tray init warning: {err}"));
-            }
-            ptt::start_ptt_listener(app.handle().clone(), Arc::clone(&hook_state));
-            Ok(())
-        })
-        .on_window_event(move |window, event| {
-            if window.label() != "main" {
-                return;
-            }
+    let builder = tauri::Builder::default();
 
-            match event {
-                WindowEvent::CloseRequested { api, .. } => {
-                    // Сворачиваем в системный трей вместо закрытия, чтобы оставаться на связи
-                    api.prevent_close();
-                    let _ = window.hide();
-                    let _ = window.app_handle().emit_to(
-                        "main",
-                        "main-window-visibility",
-                        MainWindowVisibilityPayload { obscured: true },
-                    );
-                    if !close_state.is_in_call() {
-                        performance::trim_working_set();
-                    }
+    #[cfg(not(target_os = "android"))]
+    let builder = {
+        let hook_state = Arc::clone(&runtime_state);
+        let close_state = Arc::clone(&runtime_state);
+
+        builder
+            .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+                tray::restore_main_window(app);
+            }))
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .plugin(tauri_plugin_process::init())
+            .setup(move |app| {
+                storage::update_crash_logger_dir(app.handle());
+                if let Err(err) = tray::init_tray(app) {
+                    storage::append_crash_log(&format!("Tray init warning: {err}"));
                 }
-                WindowEvent::Focused(focused) => {
-                    let minimized = window.is_minimized().unwrap_or(false);
-                    let visible = window.is_visible().unwrap_or(false);
-                    let obscured = !focused || minimized || !visible;
-                    let _ = window.app_handle().emit_to(
-                        "main",
-                        "main-window-visibility",
-                        MainWindowVisibilityPayload { obscured },
-                    );
+                ptt::start_ptt_listener(app.handle().clone(), Arc::clone(&hook_state));
+                Ok(())
+            })
+            .on_window_event(move |window, event| {
+                if window.label() != "main" {
+                    return;
                 }
-                WindowEvent::Resized(_) => {
-                    if window.is_minimized().unwrap_or(false) {
+
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        // Сворачиваем в системный трей вместо закрытия, чтобы оставаться на связи
+                        api.prevent_close();
+                        let _ = window.hide();
                         let _ = window.app_handle().emit_to(
                             "main",
                             "main-window-visibility",
                             MainWindowVisibilityPayload { obscured: true },
                         );
+                        if !close_state.is_in_call() {
+                            performance::trim_working_set();
+                        }
                     }
+                    WindowEvent::Focused(focused) => {
+                        let minimized = window.is_minimized().unwrap_or(false);
+                        let visible = window.is_visible().unwrap_or(false);
+                        let obscured = !focused || minimized || !visible;
+                        let _ = window.app_handle().emit_to(
+                            "main",
+                            "main-window-visibility",
+                            MainWindowVisibilityPayload { obscured },
+                        );
+                    }
+                    WindowEvent::Resized(_) => {
+                        if window.is_minimized().unwrap_or(false) {
+                            let _ = window.app_handle().emit_to(
+                                "main",
+                                "main-window-visibility",
+                                MainWindowVisibilityPayload { obscured: true },
+                            );
+                        }
+                    }
+                    WindowEvent::Destroyed => {
+                        overlay::close_overlay_window(window.app_handle());
+                    }
+                    _ => {}
                 }
-                WindowEvent::Destroyed => {
-                    overlay::close_overlay_window(window.app_handle());
-                }
-                _ => {}
-            }
-        })
+            })
+    };
+
+    #[cfg(target_os = "android")]
+    let builder = builder.setup(|app| {
+        storage::update_crash_logger_dir(app.handle());
+        Ok(())
+    });
+
+    let result = builder
+        .manage(runtime_state)
         .invoke_handler(tauri::generate_handler![
             set_ptt_config,
             start_ptt_key_capture,
