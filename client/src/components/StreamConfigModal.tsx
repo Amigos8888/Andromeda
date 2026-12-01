@@ -19,8 +19,10 @@ import type {
 } from "../types/app";
 import {
   STREAM_ENCODER_OPTIONS,
+  getDynamicStreamBitrates,
   getPhysicalScreenResolution,
   getResolutionOptions,
+  getTargetBitrateMbps,
   sanitizeStreamConfig,
 } from "../webrtc/screenCapture";
 
@@ -69,7 +71,13 @@ export function StreamConfigModal() {
 
   if (!open) return null;
 
-  const resolutionOptions = getResolutionOptions(screenSize);
+  const resolutionOptions = getResolutionOptions(screenSize, config.fps);
+  const dynamicBitrates = getDynamicStreamBitrates(
+    config.resolution,
+    config.fps
+  );
+  const minBitrateMbps =
+    Math.round((dynamicBitrates.minBitrate / 1_000_000) * 10) / 10;
   const selectedEncoderMeta =
     STREAM_ENCODER_OPTIONS.find((opt) => opt.id === config.encoder) ??
     STREAM_ENCODER_OPTIONS[0];
@@ -246,7 +254,16 @@ export function StreamConfigModal() {
                   <button
                     key={fps}
                     type="button"
-                    onClick={() => setConfig({ ...config, fps })}
+                    onClick={() =>
+                      setConfig({
+                        ...config,
+                        fps,
+                        bitrateMbps: getTargetBitrateMbps(
+                          config.resolution,
+                          fps
+                        ),
+                      })
+                    }
                     className={`rounded-xl border py-2 font-mono text-xs font-semibold transition ${
                       config.fps === fps
                         ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
@@ -273,17 +290,12 @@ export function StreamConfigModal() {
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => {
-                      const nextBitrate =
-                        item.id === "clarity"
-                          ? Math.max(config.bitrateMbps, 12)
-                          : config.bitrateMbps;
+                    onClick={() =>
                       setConfig({
                         ...config,
                         priority: item.id,
-                        bitrateMbps: nextBitrate,
-                      });
-                    }}
+                      })
+                    }
                     className={`rounded-xl border py-2 text-xs font-medium transition ${
                       config.priority === item.id
                         ? "border-[#10b981] bg-[#10b981]/15 text-[#10b981]"
@@ -297,11 +309,11 @@ export function StreamConfigModal() {
             </div>
           </div>
 
-          {/* Битрейт 3–25 Mbps */}
+          {/* Динамический видеобитрейт */}
           <div>
             <div className="mb-2 flex items-center justify-between text-xs">
               <span className="font-medium text-zinc-300">
-                Целевой видеобитрейт (min 2.5 Mbps)
+                Целевой видеобитрейт (min {minBitrateMbps} Мбит/с)
               </span>
               <span className="font-mono font-semibold text-[#3b82f6]">
                 {config.bitrateMbps} Мбит/с
@@ -309,9 +321,9 @@ export function StreamConfigModal() {
             </div>
             <input
               type="range"
-              min={3}
+              min={2}
               max={25}
-              step={1}
+              step={0.5}
               value={config.bitrateMbps}
               onChange={(e) =>
                 setConfig({ ...config, bitrateMbps: Number(e.target.value) })
@@ -319,9 +331,9 @@ export function StreamConfigModal() {
               className="sparta-range w-full"
             />
             <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
-              <span>8 Mbps (1080p)</span>
-              <span>12 Mbps (2K/Native)</span>
-              <span>15+ Mbps (4K)</span>
+              <span>4.5 Mbps (720p)</span>
+              <span>9 Mbps (1080p)</span>
+              <span>15 Mbps (2K/Native)</span>
             </div>
           </div>
 

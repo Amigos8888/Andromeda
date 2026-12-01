@@ -50,6 +50,7 @@ import { audioEngine } from "../webrtc/audioEngine";
 import { meshManager } from "../webrtc/meshManager";
 import {
   getResolutionLabel,
+  getTargetBitrateMbps,
   sanitizeStreamConfig,
 } from "../webrtc/screenCapture";
 
@@ -60,7 +61,8 @@ const STORAGE_KEYS = {
   legacyFriends: "sparta:friends:v1",
   audio: "sparta:audio:v1",
   network: "sparta:network:v2",
-  stream: "sparta:stream:v1",
+  stream: "sparta:stream:v2",
+  legacyStream: "sparta:stream:v1",
   streamVolume: "sparta:streamVolume:v1",
   peerVolumes: "sparta:peerVolumes:v1",
   selfStatus: "sparta:selfStatus:v1",
@@ -281,16 +283,36 @@ if (needsDefaultTurnMigration) {
   writeStorage(STORAGE_KEYS.network, initialNetwork);
 }
 
-const rawStoredStream = readStorage<
-  Partial<Omit<StreamQualityConfig, "resolution">> & { resolution?: string }
->(STORAGE_KEYS.stream, {});
-const initialStream: StreamQualityConfig = sanitizeStreamConfig({
-  ...DEFAULT_STREAM_CONFIG,
-  ...rawStoredStream,
-});
+const rawStoredStreamV2 = readStorage<
+  (Partial<Omit<StreamQualityConfig, "resolution" | "fps">> & {
+    resolution?: string;
+    fps?: number;
+  }) | null
+>(STORAGE_KEYS.stream, null);
+const rawLegacyStream = rawStoredStreamV2
+  ? null
+  : readStorage<
+      Partial<Omit<StreamQualityConfig, "resolution" | "fps">> & {
+        resolution?: string;
+        fps?: number;
+      }
+    >(STORAGE_KEYS.legacyStream, {});
+const initialStream: StreamQualityConfig = rawStoredStreamV2
+  ? sanitizeStreamConfig({
+      ...DEFAULT_STREAM_CONFIG,
+      ...rawStoredStreamV2,
+    })
+  : sanitizeStreamConfig({
+      ...DEFAULT_STREAM_CONFIG,
+      ...(rawLegacyStream ?? {}),
+      // При миграции с v1 пересчитываем целевой битрейт по новой динамической таблице
+      bitrateMbps: undefined,
+    });
 if (
-  rawStoredStream.resolution !== initialStream.resolution ||
-  rawStoredStream.encoder !== initialStream.encoder
+  !rawStoredStreamV2 ||
+  rawStoredStreamV2.resolution !== initialStream.resolution ||
+  rawStoredStreamV2.encoder !== initialStream.encoder ||
+  rawStoredStreamV2.fps !== initialStream.fps
 ) {
   writeStorage(STORAGE_KEYS.stream, initialStream);
 }
@@ -429,6 +451,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     audioEngine.hydratePeerVolumes(get().peerVolumes);
     audioEngine.setStreamVolume(get().streamVolume);
     audioEngine.updateSettings(get().audioSettings);
+    soundFX.setUiSoundSettings(
+      get().audioSettings.uiSoundsVolume,
+      get().audioSettings.uiSoundsMuted
+    );
 
     void setPttConfig(
       get().audioSettings.pttEnabled,
@@ -714,6 +740,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     writeStorage(STORAGE_KEYS.audio, next);
     set({ audioSettings: next });
 
+    if (
+      patch.uiSoundsVolume !== undefined ||
+      patch.uiSoundsMuted !== undefined
+    ) {
+      soundFX.setUiSoundSettings(next.uiSoundsVolume, next.uiSoundsMuted);
+    }
+
     if (patch.pttEnabled !== undefined || patch.pttVkCode !== undefined) {
       await setPttConfig(next.pttEnabled, next.pttVkCode);
       if (!next.pttEnabled) {
@@ -766,13 +799,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   updateLiveStreamConfig: async (patch) => {
     const prev = get().streamConfig;
-    const next = sanitizeStreamConfig({ ...prev, ...patch });
+    const merged = sanitizeStreamConfig({ ...prev, ...patch });
+    const next: StreamQualityConfig =
+      (patch.fps !== undefined || patch.resolution !== undefined) &&
+      patch.bitrateMbps === undefined
+        ? {
+            ...merged,
+            bitrateMbps: getTargetBitrateMbps(merged.resolution, merged.fps),
+          }
+        : merged;
     writeStorage(STORAGE_KEYS.stream, next);
     set({ streamConfig: next });
     if (get().localScreenStream) {
       await meshManager.updateActiveScreenShareConfig(next);
       get().pushToast(
-        `Стрим обновлён на лету: ${next.fps} FPS · ${
+        `Стрим обновлён на лету: ${next.fps} FPS · ${next.bitrateMbps} Мбит/с · ${
           next.priority === "clarity" ? "Качество" : "Плавность"
         }`,
         "info"
@@ -1123,7 +1164,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const safeConfig = sanitizeStreamConfig(config);
     get().setStreamConfig(safeConfig);
     try {
-      const stream = await meshManager.startScreenShare(safeConfig);
+      const { stream, audioFallback } =
+        await meshManager.startScreenShare(safeConfig);
       set({
         localScreenStream: stream,
         focusedStreamPeerId: "__self__",
@@ -1133,10 +1175,17 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
       broadcastMediaStateToRoom(get());
 
-      get().pushToast(
-        `Стрим запущен: ${getResolutionLabel(safeConfig.resolution)} @ ${safeConfig.fps} FPS (${safeConfig.bitrateMbps} Мбит/с)`,
-        "success"
-      );
+      if (audioFallback) {
+        get().pushToast(
+          "Системный звук недоступен для выбранного окна/устройства — стрим запущен без звука",
+          "info"
+        );
+      } else {
+        get().pushToast(
+          `Стрим запущен: ${getResolutionLabel(safeConfig.resolution)} @ ${safeConfig.fps} FPS (${safeConfig.bitrateMbps} Мбит/с)`,
+          "success"
+        );
+      }
     } catch (err) {
       const msg =
         err instanceof Error && err.name === "NotAllowedError"
@@ -1894,6 +1943,10 @@ function configureMeshForProfile(
       },
       onRemoteScreenAdded: (screen) => {
         const key = normKey(screen.peerId);
+        const isNewlyStarted = !get().remoteScreens[key];
+        if (isNewlyStarted && get().selfStatus !== "dnd") {
+          soundFX.playStreamStarted();
+        }
         set((prev) => {
           const matchedParticipant = prev.participants.find((p) =>
             sameId(p.userId, screen.peerId)

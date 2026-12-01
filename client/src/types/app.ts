@@ -38,6 +38,8 @@ export interface AudioSettings {
   pttVkCode: number;
   pttKeyLabel: string;
   pttReleaseDelayMs: number;
+  uiSoundsVolume: number; // 0..100 (%), по умолчанию 80
+  uiSoundsMuted: boolean; // Отключить все звуки интерфейса
 }
 
 export interface NetworkSettings {
@@ -185,6 +187,8 @@ export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
   pttVkCode: 0x56, // V
   pttKeyLabel: "V",
   pttReleaseDelayMs: 160,
+  uiSoundsVolume: 80,
+  uiSoundsMuted: false,
 };
 
 export const DEFAULT_TURN_URLS =
@@ -205,7 +209,7 @@ export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
 export const DEFAULT_STREAM_CONFIG: StreamQualityConfig = {
   resolution: "native",
   fps: 60,
-  bitrateMbps: 12,
+  bitrateMbps: 15,
   priority: "smoothness",
   encoder: "auto",
   includeAudio: true,

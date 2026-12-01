@@ -23,6 +23,7 @@ import {
   applyVideoCodecPreferences,
   captureScreenStream,
   collectStreamTelemetry,
+  type CapturedScreenResult,
   type StatsSnapshot,
 } from "./screenCapture";
 import { tuneSdpForSparta } from "./sdpUtils";
@@ -407,14 +408,14 @@ export class WebRtcMeshManager {
 
   public async startScreenShare(
     config: StreamQualityConfig
-  ): Promise<MediaStream> {
+  ): Promise<CapturedScreenResult> {
     if (!this.activeRoomId) {
       throw new Error("Стрим экрана доступен только внутри активного звонка");
     }
 
     this.stopScreenShare();
 
-    const stream = await captureScreenStream(config);
+    const { stream, audioFallback } = await captureScreenStream(config);
     this.localScreenStream = stream;
     this.localScreenConfig = config;
 
@@ -430,7 +431,7 @@ export class WebRtcMeshManager {
       await this.attachLocalScreenToPeer(peer, stream, config, true);
     }
 
-    return stream;
+    return { stream, audioFallback };
   }
 
   public stopScreenShare(): void {
@@ -1250,7 +1251,10 @@ export class WebRtcMeshManager {
       const tunedSdp = offer.sdp
         ? tuneSdpForSparta(offer.sdp, {
             opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
-            videoMaxBitrateMbps: this.localScreenConfig?.bitrateMbps ?? 10,
+            videoMaxBitrateMbps: Math.max(
+              15,
+              this.localScreenConfig?.bitrateMbps ?? 15
+            ),
             preferHardwareVideoCodecs: true,
             videoEncoderPreference: this.localScreenConfig?.encoder ?? "auto",
           })
@@ -1343,7 +1347,10 @@ export class WebRtcMeshManager {
 
       const tunedRemoteSdp = tuneSdpForSparta(description.sdp, {
         opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
-        videoMaxBitrateMbps: 35,
+        videoMaxBitrateMbps: Math.max(
+          15,
+          this.localScreenConfig?.bitrateMbps ?? 15
+        ),
         preferHardwareVideoCodecs: true,
       });
 
@@ -1397,7 +1404,10 @@ export class WebRtcMeshManager {
         const tunedAnswer = answer.sdp
           ? tuneSdpForSparta(answer.sdp, {
               opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
-              videoMaxBitrateMbps: 35,
+              videoMaxBitrateMbps: Math.max(
+                15,
+                this.localScreenConfig?.bitrateMbps ?? 15
+              ),
               preferHardwareVideoCodecs: true,
             })
           : "";

@@ -1,4 +1,3 @@
-use crate::performance;
 use serde::Serialize;
 use tauri::{
     menu::{MenuBuilder, MenuItem, PredefinedMenuItem},
@@ -40,13 +39,6 @@ pub fn init_tray(app: &App) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let sep_mid = PredefinedMenuItem::separator(handle)?;
-    let trim_item = MenuItem::with_id(
-        handle,
-        "tray_trim_ram",
-        "Оптимизировать ОЗУ",
-        true,
-        None::<&str>,
-    )?;
     let quit_item = MenuItem::with_id(handle, "tray_quit", "Выход", true, None::<&str>)?;
 
     let menu = MenuBuilder::new(handle)
@@ -56,7 +48,6 @@ pub fn init_tray(app: &App) -> tauri::Result<()> {
             &mute_item,
             &deafen_item,
             &sep_mid,
-            &trim_item,
             &quit_item,
         ])
         .build()?;
@@ -82,9 +73,6 @@ pub fn init_tray(app: &App) -> tauri::Result<()> {
                         action: "toggle_deafen",
                     },
                 );
-            }
-            "tray_trim_ram" => {
-                performance::trim_working_set();
             }
             "tray_quit" => {
                 app_handle.exit(0);

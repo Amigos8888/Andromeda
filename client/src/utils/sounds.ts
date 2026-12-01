@@ -1,5 +1,5 @@
 /**
- * Сверхлегкий синтезатор звуковых уведомлений Sparta на Web Audio API.
+ * Сверхлегкий синтезатор звуковых уведомлений Andromeda на Web Audio API.
  * 0 внешних аудиофайлов, мгновенный отклик, не мешает в играх.
  */
 class SoundSynthesizer {
@@ -7,10 +7,24 @@ class SoundSynthesizer {
   private ringtoneTimer: number | null = null;
   private dialtoneTimer: number | null = null;
   private deafened = false;
+  private uiVolume = 80; // 0..100 (%)
+  private uiMuted = false;
 
   public setDeafened(deafened: boolean): void {
     this.deafened = deafened;
     if (deafened) {
+      this.stopRingtone();
+      this.stopDialtone();
+    }
+  }
+
+  public setUiSoundSettings(volumePercent: number, muted: boolean): void {
+    const clamped = Number.isFinite(volumePercent)
+      ? Math.max(0, Math.min(100, Math.round(volumePercent)))
+      : 80;
+    this.uiVolume = clamped;
+    this.uiMuted = muted;
+    if (this.uiMuted || this.uiVolume <= 0) {
       this.stopRingtone();
       this.stopDialtone();
     }
@@ -40,7 +54,7 @@ class SoundSynthesizer {
       endFreq?: number;
     }
   ): void {
-    if (this.deafened) return;
+    if (this.deafened || this.uiMuted || this.uiVolume <= 0) return;
     const ctx = this.getContext();
     if (!ctx) return;
 
@@ -57,7 +71,8 @@ class SoundSynthesizer {
       );
     }
 
-    const peak = options?.volume ?? 0.08;
+    const volumeScale = this.uiVolume / 100;
+    const peak = Math.max(0.0002, (options?.volume ?? 0.08) * volumeScale);
     gain.gain.setValueAtTime(0.0001, now);
     gain.gain.exponentialRampToValueAtTime(peak, now + 0.015);
     gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSec);
@@ -66,6 +81,40 @@ class SoundSynthesizer {
     gain.connect(ctx.destination);
     osc.start(now);
     osc.stop(now + durationSec + 0.02);
+  }
+
+  /**
+   * Мягкий двойной восходящий тон (в стиле Discord «Go Live») при запуске трансляции экрана.
+   */
+  public playStreamStarted(): void {
+    this.playTone(523.25, 0.13, {
+      endFreq: 554.37,
+      volume: 0.068,
+      type: "sine",
+    });
+    this.playTone(1046.5, 0.11, { volume: 0.018, type: "triangle" });
+    this.playTone(783.99, 0.22, {
+      delaySec: 0.105,
+      volume: 0.072,
+      type: "sine",
+    });
+    this.playTone(1567.98, 0.16, {
+      delaySec: 0.11,
+      volume: 0.018,
+      type: "triangle",
+    });
+  }
+
+  /**
+   * Проигрывает тестовый сигнал для проверки текущей громкости звуков интерфейса.
+   * Возвращает false, если звуки интерфейса заглушены или громкость равна 0%.
+   */
+  public playTestSound(): boolean {
+    if (this.deafened || this.uiMuted || this.uiVolume <= 0) {
+      return false;
+    }
+    this.playStreamStarted();
+    return true;
   }
 
   public playFriendOnline(): void {

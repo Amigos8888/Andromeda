@@ -1,10 +1,21 @@
 import {
   DEFAULT_STREAM_CONFIG,
   type StreamEncoderPreference,
+  type StreamFps,
   type StreamQualityConfig,
   type StreamResolution,
   type StreamTelemetry,
 } from "../types/app";
+
+export interface CapturedScreenResult {
+  stream: MediaStream;
+  audioFallback: boolean;
+}
+
+export interface DynamicStreamBitrates {
+  minBitrate: number;
+  maxBitrate: number;
+}
 
 interface ChromiumDisplayMediaOptions extends DisplayMediaStreamOptions {
   systemAudio?: "include" | "exclude";
@@ -106,44 +117,68 @@ export function isResolutionSupported(
   }
 }
 
-export function getTargetBitrateMbps(
+/**
+ * Динамический расчёт minBitrate и maxBitrate (бит/с) по разрешению и FPS:
+ * 60 FPS:
+ * - 720p:        min 1.5 Mbps, max 4.5 Mbps
+ * - 1080p:       min 3.0 Mbps, max 9.0 Mbps
+ * - 2K / Native: min 4.5 Mbps, max 15.0 Mbps
+ * - 4K:          min 6.0 Mbps, max 18.0 Mbps
+ * 30 FPS: все значения умножаются на 0.65.
+ */
+export function getDynamicStreamBitrates(
   resolution: StreamResolution,
-  priority: StreamQualityConfig["priority"] = "smoothness"
-): number {
-  const boost = priority === "clarity" ? 2 : 0;
+  fps: StreamFps = 60
+): DynamicStreamBitrates {
+  let minBitrate: number;
+  let maxBitrate: number;
+
   switch (resolution) {
     case "720p":
-      return 4 + boost;
+      minBitrate = 1_500_000;
+      maxBitrate = 4_500_000;
+      break;
     case "1080p":
-      return 8 + boost;
+      minBitrate = 3_000_000;
+      maxBitrate = 9_000_000;
+      break;
+    case "4k":
+      minBitrate = 6_000_000;
+      maxBitrate = 18_000_000;
+      break;
     case "2k":
     case "native":
-      return 12 + boost;
-    case "4k":
-      return 15 + boost;
+    default:
+      minBitrate = 4_500_000;
+      maxBitrate = 15_000_000;
+      break;
   }
+
+  const fpsFactor = fps === 30 ? 0.65 : 1;
+  return {
+    minBitrate: Math.round(minBitrate * fpsFactor),
+    maxBitrate: Math.round(maxBitrate * fpsFactor),
+  };
+}
+
+export function getTargetBitrateMbps(
+  resolution: StreamResolution,
+  fps: StreamFps = 60
+): number {
+  const { maxBitrate } = getDynamicStreamBitrates(resolution, fps);
+  return Math.round((maxBitrate / 1_000_000) * 10) / 10;
 }
 
 export function getTargetMaxBitrateBps(
   resolution: StreamResolution,
-  priority: StreamQualityConfig["priority"] = "smoothness"
+  fps: StreamFps = 60
 ): number {
-  const boost = priority === "clarity" ? 2_000_000 : 0;
-  switch (resolution) {
-    case "720p":
-      return 4_000_000 + boost;
-    case "1080p":
-      return 8_000_000 + boost;
-    case "2k":
-    case "native":
-      return 12_000_000 + boost;
-    case "4k":
-      return 15_000_000 + boost;
-  }
+  return getDynamicStreamBitrates(resolution, fps).maxBitrate;
 }
 
 export function getResolutionOptions(
-  screenSize: PhysicalScreenSize = getPhysicalScreenResolution()
+  screenSize: PhysicalScreenSize = getPhysicalScreenResolution(),
+  fps: StreamFps = 60
 ): ResolutionOption[] {
   const can1080 = isResolutionSupported("1080p", screenSize);
   const can2k = isResolutionSupported("2k", screenSize);
@@ -155,7 +190,7 @@ export function getResolutionOptions(
       label: "Нативное",
       sub: `Родное (${screenSize.width}×${screenSize.height})`,
       supported: true,
-      defaultBitrateMbps: 12,
+      defaultBitrateMbps: getTargetBitrateMbps("native", fps),
     },
     {
       id: "1080p",
@@ -163,7 +198,7 @@ export function getResolutionOptions(
       sub: can1080 ? "Без искажения пропорций" : UNSUPPORTED_MONITOR_HINT,
       supported: can1080,
       disabledReason: can1080 ? undefined : UNSUPPORTED_MONITOR_HINT,
-      defaultBitrateMbps: 8,
+      defaultBitrateMbps: getTargetBitrateMbps("1080p", fps),
     },
     {
       id: "2k",
@@ -171,7 +206,7 @@ export function getResolutionOptions(
       sub: can2k ? "QHD высокая чёткость" : UNSUPPORTED_MONITOR_HINT,
       supported: can2k,
       disabledReason: can2k ? undefined : UNSUPPORTED_MONITOR_HINT,
-      defaultBitrateMbps: 12,
+      defaultBitrateMbps: getTargetBitrateMbps("2k", fps),
     },
     {
       id: "4k",
@@ -179,14 +214,14 @@ export function getResolutionOptions(
       sub: can4k ? "Ultra HD" : UNSUPPORTED_MONITOR_HINT,
       supported: can4k,
       disabledReason: can4k ? undefined : UNSUPPORTED_MONITOR_HINT,
-      defaultBitrateMbps: 15,
+      defaultBitrateMbps: getTargetBitrateMbps("4k", fps),
     },
     {
       id: "720p",
       label: "HD (720p)",
       sub: "Экономия трафика",
       supported: true,
-      defaultBitrateMbps: 4,
+      defaultBitrateMbps: getTargetBitrateMbps("720p", fps),
     },
   ];
 }
@@ -251,12 +286,12 @@ export function sanitizeStreamConfig(
       : DEFAULT_STREAM_CONFIG.encoder;
 
   // Поддерживаем только стабильные 60 FPS (по умолчанию) и 30 FPS
-  const fps = raw.fps === 30 ? 30 : 60;
+  const fps: StreamFps = raw.fps === 30 ? 30 : 60;
   const priority = raw.priority === "clarity" ? "clarity" : "smoothness";
   const bitrateMbps =
     typeof raw.bitrateMbps === "number" && Number.isFinite(raw.bitrateMbps)
-      ? Math.max(3, Math.min(35, Math.round(raw.bitrateMbps)))
-      : getTargetBitrateMbps(res, priority);
+      ? Math.max(2, Math.min(35, Math.round(raw.bitrateMbps * 10) / 10))
+      : getTargetBitrateMbps(res, fps);
 
   return {
     resolution: res,
@@ -286,14 +321,35 @@ function getTargetHeight(resolution: StreamResolution): number | null {
   }
 }
 
+function isUserCancelDisplayPickerError(err: unknown): boolean {
+  if (!(err instanceof DOMException) && !(err instanceof Error)) {
+    return false;
+  }
+  if (err.name !== "NotAllowedError") {
+    return false;
+  }
+  const msg = (err.message ?? "").toLowerCase();
+  if (
+    msg.includes("by system") ||
+    msg.includes("audio") ||
+    msg.includes("sound") ||
+    msg.includes("wasapi")
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Запускает аппаратный захват окна игры или всего монитора через Windows Graphics Capture API.
  * В режиме "native" передает 1-в-1 без масштабирования и урезания соотношения сторон (16:10, 16:9, 21:9).
+ * При сбое захвата системного звука (отдельное окно, WASAPI exclusive, старый WebView2)
+ * автоматически переходит в режим видео без звука вместо падения с ошибкой.
  * Всегда задает contentHint = 'motion', исключая падение до 1–3 FPS на статичном рабочем столе.
  */
 export async function captureScreenStream(
   config: StreamQualityConfig
-): Promise<MediaStream> {
+): Promise<CapturedScreenResult> {
   const safeConfig = sanitizeStreamConfig(config);
   const targetHeight = getTargetHeight(safeConfig.resolution);
 
@@ -308,24 +364,50 @@ export async function captureScreenStream(
           frameRate: { ideal: safeConfig.fps, max: safeConfig.fps },
         };
 
-  const options: ChromiumDisplayMediaOptions = {
+  const baseOptions: ChromiumDisplayMediaOptions = {
     video: videoConstraints,
-    audio: safeConfig.includeAudio
-      ? {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-          channelCount: 2,
-          sampleRate: 48_000,
-        }
-      : false,
-    systemAudio: safeConfig.includeAudio ? "include" : "exclude",
+    audio: false,
+    systemAudio: "exclude",
     surfaceSwitching: "include",
     selfBrowserSurface: "exclude",
     preferCurrentTab: false,
   };
 
-  const stream = await navigator.mediaDevices.getDisplayMedia(options);
+  let stream: MediaStream;
+  let audioFallback = false;
+
+  if (safeConfig.includeAudio) {
+    const withAudioOptions: ChromiumDisplayMediaOptions = {
+      ...baseOptions,
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 2,
+        sampleRate: 48_000,
+      },
+      systemAudio: "include",
+    };
+
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia(withAudioOptions);
+      if (stream.getAudioTracks().length === 0) {
+        audioFallback = true;
+      }
+    } catch (err) {
+      if (isUserCancelDisplayPickerError(err)) {
+        throw err;
+      }
+      console.warn(
+        "[ScreenCapture] getDisplayMedia со звуком системы не удался, повтор без звука:",
+        err
+      );
+      stream = await navigator.mediaDevices.getDisplayMedia(baseOptions);
+      audioFallback = true;
+    }
+  } else {
+    stream = await navigator.mediaDevices.getDisplayMedia(baseOptions);
+  }
 
   const videoTrack = stream.getVideoTracks()[0];
   if (videoTrack) {
@@ -339,7 +421,7 @@ export async function captureScreenStream(
     }
   }
 
-  return stream;
+  return { stream, audioFallback };
 }
 
 function codecMimePriority(
@@ -474,8 +556,8 @@ export async function applyLiveScreenTrackConstraints(
 }
 
 /**
- * Применяет параметры битрейта (minBitrate 2.5 Mbps, целевой maxBitrate 8/12/15+ Mbps)
- * и жёсткий degradationPreference = 'maintain-framerate' в обоих пресетах («Качество» и «Плавность»),
+ * Применяет динамические параметры битрейта (720p: 1.5–4.5M, 1080p: 3–9M, 2K/Native: 4.5–15M при 60 FPS;
+ * ×0.65 при 30 FPS) и жёсткий degradationPreference = 'maintain-framerate',
  * чтобы FPS держался стабильно 58–60 (или 30) без просадок.
  */
 export async function applyScreenVideoSenderParameters(
@@ -487,19 +569,18 @@ export async function applyScreenVideoSenderParameters(
     params.encodings = [{}];
   }
 
-  const presetTargetBps = getTargetMaxBitrateBps(
-    config.resolution,
-    config.priority
-  );
+  const dynamic = getDynamicStreamBitrates(config.resolution, config.fps);
+  const defaultMbps = Math.round((dynamic.maxBitrate / 1_000_000) * 10) / 10;
   const sliderBps = Math.round(config.bitrateMbps * 1_000_000);
-  // В режиме «Качество» увеличиваем потолок битрейта, сохраняя maintain-framerate
-  const resolvedMaxBitrate = Math.min(
-    35_000_000,
-    Math.max(presetTargetBps, sliderBps)
-  );
+  // Используем точное значение из динамической таблицы, а если пользователь
+  // вручную скорректировал ползунок — уважаем его выбор в безопасных пределах.
+  const resolvedMaxBitrate =
+    Math.abs(config.bitrateMbps - defaultMbps) < 0.05
+      ? dynamic.maxBitrate
+      : Math.min(35_000_000, Math.max(dynamic.minBitrate + 500_000, sliderBps));
 
   const encoding = params.encodings[0] as ChromiumRtpEncodingParameters;
-  encoding.minBitrate = 2_500_000;
+  encoding.minBitrate = dynamic.minBitrate;
   encoding.maxBitrate = resolvedMaxBitrate;
   encoding.maxFramerate = config.fps;
   encoding.scaleResolutionDownBy = 1;

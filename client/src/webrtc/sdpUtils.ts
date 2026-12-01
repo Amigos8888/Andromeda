@@ -251,15 +251,21 @@ function tuneVideoSection(
     }
   }
 
-  const maxKbps = Math.max(4_000, Math.min(40_000, Math.round(maxBitrateMbps * 1_000)));
-  const startKbps = Math.min(maxKbps, Math.max(4_500, Math.round(maxKbps * 0.55)));
-  const minKbps = 2_500;
+  // Снимаем заниженные лимиты полосы WebRTC на старте (минимум b=AS:15000 для P2P и TURN)
+  const maxKbps = Math.max(
+    15_000,
+    Math.min(40_000, Math.round(maxBitrateMbps * 1_000))
+  );
+  const startKbps = Math.min(maxKbps, Math.max(4_500, Math.round(maxKbps * 0.5)));
+  const minKbps = 1_500;
 
   const updatedLines = [...lines];
   updatedLines[0] = [...headerParts, ...orderedPayloadTypes].join(" ");
 
-  // Выставляем потолок битрейта b=AS для видеосекции (удаляем старый b=AS если был)
-  const filteredLines = updatedLines.filter((line) => !line.startsWith("b=AS:"));
+  // Выставляем потолок битрейта b=AS:15000 (или выше для 4K) для видеосекции, удаляя старые b=AS / b=TIAS
+  const filteredLines = updatedLines.filter(
+    (line) => !line.startsWith("b=AS:") && !line.startsWith("b=TIAS:")
+  );
   const cLineIdx = filteredLines.findIndex((l) => l.startsWith("c="));
   const insertAt = cLineIdx >= 0 ? cLineIdx + 1 : 1;
   filteredLines.splice(insertAt, 0, `b=AS:${maxKbps}`);
@@ -271,9 +277,21 @@ function tuneVideoSection(
     const bitrateHints = `x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
     if (idx >= 0) {
       const existing = filteredLines[idx] ?? "";
-      if (!existing.includes("x-google-max-bitrate")) {
-        filteredLines[idx] = `${existing};${bitrateHints}`;
-      }
+      const stripped = existing
+        .slice(fmtpPrefix.length)
+        .split(";")
+        .map((p) => p.trim())
+        .filter(
+          (p) =>
+            p.length > 0 &&
+            !p.startsWith("x-google-min-bitrate=") &&
+            !p.startsWith("x-google-start-bitrate=") &&
+            !p.startsWith("x-google-max-bitrate=")
+        );
+      filteredLines[idx] =
+        stripped.length > 0
+          ? `${fmtpPrefix}${stripped.join(";")};${bitrateHints}`
+          : `${fmtpPrefix}${bitrateHints}`;
     } else {
       const rtpIdx = filteredLines.findIndex((l) =>
         l.startsWith(`a=rtpmap:${primaryVideoPt} `)

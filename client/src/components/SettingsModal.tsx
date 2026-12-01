@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   ArrowDownToLine,
+  Bell,
   Check,
   Copy,
   Cpu,
@@ -14,6 +15,8 @@ import {
   Trash2,
   Upload,
   User,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import {
@@ -34,6 +37,7 @@ import {
   uploadAvatarWithFallback,
 } from "../utils/avatar";
 import { AVATAR_PALETTE } from "../utils/identity";
+import { soundFX } from "../utils/sounds";
 import { audioEngine } from "../webrtc/audioEngine";
 import { STREAM_ENCODER_OPTIONS } from "../webrtc/screenCapture";
 import { UserAvatar } from "./UserAvatar";
@@ -286,7 +290,7 @@ export function SettingsModal() {
         <div className="flex shrink-0 gap-1 border-b border-white/[0.06] px-5 pt-2">
           {(
             [
-              { id: "audio", label: "Звук, видео и PTT", icon: Mic },
+              { id: "audio", label: "Звук и уведомления", icon: Mic },
               { id: "network", label: "Релеи Nostr и TURN", icon: Globe },
               { id: "profile", label: "Профиль и ОЗУ", icon: User },
             ] as const
@@ -363,6 +367,97 @@ export function SettingsModal() {
                       </option>
                     ))}
                   </select>
+                </div>
+              </div>
+
+              {/* Громкость и отключение системных звуков интерфейса Andromeda */}
+              <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
+                      <Bell className="h-3.5 w-3.5 text-[#3b82f6]" />
+                      Звуки интерфейса Andromeda
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-zinc-500">
+                      Гудки, входящий звонок, сброс, вход/выход, запуск стрима и
+                      сообщения. Не влияет на голос собеседников.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void updateAudioSettings({
+                        uiSoundsMuted: !audioSettings.uiSoundsMuted,
+                      })
+                    }
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                      audioSettings.uiSoundsMuted
+                        ? "border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
+                        : "border-white/[0.08] bg-[#14171c] text-zinc-200 hover:border-white/[0.16] hover:bg-white/[0.06]"
+                    }`}
+                  >
+                    {audioSettings.uiSoundsMuted ? (
+                      <>
+                        <VolumeX className="h-3.5 w-3.5" />
+                        Звуки интерфейса отключены
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="h-3.5 w-3.5 text-[#10b981]" />
+                        Отключить все звуки интерфейса
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="border-t border-white/[0.06] pt-3">
+                  <div className="mb-2 flex items-center justify-between text-[11px]">
+                    <span className="text-zinc-400">
+                      Громкость звуков приложения
+                    </span>
+                    <span className="font-mono font-semibold text-zinc-200">
+                      {audioSettings.uiSoundsMuted
+                        ? "Выкл"
+                        : `${audioSettings.uiSoundsVolume}%`}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={audioSettings.uiSoundsVolume}
+                      onChange={(e) => {
+                        const nextVol = Number(e.target.value);
+                        void updateAudioSettings({
+                          uiSoundsVolume: nextVol,
+                          ...(audioSettings.uiSoundsMuted && nextVol > 0
+                            ? { uiSoundsMuted: false }
+                            : {}),
+                        });
+                      }}
+                      className={`sparta-range flex-1 ${
+                        audioSettings.uiSoundsMuted ? "opacity-45" : ""
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const played = soundFX.playTestSound();
+                        if (!played) {
+                          pushToast(
+                            "Звуки интерфейса отключены или громкость на 0%",
+                            "info"
+                          );
+                        }
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#14171c] px-3 py-1.5 text-[11px] font-medium text-zinc-200 transition hover:border-[#3b82f6]/50 hover:bg-[#3b82f6]/15 hover:text-white"
+                    >
+                      <Volume2 className="h-3.5 w-3.5 text-[#3b82f6]" />
+                      Проверить звук
+                    </button>
+                  </div>
                 </div>
               </div>
 
