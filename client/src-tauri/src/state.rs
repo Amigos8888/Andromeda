@@ -1,4 +1,6 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32};
+#[cfg(not(target_os = "android"))]
+use std::sync::atomic::Ordering;
 
 /// Дефолтная клавиша Push-to-Talk: 'V' (Win32 VK_V = 0x56)
 pub const DEFAULT_PTT_VK: u32 = 0x56;
