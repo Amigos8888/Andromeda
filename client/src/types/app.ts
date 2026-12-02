@@ -180,6 +180,7 @@ export interface OverlaySettings {
   offsetY: number; // 8..64 px
   displayMode: OverlayDisplayMode;
   scale: OverlayScale;
+  scalePercent: number; // 70..150 (%), шаг 5, по умолчанию 100
   opacity: number; // 30..100 (%)
 }
 
@@ -272,5 +273,6 @@ export const DEFAULT_OVERLAY_SETTINGS: OverlaySettings = {
   offsetY: 20,
   displayMode: "all",
   scale: "normal",
+  scalePercent: 100,
   opacity: 75,
 };

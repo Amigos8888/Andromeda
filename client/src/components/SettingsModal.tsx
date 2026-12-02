@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   ArrowDownToLine,
   Bell,
+  Camera,
   Check,
   ChevronDown,
   Copy,
@@ -28,14 +29,20 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import { blackBox } from "../features/diagnostics/blackBox";
 import {
   isAndroidPlatform,
   useHideDesktopOnlyFeatures,
 } from "../features/mobile/platform";
 import { NetworkStatusSummary } from "../features/nostr/NetworkStatusSummary";
+import {
+  parsePcAuthQrUri,
+  sendSecretKeyToPcViaNostr,
+} from "../features/nostr/qrAuthProtocol";
 import { CreatorBadge } from "../features/profile/CreatorBadge";
 import { GameActivityCard } from "../features/profile/GameActivityCard";
 import { NsecQrModal } from "../features/profile/NsecQrModal";
+import { QrCameraScannerModal } from "../features/profile/QrCameraScannerModal";
 import { MicTestCard } from "../features/voice/MicTestCard";
 import {
   cancelPttKeyCapture,
@@ -50,7 +57,6 @@ import {
   DEFAULT_NOSTR_RELAYS,
   type OverlayCorner,
   type OverlayDisplayMode,
-  type OverlayScale,
   type ProcessMemoryInfo,
   type StreamEncoderPreference,
 } from "../types/app";
@@ -153,6 +159,9 @@ export function SettingsModal() {
   const [showRecoveryKey, setShowRecoveryKey] = useState(false);
   const [copiedRecoveryKey, setCopiedRecoveryKey] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [pcScannerOpen, setPcScannerOpen] = useState(false);
+  const [linkingPc, setLinkingPc] = useState(false);
+  const [pcLinkedNotice, setPcLinkedNotice] = useState<string | null>(null);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [exportingBlackBox, setExportingBlackBox] = useState(false);
   const [memoryInfo, setMemoryInfo] = useState<ProcessMemoryInfo | null>(null);
@@ -182,6 +191,8 @@ export function SettingsModal() {
   useEffect(() => {
     if (!open) {
       setQrModalOpen(false);
+      setPcScannerOpen(false);
+      setPcLinkedNotice(null);
       setAdvancedNetworkOpen(false);
       if (capturingPttKey) {
         setCapturingPttKey(false);
@@ -363,7 +374,7 @@ export function SettingsModal() {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#14171c] shadow-2xl">
+      <div className="flex h-[90dvh] w-full max-w-[840px] flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#14171c] shadow-2xl md:h-[640px] md:max-h-[88vh]">
         <div className="flex shrink-0 items-center justify-between border-b border-white/[0.06] px-5 py-4">
           <div className="flex items-center gap-2">
             <h2 className="text-sm font-semibold text-zinc-100">
@@ -430,7 +441,7 @@ export function SettingsModal() {
             ))}
           </nav>
 
-          <div className="flex-1 overflow-y-auto p-5">
+          <div className="min-h-0 flex-1 overflow-y-auto p-5">
           {tab === "audio" && (
             <div className="space-y-5">
               <div className="grid grid-cols-2 gap-4">
@@ -997,31 +1008,49 @@ export function SettingsModal() {
 
                 <div className="grid grid-cols-2 gap-4">
                   <div>
-                    <label className="mb-2 block text-xs font-medium text-zinc-300">
-                      Размер виджета
-                    </label>
-                    <div className="grid grid-cols-2 gap-2">
-                      {(
-                        [
-                          { id: "compact", label: "Компактный" },
-                          { id: "normal", label: "Обычный" },
-                        ] as Array<{ id: OverlayScale; label: string }>
-                      ).map((sc) => (
+                    <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-zinc-300">
+                        Размер виджета
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono font-semibold text-[#10b981]">
+                          {overlaySettings.scalePercent}%
+                        </span>
                         <button
-                          key={sc.id}
                           type="button"
                           onClick={() =>
-                            updateOverlaySettings({ scale: sc.id })
+                            updateOverlaySettings({
+                              scalePercent: 100,
+                              scale: "normal",
+                            })
                           }
-                          className={`rounded-xl border py-2 text-xs font-medium transition ${
-                            overlaySettings.scale === sc.id
-                              ? "border-[#10b981] bg-[#10b981]/15 text-[#34d399]"
-                              : "border-white/[0.06] bg-[#14171c] text-zinc-400 hover:border-white/[0.14]"
-                          }`}
+                          disabled={overlaySettings.scalePercent === 100}
+                          title="Сбросить масштаб на 100%"
+                          className="rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 transition hover:bg-white/[0.1] disabled:cursor-default disabled:opacity-40"
                         >
-                          {sc.label}
+                          100%
                         </button>
-                      ))}
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={70}
+                      max={150}
+                      step={5}
+                      value={overlaySettings.scalePercent}
+                      onChange={(e) => {
+                        const pct = Number(e.target.value);
+                        updateOverlaySettings({
+                          scalePercent: pct,
+                          scale: pct < 90 ? "compact" : "normal",
+                        });
+                      }}
+                      className="sparta-range mt-1.5 w-full"
+                    />
+                    <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
+                      <span>70%</span>
+                      <span>100%</span>
+                      <span>150%</span>
                     </div>
                   </div>
 
@@ -1050,48 +1079,68 @@ export function SettingsModal() {
                   </div>
                 </div>
 
-                {/* Мини-превью капсулы с живой аватаркой пользователя */}
-                {profile && (
-                  <div className="flex items-center justify-between rounded-xl border border-white/[0.06] bg-gradient-to-r from-[#182236] via-[#131a29] to-[#111622] px-3.5 py-2.5">
-                    <span className="text-[11px] text-zinc-400">
-                      Превью капсулы:
-                    </span>
-                    <div
-                      className={`flex items-center rounded-full border border-[#10b981]/80 shadow-[0_0_14px_rgba(16,185,129,0.28)] backdrop-blur-md ${
-                        overlaySettings.scale === "compact"
-                          ? "gap-2 py-1 pl-1.5 pr-3"
-                          : "gap-2.5 py-1.5 pl-2 pr-3.5"
-                      }`}
-                      style={{
-                        backgroundColor: `rgba(11, 24, 22, ${
-                          overlaySettings.opacity / 100
-                        })`,
-                      }}
-                    >
-                      <div className="rounded-full ring-2 ring-[#10b981]">
-                        <UserAvatar
-                          nickname={profile.nickname}
-                          avatarColor={profile.avatarColor}
-                          avatarUrl={profile.avatarUrl}
-                          className={
-                            overlaySettings.scale === "compact"
-                              ? "h-6 w-6 text-[10px]"
-                              : "h-8 w-8 text-xs"
-                          }
-                        />
+                {/* Мини-превью капсулы с живой аватаркой и точным масштабом */}
+                {profile &&
+                  (() => {
+                    const previewFactor =
+                      Math.max(
+                        70,
+                        Math.min(150, overlaySettings.scalePercent)
+                      ) / 100;
+                    const previewAvatarPx = Math.round(32 * previewFactor);
+                    const previewFontPx = Math.max(
+                      10,
+                      Math.round(13 * previewFactor)
+                    );
+                    const previewPadY = Math.max(3, Math.round(6 * previewFactor));
+                    const previewPadL = Math.max(5, Math.round(8 * previewFactor));
+                    const previewPadR = Math.max(9, Math.round(14 * previewFactor));
+                    const previewGap = Math.max(5, Math.round(10 * previewFactor));
+                    return (
+                      <div className="flex min-h-[72px] items-center justify-between gap-3 overflow-hidden rounded-xl border border-white/[0.06] bg-gradient-to-r from-[#182236] via-[#131a29] to-[#111622] px-3.5 py-2.5">
+                        <span className="shrink-0 text-[11px] text-zinc-400">
+                          Превью капсулы ({overlaySettings.scalePercent}%):
+                        </span>
+                        <div
+                          className="flex items-center rounded-full border border-[#10b981]/80 shadow-[0_0_14px_rgba(16,185,129,0.28)] backdrop-blur-md"
+                          style={{
+                            gap: `${previewGap}px`,
+                            paddingTop: `${previewPadY}px`,
+                            paddingBottom: `${previewPadY}px`,
+                            paddingLeft: `${previewPadL}px`,
+                            paddingRight: `${previewPadR}px`,
+                            backgroundColor: `rgba(11, 24, 22, ${
+                              overlaySettings.opacity / 100
+                            })`,
+                          }}
+                        >
+                          <div
+                            className="shrink-0 rounded-full ring-2 ring-[#10b981]"
+                            style={{
+                              width: `${previewAvatarPx}px`,
+                              height: `${previewAvatarPx}px`,
+                            }}
+                          >
+                            <UserAvatar
+                              nickname={profile.nickname}
+                              avatarColor={profile.avatarColor}
+                              avatarUrl={profile.avatarUrl}
+                              className="h-full w-full text-xs"
+                            />
+                          </div>
+                          <span
+                            className="truncate font-semibold text-emerald-50"
+                            style={{
+                              fontSize: `${previewFontPx}px`,
+                              lineHeight: 1.2,
+                            }}
+                          >
+                            {profile.nickname}
+                          </span>
+                        </div>
                       </div>
-                      <span
-                        className={`font-semibold text-emerald-50 ${
-                          overlaySettings.scale === "compact"
-                            ? "text-xs"
-                            : "text-[13px]"
-                        }`}
-                      >
-                        {profile.nickname}
-                      </span>
-                    </div>
-                  </div>
-                )}
+                    );
+                  })()}
               </div>
             </div>
           )}
@@ -1580,16 +1629,20 @@ export function SettingsModal() {
                         </button>
                       </div>
 
-                      {!hideDesktopOnly && (
-                        <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/20 bg-amber-500/[0.06] px-3 py-2.5">
-                          <div className="min-w-0 text-[11px] text-zinc-300">
-                            <span className="font-medium text-amber-200">
-                              Вход с телефона (Android):
-                            </span>{" "}
-                            <span className="text-zinc-400">
-                              откройте защищённый QR-код ключа nsec
-                            </span>
-                          </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-500/20 bg-amber-500/[0.06] px-3 py-2.5">
+                        <div className="min-w-0 flex-1 text-[11px] text-zinc-300">
+                          <span className="font-medium text-amber-200">
+                            {isAndroid || hideDesktopOnly
+                              ? "Вход по QR-коду (телефон ↔ ПК):"
+                              : "Вход с телефона (Android):"}
+                          </span>{" "}
+                          <span className="text-zinc-400">
+                            {isAndroid || hideDesktopOnly
+                              ? "покажите QR ключа или отсканируйте код на экране входа ПК"
+                              : "откройте защищённый QR-код ключа nsec"}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
                             onClick={() => setQrModalOpen(true)}
@@ -1598,6 +1651,35 @@ export function SettingsModal() {
                             <QrCode className="h-3.5 w-3.5" />
                             Показать QR
                           </button>
+                          {(isAndroid || hideDesktopOnly) && (
+                            <button
+                              type="button"
+                              disabled={linkingPc}
+                              onClick={() => {
+                                setPcLinkedNotice(null);
+                                setPcScannerOpen(true);
+                              }}
+                              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-3 py-1.5 text-xs font-semibold text-blue-200 transition hover:bg-[#3b82f6]/25 disabled:opacity-50"
+                            >
+                              {linkingPc ? (
+                                <>
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  Подключение...
+                                </>
+                              ) : (
+                                <>
+                                  <Camera className="h-3.5 w-3.5" />
+                                  Подключить ПК (сканировать QR)
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {pcLinkedNotice && (
+                        <div className="rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 px-3 py-2 text-xs font-medium text-emerald-200">
+                          {pcLinkedNotice}
                         </div>
                       )}
 
@@ -1623,6 +1705,45 @@ export function SettingsModal() {
                         onCopySuccess={() =>
                           pushToast("Секретный ключ nsec скопирован", "success")
                         }
+                      />
+
+                      <QrCameraScannerModal
+                        open={pcScannerOpen}
+                        title="Подключить ПК"
+                        subtitle="Наведите камеру на QR-код на экране входа ПК"
+                        onClose={() => setPcScannerOpen(false)}
+                        onDetected={(rawText) => {
+                          setPcScannerOpen(false);
+                          const pk = parsePcAuthQrUri(rawText);
+                          if (!pk) {
+                            pushToast(
+                              "Отсканируйте QR-код со страницы входа на ПК («Войти по QR-коду»)",
+                              "error"
+                            );
+                            return;
+                          }
+                          setLinkingPc(true);
+                          void sendSecretKeyToPcViaNostr(
+                            pk,
+                            profile.nostrSecretKeyHex,
+                            networkSettings.relays
+                          )
+                            .then(() => {
+                              setPcLinkedNotice("Вход на ПК выполнен");
+                              pushToast("Вход на ПК выполнен", "success");
+                            })
+                            .catch((err) => {
+                              pushToast(
+                                err instanceof Error
+                                  ? err.message
+                                  : "Не удалось подключить ПК по QR-коду",
+                                "error"
+                              );
+                            })
+                            .finally(() => {
+                              setLinkingPc(false);
+                            });
+                        }}
                       />
                     </div>
                   );
@@ -1660,7 +1781,7 @@ export function SettingsModal() {
               )}
 
               {!hideDesktopOnly && (
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
+                <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
                   <div className="flex min-w-0 items-center gap-3">
                     <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#3b82f6]/15 text-[#3b82f6]">
                       <FileArchive className="h-4 w-4" />
@@ -1671,29 +1792,57 @@ export function SettingsModal() {
                       </div>
                       <div className="mt-0.5 text-[11px] text-zinc-400">
                         Упаковывает паспорт железа и логи звонков/стрима в ZIP
-                        на Рабочий стол без секретных ключей и переписки.
+                        на Рабочий стол или копирует выжимку ошибок для ИИ без
+                        секретных ключей и переписки.
                       </div>
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={exportingBlackBox}
-                    onClick={() => void handleExportBlackBox()}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#3b82f6]/35 bg-[#3b82f6]/15 px-3 py-1.5 text-xs font-semibold text-blue-200 transition hover:bg-[#3b82f6]/25 disabled:opacity-50"
-                  >
-                    {exportingBlackBox ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        Сборка...
-                      </>
-                    ) : (
-                      <>
-                        <FileArchive className="h-3.5 w-3.5" />
-                        Выгрузить чёрный ящик (.zip)
-                      </>
-                    )}
-                  </button>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const summary = blackBox.buildAiDiagnosticLog();
+                        void navigator.clipboard
+                          .writeText(summary)
+                          .then(() =>
+                            pushToast(
+                              "Лог для ИИ скопирован в буфер обмена",
+                              "success"
+                            )
+                          )
+                          .catch(() =>
+                            pushToast(
+                              "Не удалось скопировать лог в буфер обмена",
+                              "error"
+                            )
+                          );
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition hover:bg-[#10b981]/25"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      Скопировать лог для ИИ
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={exportingBlackBox}
+                      onClick={() => void handleExportBlackBox()}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#3b82f6]/35 bg-[#3b82f6]/15 px-3 py-1.5 text-xs font-semibold text-blue-200 transition hover:bg-[#3b82f6]/25 disabled:opacity-50"
+                    >
+                      {exportingBlackBox ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Сборка...
+                        </>
+                      ) : (
+                        <>
+                          <FileArchive className="h-3.5 w-3.5" />
+                          Выгрузить чёрный ящик (.zip)
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
               )}
             </div>

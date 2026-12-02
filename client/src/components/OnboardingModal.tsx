@@ -6,9 +6,17 @@ import {
   EyeOff,
   KeyRound,
   Loader2,
+  QrCode,
   ShieldCheck,
   UserPlus,
 } from "lucide-react";
+import {
+  isAndroidPlatform,
+  useIsMobileViewport,
+} from "../features/mobile/platform";
+import { parsePcAuthQrUri } from "../features/nostr/qrAuthProtocol";
+import { PcQrLoginModal } from "../features/profile/PcQrLoginModal";
+import { QrCameraScannerModal } from "../features/profile/QrCameraScannerModal";
 import { useAppStore } from "../store/useAppStore";
 import { AVATAR_PALETTE, getInitials } from "../utils/identity";
 
@@ -17,7 +25,11 @@ type AuthMode = "create" | "login";
 export function OnboardingModal() {
   const completeOnboarding = useAppStore((s) => s.completeOnboarding);
   const loginWithSecretKey = useAppStore((s) => s.loginWithSecretKey);
+  const networkSettings = useAppStore((s) => s.networkSettings);
   const pushToast = useAppStore((s) => s.pushToast);
+  const isAndroid = isAndroidPlatform();
+  const isMobileViewport = useIsMobileViewport();
+  const useMobileCameraLogin = isAndroid || isMobileViewport;
 
   const [mode, setMode] = useState<AuthMode>("create");
   const [nickname, setNickname] = useState("");
@@ -27,6 +39,8 @@ export function OnboardingModal() {
   const [showKey, setShowKey] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loggingIn, setLoggingIn] = useState(false);
+  const [cameraScannerOpen, setCameraScannerOpen] = useState(false);
+  const [pcQrModalOpen, setPcQrModalOpen] = useState(false);
 
   const handleCreateSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -69,6 +83,29 @@ export function OnboardingModal() {
     }
   };
 
+  const handleScannedAccountQr = async (rawText: string) => {
+    setCameraScannerOpen(false);
+    setLoginError(null);
+    if (parsePcAuthQrUri(rawText)) {
+      setLoginError(
+        "Этот QR-код предназначен для подключения ПК из уже авторизованного телефона. Для входа на телефон отсканируйте QR ключа аккаунта («Показать QR»)."
+      );
+      return;
+    }
+    setLoggingIn(true);
+    try {
+      await loginWithSecretKey(rawText);
+    } catch (err) {
+      setLoginError(
+        err instanceof Error
+          ? err.message
+          : "В отсканированном QR-коде не найден корректный ключ аккаунта"
+      );
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
   return (
     <div className="safe-area-top safe-area-bottom flex flex-1 items-center justify-center overflow-y-auto bg-[#0d0f12] p-4 md:p-6">
       <div className="w-full max-w-md rounded-2xl border border-white/[0.06] bg-[#14171c] p-5 shadow-2xl sm:p-7">
@@ -101,7 +138,7 @@ export function OnboardingModal() {
             }`}
           >
             <UserPlus className="h-3.5 w-3.5" />
-            Создать новый профиль
+            Создать новый аккаунт
           </button>
           <button
             type="button"
@@ -245,7 +282,7 @@ export function OnboardingModal() {
             <button
               type="submit"
               disabled={loggingIn || secretKeyInput.trim().length < 10}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#10b981] py-2.5 text-sm font-semibold text-[#06150f] transition hover:bg-emerald-400 disabled:opacity-40"
+              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#10b981] py-2.5 text-sm font-semibold text-[#06150f] transition hover:bg-emerald-400 disabled:opacity-40"
             >
               {loggingIn ? (
                 <>
@@ -259,9 +296,44 @@ export function OnboardingModal() {
                 </>
               )}
             </button>
+
+            <button
+              type="button"
+              disabled={loggingIn}
+              onClick={() => {
+                setLoginError(null);
+                if (useMobileCameraLogin) {
+                  setCameraScannerOpen(true);
+                } else {
+                  setPcQrModalOpen(true);
+                }
+              }}
+              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#3b82f6]/40 bg-[#3b82f6]/15 py-2.5 text-sm font-semibold text-blue-200 transition hover:bg-[#3b82f6]/25 disabled:opacity-40"
+            >
+              <QrCode className="h-4 w-4 text-[#3b82f6]" />
+              <span>Войти по QR-коду</span>
+            </button>
           </form>
         )}
       </div>
+
+      <QrCameraScannerModal
+        open={cameraScannerOpen}
+        title="Войти по QR-коду"
+        subtitle="Отсканируйте QR-код ключа аккаунта с другого устройства"
+        onDetected={(raw) => void handleScannedAccountQr(raw)}
+        onClose={() => setCameraScannerOpen(false)}
+      />
+
+      <PcQrLoginModal
+        open={pcQrModalOpen}
+        relays={networkSettings.relays}
+        onAuthorized={async (nsec) => {
+          await loginWithSecretKey(nsec);
+          setPcQrModalOpen(false);
+        }}
+        onClose={() => setPcQrModalOpen(false)}
+      />
     </div>
   );
 }

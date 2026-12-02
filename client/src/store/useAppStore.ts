@@ -488,6 +488,15 @@ function sanitizeOverlaySettings(
     typeof raw.opacity === "number" && Number.isFinite(raw.opacity)
       ? Math.max(30, Math.min(100, Math.round(raw.opacity)))
       : DEFAULT_OVERLAY_SETTINGS.opacity;
+  const fallbackScalePct = raw.scale === "compact" ? 85 : 100;
+  const rawScalePct =
+    typeof raw.scalePercent === "number" && Number.isFinite(raw.scalePercent)
+      ? raw.scalePercent
+      : fallbackScalePct;
+  const scalePercent = Math.max(
+    70,
+    Math.min(150, Math.round(rawScalePct / 5) * 5)
+  );
   return {
     enabled:
       typeof raw.enabled === "boolean"
@@ -497,7 +506,8 @@ function sanitizeOverlaySettings(
     offsetX,
     offsetY,
     displayMode: raw.displayMode === "speaking" ? "speaking" : "all",
-    scale: raw.scale === "compact" ? "compact" : "normal",
+    scale: scalePercent < 90 ? "compact" : "normal",
+    scalePercent,
     opacity,
   };
 }
@@ -968,7 +978,7 @@ function computeFastOverlaySig(
   isTestMode: boolean
 ): string {
   const s = state.overlaySettings;
-  let sig = `${s.corner}|${s.offsetX}|${s.offsetY}|${s.displayMode}|${s.scale}|${s.opacity}|${isTestMode ? state.overlayTestSecondsLeft : 0}`;
+  let sig = `${s.corner}|${s.offsetX}|${s.offsetY}|${s.displayMode}|${s.scale}|${s.scalePercent}|${s.opacity}|${isTestMode ? state.overlayTestSecondsLeft : 0}`;
   if (isTestMode) {
     sig += `|${state.profile?.nickname ?? ""}|${state.profile?.avatarColor ?? ""}|${state.profile?.avatarUrl ?? ""}`;
     return sig;
@@ -1027,11 +1037,12 @@ function syncGameOverlayNow(state: AppStoreState, force = false): void {
     corner: state.overlaySettings.corner,
     offsetX: state.overlaySettings.offsetX,
     offsetY: state.overlaySettings.offsetY,
-    compact: state.overlaySettings.scale === "compact",
+    compact: state.overlaySettings.scalePercent < 90,
+    scalePercent: state.overlaySettings.scalePercent,
     participantCount: visibleCount,
     hasTestBanner: isTestMode,
   };
-  const cfgKey = `${windowCfg.corner}|${windowCfg.offsetX}|${windowCfg.offsetY}|${windowCfg.compact ? 1 : 0}|${windowCfg.participantCount}|${windowCfg.hasTestBanner ? 1 : 0}`;
+  const cfgKey = `${windowCfg.corner}|${windowCfg.offsetX}|${windowCfg.offsetY}|${windowCfg.scalePercent ?? 100}|${windowCfg.participantCount}|${windowCfg.hasTestBanner ? 1 : 0}`;
 
   if (force || !lastOverlayVisible) {
     lastOverlayVisible = true;
@@ -1146,6 +1157,27 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     // Читаем актуальную версию приложения из метаданных Tauri, запускаем «Чёрный ящик» и тихие проверки OTA (3 сек + каждые 15 мин) только на ПК
     void getCurrentAppVersion().then((version) => {
       set({ appVersion: version });
+      blackBox.setAppStateProvider(() => {
+        const st = get();
+        const winState: "fg" | "bg" | "tray" =
+          typeof document !== "undefined" && document.hidden
+            ? "bg"
+            : st.mainWindowObscured
+              ? "tray"
+              : "fg";
+        const hasStream =
+          Boolean(st.localScreenStream) ||
+          Object.keys(st.remoteScreens).length > 0;
+        const callState: "idle" | "calling" | "in_call" | "streaming" =
+          hasStream
+            ? "streaming"
+            : st.activeRoomId
+              ? st.participants.length <= 1 && st.pendingCallTargets.length > 0
+                ? "calling"
+                : "in_call"
+              : "idle";
+        return { window: winState, call: callState };
+      });
       blackBox.start(version);
     });
     const isAndroid = isAndroidPlatform();

@@ -29,9 +29,54 @@ const DEV_REPO_MARKER: &str = r"d:\sparta\AGENTS.md";
 
 static SESSION_FILENAME: OnceLock<String> = OnceLock::new();
 static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static DIAGNOSTICS_DIR_CACHE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
 fn write_mutex() -> &'static Mutex<()> {
     WRITE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn diagnostics_dir_cache() -> &'static Mutex<Option<PathBuf>> {
+    DIAGNOSTICS_DIR_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn update_diagnostics_dir_cache(app: &AppHandle) {
+    if let Ok(dir) = resolve_primary_diagnostics_dir(app) {
+        if let Ok(mut guard) = diagnostics_dir_cache().lock() {
+            *guard = Some(dir);
+        }
+    }
+}
+
+/// Записывает панику Rust-бэкенда напрямую в текущий `session-*.jsonl` «чёрного ящика».
+pub fn append_rust_panic_event(location: &str, payload: &str) {
+    let safe_loc = scrub_sensitive_nsec(location);
+    let safe_msg = scrub_sensitive_nsec(payload);
+    let entry = serde_json::json!({
+        "type": "RUST_PANIC",
+        "ANOMALY": true,
+        "ts_unix": unix_seconds_now(),
+        "v": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "location": safe_loc,
+        "message": safe_msg,
+    });
+    let Ok(line) = serde_json::to_string(&entry) else {
+        return;
+    };
+    let file_name = session_file_name();
+
+    if let Ok(_guard) = write_mutex().try_lock() {
+        let cached_dir = diagnostics_dir_cache()
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(primary_dir) = cached_dir {
+            let _ = append_line_to_dir(&primary_dir, file_name, &line);
+        }
+        if let Some(dev_dir) = resolve_dev_mirror_dir() {
+            let _ = append_line_to_dir(&dev_dir, file_name, &line);
+        }
+    }
 }
 
 fn unix_seconds_now() -> u64 {

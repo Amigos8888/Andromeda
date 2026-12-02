@@ -20,6 +20,10 @@ static OVERLAY_KEEPALIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(not(target_os = "android"))]
 static OVERLAY_KEEPALIVE_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
 
+fn default_scale_percent() -> u32 {
+    100
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -28,6 +32,8 @@ pub struct OverlayWindowConfig {
     pub offset_x: i32,
     pub offset_y: i32,
     pub compact: bool,
+    #[serde(default = "default_scale_percent")]
+    pub scale_percent: u32,
     pub participant_count: usize,
     #[serde(default)]
     pub has_test_banner: bool,
@@ -35,18 +41,29 @@ pub struct OverlayWindowConfig {
 
 #[cfg(not(target_os = "android"))]
 fn compute_logical_dimensions(cfg: Option<&OverlayWindowConfig>) -> (f64, f64) {
-    let compact = cfg.map(|c| c.compact).unwrap_or(false);
+    let scale_pct = cfg
+        .map(|c| {
+            if c.scale_percent > 0 {
+                c.scale_percent.clamp(70, 150)
+            } else if c.compact {
+                85
+            } else {
+                100
+            }
+        })
+        .unwrap_or(100);
+    let factor = scale_pct as f64 / 100.0;
     let rows = cfg.map(|c| c.participant_count).unwrap_or(2).clamp(1, 6) as f64;
     let test_banner_h = if cfg.map(|c| c.has_test_banner).unwrap_or(false) {
-        32.0
+        (32.0 * factor).round()
     } else {
         0.0
     };
-    let logical_w = if compact { 276.0 } else { 328.0 };
-    // Точная высота плашек + запас +24px снизу под тени и отступы (исключает обрезание 2-й и следующих плашек)
-    let row_pitch = if compact { 46.0 } else { 58.0 };
+    let logical_w = (328.0 * factor).round().clamp(230.0, 520.0);
+    // Точная высота плашек с учётом масштаба + запас +24px снизу под тени и отступы
+    let row_pitch = (58.0 * factor).ceil();
     let base_padding = 28.0 + 24.0;
-    let logical_h = (rows * row_pitch + test_banner_h + base_padding).clamp(112.0, 540.0);
+    let logical_h = (rows * row_pitch + test_banner_h + base_padding).clamp(112.0, 780.0);
     (logical_w, logical_h)
 }
 

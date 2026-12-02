@@ -9,6 +9,61 @@ import {
 import { useAppStore } from "../store/useAppStore";
 import { formatBytes } from "../utils/identity";
 
+/**
+ * Безопасно восстанавливает UTF-8 текст при случайной двойной кодировке и
+ * очищает описание обновления от сырых символов Markdown (###, **, `, _),
+ * превращая список изменений в аккуратные читаемые строки.
+ */
+function sanitizeReleaseNotes(raw: string | null | undefined): string[] {
+  const fallback = [
+    "Улучшения стабильности, оптимизация производительности и исправления ошибок.",
+  ];
+  if (!raw || !raw.trim()) return fallback;
+
+  let text = raw.replace(/\r\n/g, "\n").replace(/\u0007/g, "");
+
+  // Защита от случайных кракозябр (UTF-8, прочитанный как Latin-1)
+  if (/(?:Ð.|Ñ.){3,}/.test(text)) {
+    try {
+      const bytes = new Uint8Array(text.length);
+      let convertible = true;
+      for (let i = 0; i < text.length; i += 1) {
+        const code = text.charCodeAt(i);
+        if (code > 255) {
+          convertible = false;
+          break;
+        }
+        bytes[i] = code;
+      }
+      if (convertible) {
+        const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        if (decoded.trim()) {
+          text = decoded;
+        }
+      }
+    } catch {
+      // Оставляем исходный текст
+    }
+  }
+
+  const cleanedLines = text
+    .split("\n")
+    .map((line) => {
+      let s = line.trim();
+      if (!s) return "";
+      // Убираем заголовки Markdown (#, ##, ###)
+      s = s.replace(/^#{1,6}\s+/, "");
+      // Убираем жирный/курсив/инлайн-код Markdown (**, __, `)
+      s = s.replace(/\*\*/g, "").replace(/__/g, "").replace(/`/g, "");
+      // Приводим дефисы и звёздочки списка к аккуратному маркеру •
+      s = s.replace(/^[-*]\s+/, "• ");
+      return s.trim();
+    })
+    .filter(Boolean);
+
+  return cleanedLines.length > 0 ? cleanedLines : fallback;
+}
+
 export function UpdateModal() {
   const open = useAppStore((s) => s.updateModalOpen);
   const appVersion = useAppStore((s) => s.appVersion);
@@ -30,9 +85,7 @@ export function UpdateModal() {
 
   const isBusy =
     updateStatus === "downloading" || updateStatus === "installing";
-  const releaseNotes =
-    updateNotes?.trim() ||
-    "Улучшения стабильности, оптимизация производительности и исправления ошибок.";
+  const noteLines = sanitizeReleaseNotes(updateNotes);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
@@ -73,14 +126,29 @@ export function UpdateModal() {
           )}
         </div>
 
-        {/* Содержимое: Release Notes и прогресс скачивания */}
+        {/* Содержимое: список изменений и прогресс скачивания */}
         <div className="space-y-4 p-5">
           <div>
             <div className="mb-2 text-xs font-medium text-zinc-300">
               Что нового и что изменено:
             </div>
-            <div className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5 text-xs leading-relaxed text-zinc-300">
-              {releaseNotes}
+            <div className="max-h-60 space-y-1.5 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5 text-xs leading-relaxed text-zinc-300">
+              {noteLines.map((line, idx) => {
+                const isSectionHeading =
+                  line.endsWith(":") && !line.startsWith("•");
+                return (
+                  <p
+                    key={idx}
+                    className={
+                      isSectionHeading
+                        ? `${idx > 0 ? "pt-2" : ""} font-semibold text-zinc-100`
+                        : "text-zinc-300"
+                    }
+                  >
+                    {line}
+                  </p>
+                );
+              })}
             </div>
           </div>
 

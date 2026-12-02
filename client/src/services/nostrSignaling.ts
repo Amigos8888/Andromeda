@@ -41,8 +41,11 @@ const INBOX_SUB_ID = "sparta-inbox";
 const STATUS_SUB_ID = "sparta-status";
 const PROFILE_SUB_ID = "sparta-profiles";
 const SELF_RESTORE_SUB_ID = "sparta-self-restore";
+const PING_SUB_ID = "sparta-ping";
 
 const PRESENCE_BEACON_INTERVAL_MS = 25_000;
+const RELAY_KEEPALIVE_INTERVAL_MS = 25_000;
+const RELAY_ZOMBIE_TIMEOUT_MS = 65_000;
 const ICE_BATCH_DELAY_MS = 140;
 const ICE_BATCH_MAX_SIZE = 12;
 const EVENT_MAX_AGE_SEC = 75;
@@ -70,6 +73,8 @@ interface ManagedRelaySocket {
   reconnectAttempts: number;
   reconnectTimer: number | null;
   connectedAt: number;
+  lastActivityAt: number;
+  lastPingSentAt: number;
 }
 
 interface IceBatchBucket {
@@ -135,7 +140,20 @@ export class NostrSignalingTransport {
   private iceBatches = new Map<string, IceBatchBucket>();
   private startupTimers = new Set<number>();
   private beaconTimer: number | null = null;
+  private keepAliveTimer: number | null = null;
+  private resumeHooksBound = false;
   private running = false;
+
+  private readonly handleImmediateResume = () => {
+    if (!this.running) return;
+    if (
+      typeof document !== "undefined" &&
+      document.visibilityState === "hidden"
+    ) {
+      return;
+    }
+    this.reconnectDisconnectedRelaysImmediately();
+  };
   private skipInitialProfilePublish = false;
 
   private signalListeners = new Set<SignalListener>();
@@ -250,13 +268,142 @@ export class NostrSignalingTransport {
         reconnectAttempts: 0,
         reconnectTimer: null,
         connectedAt: 0,
+        lastActivityAt: 0,
+        lastPingSentAt: 0,
       };
       this.relays.set(url, managed);
       this.connectRelay(managed);
     }
 
+    this.bindResumeListeners();
+    this.startKeepAliveLoop();
     this.emitHealth();
     this.startStatusBeaconLoop();
+  }
+
+  private bindResumeListeners(): void {
+    if (this.resumeHooksBound || typeof window === "undefined") return;
+    this.resumeHooksBound = true;
+    window.addEventListener("online", this.handleImmediateResume);
+    document.addEventListener("visibilitychange", this.handleImmediateResume);
+  }
+
+  private unbindResumeListeners(): void {
+    if (!this.resumeHooksBound || typeof window === "undefined") return;
+    this.resumeHooksBound = false;
+    window.removeEventListener("online", this.handleImmediateResume);
+    document.removeEventListener("visibilitychange", this.handleImmediateResume);
+  }
+
+  private startKeepAliveLoop(): void {
+    if (this.keepAliveTimer !== null) {
+      window.clearInterval(this.keepAliveTimer);
+    }
+    this.keepAliveTimer = window.setInterval(() => {
+      if (!this.running) return;
+      const now = Date.now();
+      for (const managed of this.relays.values()) {
+        if (managed.status === "connected" && managed.ws) {
+          if (managed.ws.readyState !== WebSocket.OPEN) {
+            this.forceReconnectRelay(managed);
+            continue;
+          }
+          // Если релей не отвечает более 65 сек после последнего ping — считаем сокет «зомби» и переподключаем
+          if (
+            managed.lastPingSentAt > 0 &&
+            managed.lastActivityAt > 0 &&
+            now - managed.lastActivityAt > RELAY_ZOMBIE_TIMEOUT_MS
+          ) {
+            this.forceReconnectRelay(managed);
+            continue;
+          }
+          try {
+            managed.lastPingSentAt = now;
+            managed.ws.send(
+              JSON.stringify([
+                "REQ",
+                PING_SUB_ID,
+                {
+                  kinds: [SPARTA_EVENT_KIND],
+                  ids: [
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                  ],
+                  limit: 1,
+                },
+              ])
+            );
+          } catch {
+            this.forceReconnectRelay(managed);
+          }
+        }
+      }
+    }, RELAY_KEEPALIVE_INTERVAL_MS);
+  }
+
+  private forceReconnectRelay(managed: ManagedRelaySocket): void {
+    if (managed.reconnectTimer !== null) {
+      window.clearTimeout(managed.reconnectTimer);
+      managed.reconnectTimer = null;
+    }
+    if (managed.ws) {
+      const oldWs = managed.ws;
+      managed.ws = null;
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onerror = null;
+      oldWs.onclose = null;
+      try {
+        oldWs.close(1000, "Reconnect");
+      } catch {
+        // Игнорируем
+      }
+    }
+    managed.status = "disconnected";
+    managed.reconnectAttempts = 0;
+    if (this.running) {
+      this.connectRelay(managed);
+    }
+  }
+
+  public reconnectDisconnectedRelaysImmediately(): void {
+    if (!this.running) return;
+    let reconnectedAny = false;
+    for (const managed of this.relays.values()) {
+      const ws = managed.ws;
+      const isBroken =
+        managed.status === "disconnected" ||
+        !ws ||
+        ws.readyState === WebSocket.CLOSED ||
+        ws.readyState === WebSocket.CLOSING;
+      if (isBroken) {
+        reconnectedAny = true;
+        this.forceReconnectRelay(managed);
+      } else if (ws.readyState === WebSocket.OPEN) {
+        // Быстрая проверка «живости» уже открытого сокета после выхода из сна
+        try {
+          managed.lastPingSentAt = Date.now();
+          ws.send(
+            JSON.stringify([
+              "REQ",
+              PING_SUB_ID,
+              {
+                kinds: [SPARTA_EVENT_KIND],
+                ids: [
+                  "0000000000000000000000000000000000000000000000000000000000000000",
+                ],
+                limit: 1,
+              },
+            ])
+          );
+        } catch {
+          reconnectedAny = true;
+          this.forceReconnectRelay(managed);
+        }
+      }
+    }
+    if (reconnectedAny) {
+      blackBox.addBreadcrumb("nostr: instant reconnect");
+    }
   }
 
   public updateProfile(
@@ -720,6 +867,11 @@ export class NostrSignalingTransport {
 
   public stop(): void {
     this.running = false;
+    this.unbindResumeListeners();
+    if (this.keepAliveTimer !== null) {
+      window.clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
     if (this.beaconTimer !== null) {
       window.clearInterval(this.beaconTimer);
       this.beaconTimer = null;
@@ -809,6 +961,8 @@ export class NostrSignalingTransport {
       managed.latencyMs = Math.round(performance.now() - startedAt);
       managed.reconnectAttempts = 0;
       managed.connectedAt = Date.now();
+      managed.lastActivityAt = managed.connectedAt;
+      managed.lastPingSentAt = 0;
 
       this.subscribeOwnInbox(ws);
       this.subscribeFriendStatuses(ws);
@@ -844,7 +998,8 @@ export class NostrSignalingTransport {
     ws.onmessage = (event) => {
       if (!this.running || managed.ws !== ws) return;
       if (typeof event.data !== "string") return;
-      this.handleRelayMessage(event.data);
+      managed.lastActivityAt = Date.now();
+      this.handleRelayMessage(event.data, managed);
     };
 
     ws.onerror = () => {
@@ -1008,7 +1163,7 @@ export class NostrSignalingTransport {
     return sentCount > 0;
   }
 
-  private handleRelayMessage(raw: string): void {
+  private handleRelayMessage(raw: string, managed?: ManagedRelaySocket): void {
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -1016,7 +1171,30 @@ export class NostrSignalingTransport {
       return;
     }
 
-    if (!Array.isArray(parsed) || parsed[0] !== "EVENT" || parsed.length < 3) {
+    if (!Array.isArray(parsed) || parsed.length < 2) {
+      return;
+    }
+
+    // Ответ keep-alive ping: обновляем пинг релея и закрываем пустую подписку
+    if (parsed[0] === "EOSE" && parsed[1] === PING_SUB_ID && managed) {
+      if (managed.lastPingSentAt > 0) {
+        const rtt = Math.max(1, Date.now() - managed.lastPingSentAt);
+        if (rtt < 15_000) {
+          managed.latencyMs = rtt;
+        }
+        managed.lastPingSentAt = 0;
+      }
+      if (managed.ws && managed.ws.readyState === WebSocket.OPEN) {
+        try {
+          managed.ws.send(JSON.stringify(["CLOSE", PING_SUB_ID]));
+        } catch {
+          // Игнорируем
+        }
+      }
+      return;
+    }
+
+    if (parsed[0] !== "EVENT" || parsed.length < 3) {
       return;
     }
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   Bell,
+  Camera,
   Check,
   ChevronDown,
   Copy,
@@ -13,6 +14,7 @@ import {
   Loader2,
   LogOut,
   Mic,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Shield,
@@ -38,8 +40,15 @@ import {
 import { AVATAR_PALETTE, encodeNsec, formatBytes } from "../../utils/identity";
 import { soundFX } from "../../utils/sounds";
 import { audioEngine } from "../../webrtc/audioEngine";
+import { blackBox } from "../diagnostics/blackBox";
 import { NetworkStatusSummary } from "../nostr/NetworkStatusSummary";
+import {
+  parsePcAuthQrUri,
+  sendSecretKeyToPcViaNostr,
+} from "../nostr/qrAuthProtocol";
 import { CreatorBadge } from "../profile/CreatorBadge";
+import { NsecQrModal } from "../profile/NsecQrModal";
+import { QrCameraScannerModal } from "../profile/QrCameraScannerModal";
 import { MicTestCard } from "../voice/MicTestCard";
 import { shareAndroidDiagnosticFile } from "./androidBridge";
 
@@ -113,6 +122,10 @@ export function MobileProfileView({
   const [copiedId, setCopiedId] = useState(false);
   const [showRecoveryKey, setShowRecoveryKey] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [pcScannerOpen, setPcScannerOpen] = useState(false);
+  const [linkingPc, setLinkingPc] = useState(false);
+  const [pcLinkedNotice, setPcLinkedNotice] = useState<string | null>(null);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -573,6 +586,44 @@ export function MobileProfileView({
                 </button>
               </div>
 
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => setQrModalOpen(true)}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/15 px-3 text-xs font-semibold text-amber-200 transition active:bg-amber-500/25"
+                >
+                  <QrCode className="h-4 w-4" />
+                  Показать QR
+                </button>
+                <button
+                  type="button"
+                  disabled={linkingPc}
+                  onClick={() => {
+                    setPcLinkedNotice(null);
+                    setPcScannerOpen(true);
+                  }}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-3 text-xs font-semibold text-blue-200 transition active:bg-[#3b82f6]/25 disabled:opacity-50"
+                >
+                  {linkingPc ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Подключение ПК...
+                    </>
+                  ) : (
+                    <>
+                      <Camera className="h-4 w-4 text-[#3b82f6]" />
+                      Подключить ПК (сканировать QR)
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {pcLinkedNotice && (
+                <div className="rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 px-3 py-2 text-xs font-medium text-emerald-200">
+                  {pcLinkedNotice}
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => setLogoutConfirmOpen(true)}
@@ -581,6 +632,55 @@ export function MobileProfileView({
                 <LogOut className="h-4 w-4" />
                 Выйти из профиля
               </button>
+
+              <NsecQrModal
+                open={qrModalOpen}
+                nsec={nsec}
+                userId={profile.userId}
+                onClose={() => setQrModalOpen(false)}
+                onCopySuccess={() =>
+                  pushToast("Секретный ключ nsec скопирован", "success")
+                }
+              />
+
+              <QrCameraScannerModal
+                open={pcScannerOpen}
+                title="Подключить ПК"
+                subtitle="Наведите камеру на QR-код на экране входа ПК"
+                onClose={() => setPcScannerOpen(false)}
+                onDetected={(rawText) => {
+                  setPcScannerOpen(false);
+                  const pk = parsePcAuthQrUri(rawText);
+                  if (!pk) {
+                    pushToast(
+                      "Отсканируйте QR-код со страницы входа на ПК («Войти по QR-коду»)",
+                      "error"
+                    );
+                    return;
+                  }
+                  setLinkingPc(true);
+                  void sendSecretKeyToPcViaNostr(
+                    pk,
+                    profile.nostrSecretKeyHex,
+                    networkSettings.relays
+                  )
+                    .then(() => {
+                      setPcLinkedNotice("Вход на ПК выполнен");
+                      pushToast("Вход на ПК выполнен", "success");
+                    })
+                    .catch((err) => {
+                      pushToast(
+                        err instanceof Error
+                          ? err.message
+                          : "Не удалось подключить ПК по QR-коду",
+                        "error"
+                      );
+                    })
+                    .finally(() => {
+                      setLinkingPc(false);
+                    });
+                }}
+              />
             </div>
 
             {/* Обновление приложения по воздуху (Android OTA APK) */}
@@ -694,45 +794,72 @@ export function MobileProfileView({
                 Сохраняет логи звонков, WebRTC ICE и железа в ZIP без приватных
                 ключей и переписки для быстрой отправки.
               </p>
-              <button
-                type="button"
-                disabled={exportingBlackBox}
-                onClick={() => {
-                  setExportingBlackBox(true);
-                  void exportBlackBoxZip("android")
-                    .then((zipPath) => {
-                      const shared = shareAndroidDiagnosticFile(zipPath);
-                      pushToast(
-                        shared
-                          ? "Архив чёрного ящика готов к отправке"
-                          : `Чёрный ящик сохранён: ${zipPath}`,
-                        "success"
+              <div className="grid grid-cols-1 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const summary = blackBox.buildAiDiagnosticLog();
+                    void navigator.clipboard
+                      .writeText(summary)
+                      .then(() =>
+                        pushToast(
+                          "Лог для ИИ скопирован в буфер обмена",
+                          "success"
+                        )
+                      )
+                      .catch(() =>
+                        pushToast(
+                          "Не удалось скопировать лог в буфер обмена",
+                          "error"
+                        )
                       );
-                    })
-                    .catch((err) => {
-                      pushToast(
-                        err instanceof Error
-                          ? err.message
-                          : "Не удалось собрать чёрный ящик",
-                        "error"
-                      );
-                    })
-                    .finally(() => setExportingBlackBox(false));
-                }}
-                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#3b82f6]/35 bg-[#3b82f6]/15 text-xs font-semibold text-blue-200 active:bg-[#3b82f6]/25 disabled:opacity-50"
-              >
-                {exportingBlackBox ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Сборка архива...
-                  </>
-                ) : (
-                  <>
-                    <FileArchive className="h-4 w-4" />
-                    Выгрузить чёрный ящик (.zip)
-                  </>
-                )}
-              </button>
+                  }}
+                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 text-xs font-semibold text-emerald-200 active:bg-[#10b981]/25"
+                >
+                  <Copy className="h-4 w-4" />
+                  Скопировать лог для ИИ
+                </button>
+
+                <button
+                  type="button"
+                  disabled={exportingBlackBox}
+                  onClick={() => {
+                    setExportingBlackBox(true);
+                    void exportBlackBoxZip("android")
+                      .then((zipPath) => {
+                        const shared = shareAndroidDiagnosticFile(zipPath);
+                        pushToast(
+                          shared
+                            ? "Архив чёрного ящика готов к отправке"
+                            : `Чёрный ящик сохранён: ${zipPath}`,
+                          "success"
+                        );
+                      })
+                      .catch((err) => {
+                        pushToast(
+                          err instanceof Error
+                            ? err.message
+                            : "Не удалось собрать чёрный ящик",
+                          "error"
+                        );
+                      })
+                      .finally(() => setExportingBlackBox(false));
+                  }}
+                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#3b82f6]/35 bg-[#3b82f6]/15 text-xs font-semibold text-blue-200 active:bg-[#3b82f6]/25 disabled:opacity-50"
+                >
+                  {exportingBlackBox ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Сборка архива...
+                    </>
+                  ) : (
+                    <>
+                      <FileArchive className="h-4 w-4" />
+                      Выгрузить чёрный ящик (.zip)
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </>
         )}

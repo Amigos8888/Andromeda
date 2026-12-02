@@ -46,7 +46,8 @@ async function ensureWorkletModuleLoaded(ctx: AudioContext): Promise<boolean> {
 export async function createRnnoiseSuppressor(
   ctx: AudioContext,
   initialEnabled: boolean,
-  onDiagnosticError?: (message: string) => void
+  onDiagnosticError?: (message: string) => void,
+  jitterBufferMs = 0
 ): Promise<RnnoiseSuppressorHandle | null> {
   const loaded = await ensureWorkletModuleLoaded(ctx);
   if (!loaded || ctx.state === "closed") {
@@ -63,6 +64,7 @@ export async function createRnnoiseSuppressor(
       channelInterpretation: "speakers",
       processorOptions: {
         enabled: initialEnabled,
+        jitterBufferMs,
       },
     });
 

@@ -1,4 +1,5 @@
 import { blackBox } from "../features/diagnostics/blackBox";
+import { isAndroidPlatform } from "../features/mobile/platform";
 import {
   createRnnoiseSuppressor,
   type RnnoiseSuppressorHandle,
@@ -48,10 +49,13 @@ const REMOTE_VAD_RMS_THRESHOLD = 0.011; // Чувствительный поро
 const LOCAL_VAD_RMS_THRESHOLD = 0.008; // Мягкий порог для тихой локальной речи
 const REMOTE_VAD_HANG_MS = 280; // Задержка удержания 280 мс без мерцания между словами
 const NOISE_GATE_HOLD_MS = 400; // Плавное удержание 400 мс (350–450 мс) — не обрезает начало/конец фраз
+const ANDROID_NOISE_GATE_HOLD_MS = 550; // На Android держим гейт чуть дольше, чтобы не резать тихие окончания слов
 const NOISE_GATE_RELEASE_SEC = 0.26; // Мягкий Release 260 мс без резкого хлопка
 const NOISE_GATE_HYSTERESIS_DB = 4; // Гистерезис 4 dB для стабильного удержания тихой речи
 const NOISE_GATE_FLOOR_WITH_RNNOISE = 0.08; // Мягкое ослабление (-22 dB) вместо глушения в ноль при активном RNNoise AI
+const ANDROID_NOISE_GATE_FLOOR_WITH_RNNOISE = 0.14; // На Android ещё мягче, чтобы мобильный микрофон не рвал слоги
 const NOISE_GATE_FLOOR_DIRECT = 0.04; // Ослабление (-28 dB) без RNNoise AI
+const ANDROID_JITTER_BUFFER_MS = 75; // Плавный кольцевой буфер 75 мс против микропауз Android WebView
 const ANTISLEEP_CHECK_INTERVAL_MS = 1_000;
 const MIC_RECOVERY_COOLDOWN_MS = 2_000;
 const RTP_AUDIO_FRESH_MS = 350;
@@ -307,13 +311,31 @@ export class AudioEngine {
     };
   }
 
-  public async ensureContext(outputDeviceId?: string): Promise<AudioContext> {
+  public async ensureContext(
+    outputDeviceId?: string,
+    preferredSampleRate?: number
+  ): Promise<AudioContext> {
     this.installAutoplayUnlockHooks();
 
     if (!this.ctx || this.ctx.state === "closed") {
-      const ctx = new AudioContext({
-        latencyHint: "interactive",
-      }) as SinkableAudioContext;
+      const isAndroid = isAndroidPlatform();
+      const ctxOptions: AudioContextOptions = {
+        latencyHint: isAndroid ? "playback" : "interactive",
+        ...(isAndroid &&
+        typeof preferredSampleRate === "number" &&
+        preferredSampleRate >= 16_000 &&
+        preferredSampleRate <= 96_000
+          ? { sampleRate: preferredSampleRate }
+          : {}),
+      };
+      let ctx: SinkableAudioContext;
+      try {
+        ctx = new AudioContext(ctxOptions) as SinkableAudioContext;
+      } catch {
+        ctx = new AudioContext({
+          latencyHint: isAndroid ? "playback" : "interactive",
+        }) as SinkableAudioContext;
+      }
 
       const master = ctx.createGain();
       master.gain.value = this.deafened ? 0 : 1;
@@ -525,7 +547,7 @@ export class AudioEngine {
     reuseIfActive = false
   ): Promise<MediaStream> {
     this.settings = settings;
-    const ctx = await this.ensureContext(settings.outputDeviceId);
+    const isAndroid = isAndroidPlatform();
 
     if (reuseIfActive && this.processedMicStream && this.rawMicStream) {
       const liveTrack = this.rawMicStream.getAudioTracks()[0];
@@ -537,6 +559,7 @@ export class AudioEngine {
         outTrack &&
         outTrack.readyState === "live"
       ) {
+        await this.ensureContext(settings.outputDeviceId);
         this.rnnoiseHandle?.setEnabled(settings.noiseSuppression);
         this.applyTransmissionGate();
         return this.processedMicStream;
@@ -545,13 +568,15 @@ export class AudioEngine {
 
     this.stopMicrophone();
 
-    // Всегда отключаем встроенный браузерный WebRTC NS — шумоподавление выполняет только RNNoise AI
+    // Всегда отключаем встроенный браузерный WebRTC NS — шумоподавление выполняет только RNNoise AI.
+    // На Android не форсируем жёсткий sampleRate 48kHz и отключаем конфликтующий системный AGC,
+    // чтобы аудиосистема не резала первые слоги и не конфликтовала с RNNoise/компрессором.
     const audioConstraints: MediaTrackConstraints = {
       echoCancellation: settings.echoCancellation,
       noiseSuppression: false,
-      autoGainControl: settings.autoGainControl,
+      autoGainControl: isAndroid ? false : settings.autoGainControl,
       channelCount: 1,
-      sampleRate: 48_000,
+      ...(!isAndroid ? { sampleRate: 48_000 } : {}),
       ...(settings.inputDeviceId && settings.inputDeviceId !== "default"
         ? { deviceId: { ideal: settings.inputDeviceId } }
         : {}),
@@ -573,6 +598,11 @@ export class AudioEngine {
     }
 
     const rawTrack = rawStream.getAudioTracks()[0];
+    const nativeTrackRate = rawTrack?.getSettings?.().sampleRate;
+    const ctx = await this.ensureContext(
+      settings.outputDeviceId,
+      isAndroid ? nativeTrackRate : undefined
+    );
     if (rawTrack) {
       rawTrack.onended = () => {
         if (this.rawMicStream !== rawStream) return;
@@ -611,7 +641,8 @@ export class AudioEngine {
     const rnnoiseHandle = await createRnnoiseSuppressor(
       ctx,
       settings.noiseSuppression,
-      (msg) => blackBox.logError("RNNOISE_WORKLET_ERROR", msg)
+      (msg) => blackBox.logError("RNNOISE_WORKLET_ERROR", msg),
+      isAndroid ? ANDROID_JITTER_BUFFER_MS : 0
     );
 
     // Проверяем, не была ли вызвана остановка микрофона, пока грузился AudioWorklet
@@ -1265,12 +1296,21 @@ export class AudioEngine {
         listener(db);
       }
 
-      const gateThreshold = this.settings?.noiseGateThresholdDb ?? -58;
+      const isAndroid = isAndroidPlatform();
+      const baseGateThreshold = this.settings?.noiseGateThresholdDb ?? -58;
+      const gateThreshold = isAndroid
+        ? Math.max(-75, baseGateThreshold - 6)
+        : baseGateThreshold;
       const useGate =
         Boolean(this.settings?.noiseGateEnabled) && !this.settings?.pttEnabled;
       const floorGain = this.settings?.noiseSuppression
-        ? NOISE_GATE_FLOOR_WITH_RNNOISE
+        ? isAndroid
+          ? ANDROID_NOISE_GATE_FLOOR_WITH_RNNOISE
+          : NOISE_GATE_FLOOR_WITH_RNNOISE
         : NOISE_GATE_FLOOR_DIRECT;
+      const holdMs = isAndroid
+        ? ANDROID_NOISE_GATE_HOLD_MS
+        : NOISE_GATE_HOLD_MS;
 
       if (useGate && this.noiseGateGain) {
         const effectiveThreshold = this.gateOpen
@@ -1278,7 +1318,7 @@ export class AudioEngine {
           : gateThreshold;
 
         if (db >= effectiveThreshold) {
-          this.gateHoldUntil = now + NOISE_GATE_HOLD_MS;
+          this.gateHoldUntil = now + holdMs;
           if (!this.gateOpen) {
             this.gateOpen = true;
             this.noiseGateGain.gain.cancelScheduledValues(this.ctx.currentTime);

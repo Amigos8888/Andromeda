@@ -13,6 +13,7 @@ export interface OverlayWindowConfig {
   offsetX: number;
   offsetY: number;
   compact: boolean;
+  scalePercent?: number;
   participantCount: number;
   hasTestBanner?: boolean;
 }

@@ -170,6 +170,7 @@ pub fn install_early_crash_logger() {
             "non-string panic payload".to_string()
         };
         append_crash_log(&format!("PANIC at {location}: {payload}"));
+        crate::diagnostics::append_rust_panic_event(&location, &payload);
     }));
 }
 

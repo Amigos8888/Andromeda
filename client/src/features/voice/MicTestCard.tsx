@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import type { AudioSettings } from "../../types/app";
 import { computeRms, rmsToDb } from "../../webrtc/audioEngine";
+import { isAndroidPlatform } from "../mobile/platform";
 import {
   createRnnoiseSuppressor,
   type RnnoiseSuppressorHandle,
@@ -30,10 +31,13 @@ interface MicTestCardProps {
 }
 
 const NOISE_GATE_HOLD_MS = 400;
+const ANDROID_NOISE_GATE_HOLD_MS = 550;
 const NOISE_GATE_RELEASE_SEC = 0.26;
 const NOISE_GATE_HYSTERESIS_DB = 4;
 const NOISE_GATE_FLOOR_WITH_RNNOISE = 0.08;
+const ANDROID_NOISE_GATE_FLOOR_WITH_RNNOISE = 0.14;
 const NOISE_GATE_FLOOR_DIRECT = 0.04;
+const ANDROID_JITTER_BUFFER_MS = 75;
 const SAMPLE_RECORD_SECONDS = 7;
 
 function pickRecorderMimeType(): string | undefined {
@@ -261,14 +265,18 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
 
   const startAudioGraph = useCallback(async (): Promise<MediaStream> => {
     const s = settingsRef.current;
-    // Браузерный/системный WebRTC NS всегда выключен — работает исключительно RNNoise AI
+    const isAndroid = isAndroidPlatform();
+    // Браузерный/системный WebRTC NS всегда выключен — работает исключительно RNNoise AI.
+    // На Android не форсируем 48 kHz и отключаем системный AGC, чтобы исключить рывки и обрезку слогов.
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
-        echoCancellation: s.echoCancellation,
+        echoCancellation: isAndroid
+          ? hearSelfRef.current && s.echoCancellation
+          : s.echoCancellation,
         noiseSuppression: false,
-        autoGainControl: s.autoGainControl,
+        autoGainControl: isAndroid ? false : s.autoGainControl,
         channelCount: 1,
-        sampleRate: 48_000,
+        ...(!isAndroid ? { sampleRate: 48_000 } : {}),
         ...(s.inputDeviceId && s.inputDeviceId !== "default"
           ? { deviceId: { ideal: s.inputDeviceId } }
           : {}),
@@ -276,9 +284,24 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       video: false,
     });
 
-    const ctx = new AudioContext({
-      latencyHint: "interactive",
-    }) as SinkableTestAudioContext;
+    const nativeTrackRate = stream.getAudioTracks()[0]?.getSettings?.().sampleRate;
+    const ctxOptions: AudioContextOptions = {
+      latencyHint: isAndroid ? "playback" : "interactive",
+      ...(isAndroid &&
+      typeof nativeTrackRate === "number" &&
+      nativeTrackRate >= 16_000 &&
+      nativeTrackRate <= 96_000
+        ? { sampleRate: nativeTrackRate }
+        : {}),
+    };
+    let ctx: SinkableTestAudioContext;
+    try {
+      ctx = new AudioContext(ctxOptions) as SinkableTestAudioContext;
+    } catch {
+      ctx = new AudioContext({
+        latencyHint: isAndroid ? "playback" : "interactive",
+      }) as SinkableTestAudioContext;
+    }
     if (ctx.state !== "running") {
       await ctx.resume();
     }
@@ -297,7 +320,12 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
     highPass.frequency.value = 80;
     highPass.Q.value = 0.707;
 
-    const rnnoise = await createRnnoiseSuppressor(ctx, s.noiseSuppression);
+    const rnnoise = await createRnnoiseSuppressor(
+      ctx,
+      s.noiseSuppression,
+      undefined,
+      isAndroid ? ANDROID_JITTER_BUFFER_MS : 0
+    );
 
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 256;
@@ -305,7 +333,9 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
 
     const gateGain = ctx.createGain();
     const initialFloor = s.noiseSuppression
-      ? NOISE_GATE_FLOOR_WITH_RNNOISE
+      ? isAndroid
+        ? ANDROID_NOISE_GATE_FLOOR_WITH_RNNOISE
+        : NOISE_GATE_FLOOR_WITH_RNNOISE
       : NOISE_GATE_FLOOR_DIRECT;
     gateGain.gain.value = s.noiseGateEnabled ? initialFloor : 1;
 
@@ -358,15 +388,23 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       const curSettings = settingsRef.current;
       const now = performance.now();
       if (curSettings.noiseGateEnabled && gateGainRef.current) {
-        const threshold = gateOpen
-          ? curSettings.noiseGateThresholdDb - NOISE_GATE_HYSTERESIS_DB
+        const baseThresh = isAndroid
+          ? Math.max(-75, curSettings.noiseGateThresholdDb - 6)
           : curSettings.noiseGateThresholdDb;
+        const threshold = gateOpen
+          ? baseThresh - NOISE_GATE_HYSTERESIS_DB
+          : baseThresh;
         const floorGain = curSettings.noiseSuppression
-          ? NOISE_GATE_FLOOR_WITH_RNNOISE
+          ? isAndroid
+            ? ANDROID_NOISE_GATE_FLOOR_WITH_RNNOISE
+            : NOISE_GATE_FLOOR_WITH_RNNOISE
           : NOISE_GATE_FLOOR_DIRECT;
+        const holdMs = isAndroid
+          ? ANDROID_NOISE_GATE_HOLD_MS
+          : NOISE_GATE_HOLD_MS;
 
         if (db >= threshold) {
-          gateHoldUntil = now + NOISE_GATE_HOLD_MS;
+          gateHoldUntil = now + holdMs;
           if (!gateOpen) {
             gateOpen = true;
             gateGainRef.current.gain.cancelScheduledValues(

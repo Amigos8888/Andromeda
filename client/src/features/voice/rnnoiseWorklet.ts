@@ -23,7 +23,7 @@ const RNNOISE_FRAME_SIZE = 480;
 const RNNOISE_TARGET_RATE = 48_000;
 const PCM16_SCALE = 32768;
 const INV_PCM16_SCALE = 1 / 32768;
-const RING_CAPACITY = 4096;
+const RING_CAPACITY = 16384; // ~340 мс при 48 кГц — хватает для мобильного джиттер-буфера без аллокаций
 const RING_MASK = RING_CAPACITY - 1;
 
 interface WorkletControlMessage {
@@ -63,7 +63,13 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
   private outWrite = 0;
   private outCount = 0;
 
-  // Fractional resampling state for non-48kHz audio contexts (e.g. 44.1kHz Bluetooth/USB)
+  // Плавный кольцевой джиттер-буфер (на Android 60–100 мс исключает микропаузы и щелчки)
+  private readonly targetJitterSamples: number;
+  private readonly maxRingFill: number;
+  private primed = false;
+  private lastOutSample = 0;
+
+  // Fractional resampling state for non-48kHz audio contexts (e.g. 44.1kHz Android/Bluetooth/USB)
   private readonly needsResample: boolean;
   private readonly upStep: number;
   private readonly downStep: number;
@@ -75,10 +81,10 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
   constructor(options?: AudioWorkletNodeOptions) {
     super(options);
 
-    const initEnabled = (
-      options?.processorOptions as { enabled?: boolean } | undefined
-    )?.enabled;
-    this.enabled = initEnabled !== false;
+    const opts = options?.processorOptions as
+      | { enabled?: boolean; jitterBufferMs?: number }
+      | undefined;
+    this.enabled = opts?.enabled !== false;
 
     const rate =
       typeof sampleRate === "number" && sampleRate > 0
@@ -87,6 +93,20 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
     this.needsResample = Math.abs(rate - RNNOISE_TARGET_RATE) > 1;
     this.upStep = rate / RNNOISE_TARGET_RATE;
     this.downStep = RNNOISE_TARGET_RATE / rate;
+
+    const requestedMs =
+      typeof opts?.jitterBufferMs === "number" && Number.isFinite(opts.jitterBufferMs)
+        ? Math.max(0, Math.min(140, opts.jitterBufferMs))
+        : 0;
+    this.targetJitterSamples =
+      requestedMs > 0
+        ? Math.min(RING_CAPACITY / 2, Math.round(rate * (requestedMs / 1000)))
+        : 0;
+    this.maxRingFill = Math.max(
+      this.targetJitterSamples + 2048,
+      Math.min(RING_CAPACITY - 256, 4096)
+    );
+    this.primed = this.targetJitterSamples === 0;
 
     this.port.onmessage = (event: MessageEvent<WorkletControlMessage>) => {
       const msg = event.data;
@@ -125,6 +145,8 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
     this.downPhase = 0;
     this.prevInSample = 0;
     this.prevDenoisedSample = 0;
+    this.lastOutSample = 0;
+    this.primed = this.targetJitterSamples === 0;
   }
 
   private dispose(): void {
@@ -142,7 +164,7 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
   }
 
   private pushOutputSample(sample: number): void {
-    if (this.outCount >= RING_CAPACITY) {
+    if (this.outCount >= this.maxRingFill) {
       this.outRead = (this.outRead + 1) & RING_MASK;
       this.outCount -= 1;
     }
@@ -182,6 +204,49 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
     this.frameFill = 0;
   }
 
+  private drainToOutput(outputChannel: Float32Array): void {
+    const len = outputChannel.length;
+
+    if (!this.primed) {
+      if (this.outCount >= this.targetJitterSamples + len) {
+        this.primed = true;
+      } else {
+        outputChannel.fill(0);
+        return;
+      }
+    }
+
+    if (this.outCount >= len) {
+      let last = this.lastOutSample;
+      for (let i = 0; i < len; i += 1) {
+        last = this.outRing[this.outRead] ?? 0;
+        outputChannel[i] = last;
+        this.outRead = (this.outRead + 1) & RING_MASK;
+      }
+      this.outCount -= len;
+      this.lastOutSample = last;
+    } else {
+      // Плавное затухание без резкого щелчка при кратковременном underrun
+      let i = 0;
+      let last = this.lastOutSample;
+      while (this.outCount > 0 && i < len) {
+        last = this.outRing[this.outRead] ?? 0;
+        outputChannel[i] = last;
+        this.outRead = (this.outRead + 1) & RING_MASK;
+        this.outCount -= 1;
+        i += 1;
+      }
+      for (; i < len; i += 1) {
+        last *= 0.85;
+        outputChannel[i] = last;
+      }
+      this.lastOutSample = last;
+      if (this.targetJitterSamples > 0) {
+        this.primed = false;
+      }
+    }
+  }
+
   process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
     if (this.disposed) {
       return false;
@@ -202,7 +267,14 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
 
     // Bypass cleanly when disabled or while WASM finishes initializing
     if (!this.enabled || !this.denoiseState) {
-      outputChannel.set(inputChannel);
+      if (this.targetJitterSamples > 0) {
+        for (let i = 0; i < len; i += 1) {
+          this.pushOutputSample(inputChannel[i] ?? 0);
+        }
+        this.drainToOutput(outputChannel);
+      } else {
+        outputChannel.set(inputChannel);
+      }
       return true;
     }
 
@@ -236,26 +308,7 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
       this.prevInSample = prev;
     }
 
-    if (this.outCount >= len) {
-      for (let i = 0; i < len; i += 1) {
-        outputChannel[i] = this.outRing[this.outRead] ?? 0;
-        this.outRead = (this.outRead + 1) & RING_MASK;
-      }
-      this.outCount -= len;
-    } else {
-      // Initial 10ms warmup frame before first 480-sample RNNoise block completes
-      let i = 0;
-      while (this.outCount > 0 && i < len) {
-        outputChannel[i] = this.outRing[this.outRead] ?? 0;
-        this.outRead = (this.outRead + 1) & RING_MASK;
-        this.outCount -= 1;
-        i += 1;
-      }
-      for (; i < len; i += 1) {
-        outputChannel[i] = 0;
-      }
-    }
-
+    this.drainToOutput(outputChannel);
     return true;
   }
 }

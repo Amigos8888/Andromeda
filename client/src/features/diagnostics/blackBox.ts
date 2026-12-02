@@ -3,6 +3,7 @@ import {
   getHardwareProfile,
   isTauriRuntime,
 } from "../../services/tauriBridge";
+import { isAndroidPlatform } from "../mobile/platform";
 
 const NSEC_PATTERN = /nsec1[0-9a-z]{20,}/gi;
 const SENSITIVE_KEY_PATTERN =
@@ -12,6 +13,31 @@ const LAG_FRAME_THRESHOLD_MS = 120;
 const LOW_FPS_THRESHOLD = 30;
 const LAG_REPORT_COOLDOWN_MS = 5_000;
 const TELEMETRY_INTERVAL_MS = 5_000;
+const RTC_STATS_POLL_INTERVAL_MS = 3_000;
+const STREAM_DEGRADED_COOLDOWN_MS = 5_000;
+const ERROR_DEDUP_WINDOW_MS = 2_000;
+const MAX_BREADCRUMBS = 12;
+const MAX_RECENT_ERRORS = 50;
+const AI_EXPORT_ERROR_LIMIT = 25;
+
+export interface DiagnosticAppState {
+  window: "fg" | "bg" | "tray";
+  call: "idle" | "calling" | "in_call" | "streaming";
+}
+
+export interface CompactRtcSnapshot {
+  iceState: string;
+  candidateType: "host" | "srflx" | "relay" | "unknown";
+  rttMs: number;
+  packetLossPct: number;
+  video?: {
+    resolution: string;
+    fps: number;
+    bitrateKbps: number;
+    framesDropped: number;
+    qualityLimitationReason: "none" | "cpu" | "bandwidth" | "other";
+  };
+}
 
 export interface DiagnosticTelemetrySnapshot {
   audioContextState: string;
@@ -45,6 +71,27 @@ export interface DiagnosticTelemetrySnapshot {
   }>;
 }
 
+interface BreadcrumbEntry {
+  ts: string;
+  action: string;
+}
+
+interface DedupBucket {
+  key: string;
+  entry: Record<string, unknown>;
+  count: number;
+  timer: number | null;
+}
+
+interface TrackedPcPrevStats {
+  videoBytes: number;
+  videoTs: number;
+  framesDropped: number;
+  packetsLost: number;
+  packetsTotal: number;
+  lastFps: number;
+}
+
 function sanitizeValue(value: unknown, depth = 0): unknown {
   if (depth > 5) return "[depth-limit]";
   if (typeof value === "string") {
@@ -72,6 +119,16 @@ function sanitizeValue(value: unknown, depth = 0): unknown {
     return out;
   }
   return String(value);
+}
+
+function extractShortStack(rawStack?: string): string | undefined {
+  if (!rawStack) return undefined;
+  const lines = rawStack
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 4);
+  return lines.join(" | ").replace(NSEC_PATTERN, "[REDACTED_NSEC]").slice(0, 320);
 }
 
 function detectWebGlRenderer(): { renderer: string; vendor: string } {
@@ -104,7 +161,10 @@ function detectWebGlRenderer(): { renderer: string; vendor: string } {
 }
 
 async function estimateRefreshRateHz(): Promise<number> {
-  if (typeof window === "undefined" || typeof requestAnimationFrame !== "function") {
+  if (
+    typeof window === "undefined" ||
+    typeof requestAnimationFrame !== "function"
+  ) {
     return 60;
   }
   return new Promise<number>((resolve) => {
@@ -166,47 +226,155 @@ async function enumerateAudioDeviceSummary(): Promise<{
   }
 }
 
+function normalizeCandidateType(
+  raw?: string
+): "host" | "srflx" | "relay" | "unknown" {
+  if (raw === "host" || raw === "srflx" || raw === "relay") return raw;
+  if (raw === "prflx") return "srflx";
+  return "unknown";
+}
+
+function normalizeQualityReason(
+  raw?: string
+): "none" | "cpu" | "bandwidth" | "other" {
+  if (raw === "cpu" || raw === "bandwidth" || raw === "none") return raw;
+  return raw ? "other" : "none";
+}
+
 class BlackBoxDiagnostics {
   private started = false;
+  private interceptorsInstalled = false;
   private rafId: number | null = null;
   private telemetryTimer: number | null = null;
+  private rtcPollTimer: number | null = null;
   private lastLagReportAt = 0;
+  private lastStreamDegradedAt = 0;
+
+  private appVersion = "1.3.0";
+  private osTag: "windows" | "android" = "windows";
+  private hwCompact = "initializing";
+  private hardwareProfileEntry: Record<string, unknown> | null = null;
+
+  private breadcrumbs: BreadcrumbEntry[] = [];
   private recentErrors: Array<Record<string, unknown>> = [];
+  private dedupBuckets = new Map<string, DedupBucket>();
   private cleanupHooks: Array<() => void> = [];
+
+  private trackedPcs = new Set<RTCPeerConnection>();
+  private prevPcStats = new WeakMap<RTCPeerConnection, TrackedPcPrevStats>();
+  private latestRtcSnapshot: CompactRtcSnapshot | null = null;
+
+  private appStateProvider: (() => DiagnosticAppState) | null = null;
   private telemetryCollector:
     | (() => Promise<DiagnosticTelemetrySnapshot | null>)
     | null = null;
 
   public start(appVersion: string): void {
-    if (this.started) return;
-    this.started = true;
+    try {
+      if (appVersion) {
+        this.appVersion = appVersion;
+      }
+      this.osTag = isAndroidPlatform() ? "android" : "windows";
+      if (this.started) return;
+      this.started = true;
 
-    const onWindowError = (event: ErrorEvent) => {
-      this.logError("WINDOW_ERROR", event.message || "Unhandled error", {
-        filename: event.filename,
-        lineno: event.lineno,
-        colno: event.colno,
+      const onWindowError = (event: ErrorEvent) => {
+        try {
+          const fileShort = event.filename
+            ? event.filename.split("/").pop() || event.filename
+            : "";
+          const loc = fileShort
+            ? `${fileShort}:${event.lineno ?? 0}:${event.colno ?? 0}`
+            : undefined;
+          const stack =
+            event.error instanceof Error
+              ? extractShortStack(event.error.stack)
+              : undefined;
+          this.logError("WINDOW_ERROR", event.message || "Unhandled error", {
+            ...(loc ? { loc } : {}),
+            ...(stack ? { stack } : {}),
+          });
+        } catch {
+          // Телеметрия никогда не роняет приложение
+        }
+      };
+
+      const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+        try {
+          const reason =
+            event.reason instanceof Error
+              ? `${event.reason.name}: ${event.reason.message}`
+              : String(event.reason);
+          const stack =
+            event.reason instanceof Error
+              ? extractShortStack(event.reason.stack)
+              : undefined;
+          this.logError("UNHANDLED_REJECTION", reason, {
+            ...(stack ? { stack } : {}),
+          });
+        } catch {
+          // Телеметрия никогда не роняет приложение
+        }
+      };
+
+      const onClickBreadcrumb = (ev: MouseEvent) => {
+        try {
+          const target = ev.target as HTMLElement | null;
+          if (!target) return;
+          const btn = target.closest(
+            "button, [role='button'], [role='tab'], a"
+          ) as HTMLElement | null;
+          if (!btn) return;
+          const rawLabel =
+            btn.getAttribute("title") ||
+            btn.getAttribute("aria-label") ||
+            btn.textContent ||
+            "";
+          const label = rawLabel.replace(/\s+/g, " ").trim().slice(0, 48);
+          if (label) {
+            this.addBreadcrumb(`ui: ${label}`);
+          }
+        } catch {
+          // Игнорируем
+        }
+      };
+
+      const onOnline = () => this.addBreadcrumb("net: online");
+      const onOffline = () => this.addBreadcrumb("net: offline");
+
+      window.addEventListener("error", onWindowError);
+      window.addEventListener("unhandledrejection", onUnhandledRejection);
+      document.addEventListener("click", onClickBreadcrumb, {
+        capture: true,
+        passive: true,
       });
-    };
+      window.addEventListener("online", onOnline);
+      window.addEventListener("offline", onOffline);
 
-    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
-      const reason =
-        event.reason instanceof Error
-          ? `${event.reason.name}: ${event.reason.message}`
-          : String(event.reason);
-      this.logError("UNHANDLED_REJECTION", reason);
-    };
+      this.cleanupHooks.push(
+        () => window.removeEventListener("error", onWindowError),
+        () =>
+          window.removeEventListener("unhandledrejection", onUnhandledRejection),
+        () =>
+          document.removeEventListener("click", onClickBreadcrumb, {
+            capture: true,
+          }),
+        () => window.removeEventListener("online", onOnline),
+        () => window.removeEventListener("offline", onOffline)
+      );
 
-    window.addEventListener("error", onWindowError);
-    window.addEventListener("unhandledrejection", onUnhandledRejection);
-    this.cleanupHooks.push(
-      () => window.removeEventListener("error", onWindowError),
-      () =>
-        window.removeEventListener("unhandledrejection", onUnhandledRejection)
-    );
+      this.installGlobalInterceptors();
+      void this.emitHardwareProfile(this.appVersion);
+      this.startUiLagMonitor();
+    } catch {
+      // Безопасная изоляция телеметрии
+    }
+  }
 
-    void this.emitHardwareProfile(appVersion);
-    this.startUiLagMonitor();
+  public setAppStateProvider(
+    provider: (() => DiagnosticAppState) | null
+  ): void {
+    this.appStateProvider = provider;
   }
 
   public setTelemetryCollector(
@@ -215,17 +383,48 @@ class BlackBoxDiagnostics {
     this.telemetryCollector = collector;
   }
 
+  public addBreadcrumb(action: string): void {
+    try {
+      const clean = action
+        .replace(NSEC_PATTERN, "[REDACTED_NSEC]")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 96);
+      if (!clean) return;
+      this.breadcrumbs.push({
+        ts: new Date().toISOString().slice(11, 23),
+        action: clean,
+      });
+      if (this.breadcrumbs.length > MAX_BREADCRUMBS) {
+        this.breadcrumbs.shift();
+      }
+    } catch {
+      // Игнорируем
+    }
+  }
+
   public startCallTelemetry(): void {
-    if (this.telemetryTimer !== null) return;
-    this.telemetryTimer = window.setInterval(() => {
-      void this.collectAndWriteTelemetry();
-    }, TELEMETRY_INTERVAL_MS);
+    try {
+      if (this.telemetryTimer !== null) return;
+      this.telemetryTimer = window.setInterval(() => {
+        void this.collectAndWriteTelemetry();
+      }, TELEMETRY_INTERVAL_MS);
+    } catch {
+      // Игнорируем
+    }
   }
 
   public stopCallTelemetry(): void {
-    if (this.telemetryTimer !== null) {
-      window.clearInterval(this.telemetryTimer);
-      this.telemetryTimer = null;
+    try {
+      if (this.telemetryTimer !== null) {
+        window.clearInterval(this.telemetryTimer);
+        this.telemetryTimer = null;
+      }
+      if (this.trackedPcs.size === 0) {
+        this.latestRtcSnapshot = null;
+      }
+    } catch {
+      // Игнорируем
     }
   }
 
@@ -234,22 +433,43 @@ class BlackBoxDiagnostics {
     payload: Record<string, unknown> = {},
     anomaly = false
   ): void {
-    const entry: Record<string, unknown> = {
-      type,
-      ts: new Date().toISOString(),
-      ...(anomaly ? { ANOMALY: true } : {}),
-      ...(sanitizeValue(payload) as Record<string, unknown>),
-    };
+    try {
+      const safePayload = sanitizeValue(payload) as Record<string, unknown>;
+      const appState = this.resolveAppState();
+      const isErrorOrAnomaly =
+        anomaly || type.includes("ERROR") || type.includes("DEGRADED");
 
-    if (anomaly || type.includes("ERROR")) {
-      this.recentErrors.push(entry);
-      if (this.recentErrors.length > 50) {
-        this.recentErrors.shift();
+      const entry: Record<string, unknown> = {
+        type,
+        ts: new Date().toISOString(),
+        v: this.appVersion,
+        os: this.osTag,
+        hw: this.hwCompact,
+        appState,
+        ...(this.latestRtcSnapshot && appState.call !== "idle"
+          ? { rtc: this.latestRtcSnapshot }
+          : {}),
+        ...(anomaly ? { ANOMALY: true } : {}),
+        ...safePayload,
+        ...(isErrorOrAnomaly && this.breadcrumbs.length > 0
+          ? {
+              breadcrumbs: this.breadcrumbs.map((b) => `${b.ts} ${b.action}`),
+            }
+          : {}),
+      };
+
+      if (type === "HARDWARE_PROFILE") {
+        this.hardwareProfileEntry = entry;
       }
-    }
 
-    if (isTauriRuntime()) {
-      void appendDiagnosticEvent(entry);
+      if (isErrorOrAnomaly) {
+        this.enqueueDeduplicatedError(type, safePayload, entry);
+        return;
+      }
+
+      this.writeEntryNow(entry, false);
+    } catch {
+      // Телеметрия никогда не должна ломать основной поток
     }
   }
 
@@ -268,56 +488,602 @@ class BlackBoxDiagnostics {
     );
   }
 
+  /**
+   * Собирает компактный отчёт текущей сессии для быстрого анализа ИИ:
+   * строка HARDWARE_PROFILE + последние 25 ошибок/аномалий (включая стрим и breadcrumbs).
+   */
+  public buildAiDiagnosticLog(): string {
+    try {
+      this.flushAllDedupBuckets();
+      const lines: string[] = [];
+      if (this.hardwareProfileEntry) {
+        lines.push(JSON.stringify(this.hardwareProfileEntry));
+      } else {
+        lines.push(
+          JSON.stringify({
+            type: "HARDWARE_PROFILE",
+            ts: new Date().toISOString(),
+            v: this.appVersion,
+            os: this.osTag,
+            hw: this.hwCompact,
+          })
+        );
+      }
+
+      const tail = this.recentErrors.slice(-AI_EXPORT_ERROR_LIMIT);
+      if (tail.length === 0) {
+        lines.push(
+          JSON.stringify({
+            type: "SESSION_SUMMARY",
+            ts: new Date().toISOString(),
+            v: this.appVersion,
+            os: this.osTag,
+            hw: this.hwCompact,
+            appState: this.resolveAppState(),
+            errorsCount: 0,
+            breadcrumbs: this.breadcrumbs.map((b) => `${b.ts} ${b.action}`),
+          })
+        );
+      } else {
+        for (const item of tail) {
+          lines.push(JSON.stringify(item));
+        }
+      }
+
+      return lines.join("\n").replace(NSEC_PATTERN, "[REDACTED_NSEC]");
+    } catch {
+      return JSON.stringify({
+        type: "SESSION_SUMMARY",
+        v: this.appVersion,
+        os: this.osTag,
+        hw: this.hwCompact,
+      });
+    }
+  }
+
   public dispose(): void {
-    this.stopCallTelemetry();
-    if (this.rafId !== null) {
-      window.cancelAnimationFrame(this.rafId);
-      this.rafId = null;
+    try {
+      this.flushAllDedupBuckets();
+      this.stopCallTelemetry();
+      if (this.rtcPollTimer !== null) {
+        window.clearInterval(this.rtcPollTimer);
+        this.rtcPollTimer = null;
+      }
+      if (this.rafId !== null) {
+        window.cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      for (const fn of this.cleanupHooks) {
+        try {
+          fn();
+        } catch {
+          // Игнорируем
+        }
+      }
+      this.cleanupHooks = [];
+      this.trackedPcs.clear();
+      this.latestRtcSnapshot = null;
+      this.started = false;
+    } catch {
+      // Игнорируем
     }
-    for (const fn of this.cleanupHooks) {
-      fn();
+  }
+
+  private resolveAppState(): DiagnosticAppState {
+    try {
+      if (this.appStateProvider) {
+        return this.appStateProvider();
+      }
+    } catch {
+      // Fallback ниже
     }
-    this.cleanupHooks = [];
-    this.started = false;
+    return {
+      window: typeof document !== "undefined" && document.hidden ? "bg" : "fg",
+      call: this.trackedPcs.size > 0 ? "in_call" : "idle",
+    };
+  }
+
+  private enqueueDeduplicatedError(
+    type: string,
+    payload: Record<string, unknown>,
+    entry: Record<string, unknown>
+  ): void {
+    const sigMsg =
+      typeof payload.message === "string"
+        ? payload.message.slice(0, 120)
+        : typeof payload.reason === "string"
+          ? payload.reason.slice(0, 120)
+          : "";
+    const key = `${type}|${sigMsg}`;
+
+    const existing = this.dedupBuckets.get(key);
+    if (existing) {
+      existing.count += 1;
+      existing.entry = {
+        ...entry,
+        count: existing.count,
+      };
+      return;
+    }
+
+    const bucket: DedupBucket = {
+      key,
+      entry,
+      count: 1,
+      timer: null,
+    };
+    bucket.timer = window.setTimeout(() => {
+      this.flushDedupBucket(key);
+    }, ERROR_DEDUP_WINDOW_MS);
+    this.dedupBuckets.set(key, bucket);
+  }
+
+  private flushDedupBucket(key: string): void {
+    const bucket = this.dedupBuckets.get(key);
+    if (!bucket) return;
+    if (bucket.timer !== null) {
+      window.clearTimeout(bucket.timer);
+      bucket.timer = null;
+    }
+    this.dedupBuckets.delete(key);
+    const finalEntry =
+      bucket.count > 1
+        ? { ...bucket.entry, count: bucket.count }
+        : bucket.entry;
+    this.writeEntryNow(finalEntry, true);
+  }
+
+  private flushAllDedupBuckets(): void {
+    for (const key of Array.from(this.dedupBuckets.keys())) {
+      this.flushDedupBucket(key);
+    }
+  }
+
+  private writeEntryNow(
+    entry: Record<string, unknown>,
+    recordInRecentErrors: boolean
+  ): void {
+    if (recordInRecentErrors) {
+      this.recentErrors.push(entry);
+      if (this.recentErrors.length > MAX_RECENT_ERRORS) {
+        this.recentErrors.shift();
+      }
+    }
+    if (isTauriRuntime()) {
+      void appendDiagnosticEvent(entry);
+    }
+  }
+
+  private installGlobalInterceptors(): void {
+    if (this.interceptorsInstalled || typeof window === "undefined") return;
+    this.interceptorsInstalled = true;
+
+    // 1. Универсальный перехват RTCPeerConnection (звонки + стримы)
+    try {
+      const NativePC = window.RTCPeerConnection;
+      if (typeof NativePC === "function") {
+        const self = this;
+        const WrappedPC = function (
+          this: RTCPeerConnection,
+          configuration?: RTCConfiguration
+        ) {
+          const pc = new NativePC(configuration);
+          self.observePeerConnection(pc);
+          return pc;
+        } as unknown as typeof RTCPeerConnection;
+        WrappedPC.prototype = NativePC.prototype;
+        Object.setPrototypeOf(WrappedPC, NativePC);
+        window.RTCPeerConnection = WrappedPC;
+      }
+    } catch {
+      // Безопасный пропуск, если RTCPeerConnection read-only
+    }
+
+    // 2. Универсальный перехват захвата экрана (getDisplayMedia)
+    try {
+      const md = navigator.mediaDevices;
+      if (md && typeof md.getDisplayMedia === "function") {
+        const origGetDisplayMedia = md.getDisplayMedia.bind(md);
+        md.getDisplayMedia = async (options?: DisplayMediaStreamOptions) => {
+          const stream = await origGetDisplayMedia(options);
+          try {
+            const vTrack = stream.getVideoTracks()[0];
+            if (vTrack) {
+              const s = vTrack.getSettings();
+              this.addBreadcrumb(
+                `screen: start ${s.width ?? 0}x${s.height ?? 0}@${Math.round(s.frameRate ?? 0)}`
+              );
+              this.logEvent("DISPLAY_CAPTURE_STARTED", {
+                width: s.width ?? 0,
+                height: s.height ?? 0,
+                fps: Math.round(s.frameRate ?? 0),
+                displaySurface: (s as Record<string, unknown>).displaySurface ?? "unknown",
+              });
+              vTrack.addEventListener("ended", () => {
+                try {
+                  this.addBreadcrumb("screen: track ended");
+                  this.logEvent("DISPLAY_TRACK_ENDED", {
+                    label: vTrack.label.slice(0, 64),
+                  });
+                } catch {
+                  // Игнорируем
+                }
+              });
+            }
+          } catch {
+            // Игнорируем ошибку наблюдения
+          }
+          return stream;
+        };
+      }
+    } catch {
+      // Игнорируем
+    }
+  }
+
+  private observePeerConnection(pc: RTCPeerConnection): void {
+    try {
+      this.trackedPcs.add(pc);
+      this.ensureRtcStatsPoller();
+
+      const onIceState = () => {
+        try {
+          const state = pc.iceConnectionState;
+          if (state === "disconnected" || state === "failed") {
+            this.addBreadcrumb(`ice: ${state}`);
+            this.logEvent(
+              "WEBRTC_ICE_ANOMALY",
+              {
+                iceState: state,
+                connectionState: pc.connectionState,
+                signalingState: pc.signalingState,
+              },
+              true
+            );
+          } else if (state === "closed") {
+            this.trackedPcs.delete(pc);
+            this.stopRtcStatsPollerIfIdle();
+          }
+        } catch {
+          // Игнорируем
+        }
+      };
+
+      const onConnState = () => {
+        try {
+          const state = pc.connectionState;
+          if (state === "disconnected" || state === "failed") {
+            this.addBreadcrumb(`rtc: ${state}`);
+            this.logEvent(
+              "WEBRTC_CONN_ANOMALY",
+              {
+                connectionState: state,
+                iceState: pc.iceConnectionState,
+              },
+              true
+            );
+          } else if (state === "closed") {
+            this.trackedPcs.delete(pc);
+            this.stopRtcStatsPollerIfIdle();
+          }
+        } catch {
+          // Игнорируем
+        }
+      };
+
+      pc.addEventListener("iceconnectionstatechange", onIceState);
+      pc.addEventListener("connectionstatechange", onConnState);
+    } catch {
+      // Игнорируем
+    }
+  }
+
+  private ensureRtcStatsPoller(): void {
+    if (this.rtcPollTimer !== null) return;
+    this.rtcPollTimer = window.setInterval(() => {
+      void this.pollTrackedPeerStats();
+    }, RTC_STATS_POLL_INTERVAL_MS);
+  }
+
+  private stopRtcStatsPollerIfIdle(): void {
+    if (this.trackedPcs.size > 0) return;
+    if (this.rtcPollTimer !== null) {
+      window.clearInterval(this.rtcPollTimer);
+      this.rtcPollTimer = null;
+    }
+    this.latestRtcSnapshot = null;
+  }
+
+  private async pollTrackedPeerStats(): Promise<void> {
+    try {
+      for (const pc of Array.from(this.trackedPcs)) {
+        if (pc.connectionState === "closed" || pc.signalingState === "closed") {
+          this.trackedPcs.delete(pc);
+        }
+      }
+      if (this.trackedPcs.size === 0) {
+        this.stopRtcStatsPollerIfIdle();
+        return;
+      }
+
+      let bestSnapshot: CompactRtcSnapshot | null = null;
+      const now = performance.now();
+
+      for (const pc of Array.from(this.trackedPcs)) {
+        try {
+          const stats = await pc.getStats();
+          let candidateType: "host" | "srflx" | "relay" | "unknown" = "unknown";
+          let rttMs = 0;
+          let packetsLost = 0;
+          let packetsTotal = 0;
+          let videoWidth = 0;
+          let videoHeight = 0;
+          let videoFps = 0;
+          let videoBytes = 0;
+          let videoTs = 0;
+          let framesDropped = 0;
+          const qualityReasonRef: {
+            value: "none" | "cpu" | "bandwidth" | "other";
+          } = { value: "none" };
+
+          const localCandidates = new Map<string, string>();
+          let selectedPair: Record<string, unknown> | null = null;
+
+          stats.forEach((report: Record<string, unknown>) => {
+            if (report.type === "local-candidate" && typeof report.id === "string") {
+              localCandidates.set(
+                report.id,
+                typeof report.candidateType === "string"
+                  ? report.candidateType
+                  : "unknown"
+              );
+            } else if (
+              report.type === "candidate-pair" &&
+              (report.selected === true || report.state === "succeeded")
+            ) {
+              if (!selectedPair || report.selected === true) {
+                selectedPair = report;
+              }
+            } else if (
+              report.type === "inbound-rtp" &&
+              (report.kind === "audio" || report.kind === "video")
+            ) {
+              const lost =
+                typeof report.packetsLost === "number" ? report.packetsLost : 0;
+              const rec =
+                typeof report.packetsReceived === "number"
+                  ? report.packetsReceived
+                  : 0;
+              packetsLost += Math.max(0, lost);
+              packetsTotal += Math.max(0, lost) + Math.max(0, rec);
+
+              if (report.kind === "video") {
+                videoWidth =
+                  typeof report.frameWidth === "number"
+                    ? report.frameWidth
+                    : videoWidth;
+                videoHeight =
+                  typeof report.frameHeight === "number"
+                    ? report.frameHeight
+                    : videoHeight;
+                videoFps =
+                  typeof report.framesPerSecond === "number"
+                    ? Math.round(report.framesPerSecond)
+                    : videoFps;
+                if (typeof report.bytesReceived === "number") {
+                  videoBytes = report.bytesReceived;
+                  videoTs =
+                    typeof report.timestamp === "number"
+                      ? report.timestamp
+                      : now;
+                }
+                if (typeof report.framesDropped === "number") {
+                  framesDropped = Math.max(framesDropped, report.framesDropped);
+                }
+              }
+            } else if (
+              report.type === "outbound-rtp" &&
+              report.kind === "video"
+            ) {
+              videoWidth =
+                typeof report.frameWidth === "number"
+                  ? report.frameWidth
+                  : videoWidth;
+              videoHeight =
+                typeof report.frameHeight === "number"
+                  ? report.frameHeight
+                  : videoHeight;
+              videoFps =
+                typeof report.framesPerSecond === "number"
+                  ? Math.round(report.framesPerSecond)
+                  : videoFps;
+              if (typeof report.bytesSent === "number") {
+                videoBytes = report.bytesSent;
+                videoTs =
+                  typeof report.timestamp === "number" ? report.timestamp : now;
+              }
+              if (typeof report.qualityLimitationReason === "string") {
+                qualityReasonRef.value = normalizeQualityReason(
+                  report.qualityLimitationReason
+                );
+              }
+            }
+          });
+
+          if (selectedPair) {
+            const sp = selectedPair as Record<string, unknown>;
+            if (typeof sp.currentRoundTripTime === "number") {
+              rttMs = Math.round(sp.currentRoundTripTime * 1_000);
+            }
+            if (typeof sp.localCandidateId === "string") {
+              candidateType = normalizeCandidateType(
+                localCandidates.get(sp.localCandidateId)
+              );
+            }
+          }
+
+          const prev = this.prevPcStats.get(pc);
+          let bitrateKbps = 0;
+          let droppedDelta = 0;
+          let lossPct = 0;
+
+          if (prev) {
+            const dtMs = videoTs - prev.videoTs;
+            if (dtMs > 200 && videoBytes >= prev.videoBytes) {
+              bitrateKbps = Math.round(
+                ((videoBytes - prev.videoBytes) * 8) / dtMs
+              );
+            }
+            droppedDelta = Math.max(0, framesDropped - prev.framesDropped);
+            const deltaTotal = packetsTotal - prev.packetsTotal;
+            const deltaLost = Math.max(0, packetsLost - prev.packetsLost);
+            if (deltaTotal > 0) {
+              lossPct = Math.round((deltaLost / deltaTotal) * 1000) / 10;
+            }
+          }
+
+          this.prevPcStats.set(pc, {
+            videoBytes,
+            videoTs,
+            framesDropped,
+            packetsLost,
+            packetsTotal,
+            lastFps: videoFps,
+          });
+
+          const qualityReason = qualityReasonRef.value;
+          const hasVideo = videoWidth > 0 || videoFps > 0 || bitrateKbps > 0;
+          const snapshot: CompactRtcSnapshot = {
+            iceState: pc.iceConnectionState,
+            candidateType,
+            rttMs,
+            packetLossPct: lossPct,
+            ...(hasVideo
+              ? {
+                  video: {
+                    resolution: `${videoWidth}x${videoHeight}`,
+                    fps: videoFps,
+                    bitrateKbps,
+                    framesDropped,
+                    qualityLimitationReason: qualityReason,
+                  },
+                }
+              : {}),
+          };
+
+          if (!bestSnapshot || (hasVideo && !bestSnapshot.video)) {
+            bestSnapshot = snapshot;
+          }
+
+          // Автоматическая фиксация деградации стрима (STREAM_DEGRADED)
+          if (hasVideo) {
+            const reasons: string[] = [];
+            if (videoFps > 0 && videoFps < 22) {
+              reasons.push(`low_fps_${videoFps}`);
+            }
+            if (droppedDelta >= 15) {
+              reasons.push(`frames_dropped_+${droppedDelta}`);
+            }
+            if (lossPct > 5) {
+              reasons.push(`packet_loss_${lossPct}pct`);
+            }
+            if (qualityReason === "cpu" || qualityReason === "bandwidth") {
+              reasons.push(`quality_limit_${qualityReason}`);
+            }
+            if (
+              reasons.length > 0 &&
+              now - this.lastStreamDegradedAt >= STREAM_DEGRADED_COOLDOWN_MS
+            ) {
+              this.lastStreamDegradedAt = now;
+              this.latestRtcSnapshot = snapshot;
+              this.logEvent(
+                "STREAM_DEGRADED",
+                {
+                  reasons,
+                  droppedDelta,
+                },
+                true
+              );
+            }
+          }
+        } catch {
+          // Пропускаем отдельный peer
+        }
+      }
+
+      if (bestSnapshot) {
+        this.latestRtcSnapshot = bestSnapshot;
+      }
+    } catch {
+      // Игнорируем
+    }
   }
 
   private async emitHardwareProfile(appVersion: string): Promise<void> {
-    const [rustHw, audioDevices, refreshHz] = await Promise.all([
-      getHardwareProfile(),
-      enumerateAudioDeviceSummary(),
-      estimateRefreshRateHz(),
-    ]);
-    const webgl = detectWebGlRenderer();
-    const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
-    const screenW =
-      typeof window !== "undefined" && window.screen
-        ? Math.round(window.screen.width * dpr)
-        : 0;
-    const screenH =
-      typeof window !== "undefined" && window.screen
-        ? Math.round(window.screen.height * dpr)
-        : 0;
+    try {
+      const [rustHw, audioDevices, refreshHz] = await Promise.all([
+        getHardwareProfile(),
+        enumerateAudioDeviceSummary(),
+        estimateRefreshRateHz(),
+      ]);
+      const webgl = detectWebGlRenderer();
+      const dpr =
+        typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+      const screenW =
+        typeof window !== "undefined" && window.screen
+          ? Math.round(window.screen.width * dpr)
+          : 0;
+      const screenH =
+        typeof window !== "undefined" && window.screen
+          ? Math.round(window.screen.height * dpr)
+          : 0;
 
-    this.logEvent("HARDWARE_PROFILE", {
-      appVersion: rustHw?.appVersion || appVersion,
-      os: rustHw?.os || navigator.platform || "unknown",
-      osVersion: rustHw?.osVersion || navigator.userAgent,
-      cpuModel: rustHw?.cpuModel || "unknown",
-      cpuCores:
+      const resolvedVersion = rustHw?.appVersion || appVersion;
+      this.appVersion = resolvedVersion;
+
+      const cores =
         rustHw?.cpuCores ||
-        (typeof navigator !== "undefined" ? navigator.hardwareConcurrency : 0),
-      ramTotalMb: rustHw?.ramTotalMb || 0,
-      gpuAdapters: rustHw?.gpuAdapters ?? [],
-      webglRenderer: webgl.renderer,
-      webglVendor: webgl.vendor,
-      screen: {
-        width: screenW,
-        height: screenH,
-        dpr,
-        refreshRateHz: refreshHz,
-      },
-      audioDevices,
-    });
+        (typeof navigator !== "undefined" ? navigator.hardwareConcurrency : 0);
+      const ramGb =
+        rustHw?.ramTotalMb && rustHw.ramTotalMb > 0
+          ? `${Math.round(rustHw.ramTotalMb / 1024)}GB`
+          : "";
+      const gpuLabel =
+        rustHw?.gpuAdapters?.[0] ||
+        (webgl.renderer !== "unknown" ? webgl.renderer : "GPU?");
+      const cpuShort =
+        rustHw?.cpuModel && rustHw.cpuModel !== "unknown"
+          ? rustHw.cpuModel.replace(/\s+/g, " ").slice(0, 32)
+          : `${cores}c`;
+      this.hwCompact = [
+        gpuLabel.slice(0, 36),
+        cpuShort,
+        ramGb || `${cores}c`,
+      ]
+        .filter(Boolean)
+        .join(" / ");
+
+      this.logEvent("HARDWARE_PROFILE", {
+        appVersion: resolvedVersion,
+        os: rustHw?.os || this.osTag,
+        osVersion: rustHw?.osVersion || navigator.userAgent,
+        cpuModel: rustHw?.cpuModel || "unknown",
+        cpuCores: cores,
+        ramTotalMb: rustHw?.ramTotalMb || 0,
+        gpuAdapters: rustHw?.gpuAdapters ?? [],
+        webglRenderer: webgl.renderer,
+        webglVendor: webgl.vendor,
+        screen: {
+          width: screenW,
+          height: screenH,
+          dpr,
+          refreshRateHz: refreshHz,
+        },
+        audioDevices,
+      });
+    } catch {
+      // Игнорируем
+    }
   }
 
   private startUiLagMonitor(): void {
@@ -333,14 +1099,12 @@ class BlackBoxDiagnostics {
     let framesInWindow = 0;
 
     const tick = (now: number) => {
-      this.rafId = requestAnimationFrame(tick);
-
       if (document.hidden) {
-        lastFrameTs = now;
-        fpsWindowStart = now;
-        framesInWindow = 0;
+        this.rafId = null;
         return;
       }
+
+      this.rafId = requestAnimationFrame(tick);
 
       const deltaMs = now - lastFrameTs;
       lastFrameTs = now;
@@ -374,7 +1138,45 @@ class BlackBoxDiagnostics {
       }
     };
 
-    this.rafId = requestAnimationFrame(tick);
+    const resumeMonitor = () => {
+      const now = performance.now();
+      lastFrameTs = now;
+      fpsWindowStart = now;
+      framesInWindow = 0;
+      if (this.rafId === null && !document.hidden) {
+        this.rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    const pauseMonitor = () => {
+      if (this.rafId !== null) {
+        window.cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+    };
+
+    const onVisibility = () => {
+      try {
+        if (document.hidden) {
+          this.addBreadcrumb("app: background");
+          pauseMonitor();
+        } else {
+          this.addBreadcrumb("app: foreground");
+          resumeMonitor();
+        }
+      } catch {
+        // Игнорируем
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    this.cleanupHooks.push(() =>
+      document.removeEventListener("visibilitychange", onVisibility)
+    );
+
+    if (!document.hidden) {
+      resumeMonitor();
+    }
   }
 
   private async collectAndWriteTelemetry(): Promise<void> {

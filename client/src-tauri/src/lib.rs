@@ -224,6 +224,7 @@ pub fn run() {
             .plugin(tauri_plugin_process::init())
             .setup(move |app| {
                 storage::update_crash_logger_dir(app.handle());
+                diagnostics::update_diagnostics_dir_cache(app.handle());
                 if let Err(err) = tray::init_tray(app) {
                     storage::append_crash_log(&format!("Tray init warning: {err}"));
                 }
@@ -281,6 +282,7 @@ pub fn run() {
     #[cfg(target_os = "android")]
     let builder = builder.setup(|app| {
         storage::update_crash_logger_dir(app.handle());
+        diagnostics::update_diagnostics_dir_cache(app.handle());
         Ok(())
     });
 
