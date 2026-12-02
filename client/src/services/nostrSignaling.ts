@@ -150,6 +150,9 @@ export class NostrSignalingTransport {
   private knownPubkeys = new Map<string, string>(); // normalizedId -> 64-hex pubkey
 
   private seenEventIds = new Set<string>();
+  private conversationKeyCache = new Map<string, Uint8Array>();
+  private historyDecryptQueue: NostrEvent[] = [];
+  private historyDecryptTimer: number | null = null;
   private iceBatches = new Map<string, IceBatchBucket>();
   private startupTimers = new Set<number>();
   private beaconTimer: number | null = null;
@@ -215,6 +218,44 @@ export class NostrSignalingTransport {
 
   public computeInboxTagHash(userId: string): string {
     return inboxTagHash(userId);
+  }
+
+  private getCachedConversationKey(peerPubkey: string): Uint8Array | null {
+    if (!this.secretKey || peerPubkey.length !== 64) return null;
+    const norm = peerPubkey.toLowerCase();
+    const cached = this.conversationKeyCache.get(norm);
+    if (cached) return cached;
+    const derived = nip44.getConversationKey(this.secretKey, norm);
+    this.conversationKeyCache.set(norm, derived);
+    return derived;
+  }
+
+  /**
+   * Экспортирует парные NIP-44 conversation keys друзей и bootstrap-ключ (БЕЗ секретного nsec)
+   * для защищённого хранения в AndroidKeyStore нативного NostrBackgroundWatcher.
+   */
+  public exportBackgroundCryptoKeys(friendPubkeys: string[]): {
+    bootstrapKeyHex: string;
+    convKeysByPubkey: Record<string, string>;
+  } {
+    if (!this.profile || !this.secretKey) {
+      return { bootstrapKeyHex: "", convKeysByPubkey: {} };
+    }
+    const bootstrapKeyHex = bytesToHex(
+      bootstrapEncryptionKey(this.profile.userId)
+    );
+    const convKeysByPubkey: Record<string, string> = {};
+    for (const rawPk of friendPubkeys) {
+      const pk = rawPk.trim().toLowerCase();
+      if (pk.length !== 64 || pk === this.profile.nostrPubkey.toLowerCase()) {
+        continue;
+      }
+      const key = this.getCachedConversationKey(pk);
+      if (key) {
+        convKeysByPubkey[pk] = bytesToHex(key);
+      }
+    }
+    return { bootstrapKeyHex, convKeysByPubkey };
   }
 
   public onSignal(listener: SignalListener): () => void {
@@ -680,7 +721,9 @@ export class NostrSignalingTransport {
     let encMode: "nip44" | "id";
 
     if (targetPubkey && targetPubkey.length === 64) {
-      const convKey = nip44.getConversationKey(this.secretKey, targetPubkey);
+      const convKey =
+        this.getCachedConversationKey(targetPubkey) ??
+        nip44.getConversationKey(this.secretKey, targetPubkey);
       ciphertext = nip44.encrypt(plaintext, convKey);
       encMode = "nip44";
     } else {
@@ -699,6 +742,8 @@ export class NostrSignalingTransport {
     } else if (body.type === "call_cancel") {
       tags.push(["t", "andromeda-call-end"]);
       tags.push(["room", body.roomId]);
+    } else if (body.type === "chat_notify") {
+      tags.push(["t", "andromeda-msg"]);
     }
 
     const event = finalizeEvent(
@@ -725,7 +770,7 @@ export class NostrSignalingTransport {
     candidate: RTCIceCandidatePayload,
     targetDeviceId?: string
   ): void {
-    const key = `${scope}:${roomId ?? ""}:${normalizeId(targetId)}`;
+    const key = `${scope}:${roomId ?? ""}:${normalizeId(targetId)}:${targetDeviceId ?? ""}`;
     let bucket = this.iceBatches.get(key);
     if (!bucket) {
       bucket = {
@@ -762,9 +807,10 @@ export class NostrSignalingTransport {
   public flushIceCandidates(
     scope: SignalScope,
     roomId: string | undefined,
-    targetId: string
+    targetId: string,
+    targetDeviceId?: string
   ): void {
-    const key = `${scope}:${roomId ?? ""}:${normalizeId(targetId)}`;
+    const key = `${scope}:${roomId ?? ""}:${normalizeId(targetId)}:${targetDeviceId ?? ""}`;
     this.flushIceBucket(key);
   }
 
@@ -888,10 +934,9 @@ export class NostrSignalingTransport {
       ts: Date.now(),
     };
 
-    const convKey = nip44.getConversationKey(
-      this.secretKey,
-      this.profile.nostrPubkey
-    );
+    const convKey =
+      this.getCachedConversationKey(this.profile.nostrPubkey) ??
+      nip44.getConversationKey(this.secretKey, this.profile.nostrPubkey);
     const ciphertext = nip44.encrypt(JSON.stringify(payload), convKey);
 
     const tags: string[][] = [
@@ -926,10 +971,9 @@ export class NostrSignalingTransport {
     }
 
     try {
-      const convKey = nip44.getConversationKey(
-        this.secretKey,
-        this.profile.nostrPubkey
-      );
+      const convKey =
+        this.getCachedConversationKey(this.profile.nostrPubkey) ??
+        nip44.getConversationKey(this.secretKey, this.profile.nostrPubkey);
       const ciphertext = nip44.encrypt(JSON.stringify(payload), convKey);
       const createdAtSec = Math.floor(Date.now() / 1000);
 
@@ -1056,6 +1100,12 @@ export class NostrSignalingTransport {
     }
     this.relays.clear();
     this.seenEventIds.clear();
+    this.conversationKeyCache.clear();
+    this.historyDecryptQueue.length = 0;
+    if (this.historyDecryptTimer !== null) {
+      window.clearTimeout(this.historyDecryptTimer);
+      this.historyDecryptTimer = null;
+    }
     this.emitHealth();
   }
 
@@ -1407,8 +1457,8 @@ export class NostrSignalingTransport {
         const hasTag = event.tags.some(
           (t) => t[0] === "t" && t[1] === HISTORY_SYNC_TAG
         );
-        if (hasTag && verifyEvent(event)) {
-          this.handleIncomingHistorySync(event);
+        if (hasTag) {
+          this.enqueueHistorySyncDecrypt(event);
         }
       } else if (event.kind === SPARTA_EVENT_KIND) {
         const encTag = event.tags.find((t) => t[0] === "enc")?.[1];
@@ -1461,10 +1511,9 @@ export class NostrSignalingTransport {
 
     let plaintext: string;
     try {
-      const convKey = nip44.getConversationKey(
-        this.secretKey,
-        this.profile.nostrPubkey
-      );
+      const convKey =
+        this.getCachedConversationKey(this.profile.nostrPubkey) ??
+        nip44.getConversationKey(this.secretKey, this.profile.nostrPubkey);
       plaintext = nip44.decrypt(event.content, convKey);
     } catch {
       return;
@@ -1495,15 +1544,37 @@ export class NostrSignalingTransport {
     }
   }
 
+  private enqueueHistorySyncDecrypt(event: NostrEvent): void {
+    this.historyDecryptQueue.push(event);
+    if (this.historyDecryptTimer !== null) return;
+    const drainBatch = () => {
+      this.historyDecryptTimer = null;
+      if (!this.running || !this.profile || !this.secretKey) {
+        this.historyDecryptQueue.length = 0;
+        return;
+      }
+      // Расшифровываем по 6 событий за тик с отдачей управления рендеру (0 UI_LAG фризов)
+      const batch = this.historyDecryptQueue.splice(0, 6);
+      for (const ev of batch) {
+        if (verifyEvent(ev)) {
+          this.handleIncomingHistorySync(ev);
+        }
+      }
+      if (this.historyDecryptQueue.length > 0) {
+        this.historyDecryptTimer = window.setTimeout(drainBatch, 0);
+      }
+    };
+    this.historyDecryptTimer = window.setTimeout(drainBatch, 0);
+  }
+
   private handleIncomingHistorySync(event: NostrEvent): void {
     if (!this.profile || !this.secretKey) return;
 
     let plaintext: string;
     try {
-      const convKey = nip44.getConversationKey(
-        this.secretKey,
-        this.profile.nostrPubkey
-      );
+      const convKey =
+        this.getCachedConversationKey(this.profile.nostrPubkey) ??
+        nip44.getConversationKey(this.secretKey, this.profile.nostrPubkey);
       plaintext = nip44.decrypt(event.content, convKey);
     } catch {
       return;
@@ -1547,7 +1618,8 @@ export class NostrSignalingTransport {
     try {
       const key =
         encMode === "nip44"
-          ? nip44.getConversationKey(this.secretKey, event.pubkey)
+          ? (this.getCachedConversationKey(event.pubkey) ??
+            nip44.getConversationKey(this.secretKey, event.pubkey))
           : bootstrapEncryptionKey(this.profile.userId);
       plaintext = nip44.decrypt(event.content, key);
     } catch {

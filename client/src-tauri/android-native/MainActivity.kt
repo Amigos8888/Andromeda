@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -29,10 +30,14 @@ class MainActivity : TauriActivity() {
     private var pendingCallAction: String? = null
     private var pendingCallRoomId: String? = null
     private var pendingCallCallerPubkey: String? = null
+    private var pendingCallPeerId: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+
+        // По умолчанию аппаратные кнопки громкости управляют основным мультимедиа-потоком
+        volumeControlStream = AudioManager.STREAM_MUSIC
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -44,7 +49,7 @@ class MainActivity : TauriActivity() {
 
         AndromedaCallService.actionListener = { action, roomId ->
             runOnUiThread {
-                dispatchCallActionToWebView(action, roomId, null)
+                dispatchCallActionToWebView(action, roomId, null, null)
             }
         }
         AndromedaCallService.stateListener = { eventType, mode, detail ->
@@ -71,6 +76,21 @@ class MainActivity : TauriActivity() {
     }
 
     private fun handleIncomingCallIntent(incoming: Intent?) {
+        if (incoming?.action == AndromedaCallService.ACTION_OPEN_DM_CHAT) {
+            val peerId = incoming.getStringExtra(AndromedaCallService.EXTRA_CHAT_PEER_ID)
+            incoming.action = Intent.ACTION_MAIN
+            if (!peerId.isNullOrBlank()) {
+                pendingCallAction = "open_dm_chat"
+                pendingCallRoomId = null
+                pendingCallCallerPubkey = null
+                pendingCallPeerId = peerId
+                if (activeWebView != null) {
+                    dispatchCallActionToWebView("open_dm_chat", null, null, peerId)
+                }
+            }
+            return
+        }
+
         if (incoming?.action != AndromedaCallService.ACTION_ANSWER_INCOMING_CALL) {
             return
         }
@@ -80,6 +100,7 @@ class MainActivity : TauriActivity() {
         incoming.action = Intent.ACTION_MAIN
 
         AndromedaCallService.dismissIncomingCall(this)
+        volumeControlStream = AudioManager.STREAM_VOICE_CALL
 
         // Переводим фоновую службу в режим in_call прямо из активной Activity (требование Android 14+)
         val callTitle = if (!callerName.isNullOrBlank()) {
@@ -101,8 +122,9 @@ class MainActivity : TauriActivity() {
         pendingCallAction = "answer_incoming_call"
         pendingCallRoomId = roomId
         pendingCallCallerPubkey = callerPubkey
+        pendingCallPeerId = null
         if (activeWebView != null) {
-            dispatchCallActionToWebView("answer_incoming_call", roomId, callerPubkey)
+            dispatchCallActionToWebView("answer_incoming_call", roomId, callerPubkey, null)
         }
     }
 
@@ -138,11 +160,12 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
+        AndromedaSoundPlayer.stopLoop("all")
         AndromedaCallService.actionListener = null
         AndromedaCallService.stateListener = null
         activeWebView = null
         // НЕ останавливаем AndromedaCallService при закрытии UI: если пользователь авторизован,
-        // передаём эстафету нативному NostrBackgroundWatcher для приёма входящих звонков.
+        // передаём эстафету нативному NostrBackgroundWatcher для приёма входящих звонков и сообщений.
         if (BackgroundRelayConfig.load(this) != null) {
             AndromedaCallService.setUiAttached(this, false)
         }
@@ -153,6 +176,7 @@ class MainActivity : TauriActivity() {
         action: String,
         roomId: String? = null,
         callerPubkey: String? = null,
+        peerId: String? = null,
     ) {
         val payload = JSONObject().apply {
             put("action", action)
@@ -161,6 +185,9 @@ class MainActivity : TauriActivity() {
             }
             if (!callerPubkey.isNullOrBlank()) {
                 put("callerPubkey", callerPubkey)
+            }
+            if (!peerId.isNullOrBlank()) {
+                put("peerId", peerId)
             }
         }
         val js = "window.dispatchEvent(new CustomEvent('andromeda-android-call-action',{detail:$payload}));"
@@ -370,6 +397,9 @@ class MainActivity : TauriActivity() {
             userId: String,
             relaysJson: String,
             friendsJson: String,
+            bootstrapKeyHex: String,
+            convKeysJson: String,
+            msgSoundsMuted: Boolean,
         ) {
             BackgroundRelayConfig.save(
                 this@MainActivity,
@@ -377,7 +407,10 @@ class MainActivity : TauriActivity() {
                 selfPubkey,
                 userId,
                 relaysJson,
-                friendsJson
+                friendsJson,
+                bootstrapKeyHex,
+                convKeysJson,
+                msgSoundsMuted
             )
         }
 
@@ -397,6 +430,11 @@ class MainActivity : TauriActivity() {
             totalRelays: Int,
         ): Boolean {
             runOnUiThread {
+                volumeControlStream = if (mode == AndromedaCallService.MODE_IN_CALL) {
+                    AudioManager.STREAM_VOICE_CALL
+                } else {
+                    AudioManager.STREAM_MUSIC
+                }
                 AndromedaCallService.startOrUpdate(
                     this@MainActivity,
                     mode,
@@ -414,6 +452,7 @@ class MainActivity : TauriActivity() {
         @JavascriptInterface
         fun stopForegroundService() {
             runOnUiThread {
+                volumeControlStream = AudioManager.STREAM_MUSIC
                 AndromedaCallService.stop(this@MainActivity)
             }
         }
@@ -445,13 +484,49 @@ class MainActivity : TauriActivity() {
         }
 
         @JavascriptInterface
+        fun showMessageNotification(
+            peerId: String,
+            senderName: String,
+            bodyText: String,
+            playSound: Boolean,
+        ): Boolean {
+            runOnUiThread {
+                AndromedaCallService.showMessageNotification(
+                    this@MainActivity,
+                    peerId,
+                    senderName,
+                    bodyText,
+                    playSound
+                )
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun playNativeSound(soundKind: String, volumePercent: Int, inCall: Boolean) {
+            AndromedaSoundPlayer.playOneShot(soundKind, volumePercent, inCall)
+        }
+
+        @JavascriptInterface
+        fun startNativeLoop(soundKind: String, volumePercent: Int) {
+            AndromedaSoundPlayer.startLoop(soundKind, volumePercent)
+        }
+
+        @JavascriptInterface
+        fun stopNativeLoop(soundKind: String) {
+            AndromedaSoundPlayer.stopLoop(soundKind)
+        }
+
+        @JavascriptInterface
         fun consumePendingCallAction(): String {
             val action = pendingCallAction ?: return ""
             val roomId = pendingCallRoomId
             val callerPubkey = pendingCallCallerPubkey
+            val peerId = pendingCallPeerId
             pendingCallAction = null
             pendingCallRoomId = null
             pendingCallCallerPubkey = null
+            pendingCallPeerId = null
             return JSONObject().apply {
                 put("action", action)
                 if (!roomId.isNullOrBlank()) {
@@ -459,6 +534,9 @@ class MainActivity : TauriActivity() {
                 }
                 if (!callerPubkey.isNullOrBlank()) {
                     put("callerPubkey", callerPubkey)
+                }
+                if (!peerId.isNullOrBlank()) {
+                    put("peerId", peerId)
                 }
             }.toString()
         }

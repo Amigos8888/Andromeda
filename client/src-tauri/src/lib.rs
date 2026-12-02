@@ -7,6 +7,7 @@ mod capture;
 mod diagnostics;
 mod game_activity;
 mod incoming_call;
+mod notifications;
 mod overlay;
 mod performance;
 mod ptt;
@@ -155,6 +156,17 @@ async fn set_incoming_call_window_visible(app: AppHandle, visible: bool) -> Resu
 #[tauri::command]
 fn emit_incoming_call_state(app: AppHandle, payload: serde_json::Value) {
     incoming_call::emit_incoming_call_state(&app, payload);
+}
+
+#[tauri::command]
+fn show_system_notification(
+    app: AppHandle,
+    title: String,
+    body: String,
+    channel_key: String,
+    silent: bool,
+) -> bool {
+    notifications::show_system_notification(&app, title, body, channel_key, silent)
 }
 
 #[tauri::command]
@@ -315,6 +327,7 @@ pub fn run() {
             emit_game_overlay_state,
             set_incoming_call_window_visible,
             emit_incoming_call_state,
+            show_system_notification,
             is_main_window_foreground,
             save_persistent_avatar,
             load_persistent_avatar,

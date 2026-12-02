@@ -49,7 +49,10 @@ interface NativeAndroidBridge {
     selfPubkey: string,
     userId: string,
     relaysJson: string,
-    friendsJson: string
+    friendsJson: string,
+    bootstrapKeyHex: string,
+    convKeysJson: string,
+    msgSoundsMuted: boolean
   ) => void;
   clearBackgroundRelayConfig?: () => void;
   startOrUpdateForegroundService?: (
@@ -69,6 +72,19 @@ interface NativeAndroidBridge {
     timeoutMs: number
   ) => boolean;
   dismissIncomingCallNotification?: () => void;
+  showMessageNotification?: (
+    peerId: string,
+    senderName: string,
+    bodyText: string,
+    playSound: boolean
+  ) => boolean;
+  playNativeSound?: (
+    soundKind: string,
+    volumePercent: number,
+    inCall: boolean
+  ) => void;
+  startNativeLoop?: (soundKind: string, volumePercent: number) => void;
+  stopNativeLoop?: (soundKind: string) => void;
   consumePendingCallAction?: () => string;
   beginFileSave?: (
     transferId: string,
@@ -297,12 +313,14 @@ export type AndroidCallNotificationAction =
   | "toggle_mute"
   | "leave_call"
   | "answer_incoming_call"
-  | "reject_incoming_call";
+  | "reject_incoming_call"
+  | "open_dm_chat";
 
 export interface AndroidCallNotificationActionEvent {
   action: AndroidCallNotificationAction;
   roomId?: string;
   callerPubkey?: string;
+  peerId?: string;
 }
 
 export function saveAndroidBackgroundRelayConfig(params: {
@@ -311,6 +329,9 @@ export function saveAndroidBackgroundRelayConfig(params: {
   userId: string;
   relays: string[];
   friends: Array<{ nostrPubkey?: string; nickname: string }>;
+  bootstrapKeyHex: string;
+  convKeysByPubkey: Record<string, string>;
+  msgSoundsMuted: boolean;
 }): void {
   const bridge = getNativeBridge();
   if (!bridge?.saveBackgroundRelayConfig) return;
@@ -326,10 +347,86 @@ export function saveAndroidBackgroundRelayConfig(params: {
       params.selfPubkey,
       params.userId,
       JSON.stringify(params.relays),
-      JSON.stringify(friendsMap)
+      JSON.stringify(friendsMap),
+      params.bootstrapKeyHex,
+      JSON.stringify(params.convKeysByPubkey),
+      params.msgSoundsMuted
     );
   } catch (err) {
     console.warn("[AndroidBridge] saveBackgroundRelayConfig failed:", err);
+  }
+}
+
+export function showAndroidMessageNotification(params: {
+  peerId: string;
+  senderName: string;
+  bodyText: string;
+  playSound: boolean;
+}): boolean {
+  const bridge = getNativeBridge();
+  if (!bridge?.showMessageNotification) return false;
+  try {
+    return bridge.showMessageNotification(
+      params.peerId,
+      params.senderName,
+      params.bodyText,
+      params.playSound
+    );
+  } catch {
+    return false;
+  }
+}
+
+export type AndroidNativeSoundKind =
+  | "msg_received"
+  | "peer_joined"
+  | "peer_left"
+  | "mute_on"
+  | "mute_off"
+  | "ptt_on"
+  | "ptt_off"
+  | "friend_online"
+  | "stream_started"
+  | "test";
+
+export function playAndroidNativeSound(
+  kind: AndroidNativeSoundKind,
+  volumePercent: number,
+  inCall: boolean
+): boolean {
+  const bridge = getNativeBridge();
+  if (!bridge?.playNativeSound) return false;
+  try {
+    bridge.playNativeSound(kind, Math.max(0, Math.min(100, Math.round(volumePercent))), inCall);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function startAndroidNativeLoop(
+  kind: "ringtone" | "dialtone",
+  volumePercent: number
+): boolean {
+  const bridge = getNativeBridge();
+  if (!bridge?.startNativeLoop) return false;
+  try {
+    bridge.startNativeLoop(kind, Math.max(0, Math.min(100, Math.round(volumePercent))));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function stopAndroidNativeLoop(
+  kind: "ringtone" | "dialtone" | "all"
+): void {
+  const bridge = getNativeBridge();
+  if (!bridge?.stopNativeLoop) return;
+  try {
+    bridge.stopNativeLoop(kind);
+  } catch {
+    // Игнорируем
   }
 }
 
@@ -389,17 +486,20 @@ export function consumeAndroidPendingCallAction(): AndroidCallNotificationAction
       action?: string;
       roomId?: string;
       callerPubkey?: string;
+      peerId?: string;
     };
     if (
       parsed.action === "toggle_mute" ||
       parsed.action === "leave_call" ||
       parsed.action === "answer_incoming_call" ||
-      parsed.action === "reject_incoming_call"
+      parsed.action === "reject_incoming_call" ||
+      parsed.action === "open_dm_chat"
     ) {
       return {
         action: parsed.action,
         roomId: parsed.roomId,
         callerPubkey: parsed.callerPubkey,
+        peerId: parsed.peerId,
       };
     }
     return null;
@@ -418,18 +518,21 @@ export function subscribeAndroidCallNotificationActions(
         action?: string;
         roomId?: string;
         callerPubkey?: string;
+        peerId?: string;
       }>
     ).detail;
     if (
       detail?.action === "toggle_mute" ||
       detail?.action === "leave_call" ||
       detail?.action === "answer_incoming_call" ||
-      detail?.action === "reject_incoming_call"
+      detail?.action === "reject_incoming_call" ||
+      detail?.action === "open_dm_chat"
     ) {
       handler({
         action: detail.action,
         roomId: detail.roomId,
         callerPubkey: detail.callerPubkey,
+        peerId: detail.peerId,
       });
     }
   };

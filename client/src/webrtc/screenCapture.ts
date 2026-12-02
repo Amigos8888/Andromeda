@@ -345,7 +345,7 @@ export async function applyLockedTrackConstraints(
   const exactConstraints: ChromiumVideoTrackConstraints = {
     width: { exact: target.width },
     height: { exact: target.height },
-    frameRate: { ideal: config.fps, min: config.fps },
+    frameRate: { ideal: config.fps, max: config.fps },
     resizeMode: "none",
   };
 
@@ -356,7 +356,7 @@ export async function applyLockedTrackConstraints(
     const idealConstraints: ChromiumVideoTrackConstraints = {
       width: { ideal: target.width },
       height: { ideal: target.height },
-      frameRate: { ideal: config.fps, min: Math.min(30, config.fps) },
+      frameRate: { ideal: config.fps, max: config.fps },
       resizeMode: "none",
     };
     try {
@@ -403,16 +403,17 @@ export async function captureScreenStream(
   const safeConfig = sanitizeStreamConfig(config);
   const preTarget = resolveLockedTargetDimensions(safeConfig.resolution);
 
+  // Спецификация W3C и WebView2/Chromium запрещают свойство `min` в getDisplayMedia — используем только ideal/max
   const videoConstraints: ChromiumVideoTrackConstraints =
     safeConfig.resolution === "native"
       ? {
-          frameRate: { ideal: safeConfig.fps, min: safeConfig.fps },
+          frameRate: { ideal: safeConfig.fps, max: safeConfig.fps },
           resizeMode: "none",
         }
       : {
-          width: { ideal: preTarget.width },
-          height: { ideal: preTarget.height },
-          frameRate: { ideal: safeConfig.fps, min: safeConfig.fps },
+          width: { ideal: preTarget.width, max: preTarget.width },
+          height: { ideal: preTarget.height, max: preTarget.height },
+          frameRate: { ideal: safeConfig.fps, max: safeConfig.fps },
           resizeMode: "none",
         };
 

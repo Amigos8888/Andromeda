@@ -255,7 +255,7 @@ export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
   pttVkCode: 0x56, // V
   pttKeyLabel: "V",
   pttReleaseDelayMs: 160,
-  uiSoundsVolume: 80,
+  uiSoundsVolume: 100,
   uiSoundsMuted: false,
 };
 

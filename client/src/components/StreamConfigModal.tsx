@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AppWindow,
   Cpu,
+  Loader2,
   Monitor,
   RefreshCw,
   Volume2,
@@ -46,6 +47,20 @@ export function StreamConfigModal() {
     windows: [],
   });
   const [loadingSources, setLoadingSources] = useState(false);
+  const [startingStream, setStartingStream] = useState(false);
+  const startingRef = useRef(false);
+
+  const handleStartClick = async () => {
+    if (startingRef.current) return;
+    startingRef.current = true;
+    setStartingStream(true);
+    try {
+      await startScreenShare(config);
+    } finally {
+      startingRef.current = false;
+      setStartingStream(false);
+    }
+  };
 
   const refreshSources = async () => {
     setLoadingSources(true);
@@ -357,18 +372,29 @@ export function StreamConfigModal() {
         <div className="flex shrink-0 items-center justify-end gap-2 border-t border-white/[0.06] px-5 py-3.5">
           <button
             type="button"
+            disabled={startingStream}
             onClick={() => setOpen(false)}
-            className="rounded-xl px-4 py-2 text-xs font-medium text-zinc-400 transition hover:bg-white/[0.05] hover:text-zinc-200"
+            className="rounded-xl px-4 py-2 text-xs font-medium text-zinc-400 transition hover:bg-white/[0.05] hover:text-zinc-200 disabled:opacity-50"
           >
             Отмена
           </button>
           <button
             type="button"
-            onClick={() => void startScreenShare(config)}
-            className="inline-flex items-center gap-2 rounded-xl bg-[#3b82f6] px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500"
+            disabled={startingStream}
+            onClick={() => void handleStartClick()}
+            className="inline-flex items-center gap-2 rounded-xl bg-[#3b82f6] px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
           >
-            <Zap className="h-3.5 w-3.5" />
-            Выбрать окно и начать стрим
+            {startingStream ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Выбор окна...
+              </>
+            ) : (
+              <>
+                <Zap className="h-3.5 w-3.5" />
+                Выбрать окно и начать стрим
+              </>
+            )}
           </button>
         </div>
       </div>

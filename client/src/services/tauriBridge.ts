@@ -329,6 +329,39 @@ export async function savePersistentAppConfig(
   }
 }
 
+export interface NotificationOpenChatEvent {
+  channelKey: string;
+}
+
+export async function showSystemNotification(params: {
+  title: string;
+  body: string;
+  channelKey: string;
+  silent?: boolean;
+}): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("show_system_notification", {
+      title: params.title,
+      body: params.body,
+      channelKey: params.channelKey,
+      silent: Boolean(params.silent),
+    });
+  } catch (err) {
+    console.warn("[Notification] showSystemNotification skipped:", err);
+    return false;
+  }
+}
+
+export async function onNotificationOpenChat(
+  handler: (payload: NotificationOpenChatEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<NotificationOpenChatEvent>("notification-open-chat", (event) =>
+    handler(event.payload)
+  );
+}
+
 export async function isMainWindowForeground(): Promise<boolean> {
   if (!isTauriRuntime()) return !document.hidden && document.hasFocus();
   return invoke<boolean>("is_main_window_foreground");

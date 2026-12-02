@@ -53,6 +53,15 @@ const ICE_RESTART_MIN_COOLDOWN_MS = 4_000;
 const MAX_ICE_RESTART_ATTEMPTS = 5;
 const NETWORK_CHANGE_SETTLE_MS = 650;
 const POLITE_INITIAL_OFFER_FALLBACK_MS = 1_100;
+const POLITE_DM_OFFER_FALLBACK_MS = 1_500;
+const DM_CONNECT_TIMEOUT_MS = 9_000;
+
+export type DmConnectionState =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "relay_fallback"
+  | "failed";
 
 interface NetworkInformationLike extends EventTarget {
   type?: string;
@@ -84,6 +93,11 @@ function peerKey(peerId: string): string {
   return peerId.trim().toLowerCase();
 }
 
+function dmSessionKey(peerId: string, remoteDeviceId?: string): string {
+  const dev = remoteDeviceId?.trim() || "default";
+  return `${peerKey(peerId)}::${dev}`;
+}
+
 export interface MeshManagerCallbacks {
   onPeerMetaChange: (peerId: string, meta: PeerConnectionMeta) => void;
   onRemoteScreenAdded: (screen: RemoteScreenStream) => void;
@@ -98,12 +112,14 @@ export interface MeshManagerCallbacks {
     objectUrl?: string
   ) => void;
   onDmReadyChange: (peerId: string, ready: boolean) => void;
+  onDmStateChange?: (peerId: string, state: DmConnectionState) => void;
 }
 
 interface ManagedPeer {
   peerId: string;
   peerName: string;
   remoteDeviceId?: string;
+  dmMapKey?: string;
   scope: SignalScope;
   roomId?: string;
   pc: RTCPeerConnection;
@@ -130,6 +146,8 @@ interface ManagedPeer {
   lastIceRestartAt: number;
   iceRestartStartedAt: number | null;
   initialOfferFallbackTimer: number | null;
+  dmConnectTimeoutTimer: number | null;
+  dmRelayFallbackTried: boolean;
   outboundStatsSnapshot: StatsSnapshot | null;
   inboundStatsSnapshot: StatsSnapshot | null;
 }
@@ -221,7 +239,7 @@ export class WebRtcMeshManager {
     }
   }
 
-  public buildIceConfiguration(): RTCConfiguration {
+  public buildIceConfiguration(forceRelayOverride = false): RTCConfiguration {
     const iceServers: RTCIceServer[] = [...DEFAULT_STUN_SERVERS];
     let hasCustomTurn = false;
 
@@ -229,7 +247,7 @@ export class WebRtcMeshManager {
     const net = this.networkSettings ?? DEFAULT_NETWORK_SETTINGS;
     const rawTurnUrls =
       net.turnUrls.trim() ||
-      (net.turnEnabled ? DEFAULT_NETWORK_SETTINGS.turnUrls : "");
+      (net.turnEnabled || forceRelayOverride ? DEFAULT_NETWORK_SETTINGS.turnUrls : "");
     const effectiveUsername =
       net.turnUrls.trim().length > 0
         ? net.turnUsername.trim()
@@ -239,7 +257,7 @@ export class WebRtcMeshManager {
         ? net.turnCredential.trim()
         : DEFAULT_NETWORK_SETTINGS.turnCredential;
 
-    if ((net.turnEnabled || net.forceRelay) && rawTurnUrls.length > 0) {
+    if ((net.turnEnabled || net.forceRelay || forceRelayOverride) && rawTurnUrls.length > 0) {
       const parsedUrls = rawTurnUrls
         .split(/[\n,;]+/)
         .map((s) => s.trim().replace(/^['"]+|['"]+$/g, ""))
@@ -265,11 +283,11 @@ export class WebRtcMeshManager {
       }
     }
 
-    const useRelayOnly = net.forceRelay && hasCustomTurn;
+    const useRelayOnly = (net.forceRelay || forceRelayOverride) && hasCustomTurn;
 
     return {
       iceServers,
-      iceCandidatePoolSize: 6,
+      iceCandidatePoolSize: 2,
       bundlePolicy: "max-bundle",
       rtcpMuxPolicy: "require",
       iceTransportPolicy: useRelayOnly ? "relay" : "all",
@@ -279,21 +297,34 @@ export class WebRtcMeshManager {
   private earlyIceKey(
     scope: SignalScope,
     roomId: string | undefined,
-    peerId: string
+    peerId: string,
+    remoteDeviceId?: string
   ): string {
-    return `${scope}:${roomId ?? ""}:${peerKey(peerId)}`;
+    return `${scope}:${roomId ?? ""}:${peerKey(peerId)}:${remoteDeviceId?.trim() || ""}`;
   }
 
   private takeEarlyIceCandidates(
     scope: SignalScope,
     roomId: string | undefined,
-    peerId: string
+    peerId: string,
+    remoteDeviceId?: string
   ): RTCIceCandidateInit[] {
-    const key = this.earlyIceKey(scope, roomId, peerId);
-    const list = this.earlyIceCandidates.get(key);
-    if (!list || list.length === 0) return [];
-    this.earlyIceCandidates.delete(key);
-    return list;
+    const combined: RTCIceCandidateInit[] = [];
+    if (remoteDeviceId?.trim()) {
+      const devKey = this.earlyIceKey(scope, roomId, peerId, remoteDeviceId);
+      const devList = this.earlyIceCandidates.get(devKey);
+      if (devList && devList.length > 0) {
+        this.earlyIceCandidates.delete(devKey);
+        combined.push(...devList);
+      }
+    }
+    const genericKey = this.earlyIceKey(scope, roomId, peerId, undefined);
+    const genericList = this.earlyIceCandidates.get(genericKey);
+    if (genericList && genericList.length > 0) {
+      this.earlyIceCandidates.delete(genericKey);
+      combined.push(...genericList);
+    }
+    return combined;
   }
 
   /**
@@ -660,49 +691,122 @@ export class WebRtcMeshManager {
     }
   }
 
+  private findDmPeersForUser(peerId: string): ManagedPeer[] {
+    const targetKey = peerKey(peerId);
+    const out: ManagedPeer[] = [];
+    for (const peer of this.dmPeers.values()) {
+      if (peerKey(peer.peerId) === targetKey) {
+        out.push(peer);
+      }
+    }
+    return out;
+  }
+
+  private bindDmPeerDeviceId(peer: ManagedPeer, remoteDeviceId?: string): void {
+    const cleanDev = remoteDeviceId?.trim();
+    if (!cleanDev || peer.scope !== "dm") return;
+    if (peer.remoteDeviceId === cleanDev) return;
+
+    const oldMapKey = peer.dmMapKey;
+    const newMapKey = dmSessionKey(peer.peerId, cleanDev);
+    peer.remoteDeviceId = cleanDev;
+    peer.dmMapKey = newMapKey;
+    if (oldMapKey && oldMapKey !== newMapKey && this.dmPeers.get(oldMapKey) === peer) {
+      this.dmPeers.delete(oldMapKey);
+    }
+    this.dmPeers.set(newMapKey, peer);
+  }
+
   public ensureDmConnection(
     peerId: string,
     peerName: string,
-    initiateSignal = true
+    initiateSignal = true,
+    remoteDeviceId?: string,
+    forceReconnect = false
   ): void {
     if (peerId.toLowerCase() === this.localUserId.toLowerCase()) return;
 
-    const key = peerKey(peerId);
-    const existing = this.dmPeers.get(key);
-    if (
-      existing &&
-      existing.pc.connectionState !== "failed" &&
-      existing.pc.connectionState !== "closed"
-    ) {
-      return;
-    }
+    const cleanDeviceId = remoteDeviceId?.trim() || undefined;
 
-    if (existing) {
-      this.teardownPeer(existing);
-      this.dmPeers.delete(key);
+    if (forceReconnect) {
+      for (const existing of this.findDmPeersForUser(peerId)) {
+        if (cleanDeviceId && existing.remoteDeviceId && existing.remoteDeviceId !== cleanDeviceId) {
+          continue;
+        }
+        this.teardownPeer(existing);
+        if (existing.dmMapKey) {
+          this.dmPeers.delete(existing.dmMapKey);
+        }
+      }
+      this.callbacks?.onDmReadyChange(peerId, false);
+    } else if (cleanDeviceId) {
+      const exactKey = dmSessionKey(peerId, cleanDeviceId);
+      const exact = this.dmPeers.get(exactKey);
+      if (
+        exact &&
+        exact.pc.connectionState !== "failed" &&
+        exact.pc.connectionState !== "closed"
+      ) {
+        if (
+          !exact.dataSession?.isOpen() &&
+          !exact.polite &&
+          exact.pc.signalingState === "stable"
+        ) {
+          void this.enqueueSignaling(exact, () => this.negotiateOffer(exact, false));
+        }
+        return;
+      }
+      if (exact) {
+        this.teardownPeer(exact);
+        this.dmPeers.delete(exactKey);
+      }
+    } else {
+      const existingList = this.findDmPeersForUser(peerId);
+      const anyOpen = existingList.some((p) => p.dataSession?.isOpen());
+      if (anyOpen) {
+        this.callbacks?.onDmReadyChange(peerId, true);
+        this.callbacks?.onDmStateChange?.(peerId, "connected");
+        return;
+      }
+      const anyActive = existingList.some(
+        (p) =>
+          p.pc.connectionState !== "failed" &&
+          p.pc.connectionState !== "closed"
+      );
+      if (anyActive) {
+        return;
+      }
+      for (const stale of existingList) {
+        this.teardownPeer(stale);
+        if (stale.dmMapKey) {
+          this.dmPeers.delete(stale.dmMapKey);
+        }
+      }
     }
 
     if (initiateSignal) {
-      nostrSignaling.sendDirect(peerId, {
-        type: "dm_peer_request",
-        from: {
-          userId: this.localUserId,
-          nickname: this.localNickname,
-          avatarColor: this.localAvatarColor,
-          nostrPubkey: this.localNostrPubkey,
+      nostrSignaling.sendDirect(
+        peerId,
+        {
+          type: "dm_peer_request",
+          from: {
+            userId: this.localUserId,
+            nickname: this.localNickname,
+            avatarColor: this.localAvatarColor,
+            nostrPubkey: this.localNostrPubkey,
+          },
         },
-      });
+        undefined,
+        cleanDeviceId
+      );
     }
 
-    this.createPeerConnection("dm", peerId, peerName, undefined);
+    this.callbacks?.onDmStateChange?.(peerId, "connecting");
+    this.createPeerConnection("dm", peerId, peerName, undefined, cleanDeviceId);
   }
 
   public isDmConnected(peerId: string): boolean {
-    const key = peerKey(peerId);
-    const callPeer = this.callPeers.get(key);
-    if (callPeer?.dataSession?.isOpen()) return true;
-    const dmPeer = this.dmPeers.get(key);
-    return Boolean(dmPeer?.dataSession?.isOpen());
+    return this.resolveDirectDataSessions(peerId).length > 0;
   }
 
   public sendChatText(channelKey: string, text: string): ChatMessage | null {
@@ -725,11 +829,13 @@ export class WebRtcMeshManager {
         peer.dataSession?.sendTextMessage(payload);
       }
     } else {
-      const targetSession = this.resolveDirectDataSession(channelKey);
-      if (!targetSession) {
+      const targetSessions = this.resolveDirectDataSessions(channelKey);
+      if (targetSessions.length === 0) {
         return null;
       }
-      targetSession.sendTextMessage(payload);
+      for (const session of targetSessions) {
+        session.sendTextMessage(payload);
+      }
     }
 
     return {
@@ -760,10 +866,7 @@ export class WebRtcMeshManager {
         }
       }
     } else {
-      const dmSession = this.resolveDirectDataSession(channelKey);
-      if (dmSession) {
-        sessions.push(dmSession);
-      }
+      sessions.push(...this.resolveDirectDataSessions(channelKey));
     }
 
     if (sessions.length === 0) {
@@ -851,13 +954,22 @@ export class WebRtcMeshManager {
       }
     }
 
-    const peer = this.getOrCreatePeerForSignal(scope, fromId, roomId);
+    const peer = this.getOrCreatePeerForSignal(
+      scope,
+      fromId,
+      roomId,
+      fromDeviceId
+    );
     if (!peer) return;
     if (fromDeviceId) {
-      if (peer.remoteDeviceId && peer.remoteDeviceId !== fromDeviceId) {
-        return;
+      if (scope === "call") {
+        if (peer.remoteDeviceId && peer.remoteDeviceId !== fromDeviceId) {
+          return;
+        }
+        peer.remoteDeviceId = fromDeviceId;
+      } else {
+        this.bindDmPeerDeviceId(peer, fromDeviceId);
       }
-      peer.remoteDeviceId = fromDeviceId;
     }
     await this.enqueueSignaling(peer, () =>
       this.processRemoteDescription(peer, sdp)
@@ -874,13 +986,17 @@ export class WebRtcMeshManager {
     if (fromId.trim().toLowerCase() === this.localUserId.trim().toLowerCase()) {
       return;
     }
-    const peer = this.getPeerByScope(scope, fromId, roomId);
+    const peer = this.getPeerByScope(scope, fromId, roomId, fromDeviceId);
     if (!peer) return;
     if (fromDeviceId) {
-      if (peer.remoteDeviceId && peer.remoteDeviceId !== fromDeviceId) {
-        return;
+      if (scope === "call") {
+        if (peer.remoteDeviceId && peer.remoteDeviceId !== fromDeviceId) {
+          return;
+        }
+        peer.remoteDeviceId = fromDeviceId;
+      } else {
+        this.bindDmPeerDeviceId(peer, fromDeviceId);
       }
-      peer.remoteDeviceId = fromDeviceId;
     }
     await this.enqueueSignaling(peer, () =>
       this.processRemoteDescription(peer, sdp)
@@ -910,22 +1026,26 @@ export class WebRtcMeshManager {
       usernameFragment: c.usernameFragment ?? undefined,
     }));
 
-    const peer = this.getPeerByScope(scope, fromId, roomId);
+    const peer = this.getPeerByScope(scope, fromId, roomId, fromDeviceId);
     if (!peer) {
       // Пир ещё не создан (например, идёт getUserMedia или Offer в пути) —
       // буферизуем в изолированную очередь, НЕ создавая преждевременный RTCPeerConnection без микрофона
-      const earlyKey = this.earlyIceKey(scope, roomId, fromId);
+      const earlyKey = this.earlyIceKey(scope, roomId, fromId, fromDeviceId);
       const existing = this.earlyIceCandidates.get(earlyKey) ?? [];
       existing.push(...normalizedBatch);
       this.earlyIceCandidates.set(earlyKey, existing);
       return;
     }
     if (
+      scope === "call" &&
       fromDeviceId &&
       peer.remoteDeviceId &&
       peer.remoteDeviceId !== fromDeviceId
     ) {
       return;
+    }
+    if (scope === "dm" && fromDeviceId) {
+      this.bindDmPeerDeviceId(peer, fromDeviceId);
     }
 
     for (const init of normalizedBatch) {
@@ -1063,19 +1183,21 @@ export class WebRtcMeshManager {
     this.dmPeers.clear();
   }
 
-  private resolveDirectDataSession(
-    peerId: string
-  ): P2PDataChannelSession | null {
-    const key = peerKey(peerId);
-    const dmPeer = this.dmPeers.get(key);
-    if (dmPeer?.dataSession?.isOpen()) {
-      return dmPeer.dataSession;
+  private resolveDirectDataSessions(peerId: string): P2PDataChannelSession[] {
+    const sessions: P2PDataChannelSession[] = [];
+    for (const dmPeer of this.findDmPeersForUser(peerId)) {
+      if (dmPeer.dataSession?.isOpen()) {
+        sessions.push(dmPeer.dataSession);
+      }
     }
-    const callPeer = this.callPeers.get(key);
-    if (callPeer?.dataSession?.isOpen()) {
-      return callPeer.dataSession;
+    const callPeer = this.callPeers.get(peerKey(peerId));
+    if (
+      callPeer?.dataSession?.isOpen() &&
+      !sessions.includes(callPeer.dataSession)
+    ) {
+      sessions.push(callPeer.dataSession);
     }
-    return null;
+    return sessions;
   }
 
   private ensureCallPeer(
@@ -1099,7 +1221,8 @@ export class WebRtcMeshManager {
   private getPeerByScope(
     scope: SignalScope,
     peerId: string,
-    roomId?: string
+    roomId?: string,
+    fromDeviceId?: string
   ): ManagedPeer | undefined {
     const key = peerKey(peerId);
     if (scope === "call") {
@@ -1107,13 +1230,29 @@ export class WebRtcMeshManager {
       if (peer && peer.roomId === roomId) return peer;
       return undefined;
     }
-    return this.dmPeers.get(key);
+    const cleanDev = fromDeviceId?.trim();
+    if (cleanDev) {
+      const exact = this.dmPeers.get(dmSessionKey(peerId, cleanDev));
+      if (exact) return exact;
+      // Если мы были инициатором без знания remoteDeviceId, привязываем pending-соединение
+      const unbound = this.dmPeers.get(dmSessionKey(peerId, undefined));
+      if (unbound && !unbound.remoteDeviceId) {
+        this.bindDmPeerDeviceId(unbound, cleanDev);
+        return unbound;
+      }
+      return undefined;
+    }
+    return (
+      this.dmPeers.get(dmSessionKey(peerId, undefined)) ??
+      this.findDmPeersForUser(peerId)[0]
+    );
   }
 
   private getOrCreatePeerForSignal(
     scope: SignalScope,
     peerId: string,
-    roomId?: string
+    roomId?: string,
+    fromDeviceId?: string
   ): ManagedPeer | null {
     if (scope === "call") {
       if (!this.activeRoomId || roomId !== this.activeRoomId) {
@@ -1122,14 +1261,26 @@ export class WebRtcMeshManager {
       return this.ensureCallPeer(roomId, peerId, peerId.split("#")[0] ?? peerId);
     }
 
-    const key = peerKey(peerId);
-    const existing = this.dmPeers.get(key);
-    if (existing) return existing;
+    const existing = this.getPeerByScope("dm", peerId, undefined, fromDeviceId);
+    if (
+      existing &&
+      existing.pc.connectionState !== "failed" &&
+      existing.pc.connectionState !== "closed"
+    ) {
+      return existing;
+    }
+    if (existing) {
+      this.teardownPeer(existing);
+      if (existing.dmMapKey) {
+        this.dmPeers.delete(existing.dmMapKey);
+      }
+    }
     return this.createPeerConnection(
       "dm",
       peerId,
       peerId.split("#")[0] ?? peerId,
-      undefined
+      undefined,
+      fromDeviceId
     );
   }
 
@@ -1226,16 +1377,27 @@ export class WebRtcMeshManager {
     scope: SignalScope,
     peerId: string,
     peerName: string,
-    roomId?: string
+    roomId?: string,
+    remoteDeviceId?: string
   ): ManagedPeer {
-    const iceConfig = this.buildIceConfiguration();
+    const iceConfig = this.buildIceConfiguration(false);
     const pc = new RTCPeerConnection(iceConfig);
     const polite = this.computeIsPolite(peerId);
-    const earlyCandidates = this.takeEarlyIceCandidates(scope, roomId, peerId);
+    const cleanDeviceId = remoteDeviceId?.trim() || undefined;
+    const earlyCandidates = this.takeEarlyIceCandidates(
+      scope,
+      roomId,
+      peerId,
+      cleanDeviceId
+    );
+    const mapKey =
+      scope === "dm" ? dmSessionKey(peerId, cleanDeviceId) : undefined;
 
     const managed: ManagedPeer = {
       peerId,
       peerName,
+      remoteDeviceId: cleanDeviceId,
+      dmMapKey: mapKey,
       scope,
       roomId,
       pc,
@@ -1262,6 +1424,8 @@ export class WebRtcMeshManager {
       lastIceRestartAt: 0,
       iceRestartStartedAt: null,
       initialOfferFallbackTimer: null,
+      dmConnectTimeoutTimer: null,
+      dmRelayFallbackTried: false,
       outboundStatsSnapshot: null,
       inboundStatsSnapshot: null,
     };
@@ -1269,8 +1433,8 @@ export class WebRtcMeshManager {
     const key = peerKey(peerId);
     if (scope === "call") {
       this.callPeers.set(key, managed);
-    } else {
-      this.dmPeers.set(key, managed);
+    } else if (mapKey) {
+      this.dmPeers.set(mapKey, managed);
     }
 
     if (!polite) {
@@ -1303,7 +1467,8 @@ export class WebRtcMeshManager {
         nostrSignaling.flushIceCandidates(
           managed.scope,
           managed.roomId,
-          managed.peerId
+          managed.peerId,
+          managed.remoteDeviceId
         );
         return;
       }
@@ -1344,7 +1509,11 @@ export class WebRtcMeshManager {
     // Impolite-пир сразу отправляет Offer; Polite-пир ждёт Offer (с резервным таймером на случай потери пакета).
     if (!polite) {
       void this.enqueueSignaling(managed, () => this.negotiateOffer(managed));
-    } else if (scope === "call") {
+    } else {
+      const fallbackDelay =
+        scope === "call"
+          ? POLITE_INITIAL_OFFER_FALLBACK_MS
+          : POLITE_DM_OFFER_FALLBACK_MS;
       managed.initialOfferFallbackTimer = window.setTimeout(() => {
         managed.initialOfferFallbackTimer = null;
         if (
@@ -1356,10 +1525,77 @@ export class WebRtcMeshManager {
             this.negotiateOffer(managed)
           );
         }
-      }, POLITE_INITIAL_OFFER_FALLBACK_MS);
+      }, fallbackDelay);
+    }
+
+    if (scope === "dm") {
+      this.armDmConnectTimeout(managed);
     }
 
     return managed;
+  }
+
+  private clearDmConnectTimeout(peer: ManagedPeer): void {
+    if (peer.dmConnectTimeoutTimer !== null) {
+      window.clearTimeout(peer.dmConnectTimeoutTimer);
+      peer.dmConnectTimeoutTimer = null;
+    }
+  }
+
+  private armDmConnectTimeout(peer: ManagedPeer): void {
+    if (peer.scope !== "dm") return;
+    this.clearDmConnectTimeout(peer);
+
+    peer.dmConnectTimeoutTimer = window.setTimeout(() => {
+      peer.dmConnectTimeoutTimer = null;
+      if (peer.pc.signalingState === "closed") return;
+      if (peer.dataSession?.isOpen() || this.isDmConnected(peer.peerId)) return;
+
+      if (!peer.dmRelayFallbackTried) {
+        peer.dmRelayFallbackTried = true;
+        this.callbacks?.onDmStateChange?.(peer.peerId, "relay_fallback");
+        blackBox.logEvent(
+          "WEBRTC_DM_TURN_FALLBACK",
+          {
+            peerId: peer.peerId,
+            iceState: peer.pc.iceConnectionState,
+            connState: peer.pc.connectionState,
+          },
+          true
+        );
+
+        // Переводим зависшее DM-соединение на гарантированный TURN-релей и делаем ICE Restart
+        const relayCfg = this.buildIceConfiguration(true);
+        if (relayCfg.iceTransportPolicy === "relay") {
+          try {
+            peer.pc.setConfiguration(relayCfg);
+          } catch {
+            // Некоторые версии WebView игнорируют смену policy — всё равно делаем ICE Restart
+          }
+        }
+        if (!peer.pc.remoteDescription) {
+          nostrSignaling.sendDirect(
+            peer.peerId,
+            {
+              type: "dm_peer_request",
+              from: {
+                userId: this.localUserId,
+                nickname: this.localNickname,
+                avatarColor: this.localAvatarColor,
+                nostrPubkey: this.localNostrPubkey,
+              },
+            },
+            undefined,
+            peer.remoteDeviceId
+          );
+        }
+        void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true));
+        this.armDmConnectTimeout(peer);
+      } else if (!this.isDmConnected(peer.peerId)) {
+        this.callbacks?.onDmStateChange?.(peer.peerId, "failed");
+        this.callbacks?.onDmReadyChange(peer.peerId, false);
+      }
+    }, DM_CONNECT_TIMEOUT_MS);
   }
 
   private bindDataChannel(peer: ManagedPeer, dc: RTCDataChannel): void {
@@ -1403,8 +1639,10 @@ export class WebRtcMeshManager {
     peer.dataSession = session;
 
     dc.onopen = () => {
+      this.clearDmConnectTimeout(peer);
       if (peer.scope === "dm") {
         this.callbacks?.onDmReadyChange(peer.peerId, true);
+        this.callbacks?.onDmStateChange?.(peer.peerId, "connected");
       }
       if (peer.scope === "call" && this.localScreenStream) {
         session.sendStreamMeta(
@@ -1416,7 +1654,11 @@ export class WebRtcMeshManager {
 
     dc.onclose = () => {
       if (peer.scope === "dm") {
-        this.callbacks?.onDmReadyChange(peer.peerId, false);
+        const stillOpen = this.isDmConnected(peer.peerId);
+        this.callbacks?.onDmReadyChange(peer.peerId, stillOpen);
+        if (!stillOpen) {
+          this.callbacks?.onDmStateChange?.(peer.peerId, "failed");
+        }
       }
     };
   }
@@ -1701,7 +1943,8 @@ export class WebRtcMeshManager {
       const earlyCandidates = this.takeEarlyIceCandidates(
         peer.scope,
         peer.roomId,
-        peer.peerId
+        peer.peerId,
+        peer.remoteDeviceId
       );
       const queued = [...earlyCandidates, ...peer.pendingIceCandidates.splice(0)];
       if (queued.length > 0) {
@@ -2313,6 +2556,7 @@ export class WebRtcMeshManager {
   }
 
   private teardownPeer(peer: ManagedPeer): void {
+    this.clearDmConnectTimeout(peer);
     if (peer.initialOfferFallbackTimer !== null) {
       window.clearTimeout(peer.initialOfferFallbackTimer);
       peer.initialOfferFallbackTimer = null;

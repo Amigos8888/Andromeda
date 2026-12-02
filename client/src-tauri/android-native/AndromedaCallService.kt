@@ -38,8 +38,11 @@ class AndromedaCallService : Service() {
         const val CHANNEL_ID_ONLINE = "andromeda_background_online"
         const val CHANNEL_ID_CALL = "andromeda_voice_call"
         const val CHANNEL_ID_INCOMING_CALL = "andromeda_incoming_call_v1"
+        const val CHANNEL_ID_MESSAGES = "andromeda_messages_v1"
+        const val CHANNEL_ID_MESSAGES_SILENT = "andromeda_messages_silent_v1"
         const val NOTIFICATION_ID = 4242
         const val INCOMING_CALL_NOTIFICATION_ID = 4243
+        const val MESSAGE_NOTIFICATION_BASE_ID = 5000
 
         const val MODE_ONLINE = "online"
         const val MODE_IN_CALL = "in_call"
@@ -50,6 +53,7 @@ class AndromedaCallService : Service() {
         const val ACTION_LEAVE_CALL = "app.sparta.messenger.action.CALL_LEAVE_CALL"
         const val ACTION_ANSWER_INCOMING_CALL = "app.sparta.messenger.action.ANSWER_INCOMING_CALL"
         const val ACTION_REJECT_INCOMING_CALL = "app.sparta.messenger.action.REJECT_INCOMING_CALL"
+        const val ACTION_OPEN_DM_CHAT = "app.sparta.messenger.action.OPEN_DM_CHAT"
         const val ACTION_UI_ATTACHED = "app.sparta.messenger.action.UI_ATTACHED"
         const val ACTION_UI_DETACHED = "app.sparta.messenger.action.UI_DETACHED"
 
@@ -63,6 +67,7 @@ class AndromedaCallService : Service() {
         const val EXTRA_ROOM_ID = "extra_room_id"
         const val EXTRA_CALLER_NAME = "extra_caller_name"
         const val EXTRA_CALLER_PUBKEY = "extra_caller_pubkey"
+        const val EXTRA_CHAT_PEER_ID = "extra_chat_peer_id"
 
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
         private const val SCREEN_WAKE_LOCK_TIMEOUT_MS = 10_000L
@@ -351,6 +356,121 @@ class AndromedaCallService : Service() {
             }
         }
 
+        fun ensureMessageChannels(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+
+            if (manager.getNotificationChannel(CHANNEL_ID_MESSAGES) == null) {
+                val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                val audioAttrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+
+                val msgChannel = NotificationChannel(
+                    CHANNEL_ID_MESSAGES,
+                    "Сообщения Andromeda",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Входящие сообщения и файлы с текстом, звуком и вибрацией"
+                    setSound(soundUri, audioAttrs)
+                    enableVibration(true)
+                    vibrationPattern = longArrayOf(0L, 180L, 90L, 180L)
+                    enableLights(true)
+                    setShowBadge(true)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
+                try {
+                    manager.createNotificationChannel(msgChannel)
+                } catch (_: Throwable) {
+                    // Игнорируем
+                }
+            }
+
+            if (manager.getNotificationChannel(CHANNEL_ID_MESSAGES_SILENT) == null) {
+                val silentChannel = NotificationChannel(
+                    CHANNEL_ID_MESSAGES_SILENT,
+                    "Сообщения Andromeda (без звука)",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Входящие сообщения без звукового сигнала"
+                    setSound(null, null)
+                    enableVibration(false)
+                    setShowBadge(true)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
+                try {
+                    manager.createNotificationChannel(silentChannel)
+                } catch (_: Throwable) {
+                    // Игнорируем
+                }
+            }
+        }
+
+        fun showMessageNotification(
+            context: Context,
+            peerId: String,
+            senderName: String,
+            bodyText: String,
+            playSound: Boolean,
+        ): Boolean {
+            ensureMessageChannels(context)
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return false
+
+            val safeSender = senderName.trim().ifEmpty { "Новое сообщение" }
+            val safeBody = bodyText.trim().ifEmpty { "Новое сообщение" }
+            val safePeer = peerId.trim()
+            val notifId = MESSAGE_NOTIFICATION_BASE_ID +
+                ((safePeer.lowercase().hashCode() and 0x7FFFFFFF) % 4000)
+
+            val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                action = ACTION_OPEN_DM_CHAT
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                putExtra(EXTRA_CHAT_PEER_ID, safePeer)
+            }
+            val openPendingIntent = PendingIntent.getActivity(
+                context,
+                notifId,
+                openIntent,
+                piFlags
+            )
+
+            val channelId = if (playSound) CHANNEL_ID_MESSAGES else CHANNEL_ID_MESSAGES_SILENT
+            val builder = NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(safeSender)
+                .setContentText(safeBody)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(safeBody))
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setAutoCancel(true)
+                .setContentIntent(openPendingIntent)
+
+            if (playSound) {
+                val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                builder
+                    .setSound(soundUri)
+                    .setVibrate(longArrayOf(0L, 180L, 90L, 180L))
+            } else {
+                builder.setSilent(true)
+            }
+
+            return try {
+                manager.notify(notifId, builder.build())
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
         fun startOrUpdate(
             context: Context,
             mode: String,
@@ -425,6 +545,7 @@ class AndromedaCallService : Service() {
         super.onCreate()
         ensureNotificationChannels()
         ensureIncomingCallChannel(this)
+        ensureMessageChannels(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -667,6 +788,18 @@ class AndromedaCallService : Service() {
                     if (roomId == null || activeIncomingRoomId == roomId) {
                         dismissIncomingCall(this@AndromedaCallService)
                     }
+                }
+            },
+            onIncomingMessage = { peerId, senderName, bodyText, playSound ->
+                mainHandler.post {
+                    if (isUiAttached) return@post
+                    showMessageNotification(
+                        context = this@AndromedaCallService,
+                        peerId = peerId,
+                        senderName = senderName,
+                        bodyText = bodyText,
+                        playSound = playSound,
+                    )
                 }
             },
             onRelayCountChanged = { connected, total ->

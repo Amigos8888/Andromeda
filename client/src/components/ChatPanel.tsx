@@ -1,5 +1,7 @@
 import {
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
@@ -17,6 +19,7 @@ import {
   PhoneIncoming,
   PhoneMissed,
   PhoneOutgoing,
+  RefreshCw,
   Send,
   X,
 } from "lucide-react";
@@ -38,6 +41,9 @@ interface ChatPanelProps {
   onMobileCall?: () => void;
 }
 
+const INITIAL_VISIBLE_MESSAGES = 40;
+const LOAD_MORE_STEP = 40;
+
 export function ChatPanel({
   mobileFullscreen = false,
   onMobileBack,
@@ -51,10 +57,12 @@ export function ChatPanel({
   const activeChatChannel = useAppStore((s) => s.activeChatChannel);
   const messagesByChannel = useAppStore((s) => s.messagesByChannel);
   const dmReadyPeers = useAppStore((s) => s.dmReadyPeers);
+  const dmConnectionState = useAppStore((s) => s.dmConnectionState);
 
   const setChatOpen = useAppStore((s) => s.setChatOpen);
   const openCallChat = useAppStore((s) => s.openCallChat);
   const openFriendProfile = useAppStore((s) => s.openFriendProfile);
+  const reconnectDmChat = useAppStore((s) => s.reconnectDmChat);
   const sendChatText = useAppStore((s) => s.sendChatText);
   const sendChatFile = useAppStore((s) => s.sendChatFile);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -62,10 +70,18 @@ export function ChatPanel({
   const [draft, setDraft] = useState("");
   const [dragging, setDragging] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
   const [savingFileProgress, setSavingFileProgress] = useState<
     Record<string, number>
   >({});
   const downloadDebounceRef = useRef<Record<string, number>>({});
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollAnchorRef = useRef<{
+    prevScrollHeight: number;
+    prevScrollTop: number;
+  } | null>(null);
+  const prevChannelRef = useRef<string>(activeChatChannel);
+  const prevMessageCountRef = useRef<number>(0);
   const endRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -118,9 +134,77 @@ export function ChatPanel({
 
   const messages = messagesByChannel[activeChatChannel] ?? [];
 
+  // Сбрасываем окно рендера при переключении канала, чтобы открытие длинных DM-чатов было мгновенным
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, activeChatChannel, chatOpen]);
+    setVisibleCount(INITIAL_VISIBLE_MESSAGES);
+    pendingScrollAnchorRef.current = null;
+  }, [activeChatChannel]);
+
+  const visibleMessages = useMemo(
+    () =>
+      messages.length > visibleCount
+        ? messages.slice(messages.length - visibleCount)
+        : messages,
+    [messages, visibleCount]
+  );
+  const hiddenCount = Math.max(0, messages.length - visibleMessages.length);
+
+  const loadEarlierMessages = () => {
+    if (hiddenCount <= 0) return;
+    const container = scrollContainerRef.current;
+    if (container && !pendingScrollAnchorRef.current) {
+      pendingScrollAnchorRef.current = {
+        prevScrollHeight: container.scrollHeight,
+        prevScrollTop: container.scrollTop,
+      };
+    }
+    setVisibleCount((prev) => Math.min(messages.length, prev + LOAD_MORE_STEP));
+  };
+
+  // Сохраняем позицию скролла при подгрузке ранних сообщений вверх
+  useLayoutEffect(() => {
+    const anchor = pendingScrollAnchorRef.current;
+    if (!anchor) return;
+    pendingScrollAnchorRef.current = null;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const delta = container.scrollHeight - anchor.prevScrollHeight;
+    container.scrollTop = Math.max(0, anchor.prevScrollTop + delta);
+  }, [visibleCount, visibleMessages.length]);
+
+  // На открытии/смене канала — мгновенный скролл через rAF без тяжелого smooth-reflow;
+  // при новом сообщении — плавный скролл только если пользователь уже внизу или написал сам.
+  useEffect(() => {
+    const channelChanged = prevChannelRef.current !== activeChatChannel;
+    const prevCount = prevMessageCountRef.current;
+    prevChannelRef.current = activeChatChannel;
+    prevMessageCountRef.current = messages.length;
+
+    if (!chatOpen && !mobileFullscreen) return;
+
+    if (channelChanged || prevCount === 0) {
+      const rafId = window.requestAnimationFrame(() => {
+        const container = scrollContainerRef.current;
+        if (container) {
+          container.scrollTop = container.scrollHeight;
+        }
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+
+    if (messages.length > prevCount) {
+      const container = scrollContainerRef.current;
+      const latest = messages[messages.length - 1];
+      const isSelfLatest = latest?.senderId === profile?.userId;
+      const nearBottom =
+        !container ||
+        container.scrollHeight - container.scrollTop - container.clientHeight < 140;
+      if (isSelfLatest || nearBottom) {
+        endRef.current?.scrollIntoView({ behavior: "smooth" });
+      }
+    }
+    return undefined;
+  }, [messages.length, activeChatChannel, chatOpen, mobileFullscreen, profile?.userId]);
 
   if (!chatOpen && !mobileFullscreen) {
     return null;
@@ -135,6 +219,14 @@ export function ChatPanel({
     ? participants.length > 1
     : Boolean(dmReadyPeers[activeChatChannel]) ||
       meshManager.isDmConnected(activeChatChannel);
+
+  const dmState = !isCallChannel
+    ? (dmConnectionState[activeChatChannel] ??
+        dmConnectionState[activeChatChannel.trim().toLowerCase()] ??
+        "idle")
+    : "idle";
+  const isDmRelayFallback = !isP2pReady && dmState === "relay_fallback";
+  const isDmFailed = !isP2pReady && dmState === "failed";
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -212,37 +304,67 @@ export function ChatPanel({
               </button>
             )}
             {!isCallChannel && targetFriend ? (
-              <button
-                type="button"
-                onClick={() => openFriendProfile(targetFriend.userId)}
-                title={`Открыть профиль ${targetFriend.nickname}`}
-                className="flex min-w-0 items-center gap-2.5 rounded-lg text-left transition hover:opacity-90"
-              >
-                <UserAvatar
-                  nickname={targetFriend.nickname}
-                  avatarColor={targetFriend.avatarColor}
-                  avatarUrl={targetFriend.avatarUrl}
-                  className="h-8 w-8 text-xs"
-                />
+              <div className="flex min-w-0 items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => openFriendProfile(targetFriend.userId)}
+                  title={`Открыть профиль ${targetFriend.nickname}`}
+                  className="shrink-0 rounded-full transition hover:opacity-90"
+                >
+                  <UserAvatar
+                    nickname={targetFriend.nickname}
+                    avatarColor={targetFriend.avatarColor}
+                    avatarUrl={targetFriend.avatarUrl}
+                    className="h-8 w-8 text-xs"
+                  />
+                </button>
                 <div className="min-w-0">
-                  <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                  <button
+                    type="button"
+                    onClick={() => openFriendProfile(targetFriend.userId)}
+                    title={`Открыть профиль ${targetFriend.nickname}`}
+                    className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 text-left transition hover:opacity-90"
+                  >
                     <span className="min-w-0 max-w-full truncate text-xs font-semibold text-zinc-100">
                       {targetFriend.nickname}
                     </span>
                     <CreatorBadge pubkey={targetFriend.nostrPubkey} compact />
-                  </div>
+                  </button>
                   <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-500">
-                    <Lock className="h-3 w-3 shrink-0 text-[#10b981]" />
+                    <Lock
+                      className={`h-3 w-3 shrink-0 ${
+                        isDmFailed
+                          ? "text-amber-400"
+                          : isDmRelayFallback
+                            ? "text-blue-400"
+                            : "text-[#10b981]"
+                      }`}
+                    />
                     <span className="truncate">
                       {isP2pReady
                         ? "P2P DataChannel активен"
-                        : targetFriend.status === "offline"
-                          ? "Друг не в сети"
-                          : "Установка P2P-канала..."}
+                        : isDmRelayFallback
+                          ? "Переключение на TURN-релей..."
+                          : isDmFailed
+                            ? "P2P-канал не установлен"
+                            : targetFriend.status === "offline"
+                              ? "Друг не в сети"
+                              : "Установка P2P-канала..."}
                     </span>
+                    {isDmFailed && (
+                      <button
+                        type="button"
+                        onClick={() => reconnectDmChat(targetFriend.userId)}
+                        title="Повторить установку P2P-канала"
+                        className="inline-flex shrink-0 items-center gap-1 rounded bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-blue-300 transition hover:bg-white/[0.14] hover:text-blue-200"
+                      >
+                        <RefreshCw className="h-2.5 w-2.5" />
+                        <span>Переподключить</span>
+                      </button>
+                    )}
                   </div>
                 </div>
-              </button>
+              </div>
             ) : (
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
@@ -251,14 +373,37 @@ export function ChatPanel({
                   </span>
                 </div>
                 <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-500">
-                  <Lock className="h-3 w-3 shrink-0 text-[#10b981]" />
+                  <Lock
+                    className={`h-3 w-3 shrink-0 ${
+                      isDmFailed
+                        ? "text-amber-400"
+                        : isDmRelayFallback
+                          ? "text-blue-400"
+                          : "text-[#10b981]"
+                    }`}
+                  />
                   <span className="truncate">
                     {isP2pReady
                       ? "P2P DataChannel активен"
                       : isCallChannel
                         ? "Ожидание участников..."
-                        : "Установка P2P-канала..."}
+                        : isDmRelayFallback
+                          ? "Переключение на TURN-релей..."
+                          : isDmFailed
+                            ? "P2P-канал не установлен"
+                            : "Установка P2P-канала..."}
                   </span>
+                  {!isCallChannel && isDmFailed && (
+                    <button
+                      type="button"
+                      onClick={() => reconnectDmChat(activeChatChannel)}
+                      title="Повторить установку P2P-канала"
+                      className="inline-flex shrink-0 items-center gap-1 rounded bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-blue-300 transition hover:bg-white/[0.14] hover:text-blue-200"
+                    >
+                      <RefreshCw className="h-2.5 w-2.5" />
+                      <span>Переподключить</span>
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -297,13 +442,37 @@ export function ChatPanel({
         </div>
 
         {/* Сообщения */}
-        <div className="flex-1 space-y-3 overflow-y-auto px-3.5 py-3">
+        <div
+          ref={scrollContainerRef}
+          onScroll={(e) => {
+            if (
+              hiddenCount > 0 &&
+              e.currentTarget.scrollTop < 60 &&
+              !pendingScrollAnchorRef.current
+            ) {
+              loadEarlierMessages();
+            }
+          }}
+          className="flex-1 space-y-3 overflow-y-auto px-3.5 py-3"
+        >
           {messages.length === 0 ? (
             <div className="mt-10 px-4 text-center text-xs leading-relaxed text-zinc-500">
               Сообщения, скриншоты (<kbd className="rounded bg-white/[0.07] px-1 py-0.5 font-mono text-[10px] text-zinc-300">Ctrl+V</kbd>) и файлы передаются напрямую по шифрованному P2P-каналу без хранения на сервере.
             </div>
           ) : (
-            messages.map((msg) => {
+            <>
+              {hiddenCount > 0 && (
+                <div className="flex justify-center pb-1">
+                  <button
+                    type="button"
+                    onClick={loadEarlierMessages}
+                    className="rounded-full border border-white/[0.08] bg-white/[0.04] px-3 py-1 text-[11px] font-medium text-zinc-300 transition hover:bg-white/[0.09] hover:text-zinc-100"
+                  >
+                    Показать ранние сообщения ({hiddenCount})
+                  </button>
+                </div>
+              )}
+              {visibleMessages.map((msg) => {
               if (msg.callLog) {
                 const isMissed =
                   msg.callLog.outcome === "missed" ||
@@ -409,6 +578,8 @@ export function ChatPanel({
                             <img
                               src={att.url}
                               alt={att.name}
+                              loading="lazy"
+                              decoding="async"
                               className="max-h-44 w-full object-cover transition hover:opacity-90"
                             />
                           </button>
@@ -489,7 +660,8 @@ export function ChatPanel({
                 </div>
               </div>
               );
-            })
+            })}
+            </>
           )}
           <div ref={endRef} />
         </div>

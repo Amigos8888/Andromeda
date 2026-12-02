@@ -7,6 +7,7 @@ import {
   dismissAndroidIncomingCallNotification,
   saveAndroidBackgroundRelayConfig,
   showAndroidIncomingCallNotification,
+  showAndroidMessageNotification,
   subscribeAndroidCallNotificationActions,
   subscribeAndroidForegroundServiceEvents,
   syncAndroidForegroundService,
@@ -65,6 +66,7 @@ import {
   onIncomingCallAction,
   onIncomingCallReady,
   onMainWindowVisibility,
+  onNotificationOpenChat,
   onPttKeyCaptured,
   onPttState,
   onTrayAction,
@@ -74,6 +76,7 @@ import {
   setIncomingCallWindowVisible,
   setPttConfig,
   setScreenSharePriority,
+  showSystemNotification,
   updateCallRuntimeState,
   type OverlayWindowConfig,
   type PersistedAppConfigSnapshot,
@@ -126,7 +129,7 @@ import {
 } from "../utils/identity";
 import { soundFX } from "../utils/sounds";
 import { audioEngine } from "../webrtc/audioEngine";
-import { meshManager } from "../webrtc/meshManager";
+import { meshManager, type DmConnectionState } from "../webrtc/meshManager";
 import {
   getResolutionLabel,
   getTargetBitrateMbps,
@@ -278,6 +281,7 @@ interface AppStoreState {
   callLogs: CallLogEntry[];
   unreadByChannel: Record<string, number>;
   dmReadyPeers: Record<string, boolean>;
+  dmConnectionState: Record<string, DmConnectionState>;
 
   settingsOpen: boolean;
   logoutConfirmOpen: boolean;
@@ -368,6 +372,7 @@ interface AppStoreState {
 
   setChatOpen: (open: boolean) => void;
   openDmChat: (friendUserId: string) => void;
+  reconnectDmChat: (friendUserId: string) => void;
   openCallChat: () => void;
   sendChatText: (text: string) => void;
   sendChatFile: (file: File) => Promise<void>;
@@ -411,7 +416,96 @@ const publishedHistoryMsgIds = new Set<string>();
 let lastHistorySyncSec = initialHistorySnapshot.lastSyncedSec;
 let historyPersistTimer: number | null = null;
 const friendLastHeartbeatAt = new Map<string, number>();
+const notifiedMessageIds = new Set<string>();
+let screenShareStartInFlight = false;
 let lastAndroidBgConfigSig = "";
+
+function yieldUiFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    if (
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function" &&
+      typeof document !== "undefined" &&
+      document.visibilityState === "visible"
+    ) {
+      window.requestAnimationFrame(() => {
+        window.setTimeout(resolve, 0);
+      });
+    } else {
+      window.setTimeout(resolve, 0);
+    }
+  });
+}
+
+function notifyIncomingChatMessage(
+  params: {
+    msgId: string;
+    channelKey: string;
+    senderName: string;
+    text: string;
+    attachmentName?: string;
+    isImage?: boolean;
+  },
+  get: () => AppStoreState
+): void {
+  if (notifiedMessageIds.has(params.msgId)) return;
+  notifiedMessageIds.add(params.msgId);
+  if (notifiedMessageIds.size > 400) {
+    const first = notifiedMessageIds.values().next().value;
+    if (first) notifiedMessageIds.delete(first);
+  }
+
+  const st = get();
+  const isChatVisible =
+    typeof document !== "undefined" &&
+    !document.hidden &&
+    !st.mainWindowObscured &&
+    st.chatOpen &&
+    sameId(st.activeChatChannel, params.channelKey);
+
+  const shouldPlaySound =
+    st.selfStatus !== "dnd" &&
+    !st.deafened &&
+    !st.audioSettings.uiSoundsMuted &&
+    st.audioSettings.uiSoundsVolume > 0;
+
+  const cleanText = params.text.trim();
+  const bodyText = cleanText
+    ? cleanText.slice(0, 240)
+    : params.isImage
+      ? "Отправил(а) изображение"
+      : params.attachmentName
+        ? `Отправил(а) файл: ${params.attachmentName}`
+        : "Новое сообщение";
+
+  if (isChatVisible) {
+    if (shouldPlaySound) {
+      soundFX.playMessageReceived();
+    }
+    return;
+  }
+
+  if (isAndroidPlatform()) {
+    const shownNative = showAndroidMessageNotification({
+      peerId: params.channelKey,
+      senderName: params.senderName,
+      bodyText,
+      playSound: shouldPlaySound,
+    });
+    if (!shownNative && shouldPlaySound) {
+      soundFX.playMessageReceived();
+    }
+    return;
+  }
+
+  const playedWebAudio = shouldPlaySound ? soundFX.playMessageReceived() : false;
+  void showSystemNotification({
+    title: params.senderName,
+    body: bodyText,
+    channelKey: params.channelKey,
+    silent: !shouldPlaySound || playedWebAudio,
+  });
+}
 let pendingAndroidAutoAnswer: {
   roomId?: string;
   callerPubkey?: string;
@@ -652,14 +746,24 @@ function syncAndroidBackgroundRelayConfigIfNeeded(state: AppStoreState): void {
     state.networkSettings.relays.length > 0
       ? state.networkSettings.relays
       : DEFAULT_NOSTR_RELAYS;
+  const friendPubkeys = state.friends
+    .map((f) => f.nostrPubkey ?? "")
+    .filter((pk) => pk.length === 64);
+  const msgSoundsMuted =
+    state.selfStatus === "dnd" ||
+    state.audioSettings.uiSoundsMuted ||
+    state.audioSettings.uiSoundsVolume <= 0;
   const friendsSig = state.friends
     .filter((f) => f.nostrPubkey && f.nostrPubkey.length === 64)
     .map((f) => `${f.nostrPubkey}:${f.nickname}`)
     .sort()
     .join("|");
-  const sig = `${inboxTagHash}|${state.profile.nostrPubkey}|${state.profile.userId}|${relays.join(",")}|${friendsSig}`;
+  const sig = `${inboxTagHash}|${state.profile.nostrPubkey}|${state.profile.userId}|${relays.join(",")}|${friendsSig}|${msgSoundsMuted ? 1 : 0}`;
   if (sig === lastAndroidBgConfigSig) return;
   lastAndroidBgConfigSig = sig;
+
+  const { bootstrapKeyHex, convKeysByPubkey } =
+    nostrSignaling.exportBackgroundCryptoKeys(friendPubkeys);
 
   saveAndroidBackgroundRelayConfig({
     inboxTagHash,
@@ -667,6 +771,9 @@ function syncAndroidBackgroundRelayConfigIfNeeded(state: AppStoreState): void {
     userId: state.profile.userId,
     relays,
     friends: state.friends,
+    bootstrapKeyHex,
+    convKeysByPubkey,
+    msgSoundsMuted,
   });
 }
 
@@ -1179,6 +1286,7 @@ async function hydratePersistentAppConfigOnStart(
     audioEngine.hydratePeerVolumes(mergedPeerVolumes);
     audioEngine.setStreamVolume(mergedStreamVolume);
     audioEngine.updateSettings(mergedAudio);
+    soundFX.setOutputDevice(mergedAudio.outputDeviceId);
     soundFX.setUiSoundSettings(
       mergedAudio.uiSoundsVolume,
       mergedAudio.uiSoundsMuted
@@ -1523,6 +1631,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   callLogs: initialHistorySnapshot.callLogs,
   unreadByChannel: {},
   dmReadyPeers: {},
+  dmConnectionState: {},
 
   settingsOpen: false,
   logoutConfirmOpen: false,
@@ -1607,6 +1716,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     audioEngine.hydratePeerVolumes(get().peerVolumes);
     audioEngine.setStreamVolume(get().streamVolume);
     audioEngine.updateSettings(get().audioSettings);
+    soundFX.setOutputDevice(get().audioSettings.outputDeviceId);
+    soundFX.setInCall(Boolean(get().activeRoomId));
     soundFX.setUiSoundSettings(
       get().audioSettings.uiSoundsVolume,
       get().audioSettings.uiSoundsMuted
@@ -1715,6 +1826,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             if (inc && (!pending.roomId || inc.roomId === pending.roomId)) {
               get().declineIncomingCall();
             }
+          } else if (pending?.action === "open_dm_chat" && pending.peerId) {
+            if (pending.peerId === "call") {
+              get().openCallChat();
+            } else {
+              get().openDmChat(pending.peerId);
+            }
           }
         }
       }
@@ -1724,6 +1841,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     useAppStore.subscribe((nextState) => {
+      soundFX.setInCall(Boolean(nextState.activeRoomId));
       syncGameOverlayNow(nextState, false);
       syncIncomingCallWindowNow(nextState, false);
       syncAndroidForegroundServiceIfNeeded(nextState);
@@ -1736,14 +1854,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         | "toggle_mute"
         | "leave_call"
         | "answer_incoming_call"
-        | "reject_incoming_call";
+        | "reject_incoming_call"
+        | "open_dm_chat";
       roomId?: string;
       callerPubkey?: string;
+      peerId?: string;
     }) => {
       if (event.action === "toggle_mute") {
         get().toggleMute();
       } else if (event.action === "leave_call") {
         get().leaveCall();
+      } else if (event.action === "open_dm_chat" && event.peerId) {
+        if (event.peerId === "call") {
+          get().openCallChat();
+        } else {
+          get().openDmChat(event.peerId);
+        }
       } else if (event.action === "answer_incoming_call") {
         const inc = get().incomingCall;
         if (inc && (!event.roomId || inc.roomId === event.roomId)) {
@@ -1828,6 +1954,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           get().toggleMute();
         } else if (action === "toggle_deafen") {
           get().toggleDeafen();
+        }
+      });
+
+      void onNotificationOpenChat(({ channelKey }) => {
+        if (!channelKey) return;
+        if (channelKey === "call") {
+          get().openCallChat();
+        } else {
+          get().openDmChat(channelKey);
         }
       });
 
@@ -1925,6 +2060,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       callLogs: restoredHistory.callLogs,
       unreadByChannel: {},
       dmReadyPeers: {},
+      dmConnectionState: {},
     });
 
     configureMeshForProfile(profile, get, set);
@@ -2015,6 +2151,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       callLogs: [],
       unreadByChannel: {},
       dmReadyPeers: {},
+      dmConnectionState: {},
       settingsOpen: false,
       logoutConfirmOpen: false,
       streamConfigOpen: false,
@@ -2234,6 +2371,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     ) {
       soundFX.setUiSoundSettings(next.uiSoundsVolume, next.uiSoundsMuted);
     }
+    if (patch.outputDeviceId !== undefined) {
+      soundFX.setOutputDevice(next.outputDeviceId);
+    }
 
     if (patch.pttEnabled !== undefined || patch.pttVkCode !== undefined) {
       await setPttConfig(next.pttEnabled, next.pttVkCode);
@@ -2420,55 +2560,60 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       get().selfStatus === "invisible" ? null : roomId
     );
     void updateCallRuntimeState(true, get().muted, get().deafened);
-    soundFX.startDialtone();
 
     const expiresAt = now + CALL_INVITE_TTL_MS;
-    // Захватываем локальный микрофон ДО отправки приглашений, чтобы к моменту ответа трек уже был готов
-    void meshManager.enterCallRoom(roomId, [selfParticipant]).then(() => {
-      if (get().activeRoomId !== roomId) return;
-      for (const targetId of targets) {
-        const friend = get().friends.find((f) => sameId(f.userId, targetId));
-        const callerProfile = {
-          userId: profile.userId,
-          nickname: profile.nickname,
-          avatarColor: profile.avatarColor,
-          avatarUrl: profile.avatarUrl,
-          nostrPubkey: profile.nostrPubkey,
-        };
-        nostrSignaling.sendDirect(
-          targetId,
-          {
-            type: "call_invite",
+    // Отдаём первый кадр рендеру экрана звонка, затем асинхронно поднимаем аудио-тракт и шлём приглашения
+    void yieldUiFrame()
+      .then(() => {
+        if (get().activeRoomId !== roomId) return;
+        soundFX.startDialtone();
+        return meshManager.enterCallRoom(roomId, [selfParticipant]);
+      })
+      .then(() => {
+        if (get().activeRoomId !== roomId) return;
+        for (const targetId of targets) {
+          const friend = get().friends.find((f) => sameId(f.userId, targetId));
+          const callerProfile = {
+            userId: profile.userId,
+            nickname: profile.nickname,
+            avatarColor: profile.avatarColor,
+            avatarUrl: profile.avatarUrl,
+            nostrPubkey: profile.nostrPubkey,
+          };
+          nostrSignaling.sendDirect(
+            targetId,
+            {
+              type: "call_invite",
+              roomId,
+              from: callerProfile,
+              participants: [selfParticipant],
+              expiresAt,
+            },
+            friend?.nostrPubkey
+          );
+          // Обратная совместимость с клиентами <= v1.3.2 (v1.3.3 дедуплицирует по roomId)
+          nostrSignaling.sendDirect(
+            targetId,
+            {
+              type: "call_incoming",
+              roomId,
+              from: callerProfile,
+              participants: [selfParticipant],
+              expiresAt,
+            },
+            friend?.nostrPubkey
+          );
+          scheduleOutgoingRingTimeout(roomId, targetId, get, set);
+          scheduleOutgoingInviteRepeat(
             roomId,
-            from: callerProfile,
-            participants: [selfParticipant],
+            targetId,
+            callerProfile,
             expiresAt,
-          },
-          friend?.nostrPubkey
-        );
-        // Обратная совместимость с клиентами <= v1.3.2 (v1.3.3 дедуплицирует по roomId)
-        nostrSignaling.sendDirect(
-          targetId,
-          {
-            type: "call_incoming",
-            roomId,
-            from: callerProfile,
-            participants: [selfParticipant],
-            expiresAt,
-          },
-          friend?.nostrPubkey
-        );
-        scheduleOutgoingRingTimeout(roomId, targetId, get, set);
-        scheduleOutgoingInviteRepeat(
-          roomId,
-          targetId,
-          callerProfile,
-          expiresAt,
-          friend?.nostrPubkey,
-          get
-        );
-      }
-    });
+            friend?.nostrPubkey,
+            get
+          );
+        }
+      });
   },
 
   inviteToCall: (targetId) => {
@@ -2618,9 +2763,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     soundFX.playPeerJoined();
 
     // Строго сначала захватываем микрофон и поднимаем локальные RTCPeerConnection,
-    // и только затем отправляем call_accept, исключая гонку Offer/Answer до getUserMedia
-    void meshManager
-      .enterCallRoom(incomingCall.roomId, allParticipants)
+    // отдавая первый кадр рендеру интерфейса (без UI_LAG фриза), и только затем отправляем call_accept
+    void yieldUiFrame()
+      .then(() => {
+        if (get().activeRoomId !== incomingCall.roomId) return;
+        return meshManager.enterCallRoom(incomingCall.roomId, allParticipants);
+      })
       .then(() => {
         if (get().activeRoomId !== incomingCall.roomId) return;
         for (const peer of existingPeers) {
@@ -2869,6 +3017,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   startScreenShare: async (config) => {
+    if (screenShareStartInFlight) return;
+    screenShareStartInFlight = true;
     const safeConfig = sanitizeStreamConfig(config);
     get().setStreamConfig(safeConfig);
     try {
@@ -2908,6 +3058,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         );
       }
       get().pushToast(msg, "info");
+    } finally {
+      screenShareStartInFlight = false;
     }
   },
 
@@ -2969,8 +3121,28 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     });
 
     if (friend && friend.status !== "offline") {
-      meshManager.ensureDmConnection(friend.userId, friend.nickname, true);
+      // Отдаём кадр отрисовке панели чата, затем поднимаем RTCPeerConnection без фриза UI
+      void yieldUiFrame().then(() => {
+        const cur = get().friends.find((f) => sameId(f.userId, canonicalChannel));
+        if (cur && cur.status !== "offline") {
+          meshManager.ensureDmConnection(cur.userId, cur.nickname, true);
+        }
+      });
     }
+  },
+
+  reconnectDmChat: (friendUserId) => {
+    const friend = get().friends.find((f) => sameId(f.userId, friendUserId));
+    const canonicalId = friend?.userId ?? friendUserId;
+    const nickname = friend?.nickname ?? (canonicalId.split("#")[0] || canonicalId);
+    set((prev) => ({
+      dmConnectionState: {
+        ...prev.dmConnectionState,
+        [canonicalId]: "connecting",
+        [normKey(canonicalId)]: "connecting",
+      },
+    }));
+    meshManager.ensureDmConnection(canonicalId, nickname, true, undefined, true);
   },
 
   openCallChat: () => {
@@ -2986,26 +3158,66 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   sendChatText: (text) => {
+    const st = get();
+    const profile = st.profile;
+    const trimmed = text.trim();
+    if (!trimmed || !profile) return;
+
     const channelKey = resolveCanonicalChannelKey(
-      get().activeChatChannel,
-      get().friends
+      st.activeChatChannel,
+      st.friends
     );
-    const sent = meshManager.sendChatText(channelKey, text);
-    if (!sent) {
-      get().pushToast(
+    const sent = meshManager.sendChatText(channelKey, trimmed);
+    let finalMsg: ChatMessage | null = sent ? { ...sent, channelKey } : null;
+
+    if (channelKey !== "call") {
+      const friend = st.friends.find((f) => sameId(f.userId, channelKey));
+      const fallbackMsg: ChatMessage = finalMsg ?? {
+        id: crypto.randomUUID(),
+        channelKey,
+        senderId: profile.userId,
+        senderName: profile.nickname,
+        senderColor: profile.avatarColor,
+        text: trimmed,
+        timestamp: Date.now(),
+      };
+
+      // Всегда дублируем лёгкий зашифрованный NIP-44 chat_notify через Nostr,
+      // чтобы уведомление и текст мгновенно дошли даже при свёрнутом ПК или закрытом Android
+      const deliveredViaNostr = nostrSignaling.sendDirect(
+        channelKey,
+        {
+          type: "chat_notify",
+          msgId: fallbackMsg.id,
+          channelKey,
+          senderName: profile.nickname,
+          senderColor: profile.avatarColor,
+          text: trimmed.slice(0, 600),
+          timestamp: fallbackMsg.timestamp,
+        },
+        friend?.nostrPubkey
+      );
+
+      if (!finalMsg && deliveredViaNostr) {
+        finalMsg = fallbackMsg;
+      }
+    }
+
+    if (!finalMsg) {
+      st.pushToast(
         channelKey === "call"
           ? "В звонке пока нет собеседников для доставки сообщения"
-          : "P2P-соединение с другом еще устанавливается или друг не в сети",
+          : "Нет подключения к сети или P2P-каналу с другом",
         "error"
       );
       return;
     }
 
-    const normalizedSent: ChatMessage = { ...sent, channelKey };
+    const committedMsg = finalMsg;
     set((prev) => {
       const merged = mergeChatMessageChronologically(
         prev.messagesByChannel[channelKey],
-        normalizedSent
+        committedMsg
       );
       return {
         messagesByChannel: {
@@ -3014,13 +3226,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         },
       };
     });
-    publishAndPersistChatMessage(normalizedSent, get);
+    publishAndPersistChatMessage(committedMsg, get);
   },
 
   sendChatFile: async (file) => {
+    const st = get();
+    const profile = st.profile;
     const channelKey = resolveCanonicalChannelKey(
-      get().activeChatChannel,
-      get().friends
+      st.activeChatChannel,
+      st.friends
     );
     try {
       const msg = await meshManager.sendFileOrScreenshot(channelKey, file);
@@ -3034,6 +3248,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           ),
         },
       }));
+      if (channelKey !== "call" && profile) {
+        const friend = st.friends.find((f) => sameId(f.userId, channelKey));
+        nostrSignaling.sendDirect(
+          channelKey,
+          {
+            type: "chat_notify",
+            msgId: normalizedMsg.id,
+            channelKey,
+            senderName: profile.nickname,
+            senderColor: profile.avatarColor,
+            text: "",
+            attachmentName: file.name || "file",
+            isImage: file.type.startsWith("image/"),
+            timestamp: normalizedMsg.timestamp,
+          },
+          friend?.nostrPubkey
+        );
+      }
       if (normalizedMsg.attachment?.status === "completed") {
         publishAndPersistChatMessage(normalizedMsg, get);
       }
@@ -4325,7 +4557,74 @@ function handleIncomingSignal(
       meshManager.ensureDmConnection(
         body.from.userId,
         body.from.nickname,
-        false
+        false,
+        fromDeviceId
+      );
+      return;
+    }
+
+    case "chat_notify": {
+      touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
+      const canonicalChannel = resolveCanonicalChannelKey(fromId, st.friends);
+      const matchedFriend = st.friends.find((f) => sameId(f.userId, fromId));
+      const senderName =
+        body.senderName?.trim() ||
+        matchedFriend?.nickname ||
+        (fromId.split("#")[0] || fromId);
+
+      // Если пришёл текст через Nostr (например, DataChannel ещё не открыт), сразу добавляем в ленту без дублей
+      if (body.text && body.text.trim()) {
+        const incomingMsg: ChatMessage = {
+          id: body.msgId,
+          channelKey: canonicalChannel,
+          senderId: canonicalChannel,
+          senderName,
+          senderColor: body.senderColor || matchedFriend?.avatarColor || "#3b82f6",
+          senderAvatarUrl: matchedFriend?.avatarUrl,
+          text: body.text.trim(),
+          timestamp: body.timestamp || Date.now(),
+        };
+        let wasAdded = false;
+        set((prev) => {
+          const merged = mergeChatMessageChronologically(
+            prev.messagesByChannel[canonicalChannel],
+            incomingMsg
+          );
+          if (!merged.added) return {};
+          wasAdded = true;
+          const isVisible =
+            !document.hidden &&
+            !prev.mainWindowObscured &&
+            prev.chatOpen &&
+            sameId(prev.activeChatChannel, canonicalChannel);
+          const nextUnread = { ...prev.unreadByChannel };
+          if (!isVisible) {
+            nextUnread[canonicalChannel] =
+              (nextUnread[canonicalChannel] ?? 0) + 1;
+          }
+          return {
+            messagesByChannel: {
+              ...prev.messagesByChannel,
+              [canonicalChannel]: merged.list,
+            },
+            unreadByChannel: nextUnread,
+          };
+        });
+        if (wasAdded) {
+          publishAndPersistChatMessage(incomingMsg, get);
+        }
+      }
+
+      notifyIncomingChatMessage(
+        {
+          msgId: body.msgId,
+          channelKey: canonicalChannel,
+          senderName,
+          text: body.text || "",
+          attachmentName: body.attachmentName,
+          isImage: body.isImage,
+        },
+        get
       );
       return;
     }
@@ -4454,9 +4753,6 @@ function configureMeshForProfile(
       },
       onChatMessage: (peerId, message) => {
         touchFriendHeartbeat(peerId, get, set, { promoteIfOffline: true });
-        if (get().selfStatus !== "dnd") {
-          soundFX.playMessageReceived();
-        }
         const canonicalChannel = resolveCanonicalChannelKey(
           message.channelKey,
           get().friends
@@ -4467,6 +4763,8 @@ function configureMeshForProfile(
         };
         set((prev) => {
           const isVisible =
+            !document.hidden &&
+            !prev.mainWindowObscured &&
             prev.chatOpen &&
             sameId(prev.activeChatChannel, canonicalChannel);
           const nextUnread = { ...prev.unreadByChannel };
@@ -4486,6 +4784,17 @@ function configureMeshForProfile(
             unreadByChannel: nextUnread,
           };
         });
+        notifyIncomingChatMessage(
+          {
+            msgId: normalizedMsg.id,
+            channelKey: canonicalChannel,
+            senderName: normalizedMsg.senderName,
+            text: normalizedMsg.text,
+            attachmentName: normalizedMsg.attachment?.name,
+            isImage: normalizedMsg.attachment?.mimeType.startsWith("image/"),
+          },
+          get
+        );
         publishAndPersistChatMessage(normalizedMsg, get);
       },
       onFileProgress: (channelKey, fileId, progress, status, objectUrl) => {
@@ -4531,8 +4840,25 @@ function configureMeshForProfile(
         if (ready) {
           touchFriendHeartbeat(peerId, get, set, { promoteIfOffline: true });
         }
+        const canonical = resolveCanonicalChannelKey(peerId, get().friends);
         set((prev) => ({
-          dmReadyPeers: { ...prev.dmReadyPeers, [peerId]: ready },
+          dmReadyPeers: {
+            ...prev.dmReadyPeers,
+            [peerId]: ready,
+            [canonical]: ready,
+            [normKey(peerId)]: ready,
+          },
+        }));
+      },
+      onDmStateChange: (peerId, state) => {
+        const canonical = resolveCanonicalChannelKey(peerId, get().friends);
+        set((prev) => ({
+          dmConnectionState: {
+            ...prev.dmConnectionState,
+            [peerId]: state,
+            [canonical]: state,
+            [normKey(peerId)]: state,
+          },
         }));
       },
     },

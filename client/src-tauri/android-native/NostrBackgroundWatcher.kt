@@ -6,6 +6,8 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,6 +19,7 @@ import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
+import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.Collections
 import java.util.LinkedHashSet
@@ -26,15 +29,20 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLParameters
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 /**
- * Конфигурация фонового Nostr-наблюдателя (без секретных ключей nsec):
- * хранится в SharedPreferences, чтобы после смахивания UI или перезапуска START_STICKY
- * нативный сервис мог продолжать слушать входящие звонки по публичному хэшу inboxTagHash.
+ * Конфигурация фонового Nostr-наблюдателя (БЕЗ хранения приватного ключа nsec):
+ * хранится в SharedPreferences; парные ключи NIP-44 друзей дополнительно шифруются
+ * через аппаратный AndroidKeyStore (AES/GCM/NoPadding), чтобы фоновый сервис мог
+ * расшифровывать входящие текстовые уведомления даже при выгруженном UI.
  */
 data class BackgroundRelayConfig(
     val inboxTagHash: String,
@@ -42,6 +50,9 @@ data class BackgroundRelayConfig(
     val userId: String,
     val relays: List<String>,
     val friendNamesByPubkey: Map<String, String>,
+    val friendConvKeysByPubkey: Map<String, String>,
+    val bootstrapKeyHex: String,
+    val msgSoundsMuted: Boolean,
 ) {
     companion object {
         private const val PREFS_NAME = "andromeda_bg_prefs"
@@ -50,6 +61,69 @@ data class BackgroundRelayConfig(
         private const val KEY_USER_ID = "user_id"
         private const val KEY_RELAYS_JSON = "relays_json"
         private const val KEY_FRIENDS_JSON = "friends_json"
+        private const val KEY_CONV_KEYS_ENC = "conv_keys_enc_v1"
+        private const val KEY_MSG_SOUNDS_MUTED = "msg_sounds_muted"
+        private const val KEYSTORE_ALIAS = "andromeda_bg_conv_keys_v1"
+
+        private fun getOrCreateKeystoreKey(): SecretKey? {
+            return try {
+                val ks = KeyStore.getInstance("AndroidKeyStore")
+                ks.load(null)
+                val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+                if (existing != null) return existing
+
+                val keyGen = KeyGenerator.getInstance(
+                    KeyProperties.KEY_ALGORITHM_AES,
+                    "AndroidKeyStore"
+                )
+                val spec = KeyGenParameterSpec.Builder(
+                    KEYSTORE_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build()
+                keyGen.init(spec)
+                keyGen.generateKey()
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private fun encryptKeyBundle(plaintext: String): String? {
+            val key = getOrCreateKeystoreKey() ?: return null
+            return try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+                val iv = cipher.iv
+                val ct = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+                val combined = ByteArray(1 + iv.size + ct.size)
+                combined[0] = iv.size.toByte()
+                System.arraycopy(iv, 0, combined, 1, iv.size)
+                System.arraycopy(ct, 0, combined, 1 + iv.size, ct.size)
+                Base64.encodeToString(combined, Base64.NO_WRAP)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private fun decryptKeyBundle(encoded: String): String? {
+            val key = getOrCreateKeystoreKey() ?: return null
+            return try {
+                val combined = Base64.decode(encoded, Base64.DEFAULT)
+                if (combined.size < 16) return null
+                val ivLen = combined[0].toInt() and 0xFF
+                if (ivLen < 12 || 1 + ivLen >= combined.size) return null
+                val iv = combined.copyOfRange(1, 1 + ivLen)
+                val ct = combined.copyOfRange(1 + ivLen, combined.size)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+                String(cipher.doFinal(ct), Charsets.UTF_8)
+            } catch (_: Throwable) {
+                null
+            }
+        }
 
         fun save(
             context: Context,
@@ -58,9 +132,18 @@ data class BackgroundRelayConfig(
             userId: String,
             relaysJson: String,
             friendsJson: String,
+            bootstrapKeyHex: String,
+            convKeysJson: String,
+            msgSoundsMuted: Boolean,
         ) {
             if (inboxTagHash.isBlank() || selfPubkey.isBlank()) return
-            context.applicationContext
+            val bundleObj = JSONObject().apply {
+                put("bootstrapKeyHex", bootstrapKeyHex.trim().lowercase())
+                put("convKeysJson", convKeysJson)
+            }.toString()
+            val encryptedBundle = encryptKeyBundle(bundleObj)
+
+            val editor = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_INBOX_HASH, inboxTagHash.trim())
@@ -68,7 +151,12 @@ data class BackgroundRelayConfig(
                 .putString(KEY_USER_ID, userId.trim())
                 .putString(KEY_RELAYS_JSON, relaysJson)
                 .putString(KEY_FRIENDS_JSON, friendsJson)
-                .apply()
+                .putBoolean(KEY_MSG_SOUNDS_MUTED, msgSoundsMuted)
+
+            if (encryptedBundle != null) {
+                editor.putString(KEY_CONV_KEYS_ENC, encryptedBundle)
+            }
+            editor.apply()
         }
 
         fun clear(context: Context) {
@@ -131,7 +219,34 @@ data class BackgroundRelayConfig(
                         }
                     }
                 } catch (_: Throwable) {
-                    // Игнорируем повреждённую карту имён
+                    // Игнорируем
+                }
+            }
+
+            val convKeys = mutableMapOf<String, String>()
+            var bootstrapKeyHex = ""
+            val encBundle = prefs.getString(KEY_CONV_KEYS_ENC, null)
+            if (!encBundle.isNullOrBlank()) {
+                val decrypted = decryptKeyBundle(encBundle)
+                if (!decrypted.isNullOrBlank()) {
+                    try {
+                        val root = JSONObject(decrypted)
+                        bootstrapKeyHex = root.optString("bootstrapKeyHex").trim().lowercase()
+                        val ckStr = root.optString("convKeysJson")
+                        if (ckStr.isNotBlank()) {
+                            val ckObj = JSONObject(ckStr)
+                            val keys = ckObj.keys()
+                            while (keys.hasNext()) {
+                                val pk = keys.next().trim().lowercase()
+                                val keyHex = ckObj.optString(pk).trim().lowercase()
+                                if (pk.length == 64 && keyHex.length == 64) {
+                                    convKeys[pk] = keyHex
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        // Игнорируем
+                    }
                 }
             }
 
@@ -141,6 +256,9 @@ data class BackgroundRelayConfig(
                 userId = userId,
                 relays = relays.distinct().take(8),
                 friendNamesByPubkey = friendNames,
+                friendConvKeysByPubkey = convKeys,
+                bootstrapKeyHex = bootstrapKeyHex,
+                msgSoundsMuted = prefs.getBoolean(KEY_MSG_SOUNDS_MUTED, false),
             )
         }
     }
@@ -149,18 +267,21 @@ data class BackgroundRelayConfig(
 /**
  * Автономный нативный Kotlin WebSocket-наблюдатель Nostr (RFC 6455 поверх TLS SSLSocketFactory)
  * без внешних Gradle-зависимостей. Активируется, когда Activity/WebView закрыт или смахнут
- * из списка недавних, чтобы мгновенно принимать входящие звонки Andromeda и будить экран.
+ * из списка недавних, чтобы мгновенно принимать входящие звонки И расшифровывать
+ * входящие сообщения NIP-44 для системных уведомлений Android.
  */
 class NostrBackgroundWatcher(
     private val context: Context,
     private val onIncomingCall: (roomId: String, callerPubkey: String, callerName: String) -> Unit,
     private val onCallEnded: (roomId: String?) -> Unit,
+    private val onIncomingMessage: (peerId: String, senderName: String, bodyText: String, playSound: Boolean) -> Unit,
     private val onRelayCountChanged: (connected: Int, total: Int) -> Unit,
 ) {
     companion object {
-        private const val SUB_ID = "bg-call"
+        private const val SUB_ID = "bg-inbox"
         private const val CALL_TAG = "andromeda-call"
         private const val CALL_END_TAG = "andromeda-call-end"
+        private const val MSG_TAG = "andromeda-msg"
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 45_000
         private const val PING_INTERVAL_SEC = 26L
@@ -183,7 +304,6 @@ class NostrBackgroundWatcher(
     @Synchronized
     fun start(cfg: BackgroundRelayConfig) {
         if (running.get()) {
-            // Если конфиг обновился (например, добавлен друг или изменились релеи) — перезапускаем
             if (config == cfg) return
             stop()
         }
@@ -244,10 +364,6 @@ class NostrBackgroundWatcher(
 
     fun isRunning(): Boolean = running.get()
 
-    fun getConnectedRelayCount(): Int = connectedRelays.size
-
-    fun getTotalRelayCount(): Int = config?.relays?.size ?: 6
-
     private fun registerNetworkCallback() {
         try {
             val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE)
@@ -255,7 +371,6 @@ class NostrBackgroundWatcher(
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     if (!running.get()) return
-                    // Если часть сокетов зависла при смене Wi-Fi/LTE — пингуем, чтобы мгновенно оживить
                     sendKeepAlivePings()
                 }
             }
@@ -265,7 +380,7 @@ class NostrBackgroundWatcher(
             cm.registerNetworkCallback(request, callback)
             networkCallback = callback
         } catch (_: Throwable) {
-            // Игнорируем отсутствие прав или OEM-ограничение
+            // Игнорируем
         }
     }
 
@@ -296,7 +411,6 @@ class NostrBackgroundWatcher(
                 val out = socket.getOutputStream()
                 val input = BufferedInputStream(socket.getInputStream())
 
-                // Подписываемся на эфемерные события kind:24242 в наш inboxTagHash
                 val sinceSec = (System.currentTimeMillis() / 1000L) - 10L
                 val filter = JSONObject().apply {
                     put("kinds", JSONArray().put(24242))
@@ -315,7 +429,7 @@ class NostrBackgroundWatcher(
 
                 readFramesLoop(socket, input, out, cfg)
             } catch (_: Throwable) {
-                // Обрыв сокета, таймаут или смена сети — переподключимся ниже
+                // Переподключаемся ниже
             } finally {
                 activeSockets.remove(relayUrl)
                 if (connectedRelays.remove(relayUrl)) {
@@ -359,7 +473,7 @@ class NostrBackgroundWatcher(
                     params.serverNames = listOf(SNIHostName(host))
                     sslSocket.sslParameters = params
                 } catch (_: Throwable) {
-                    // Игнорируем, если хост — IP-адрес
+                    // Игнорируем
                 }
             }
             sslSocket.soTimeout = READ_TIMEOUT_MS
@@ -384,7 +498,7 @@ class NostrBackgroundWatcher(
             append("Connection: Upgrade\r\n")
             append("Sec-WebSocket-Key: ").append(secKey).append("\r\n")
             append("Sec-WebSocket-Version: 13\r\n")
-            append("User-Agent: Andromeda-Android/1.3.4\r\n")
+            append("User-Agent: Andromeda-Android/1.3.5\r\n")
             append("\r\n")
         }
 
@@ -398,7 +512,6 @@ class NostrBackgroundWatcher(
             socket.close()
             throw IllegalStateException("WebSocket upgrade rejected: $statusLine")
         }
-        // Дочитываем заголовки до пустой строки
         while (true) {
             val line = readHttpHeaderLine(input)
             if (line.isEmpty()) break
@@ -471,18 +584,14 @@ class NostrBackgroundWatcher(
             }
 
             when (opcode) {
-                0x8 -> {
-                    // Close frame
-                    break
-                }
+                0x8 -> break
                 0x9 -> {
-                    // Ping -> сразу отвечаем замаскированным Pong
                     synchronized(socket) {
                         writeClientFrame(out, 0xA, payload)
                     }
                 }
                 0xA -> {
-                    // Pong — сокет жив
+                    // Pong
                 }
                 0x1 -> {
                     if (fin) {
@@ -603,14 +712,16 @@ class NostrBackgroundWatcher(
         if (event.optInt("kind", -1) != 24242) return
         val createdAt = event.optLong("created_at", 0L)
         val nowSec = System.currentTimeMillis() / 1000L
-        if (kotlin.math.abs(nowSec - createdAt) > 55L) return
+        if (kotlin.math.abs(nowSec - createdAt) > 65L) return
 
         val pubkey = event.optString("pubkey").trim().lowercase()
         val tags = event.optJSONArray("tags") ?: return
 
         var hasCallTag = false
         var hasCallEndTag = false
+        var hasMsgTag = false
         var roomId: String? = null
+        var encTag = "nip44"
 
         for (i in 0 until tags.length()) {
             val tag = tags.optJSONArray(i) ?: continue
@@ -621,9 +732,13 @@ class NostrBackgroundWatcher(
                 "t" -> {
                     if (v == CALL_TAG) hasCallTag = true
                     if (v == CALL_END_TAG) hasCallEndTag = true
+                    if (v == MSG_TAG) hasMsgTag = true
                 }
                 "room" -> {
                     if (v.isNotBlank()) roomId = v.trim()
+                }
+                "enc" -> {
+                    if (v.isNotBlank()) encTag = v.trim()
                 }
             }
         }
@@ -637,6 +752,58 @@ class NostrBackgroundWatcher(
             val effectiveRoomId = roomId ?: eventId
             val callerName = cfg.friendNamesByPubkey[pubkey] ?: "Входящий звонок"
             onIncomingCall(effectiveRoomId, pubkey, callerName)
+            return
         }
+
+        if (hasMsgTag && pubkey.length == 64 && pubkey != cfg.selfPubkey) {
+            handleBackgroundChatMessage(event.optString("content"), encTag, pubkey, cfg)
+        }
+    }
+
+    private fun handleBackgroundChatMessage(
+        ciphertext: String,
+        encTag: String,
+        senderPubkey: String,
+        cfg: BackgroundRelayConfig,
+    ) {
+        if (ciphertext.isBlank()) return
+        val keyHex = if (encTag == "id") {
+            cfg.bootstrapKeyHex
+        } else {
+            cfg.friendConvKeysByPubkey[senderPubkey] ?: cfg.bootstrapKeyHex
+        }
+
+        val keyBytes = Nip44Decryptor.hexToBytes(keyHex) ?: return
+        val plaintext = Nip44Decryptor.decrypt(ciphertext, keyBytes) ?: return
+
+        val envelope = try {
+            JSONObject(plaintext)
+        } catch (_: Throwable) {
+            return
+        }
+        val body = envelope.optJSONObject("body") ?: return
+        if (body.optString("type") != "chat_notify") return
+
+        val fromId = envelope.optString("fromId").trim()
+        val senderName = body.optString("senderName")
+            .trim()
+            .ifEmpty { cfg.friendNamesByPubkey[senderPubkey] ?: fromId.substringBefore('#').ifEmpty { "Новое сообщение" } }
+        val text = body.optString("text").trim()
+        val attachmentName = body.optString("attachmentName").trim()
+        val isImage = body.optBoolean("isImage", false)
+
+        val displayBody = when {
+            text.isNotEmpty() -> text
+            isImage -> "Отправил(а) изображение"
+            attachmentName.isNotEmpty() -> "Отправил(а) файл: $attachmentName"
+            else -> "Новое сообщение"
+        }
+
+        onIncomingMessage(
+            fromId.ifEmpty { senderPubkey },
+            senderName,
+            displayBody,
+            !cfg.msgSoundsMuted
+        )
     }
 }

@@ -21,19 +21,42 @@ export interface SelfDeviceSyncPayload {
 }
 
 const CLAIMED_ROOM_TTL_MS = 65_000;
+const DEVICE_ID_STORAGE_KEY = "sparta:deviceId:v1";
 
 function generateDeviceId(): string {
   try {
-    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-      return crypto.randomUUID();
+    if (typeof localStorage !== "undefined") {
+      const existing = localStorage.getItem(DEVICE_ID_STORAGE_KEY)?.trim();
+      if (existing && existing.length >= 8) {
+        return existing;
+      }
     }
   } catch {
-    // Fallback ниже
+    // Игнорируем ошибку доступа к localStorage
   }
-  return `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+  let created: string;
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      created = crypto.randomUUID();
+    } else {
+      created = `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+  } catch {
+    created = `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(DEVICE_ID_STORAGE_KEY, created);
+    }
+  } catch {
+    // Игнорируем
+  }
+  return created;
 }
 
-/** Уникальный идентификатор текущего запущенного экземпляра Andromeda (ПК или смартфон). */
+/** Стабильный уникальный идентификатор устройства Andromeda (ПК или смартфон). */
 export const CURRENT_DEVICE_ID: string = generateDeviceId();
 
 /**

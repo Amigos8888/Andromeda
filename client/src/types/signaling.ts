@@ -138,6 +138,17 @@ export type DirectSignalBody =
       from: PeerProfile;
     }
   | {
+      type: "chat_notify";
+      msgId: string;
+      channelKey: string;
+      senderName: string;
+      senderColor: string;
+      text: string;
+      attachmentName?: string;
+      isImage?: boolean;
+      timestamp: number;
+    }
+  | {
       type: "profile_update";
       roomId: string | null;
       nickname: string;

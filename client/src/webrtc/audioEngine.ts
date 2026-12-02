@@ -68,6 +68,23 @@ function normalizePeerKey(peerId: string): string {
   return peerId.trim().toLowerCase();
 }
 
+function yieldAudioInitFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    if (
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function" &&
+      typeof document !== "undefined" &&
+      document.visibilityState === "visible"
+    ) {
+      window.requestAnimationFrame(() => {
+        window.setTimeout(resolve, 0);
+      });
+    } else {
+      window.setTimeout(resolve, 0);
+    }
+  });
+}
+
 export function computeRms(samples: Float32Array): number {
   let sumSq = 0;
   for (let i = 0; i < samples.length; i += 1) {
@@ -606,6 +623,8 @@ export class AudioEngine {
 
     const rawTrack = rawStream.getAudioTracks()[0];
     const nativeTrackRate = rawTrack?.getSettings?.().sampleRate;
+    // Отдаём кадр главному потоку перед инициализацией WASAPI AudioContext и загрузкой WASM RNNoise (0 UI_LAG фризов)
+    await yieldAudioInitFrame();
     const ctx = await this.ensureContext(
       settings.outputDeviceId,
       isAndroid ? nativeTrackRate : undefined
@@ -635,6 +654,7 @@ export class AudioEngine {
       };
     }
 
+    await yieldAudioInitFrame();
     const source = ctx.createMediaStreamSource(rawStream);
 
     // 1. High-Pass фильтр 80 Hz — срезает низкочастотный гул ПК и вибрацию стола
@@ -651,6 +671,7 @@ export class AudioEngine {
       (msg) => blackBox.logError("RNNOISE_WORKLET_ERROR", msg),
       isAndroid ? VOICE_DSP_CONFIG.androidJitterBufferMs : 0
     );
+    await yieldAudioInitFrame();
 
     // Проверяем, не была ли вызвана остановка микрофона, пока грузился AudioWorklet
     if (ctx.state === "closed") {
