@@ -120,6 +120,16 @@ export interface IncomingCallState {
   expiresAt: number;
 }
 
+export interface IncomingCallWindowPayload {
+  roomId: string;
+  callerUserId: string;
+  callerNickname: string;
+  callerAvatarColor: string;
+  callerAvatarUrl?: string;
+  extraParticipants: number;
+  expiresAt: number;
+}
+
 export type PeerLinkState =
   | "connecting"
   | "connected"

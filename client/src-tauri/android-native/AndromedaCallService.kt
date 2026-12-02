@@ -10,6 +10,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -30,7 +32,9 @@ class AndromedaCallService : Service() {
     companion object {
         const val CHANNEL_ID_ONLINE = "andromeda_background_online"
         const val CHANNEL_ID_CALL = "andromeda_voice_call"
+        const val CHANNEL_ID_INCOMING_CALL = "andromeda_incoming_call_v1"
         const val NOTIFICATION_ID = 4242
+        const val INCOMING_CALL_NOTIFICATION_ID = 4243
 
         const val MODE_ONLINE = "online"
         const val MODE_IN_CALL = "in_call"
@@ -39,6 +43,8 @@ class AndromedaCallService : Service() {
         const val ACTION_STOP = "app.sparta.messenger.action.FG_STOP"
         const val ACTION_TOGGLE_MUTE = "app.sparta.messenger.action.CALL_TOGGLE_MUTE"
         const val ACTION_LEAVE_CALL = "app.sparta.messenger.action.CALL_LEAVE_CALL"
+        const val ACTION_ANSWER_INCOMING_CALL = "app.sparta.messenger.action.ANSWER_INCOMING_CALL"
+        const val ACTION_REJECT_INCOMING_CALL = "app.sparta.messenger.action.REJECT_INCOMING_CALL"
 
         const val EXTRA_MODE = "extra_mode"
         const val EXTRA_TITLE = "extra_title"
@@ -47,11 +53,14 @@ class AndromedaCallService : Service() {
         const val EXTRA_STARTED_AT = "extra_started_at"
         const val EXTRA_CONNECTED_RELAYS = "extra_connected_relays"
         const val EXTRA_TOTAL_RELAYS = "extra_total_relays"
+        const val EXTRA_ROOM_ID = "extra_room_id"
+        const val EXTRA_CALLER_NAME = "extra_caller_name"
 
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
+        private val INCOMING_VIBRATION_PATTERN = longArrayOf(0L, 700L, 450L, 700L, 900L)
 
         @Volatile
-        var actionListener: ((String) -> Unit)? = null
+        var actionListener: ((action: String, roomId: String?) -> Unit)? = null
 
         @Volatile
         var stateListener: ((eventType: String, mode: String, detail: String?) -> Unit)? = null
@@ -63,6 +72,151 @@ class AndromedaCallService : Service() {
         @Volatile
         var currentServiceMode: String = "stopped"
             private set
+
+        @Volatile
+        var activeIncomingRoomId: String? = null
+            private set
+
+        fun ensureIncomingCallChannel(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            if (manager.getNotificationChannel(CHANNEL_ID_INCOMING_CALL) != null) return
+
+            val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            val audioAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+
+            val channel = NotificationChannel(
+                CHANNEL_ID_INCOMING_CALL,
+                "Входящие звонки Andromeda",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Высокоприоритетные уведомления входящих голосовых вызовов с рингтоном и вибрацией"
+                setSound(ringtoneUri, audioAttrs)
+                enableVibration(true)
+                vibrationPattern = INCOMING_VIBRATION_PATTERN
+                enableLights(true)
+                setShowBadge(true)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            try {
+                manager.createNotificationChannel(channel)
+            } catch (_: Throwable) {
+                // Игнорируем сбой создания канала
+            }
+        }
+
+        fun showIncomingCall(
+            context: Context,
+            roomId: String,
+            callerName: String,
+            subtitle: String,
+            timeoutMs: Long,
+        ): Boolean {
+            ensureIncomingCallChannel(context)
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return false
+
+            activeIncomingRoomId = roomId
+            val safeCaller = callerName.ifBlank { "Входящий вызов" }
+            val safeSubtitle = subtitle.ifBlank { "Входящий голосовой вызов Andromeda" }
+            val safeTimeout = timeoutMs.coerceIn(5_000L, 60_000L)
+
+            val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+
+            val fullScreenIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                putExtra(EXTRA_ROOM_ID, roomId)
+                putExtra(EXTRA_CALLER_NAME, safeCaller)
+            }
+            val fullScreenPendingIntent = PendingIntent.getActivity(
+                context,
+                200,
+                fullScreenIntent,
+                piFlags
+            )
+
+            // Кнопка «Ответить» запускает MainActivity напрямую (совместимо с запретом trampoline в Android 12–16)
+            val answerIntent = Intent(context, MainActivity::class.java).apply {
+                action = ACTION_ANSWER_INCOMING_CALL
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                putExtra(EXTRA_ROOM_ID, roomId)
+                putExtra(EXTRA_CALLER_NAME, safeCaller)
+            }
+            val answerPendingIntent = PendingIntent.getActivity(
+                context,
+                201,
+                answerIntent,
+                piFlags
+            )
+
+            // Кнопка «Сбросить» обрабатывается прямо в сервисе без открытия UI
+            val rejectIntent = Intent(context, AndromedaCallService::class.java).apply {
+                action = ACTION_REJECT_INCOMING_CALL
+                putExtra(EXTRA_ROOM_ID, roomId)
+            }
+            val rejectPendingIntent = PendingIntent.getService(
+                context,
+                202,
+                rejectIntent,
+                piFlags
+            )
+
+            val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            val notification = NotificationCompat.Builder(context, CHANNEL_ID_INCOMING_CALL)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(safeCaller)
+                .setContentText(safeSubtitle)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(safeSubtitle))
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setSound(ringtoneUri)
+                .setVibrate(INCOMING_VIBRATION_PATTERN)
+                .setTimeoutAfter(safeTimeout)
+                .setContentIntent(fullScreenPendingIntent)
+                .setFullScreenIntent(fullScreenPendingIntent, true)
+                .addAction(0, "Ответить", answerPendingIntent)
+                .addAction(0, "Сбросить", rejectPendingIntent)
+                .build()
+
+            // Непрерывный рингтон и вибрация до ответа, сброса или таймаута
+            notification.flags = notification.flags or Notification.FLAG_INSISTENT
+
+            return try {
+                manager.notify(INCOMING_CALL_NOTIFICATION_ID, notification)
+                true
+            } catch (err: Throwable) {
+                stateListener?.invoke(
+                    "error",
+                    currentServiceMode,
+                    err.message ?: "incoming call notify failed"
+                )
+                false
+            }
+        }
+
+        fun dismissIncomingCall(context: Context) {
+            activeIncomingRoomId = null
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return
+            try {
+                manager.cancel(INCOMING_CALL_NOTIFICATION_ID)
+            } catch (_: Throwable) {
+                // Игнорируем
+            }
+        }
 
         fun startOrUpdate(
             context: Context,
@@ -135,26 +289,35 @@ class AndromedaCallService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannels()
+        ensureIncomingCallChannel(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                dismissIncomingCall(this)
                 stopSelfCleanly()
                 return START_NOT_STICKY
+            }
+
+            ACTION_REJECT_INCOMING_CALL -> {
+                val roomId = intent.getStringExtra(EXTRA_ROOM_ID) ?: activeIncomingRoomId
+                dismissIncomingCall(this)
+                actionListener?.invoke("reject_incoming_call", roomId)
+                return if (isRunning) START_STICKY else START_NOT_STICKY
             }
 
             ACTION_TOGGLE_MUTE -> {
                 if (currentMode == MODE_IN_CALL) {
                     currentMuted = !currentMuted
-                    actionListener?.invoke("toggle_mute")
+                    actionListener?.invoke("toggle_mute", null)
                     updateNotification()
                 }
                 return START_STICKY
             }
 
             ACTION_LEAVE_CALL -> {
-                actionListener?.invoke("leave_call")
+                actionListener?.invoke("leave_call", null)
                 // Возвращаем фоновый сервис в режим «В сети», не обрывая Nostr-релеи
                 currentMode = MODE_ONLINE
                 currentMuted = false
@@ -261,6 +424,7 @@ class AndromedaCallService : Service() {
         val wasRunning = isRunning
         isRunning = false
         currentServiceMode = "stopped"
+        dismissIncomingCall(this)
         releaseLocks()
         if (wasRunning) {
             stateListener?.invoke("stopped", "stopped", null)

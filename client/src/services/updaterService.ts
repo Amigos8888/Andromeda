@@ -4,16 +4,19 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { isAndroidPlatform } from "../features/mobile/platform";
 import { isTauriRuntime } from "./tauriBridge";
 
-export const FALLBACK_APP_VERSION = "1.3.2";
+const UNIFIED_OTA_MANIFEST_URL =
+  "https://github.com/Amigosnoir/sparta/releases/latest/download/latest.json";
+
+export const FALLBACK_APP_VERSION = "1.3.3";
 
 export const DEFAULT_PATCH_NOTES_LINES: readonly string[] = [
   "Что добавлено:",
-  "• Единый поток обновлений строго внутри настроек: на ПК при выходе новой версии загорается аккуратный индикатор на шестерёнке, а на Android — на вкладке «Профиль / Настройки».",
-  "• Адаптивный размер игрового оверлея под разрешение экрана с плавным ползунком от 80% до 130% и повышенной чёткостью шрифтов и аватарок на экранах высокой плотности.",
+  "• Полноценная система входящих вызовов для Windows и Android: плавающее окно звонка поверх всех окон на компьютере, когда приложение свёрнуто в трей, и высокоприоритетное уведомление с рингтоном, вибрацией и кнопками «Ответить» и «Сбросить» на Android.",
+  "• Мгновенная синхронизация звонка между компьютером и телефоном: ответ или сброс на одном устройстве сразу останавливает вызов на другом.",
+  "• Окно «Что нового» со списком изменений в настройках при проверке или установке обновления.",
   "Что исправлено:",
-  "• Починена реальная работа ползунка «Прозрачность фона» от 0% до 100% как в превью настроек, так и в самом окне оверлея поверх игр.",
-  "• Выровнены по высоте и ширине ползунки «Размер виджета» и «Прозрачность фона» в настройках оверлея.",
-  "• Убраны все лишние кнопки, баннеры и всплывающие окна обновлений вне настроек, а также заменён пример ID в поле добавления друга на нейтральный.",
+  "• Добавлен точный 30-секундный таймер входящего вызова и мгновенная остановка рингтона без остаточного звука при ответе или сбросе.",
+  "• Улучшена совместимость сигналов приглашения и отклонения звонков между всеми версиями приложения.",
 ];
 
 export interface UpdateDownloadProgress {
@@ -85,6 +88,27 @@ export async function getCurrentAppVersion(): Promise<string> {
     return await getVersion();
   } catch {
     return FALLBACK_APP_VERSION;
+  }
+}
+
+export async function fetchLatestManifestNotes(): Promise<string | null> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 8_000);
+  try {
+    const res = await fetch(`${UNIFIED_OTA_MANIFEST_URL}?t=${Date.now()}`, {
+      cache: "no-store",
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { notes?: unknown };
+    return typeof data.notes === "string" && data.notes.trim()
+      ? data.notes.trim()
+      : null;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timeout);
   }
 }
 

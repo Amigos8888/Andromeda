@@ -3,10 +3,12 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { GameOverlay } from "./components/GameOverlay";
+import { IncomingCallWindow } from "./features/voice/IncomingCallWindow";
 import "./index.css";
 
 const isOverlayRoute = window.location.hash.startsWith("#/overlay");
-if (isOverlayRoute) {
+const isIncomingCallRoute = window.location.hash.startsWith("#/incoming-call");
+if (isOverlayRoute || isIncomingCallRoute) {
   document.documentElement.classList.add("overlay-mode");
 }
 
@@ -15,6 +17,10 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     {isOverlayRoute ? (
       <ErrorBoundary mode="overlay">
         <GameOverlay />
+      </ErrorBoundary>
+    ) : isIncomingCallRoute ? (
+      <ErrorBoundary mode="overlay">
+        <IncomingCallWindow />
       </ErrorBoundary>
     ) : (
       <ErrorBoundary mode="app">

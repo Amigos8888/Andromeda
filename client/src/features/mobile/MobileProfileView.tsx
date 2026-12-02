@@ -51,6 +51,7 @@ import { CreatorBadge } from "../profile/CreatorBadge";
 import { NsecQrModal } from "../profile/NsecQrModal";
 import { SELF_STATUS_OPTIONS } from "../profile/presenceStatus";
 import { QrCameraScannerModal } from "../profile/QrCameraScannerModal";
+import { WhatsNewModal } from "../updater/WhatsNewModal";
 import { MicTestCard } from "../voice/MicTestCard";
 import {
   hasNativeAndroidBridge,
@@ -97,6 +98,7 @@ export function MobileProfileView({
 
   const [section, setSection] = useState<MobileProfileSection>(initialSection);
   const [exportingBlackBox, setExportingBlackBox] = useState(false);
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
   const [nickname, setNickname] = useState(profile?.nickname ?? "");
   const [aboutText, setAboutText] = useState(profile?.about ?? "");
   const [avatarColor, setAvatarColor] = useState(
@@ -773,7 +775,7 @@ export function MobileProfileView({
                       androidUpdateProgress?.phase === "downloading" ||
                       androidUpdateProgress?.phase === "installing"
                     }
-                    onClick={installAndroidUpdate}
+                    onClick={() => setWhatsNewOpen(true)}
                     className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#10b981] text-xs font-semibold text-[#051811] transition active:bg-emerald-400 disabled:opacity-55"
                   >
                     {androidUpdateProgress?.phase === "downloading" ? (
@@ -804,7 +806,11 @@ export function MobileProfileView({
               <button
                 type="button"
                 disabled={androidUpdateChecking}
-                onClick={() => void checkForAndroidUpdates(false)}
+                onClick={() => {
+                  void checkForAndroidUpdates(false).then((found) => {
+                    if (found) setWhatsNewOpen(true);
+                  });
+                }}
                 className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/[0.08] bg-[#0d0f12] text-xs font-medium text-zinc-200 active:bg-white/[0.06] disabled:opacity-50"
               >
                 {androidUpdateChecking ? (
@@ -819,6 +825,35 @@ export function MobileProfileView({
                   </>
                 )}
               </button>
+
+              {androidUpdateRelease && (
+                <WhatsNewModal
+                  open={whatsNewOpen}
+                  currentVersion={appVersion}
+                  targetVersion={androidUpdateRelease.version}
+                  notes={androidUpdateRelease.notes}
+                  sizeBytes={androidUpdateRelease.apkSizeBytes}
+                  phase={
+                    androidUpdateProgress?.phase === "downloading"
+                      ? "downloading"
+                      : androidUpdateProgress?.phase === "installing"
+                        ? "installing"
+                        : androidUpdateProgress?.phase === "error" ||
+                            androidUpdateProgress?.phase === "permission_required"
+                          ? "error"
+                          : "idle"
+                  }
+                  progressPercent={androidUpdateProgress?.percent ?? 0}
+                  downloadedBytes={androidUpdateProgress?.downloadedBytes ?? 0}
+                  totalBytes={
+                    androidUpdateProgress?.totalBytes ||
+                    androidUpdateRelease.apkSizeBytes
+                  }
+                  error={androidUpdateProgress?.error ?? null}
+                  onInstallNow={installAndroidUpdate}
+                  onClose={() => setWhatsNewOpen(false)}
+                />
+              )}
             </div>
 
             {/* Фоновая работа и энергосбережение Android */}

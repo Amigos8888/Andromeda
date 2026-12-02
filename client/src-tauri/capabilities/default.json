@@ -3,7 +3,7 @@
   "identifier": "default",
   "description": "Default capability for Andromeda desktop and game overlay windows",
   "platforms": ["linux", "macOS", "windows"],
-  "windows": ["main", "game-overlay"],
+  "windows": ["main", "game-overlay", "incoming-call"],
   "permissions": [
     "core:default",
     "core:event:default",

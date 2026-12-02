@@ -1,5 +1,5 @@
 export const MAX_ROOM_PARTICIPANTS = 6;
-export const CALL_INVITE_TTL_MS = 45_000;
+export const CALL_INVITE_TTL_MS = 30_000;
 export const USER_ID_REGEX = /^[\p{L}\p{N}_-]{2,24}#\d{4}$/u;
 
 export type PresenceStatus = "offline" | "online" | "in_call" | "dnd";
@@ -67,6 +67,13 @@ export type DirectSignalBody =
       currentGame?: string | null;
     }
   | {
+      type: "call_invite";
+      roomId: string;
+      from: PeerProfile;
+      participants: RoomParticipant[];
+      expiresAt: number;
+    }
+  | {
       type: "call_incoming";
       roomId: string;
       from: PeerProfile;
@@ -77,6 +84,11 @@ export type DirectSignalBody =
       type: "call_accept";
       roomId: string;
       peer: RoomParticipant;
+    }
+  | {
+      type: "call_reject";
+      roomId: string;
+      reason: "declined" | "busy" | "timeout";
     }
   | {
       type: "call_decline";

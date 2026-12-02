@@ -6,6 +6,7 @@ compile_error!(
 mod capture;
 mod diagnostics;
 mod game_activity;
+mod incoming_call;
 mod overlay;
 mod performance;
 mod ptt;
@@ -147,6 +148,16 @@ fn emit_game_overlay_state(app: AppHandle, payload: serde_json::Value) {
 }
 
 #[tauri::command]
+async fn set_incoming_call_window_visible(app: AppHandle, visible: bool) -> Result<(), String> {
+    incoming_call::set_incoming_call_window_visible(&app, visible)
+}
+
+#[tauri::command]
+fn emit_incoming_call_state(app: AppHandle, payload: serde_json::Value) {
+    incoming_call::emit_incoming_call_state(&app, payload);
+}
+
+#[tauri::command]
 fn is_main_window_foreground(app: AppHandle) -> bool {
     overlay::is_main_window_foreground(&app)
 }
@@ -273,6 +284,7 @@ pub fn run() {
                     }
                     WindowEvent::Destroyed => {
                         overlay::close_overlay_window(window.app_handle());
+                        incoming_call::close_incoming_call_window(window.app_handle());
                     }
                     _ => {}
                 }
@@ -301,6 +313,8 @@ pub fn run() {
             configure_game_overlay,
             set_game_overlay_visible,
             emit_game_overlay_state,
+            set_incoming_call_window_visible,
+            emit_incoming_call_state,
             is_main_window_foreground,
             save_persistent_avatar,
             load_persistent_avatar,

@@ -2,6 +2,9 @@ import type { Update } from "@tauri-apps/plugin-updater";
 import { create } from "zustand";
 import { blackBox } from "../features/diagnostics/blackBox";
 import {
+  consumeAndroidPendingCallAction,
+  dismissAndroidIncomingCallNotification,
+  showAndroidIncomingCallNotification,
   subscribeAndroidCallNotificationActions,
   subscribeAndroidForegroundServiceEvents,
   syncAndroidForegroundService,
@@ -35,6 +38,7 @@ import {
   clearPersistentAvatar,
   configureGameOverlay,
   emitGameOverlayState,
+  emitIncomingCallState,
   focusMainWindow,
   getCurrentGame,
   isMainWindowForeground,
@@ -43,6 +47,8 @@ import {
   loadPersistentAvatar,
   onGameActivityChanged,
   onGameOverlayReady,
+  onIncomingCallAction,
+  onIncomingCallReady,
   onMainWindowVisibility,
   onPttKeyCaptured,
   onPttState,
@@ -50,6 +56,7 @@ import {
   savePersistentAppConfig,
   savePersistentAvatar,
   setGameOverlayVisible,
+  setIncomingCallWindowVisible,
   setPttConfig,
   setScreenSharePriority,
   updateCallRuntimeState,
@@ -60,6 +67,7 @@ import {
   FALLBACK_APP_VERSION,
   checkForAppUpdate,
   downloadAndInstallUpdate,
+  fetchLatestManifestNotes,
   getCurrentAppVersion,
 } from "../services/updaterService";
 import {
@@ -73,6 +81,7 @@ import {
   type FriendEntry,
   type GameOverlayPayload,
   type IncomingCallState,
+  type IncomingCallWindowPayload,
   type NetworkSettings,
   type OverlayCorner,
   type OverlayParticipantItem,
@@ -286,9 +295,9 @@ interface AppStoreState {
   configHydrating: boolean;
   initializeApp: () => void;
 
-  checkForUpdates: (silent?: boolean) => Promise<void>;
+  checkForUpdates: (silent?: boolean) => Promise<boolean>;
   installAvailableUpdate: () => Promise<void>;
-  checkForAndroidUpdates: (silent?: boolean) => Promise<void>;
+  checkForAndroidUpdates: (silent?: boolean) => Promise<boolean>;
   installAndroidUpdate: () => void;
 
   completeOnboarding: (nickname: string, avatarColor: string) => void;
@@ -905,6 +914,8 @@ async function hydratePersistentAppConfigOnStart(
 }
 let lastOverlayConfigKey = "";
 let lastOverlayPayloadSig = "";
+let lastIncomingCallWinVisible = false;
+let lastIncomingCallRoomId = "";
 let lastSelfProfileEventTs = 0;
 const ringTimeouts = new Map<string, number>();
 let incomingExpireTimer: number | null = null;
@@ -1097,6 +1108,63 @@ function clearAllRingTimeouts(): void {
     window.clearTimeout(handle);
   }
   ringTimeouts.clear();
+}
+
+function buildIncomingCallWindowPayload(
+  state: AppStoreState
+): IncomingCallWindowPayload | null {
+  const inc = state.incomingCall;
+  if (!inc) return null;
+  const friendRecord = state.friends.find((f) => sameId(f.userId, inc.from.userId));
+  return {
+    roomId: inc.roomId,
+    callerUserId: inc.from.userId,
+    callerNickname: inc.from.nickname,
+    callerAvatarColor: inc.from.avatarColor,
+    callerAvatarUrl: resolveOverlayAvatarUrl(
+      inc.from.avatarUrl ?? friendRecord?.avatarUrl
+    ),
+    extraParticipants: Math.max(0, inc.participants.length - 1),
+    expiresAt: inc.expiresAt,
+  };
+}
+
+function syncIncomingCallWindowNow(state: AppStoreState, force = false): void {
+  if (isAndroidPlatform()) return;
+  const shouldShow = state.incomingCall !== null && state.mainWindowObscured;
+
+  if (!shouldShow) {
+    if (lastIncomingCallWinVisible) {
+      lastIncomingCallWinVisible = false;
+      lastIncomingCallRoomId = "";
+      void setIncomingCallWindowVisible(false);
+    }
+    return;
+  }
+
+  const payload = buildIncomingCallWindowPayload(state);
+  if (!payload) return;
+
+  if (force || !lastIncomingCallWinVisible) {
+    lastIncomingCallWinVisible = true;
+    lastIncomingCallRoomId = payload.roomId;
+    void setIncomingCallWindowVisible(true);
+    void emitIncomingCallState(payload);
+  } else if (lastIncomingCallRoomId !== payload.roomId) {
+    lastIncomingCallRoomId = payload.roomId;
+    void emitIncomingCallState(payload);
+  }
+}
+
+function dismissIncomingCallArtifacts(): void {
+  clearIncomingExpireTimer();
+  soundFX.stopRingtone();
+  dismissAndroidIncomingCallNotification();
+  if (lastIncomingCallWinVisible) {
+    lastIncomingCallWinVisible = false;
+    lastIncomingCallRoomId = "";
+    void setIncomingCallWindowVisible(false);
+  }
 }
 
 function clearIncomingExpireTimer(): void {
@@ -1310,6 +1378,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (document.hidden) {
         set({ mainWindowObscured: true });
         void flushPersistentAppConfigNow(get());
+      } else if (isAndroid) {
+        const pending = consumeAndroidPendingCallAction();
+        if (pending?.action === "answer_incoming_call") {
+          const inc = get().incomingCall;
+          if (inc && (!pending.roomId || inc.roomId === pending.roomId)) {
+            get().acceptIncomingCall();
+          }
+        } else if (pending?.action === "reject_incoming_call") {
+          const inc = get().incomingCall;
+          if (inc && (!pending.roomId || inc.roomId === pending.roomId)) {
+            get().declineIncomingCall();
+          }
+        }
       }
     };
     window.addEventListener("blur", onWindowBlur);
@@ -1318,17 +1399,43 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     useAppStore.subscribe((nextState) => {
       syncGameOverlayNow(nextState, false);
+      syncIncomingCallWindowNow(nextState, false);
       syncAndroidForegroundServiceIfNeeded(nextState);
       schedulePersistAppConfig(nextState, false);
     });
 
-    subscribeAndroidCallNotificationActions((action) => {
-      if (action === "toggle_mute") {
+    const handleAndroidCallAction = (event: {
+      action:
+        | "toggle_mute"
+        | "leave_call"
+        | "answer_incoming_call"
+        | "reject_incoming_call";
+      roomId?: string;
+    }) => {
+      if (event.action === "toggle_mute") {
         get().toggleMute();
-      } else if (action === "leave_call") {
+      } else if (event.action === "leave_call") {
         get().leaveCall();
+      } else if (event.action === "answer_incoming_call") {
+        const inc = get().incomingCall;
+        if (inc && (!event.roomId || inc.roomId === event.roomId)) {
+          get().acceptIncomingCall();
+        }
+      } else if (event.action === "reject_incoming_call") {
+        const inc = get().incomingCall;
+        if (inc && (!event.roomId || inc.roomId === event.roomId)) {
+          get().declineIncomingCall();
+        }
       }
-    });
+    };
+
+    subscribeAndroidCallNotificationActions(handleAndroidCallAction);
+    if (isAndroid) {
+      const initialPending = consumeAndroidPendingCallAction();
+      if (initialPending) {
+        handleAndroidCallAction(initialPending);
+      }
+    }
 
     subscribeAndroidForegroundServiceEvents();
 
@@ -1343,6 +1450,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
       void onGameOverlayReady(() => {
         syncGameOverlayNow(get(), true);
+      });
+
+      void onIncomingCallReady(() => {
+        syncIncomingCallWindowNow(get(), true);
+      });
+
+      void onIncomingCallAction(({ action, roomId }) => {
+        const current = get().incomingCall;
+        if (!current || current.roomId !== roomId) return;
+        if (action === "accept") {
+          void focusMainWindow();
+          get().acceptIncomingCall();
+        } else {
+          get().declineIncomingCall();
+        }
       });
 
       void onPttState(({ active }) => {
@@ -1510,8 +1632,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
 
     clearAllRingTimeouts();
-    clearIncomingExpireTimer();
-    soundFX.stopRingtone();
+    dismissIncomingCallArtifacts();
     soundFX.stopDialtone();
     revokeMessagesBlobUrls(get().messagesByChannel);
 
@@ -1943,18 +2064,31 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (get().activeRoomId !== roomId) return;
       for (const targetId of targets) {
         const friend = get().friends.find((f) => sameId(f.userId, targetId));
+        const callerProfile = {
+          userId: profile.userId,
+          nickname: profile.nickname,
+          avatarColor: profile.avatarColor,
+          avatarUrl: profile.avatarUrl,
+          nostrPubkey: profile.nostrPubkey,
+        };
+        nostrSignaling.sendDirect(
+          targetId,
+          {
+            type: "call_invite",
+            roomId,
+            from: callerProfile,
+            participants: [selfParticipant],
+            expiresAt,
+          },
+          friend?.nostrPubkey
+        );
+        // Обратная совместимость с клиентами <= v1.3.2 (v1.3.3 дедуплицирует по roomId)
         nostrSignaling.sendDirect(
           targetId,
           {
             type: "call_incoming",
             roomId,
-            from: {
-              userId: profile.userId,
-              nickname: profile.nickname,
-              avatarColor: profile.avatarColor,
-              avatarUrl: profile.avatarUrl,
-              nostrPubkey: profile.nostrPubkey,
-            },
+            from: callerProfile,
             participants: [selfParticipant],
             expiresAt,
           },
@@ -1977,19 +2111,31 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     const friend = st.friends.find((f) => sameId(f.userId, targetId));
     const expiresAt = Date.now() + CALL_INVITE_TTL_MS;
+    const callerProfile = {
+      userId: profile.userId,
+      nickname: profile.nickname,
+      avatarColor: profile.avatarColor,
+      avatarUrl: profile.avatarUrl,
+      nostrPubkey: profile.nostrPubkey,
+    };
 
+    nostrSignaling.sendDirect(
+      targetId,
+      {
+        type: "call_invite",
+        roomId: activeRoomId,
+        from: callerProfile,
+        participants,
+        expiresAt,
+      },
+      friend?.nostrPubkey
+    );
     nostrSignaling.sendDirect(
       targetId,
       {
         type: "call_incoming",
         roomId: activeRoomId,
-        from: {
-          userId: profile.userId,
-          nickname: profile.nickname,
-          avatarColor: profile.avatarColor,
-          avatarUrl: profile.avatarUrl,
-          nostrPubkey: profile.nostrPubkey,
-        },
+        from: callerProfile,
         participants,
         expiresAt,
       },
@@ -2018,8 +2164,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       .ensureContext(st.audioSettings.outputDeviceId)
       .then(() => audioEngine.resumeContextIfNeeded());
 
-    clearIncomingExpireTimer();
-    soundFX.stopRingtone();
+    dismissIncomingCallArtifacts();
     set({ incomingCall: null });
 
     // Мгновенно уведомляем другие наши устройства (ПК / телефон), чтобы они остановили звонок
@@ -2090,14 +2235,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const { incomingCall, profile } = get();
     if (!incomingCall) return;
 
-    clearIncomingExpireTimer();
-    soundFX.stopRingtone();
+    dismissIncomingCallArtifacts();
     set({ incomingCall: null });
 
     nostrSignaling.publishSelfDeviceSync("call_declined", incomingCall.roomId);
 
     for (const peer of incomingCall.participants) {
       if (profile && sameId(peer.userId, profile.userId)) continue;
+      nostrSignaling.sendDirect(
+        peer.userId,
+        {
+          type: "call_reject",
+          roomId: incomingCall.roomId,
+          reason: "declined",
+        },
+        peer.nostrPubkey
+      );
       nostrSignaling.sendDirect(
         peer.userId,
         {
@@ -2407,7 +2560,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   checkForAndroidUpdates: async (silent = false) => {
-    if (get().androidUpdateChecking) return;
+    if (get().androidUpdateChecking) {
+      return Boolean(get().androidUpdateRelease);
+    }
     set({ androidUpdateChecking: true });
     try {
       const currentVersion = await getCurrentAppVersion();
@@ -2423,6 +2578,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             "info"
           );
         }
+        return true;
       } else {
         set({
           androidUpdateRelease: null,
@@ -2434,6 +2590,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             "success"
           );
         }
+        return false;
       }
     } catch (err) {
       set({ androidUpdateChecking: false });
@@ -2445,6 +2602,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           "error"
         );
       }
+      return false;
     }
   },
 
@@ -2477,7 +2635,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       current === "downloading" ||
       current === "installing"
     ) {
-      return;
+      return Boolean(get().availableUpdate);
     }
 
     if (!silent) {
@@ -2492,11 +2650,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         if (prevUpdate && prevUpdate !== update) {
           void prevUpdate.close().catch(() => {});
         }
+        const resolvedNotes =
+          update.body && update.body.trim()
+            ? update.body.trim()
+            : await fetchLatestManifestNotes();
         set({
           updateStatus: "available",
           availableUpdate: update,
           updateVersion: update.version,
-          updateNotes: update.body ?? null,
+          updateNotes: resolvedNotes,
           updateProgress: 0,
           updateDownloadedBytes: 0,
           updateTotalBytes: 0,
@@ -2505,6 +2667,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         if (!silent) {
           get().pushToast(`Найдена новая версия v${update.version}`, "success");
         }
+        return true;
       } else {
         set({
           updateStatus: "up_to_date",
@@ -2519,6 +2682,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             "success"
           );
         }
+        return false;
       }
     } catch (err) {
       const message =
@@ -2535,6 +2699,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         });
         get().pushToast("Не удалось проверить обновления", "error");
       }
+      return false;
     }
   },
 
@@ -3029,8 +3194,7 @@ function handleSelfDeviceSync(
 
   if (sync.action === "call_answered" || sync.action === "call_started") {
     if (st.incomingCall?.roomId === sync.roomId) {
-      clearIncomingExpireTimer();
-      soundFX.stopRingtone();
+      dismissIncomingCallArtifacts();
       set({ incomingCall: null });
       st.pushToast("Звонок принят на другом вашем устройстве", "info");
     }
@@ -3061,8 +3225,7 @@ function handleSelfDeviceSync(
 
   if (sync.action === "call_declined") {
     if (st.incomingCall?.roomId === sync.roomId) {
-      clearIncomingExpireTimer();
-      soundFX.stopRingtone();
+      dismissIncomingCallArtifacts();
       set({ incomingCall: null });
     }
   }
@@ -3153,32 +3316,75 @@ function handleIncomingSignal(
       return;
     }
 
+    case "call_invite":
     case "call_incoming": {
       if (Date.now() > body.expiresAt) return;
       if (st.activeRoomId === body.roomId) return;
+      if (st.incomingCall?.roomId === body.roomId) return;
       if (multiDeviceCallGuard.isRoomHandledByOtherDevice(body.roomId)) return;
 
       clearIncomingExpireTimer();
-      // В режиме «Не беспокоить» входящий звонок принимается в тихом режиме (без рингтона)
-      if (st.selfStatus !== "dnd") {
-        soundFX.startRingtone();
-      }
-      void focusMainWindow();
+      const remainingMs = Math.min(
+        CALL_INVITE_TTL_MS,
+        Math.max(1_000, body.expiresAt - Date.now())
+      );
+      const normalizedExpiresAt = Date.now() + remainingMs;
+      const matchedFriend = st.friends.find((f) =>
+        sameId(f.userId, body.from.userId)
+      );
+      const callerWithAvatar = {
+        ...body.from,
+        avatarUrl: body.from.avatarUrl ?? matchedFriend?.avatarUrl,
+        nostrPubkey: fromPubkey,
+      };
+      const extraCount = Math.max(0, body.participants.length - 1);
 
       set({
         incomingCall: {
           roomId: body.roomId,
-          from: { ...body.from, nostrPubkey: fromPubkey },
+          from: callerWithAvatar,
           participants: body.participants,
-          expiresAt: body.expiresAt,
+          expiresAt: normalizedExpiresAt,
         },
       });
 
-      const remainingMs = Math.max(1_000, body.expiresAt - Date.now());
+      const isAndroid = isAndroidPlatform();
+      if (isAndroid) {
+        if (st.selfStatus !== "dnd") {
+          if (document.hidden) {
+            // В фоне на Android показываем системное IMPORTANCE_HIGH уведомление (рингтон + вибрация + Full-Screen Intent)
+            const shown = showAndroidIncomingCallNotification({
+              roomId: body.roomId,
+              callerName: callerWithAvatar.nickname,
+              subtitle:
+                extraCount > 0
+                  ? `Приглашает в групповой звонок (+${extraCount} уч.)`
+                  : "Входящий голосовой вызов Andromeda",
+              timeoutMs: remainingMs,
+            });
+            if (!shown) {
+              soundFX.startRingtone();
+            }
+          } else {
+            soundFX.startRingtone();
+          }
+        }
+      } else {
+        // На Windows в режиме «Не беспокоить» входящий звонок приходит без рингтона
+        if (st.selfStatus !== "dnd") {
+          soundFX.startRingtone();
+        }
+        // Если главное окно свёрнуто, в трее или не в фокусе — лениво открываем плавающее окно входящего вызова
+        void isMainWindowForeground().then((isFg) => {
+          set({ mainWindowObscured: !isFg });
+          syncIncomingCallWindowNow(get(), true);
+        });
+      }
+
       incomingExpireTimer = window.setTimeout(() => {
         incomingExpireTimer = null;
         if (get().incomingCall?.roomId === body.roomId) {
-          soundFX.stopRingtone();
+          dismissIncomingCallArtifacts();
           set({ incomingCall: null });
         }
       }, remainingMs);
@@ -3187,8 +3393,7 @@ function handleIncomingSignal(
 
     case "call_cancel": {
       if (st.incomingCall?.roomId === body.roomId) {
-        clearIncomingExpireTimer();
-        soundFX.stopRingtone();
+        dismissIncomingCallArtifacts();
         set({ incomingCall: null });
       }
       return;
@@ -3256,8 +3461,10 @@ function handleIncomingSignal(
       return;
     }
 
+    case "call_reject":
     case "call_decline": {
       if (st.activeRoomId !== body.roomId) return;
+      if (!st.pendingCallTargets.some((id) => sameId(id, fromId))) return;
       clearRingTimeout(fromId);
 
       set((prev) => ({

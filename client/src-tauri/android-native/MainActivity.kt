@@ -26,14 +26,21 @@ class MainActivity : TauriActivity() {
 
     private var activeWebView: WebView? = null
     private var notificationPromptedOnLaunch = false
+    private var pendingCallAction: String? = null
+    private var pendingCallRoomId: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
-        AndromedaCallService.actionListener = { action ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
+
+        AndromedaCallService.actionListener = { action, roomId ->
             runOnUiThread {
-                dispatchCallActionToWebView(action)
+                dispatchCallActionToWebView(action, roomId)
             }
         }
         AndromedaCallService.stateListener = { eventType, mode, detail ->
@@ -42,12 +49,54 @@ class MainActivity : TauriActivity() {
             }
         }
 
+        handleIncomingCallIntent(intent)
+
         // На Android 13+ мягко запрашиваем разрешение на уведомления сразу после запуска
         window.decorView.post {
             if (!notificationPromptedOnLaunch) {
                 notificationPromptedOnLaunch = true
                 ensureNotificationPermissionIfNeeded()
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingCallIntent(intent)
+    }
+
+    private fun handleIncomingCallIntent(incoming: Intent?) {
+        if (incoming?.action != AndromedaCallService.ACTION_ANSWER_INCOMING_CALL) {
+            return
+        }
+        val roomId = incoming.getStringExtra(AndromedaCallService.EXTRA_ROOM_ID)
+        val callerName = incoming.getStringExtra(AndromedaCallService.EXTRA_CALLER_NAME)
+        incoming.action = Intent.ACTION_MAIN
+
+        AndromedaCallService.dismissIncomingCall(this)
+
+        // Переводим фоновую службу в режим in_call прямо из активной Activity (требование Android 14+)
+        val callTitle = if (!callerName.isNullOrBlank()) {
+            "Andromeda • $callerName"
+        } else {
+            "Andromeda • Идёт разговор"
+        }
+        AndromedaCallService.startOrUpdate(
+            this,
+            AndromedaCallService.MODE_IN_CALL,
+            callTitle,
+            "Микрофон активен • Свёрнутый режим",
+            false,
+            System.currentTimeMillis(),
+            6,
+            6
+        )
+
+        pendingCallAction = "answer_incoming_call"
+        pendingCallRoomId = roomId
+        if (activeWebView != null) {
+            dispatchCallActionToWebView("answer_incoming_call", roomId)
         }
     }
 
@@ -90,9 +139,14 @@ class MainActivity : TauriActivity() {
         super.onDestroy()
     }
 
-    private fun dispatchCallActionToWebView(action: String) {
-        val safeAction = JSONObject.quote(action)
-        val js = "window.dispatchEvent(new CustomEvent('andromeda-android-call-action',{detail:{action:$safeAction}}));"
+    private fun dispatchCallActionToWebView(action: String, roomId: String? = null) {
+        val payload = JSONObject().apply {
+            put("action", action)
+            if (!roomId.isNullOrBlank()) {
+                put("roomId", roomId)
+            }
+        }
+        val js = "window.dispatchEvent(new CustomEvent('andromeda-android-call-action',{detail:$payload}));"
         activeWebView?.evaluateJavascript(js, null)
     }
 
@@ -292,6 +346,46 @@ class MainActivity : TauriActivity() {
             runOnUiThread {
                 AndromedaCallService.stop(this@MainActivity)
             }
+        }
+
+        @JavascriptInterface
+        fun showIncomingCallNotification(
+            roomId: String,
+            callerName: String,
+            subtitle: String,
+            timeoutMs: Long,
+        ): Boolean {
+            runOnUiThread {
+                AndromedaCallService.showIncomingCall(
+                    this@MainActivity,
+                    roomId,
+                    callerName,
+                    subtitle,
+                    timeoutMs
+                )
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun dismissIncomingCallNotification() {
+            runOnUiThread {
+                AndromedaCallService.dismissIncomingCall(this@MainActivity)
+            }
+        }
+
+        @JavascriptInterface
+        fun consumePendingCallAction(): String {
+            val action = pendingCallAction ?: return ""
+            val roomId = pendingCallRoomId
+            pendingCallAction = null
+            pendingCallRoomId = null
+            return JSONObject().apply {
+                put("action", action)
+                if (!roomId.isNullOrBlank()) {
+                    put("roomId", roomId)
+                }
+            }.toString()
         }
 
         @JavascriptInterface

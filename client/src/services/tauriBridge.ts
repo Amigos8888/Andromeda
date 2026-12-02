@@ -4,6 +4,7 @@ import type {
   CaptureSourcesResponse,
   GameOverlayPayload,
   HardwareProfileInfo,
+  IncomingCallWindowPayload,
   OverlayCorner,
   ProcessMemoryInfo,
 } from "../types/app";
@@ -201,6 +202,71 @@ export async function emitGameOverlayState(
   } catch (err) {
     console.warn("[Overlay] emitGameOverlayState skipped:", err);
   }
+}
+
+export async function setIncomingCallWindowVisible(
+  visible: boolean
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("set_incoming_call_window_visible", { visible });
+  } catch (err) {
+    console.warn("[IncomingCall] setIncomingCallWindowVisible skipped:", err);
+  }
+}
+
+export async function emitIncomingCallState(
+  payload: IncomingCallWindowPayload
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("emit_incoming_call_state", { payload });
+  } catch (err) {
+    console.warn("[IncomingCall] emitIncomingCallState skipped:", err);
+  }
+}
+
+export async function onIncomingCallState(
+  handler: (payload: IncomingCallWindowPayload) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<IncomingCallWindowPayload>("incoming-call-state", (event) =>
+    handler(event.payload)
+  );
+}
+
+export async function emitIncomingCallReady(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await emit("incoming-call-ready", {});
+}
+
+export async function onIncomingCallReady(
+  handler: () => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen("incoming-call-ready", () => handler());
+}
+
+export interface IncomingCallActionEvent {
+  action: "accept" | "decline";
+  roomId: string;
+}
+
+export async function emitIncomingCallAction(
+  action: "accept" | "decline",
+  roomId: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await emit("incoming-call-action", { action, roomId });
+}
+
+export async function onIncomingCallAction(
+  handler: (payload: IncomingCallActionEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<IncomingCallActionEvent>("incoming-call-action", (event) =>
+    handler(event.payload)
+  );
 }
 
 export async function savePersistentAvatar(

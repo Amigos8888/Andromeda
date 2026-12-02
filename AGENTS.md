@@ -2,7 +2,7 @@
 
 > **ОБЯЗАТЕЛЬНО К ПРОЧТЕНИЮ ПЕРЕД КАЖДЫМ ЗАДАНИЕМ.**
 > Этот документ (и его точная копия `.cursorrules`) является единым источником правил для всех будущих сессий ИИ и разработчиков в репозитории `d:\sparta\`.
-> Актуальная версия реестра: **`v1.3.2`**.
+> Актуальная версия реестра: **`v1.3.3`**.
 
 ---
 
@@ -93,7 +93,7 @@
   - **НИКОГДА не добавлять `"game-overlay"` в статический `"windows"` в `tauri.conf.json`** (иначе WebView2 на Windows падает при старте с `ERROR_INVALID_STATE / 0x8007139F`).
   - Окно `game-overlay` создаётся исключительно **лениво и динамически** в `client/src-tauri/src/overlay.rs` через `WebviewWindowBuilder::new(...)` внутри `async fn set_game_overlay_visible` с копированием `additionalBrowserArgs` от `"main"`, только во время активного звонка (когда главное окно не в фокусе/свёрнуто) или 5-сек теста, и закрывается при выходе из звонка.
   - В `overlay.rs` применяются нативные Win32-стили `WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` + `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)` с фоновым keepalive каждые 2 сек (аккуратно останавливается при закрытии), расчёт высоты по фактическому числу участников + запас `+24px` снизу и позиционирование строго в экранных координатах `monitor.position()`. В `GameOverlay.tsx` сохранять `transition: none` на контейнере раскладки.
-  - В `client/src-tauri/capabilities/default.json` сохранять `"platforms": ["linux", "macOS", "windows"]` и `"windows": ["main", "game-overlay"]`; для Android использовать отдельный `client/src-tauri/capabilities/mobile.json` (`"platforms": ["android", "iOS"]`, `"windows": ["main"]`).
+  - В `client/src-tauri/capabilities/default.json` сохранять `"platforms": ["linux", "macOS", "windows"]` и `"windows": ["main", "game-overlay", "incoming-call"]`; для Android использовать отдельный `client/src-tauri/capabilities/mobile.json` (`"platforms": ["android", "iOS"]`, `"windows": ["main"]`). Никогда не добавлять `"game-overlay"` или `"incoming-call"` в статический `"windows"` в `tauri.conf.json`.
   - Десктопные модули/плагины Rust (`overlay.rs`, `tray.rs`, `ptt.rs`, `game_activity.rs`, `single-instance`, `updater`, `process`, Windows API) и зависимости в `Cargo.toml` всегда изолировать через `#[cfg(not(target_os = "android"))]` с безопасными no-op заглушками для Android.
   - В `client/src/main.tsx` оба маршрута (`<App />` и `<GameOverlay />`) всегда обёрнуты в `<ErrorBoundary>`.
 - **Заморозка десктопа (`>= 768px`) и полнофункциональный Android (`< 768px` / `android-native/`):**
@@ -123,7 +123,7 @@
 
 ---
 
-## 5. Реестр уже реализованных функций и их расположения (на момент `v1.3.2`)
+## 5. Реестр уже реализованных функций и их расположения (на момент `v1.3.3`)
 
 ### 5.1. Верхняя системная панель окна (`TitleBar.tsx`)
 - **Слева:** логотип `Λ` и заголовок `Andromeda` (область перетаскивания окна `data-tauri-drag-region`).
@@ -197,7 +197,8 @@
 - **Карточка профиля друга (`FriendProfileModal.tsx`):** крупный аватар/GIF, ник с корректным `truncate`, копируемый чистый тег `Ник#0000` (без технического блока `npub`), вынесенный на отдельную строку SAO-бейдж (`CreatorBadge.tsx`, без перекрытия с ником), статус / текущая игра / время последней активности (`lastSeenAt`), описание «О себе» из Nostr `kind: 0`, кнопки «Написать» и «Позвонить».
 - **Подтверждение выхода (`LogoutConfirmModal.tsx`):** предупреждение о сохранении `nsec`, быстрое копирование ключа и кнопка «Да, выйти».
 - **Настройка трансляции экрана (`StreamConfigModal.tsx`):** список экранов/окон Windows (WGC, `capture.rs`), умный выбор разрешения (`Нативное` первым, автоблокировка неподдерживаемых 1080p/2K/4K по физическому DPI монитора), выбор кодировщика GPU/CPU, выбор `60 / 30 FPS`, приоритет «Плавность / Качество», фиксатор битрейта **CBR-Lock** (`15–35 Мбит/с`) и галочка системного звука с автоматическим fallback без падения.
-- **Входящий звонок (`IncomingCallModal.tsx`):** живой аватар звонящего, рингтон (с учётом DND и громкости UI), кнопки «Принять» / «Отклонить».
+- **Входящий звонок (`IncomingCallModal.tsx` + ленивое окно Windows `IncomingCallWindow.tsx` / `incoming_call.rs` + Android `IMPORTANCE_HIGH`):** живой аватар звонящего, мягкий зацикленный рингтон (с учётом DND, громкости UI и мгновенной остановкой), 30-сек таймаут, `self_sync` между ПК и телефоном; при свёрнутом/неактивном окне Windows лениво создаётся плавающее окно `#/incoming-call` поверх всех окон; на Android в фоне показывается высокоприоритетное уведомление с рингтоном, вибрацией, Full-Screen Intent и кнопками «Ответить» / «Сбросить».
+- **Окно «Что нового» при обновлении в настройках (`features/updater/WhatsNewModal.tsx`):** открывается строго из настроек (ПК `SettingsModal.tsx` и Android `MobileProfileView.tsx`) при проверке или запуске доступного обновления, подтягивает `notes` из `latest.json`, показывает прогресс и кнопки «Установить сейчас» / «Позже».
 - **Приглашение в звонок (`InviteModal.tsx`):** добавление друзей онлайн в активную комнату до 6 человек.
 - **Игровой оверлей (`GameOverlay.tsx`, маршрут `#/overlay`):** прозрачное click-through окно поверх игр с живыми HiDPI GIF-аватарками (`>= 128×128`), честной прозрачностью `0%–100%`, адаптацией к разрешению монитора без `transform: scale` и зелёной подсветкой говорящего без обрезки 2..6 участников.
 
@@ -206,6 +207,7 @@
 - **Модули Rust:**
   - `lib.rs` / `main.rs` — инициализация Tauri v2, `single-instance`, `updater`, `process`, фоновый сканер игр, регистрация всех команд и событий фокуса главного окна.
   - `overlay.rs` — ленивое создание/позиционирование/Win32 topmost+click-through+keepalive/расчёт высоты без обрезки/закрытие окна `game-overlay`.
+  - `incoming_call.rs` — ленивое создание/позиционирование поверх всех окон и закрытие компактного плавающего окна входящего вызова `incoming-call` (Windows, изолировано под `#[cfg(not(target_os = "android"))]`).
   - `storage.rs` — panic-hook логгер `crash.log`, постоянное хранение аватаров (`save_persistent_avatar`, `load_persistent_avatar`, `clear_persistent_avatar`) и атомарный конфиг `config.json` (`load_persistent_app_config`, `save_persistent_app_config` с `#[serde(default)]`, `deep_merge_json`, `.tmp` + `sync_all()` + `MoveFileExW` / `fs::rename`) в `app_data_dir()` с миграцией из `app_config_dir()`.
   - `ptt.rs` — глобальный нативный Win32-хук клавиатуры и боковых кнопок мыши для Push-to-Talk поверх игр.
   - `capture.rs` — перечисление мониторов и окон Windows для захвата экрана.
@@ -221,8 +223,9 @@
 - **WebRTC (голос, видео, P2P чат):** `webrtc/meshManager.ts`, `webrtc/audioEngine.ts`, `webrtc/screenCapture.ts`, `webrtc/sdpUtils.ts`, `webrtc/dataChannel.ts`
 - **Сервисы:** `services/nostrSignaling.ts`, `services/tauriBridge.ts`, `services/updaterService.ts`
 - **Модули `features/`:**
-  - `features/voice/rnnoiseWorklet.ts`, `features/voice/noiseSuppressor.ts`, `features/voice/MicTestCard.tsx`
+  - `features/voice/rnnoiseWorklet.ts`, `features/voice/noiseSuppressor.ts`, `features/voice/MicTestCard.tsx`, `features/voice/IncomingCallWindow.tsx`
   - `features/overlay/overlayMetrics.ts`
+  - `features/updater/WhatsNewModal.tsx`
   - `features/profile/avatarUploader.ts`, `features/profile/localAvatarCache.ts`, `features/profile/presenceStatus.ts`, `features/profile/NsecQrModal.tsx`, `features/profile/PcQrLoginModal.tsx`, `features/profile/QrCameraScannerModal.tsx`, `features/profile/qrCodeEncoder.ts`, `features/profile/saoBadges.ts`, `features/profile/CreatorBadge.tsx`, `features/profile/FriendProfileModal.tsx`, `features/profile/GameActivityCard.tsx`
   - `features/nostr/multiDeviceSync.ts`, `features/nostr/NetworkStatusSummary.tsx`, `features/nostr/qrAuthProtocol.ts`
   - `features/diagnostics/blackBox.ts`

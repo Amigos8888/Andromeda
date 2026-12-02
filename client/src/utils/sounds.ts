@@ -5,6 +5,7 @@
 class SoundSynthesizer {
   private ctx: AudioContext | null = null;
   private ringtoneTimer: number | null = null;
+  private ringtoneMasterGain: GainNode | null = null;
   private dialtoneTimer: number | null = null;
   private deafened = false;
   private uiVolume = 80; // 0..100 (%)
@@ -52,6 +53,7 @@ class SoundSynthesizer {
       volume?: number;
       type?: OscillatorType;
       endFreq?: number;
+      destination?: AudioNode;
     }
   ): void {
     if (this.deafened || this.uiMuted || this.uiVolume <= 0) return;
@@ -78,7 +80,7 @@ class SoundSynthesizer {
     gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSec);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(options?.destination ?? ctx.destination);
     osc.onended = () => {
       osc.disconnect();
       gain.disconnect();
@@ -156,12 +158,24 @@ class SoundSynthesizer {
 
   public startRingtone(): void {
     this.stopRingtone();
+    if (this.deafened || this.uiMuted || this.uiVolume <= 0) return;
+
     const playPattern = () => {
-      // Современная мягкая 3-нотная мелодия входящего вызова
-      this.playTone(523.25, 0.18, { volume: 0.085, type: "sine" });
-      this.playTone(659.25, 0.18, { delaySec: 0.16, volume: 0.085, type: "sine" });
-      this.playTone(783.99, 0.24, { delaySec: 0.32, volume: 0.09, type: "sine" });
-      this.playTone(1046.5, 0.32, { delaySec: 0.5, volume: 0.075, type: "triangle" });
+      if (this.deafened || this.uiMuted || this.uiVolume <= 0) return;
+      const ctx = this.getContext();
+      if (!ctx) return;
+      if (!this.ringtoneMasterGain) {
+        const master = ctx.createGain();
+        master.gain.setValueAtTime(1, ctx.currentTime);
+        master.connect(ctx.destination);
+        this.ringtoneMasterGain = master;
+      }
+      const dest = this.ringtoneMasterGain;
+      // Современная мягкая 4-нотная мелодия входящего вызова
+      this.playTone(523.25, 0.18, { volume: 0.085, type: "sine", destination: dest });
+      this.playTone(659.25, 0.18, { delaySec: 0.16, volume: 0.085, type: "sine", destination: dest });
+      this.playTone(783.99, 0.24, { delaySec: 0.32, volume: 0.09, type: "sine", destination: dest });
+      this.playTone(1046.5, 0.32, { delaySec: 0.5, volume: 0.075, type: "triangle", destination: dest });
     };
     playPattern();
     this.ringtoneTimer = window.setInterval(playPattern, 2_200);
@@ -171,6 +185,17 @@ class SoundSynthesizer {
     if (this.ringtoneTimer !== null) {
       window.clearInterval(this.ringtoneTimer);
       this.ringtoneTimer = null;
+    }
+    if (this.ringtoneMasterGain) {
+      try {
+        const now = this.ctx?.currentTime ?? 0;
+        this.ringtoneMasterGain.gain.cancelScheduledValues(now);
+        this.ringtoneMasterGain.gain.setValueAtTime(0.0001, now);
+        this.ringtoneMasterGain.disconnect();
+      } catch {
+        // Игнорируем ошибку остановки узла
+      }
+      this.ringtoneMasterGain = null;
     }
   }
 
