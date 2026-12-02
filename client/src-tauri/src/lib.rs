@@ -225,6 +225,60 @@ fn export_black_box_zip(app: AppHandle, label: Option<String>) -> Result<String,
     diagnostics::export_black_box_zip(&app, label)
 }
 
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+    {
+        return Err("Invalid URL".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return Err("Only http/https URLs are allowed".to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let target: Vec<u16> = OsStr::new(trimmed)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (rc as isize) <= 32 {
+            return Err("Failed to launch default browser".to_string());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = trimmed;
+        Err("External URL launch is handled natively on this platform".to_string())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "android")]
@@ -338,6 +392,7 @@ pub fn run() {
             get_hardware_profile,
             append_diagnostic_event,
             export_black_box_zip,
+            open_external_url,
         ])
         .run(tauri::generate_context!());
 

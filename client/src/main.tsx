@@ -4,7 +4,10 @@ import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { GameOverlay } from "./components/GameOverlay";
 import { IncomingCallWindow } from "./features/voice/IncomingCallWindow";
+import { installGlobalAppGuards } from "./utils/appGuards";
 import "./index.css";
+
+installGlobalAppGuards();
 
 const isOverlayRoute = window.location.hash.startsWith("#/overlay");
 const isIncomingCallRoute = window.location.hash.startsWith("#/incoming-call");

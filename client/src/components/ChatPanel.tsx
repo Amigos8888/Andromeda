@@ -1,4 +1,6 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -7,11 +9,15 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type FormEvent,
+  type MouseEvent as ReactMouseEvent,
+  type TouchEvent as ReactTouchEvent,
 } from "react";
 import {
   ArrowLeft,
+  Copy,
   Download,
   FileText,
+  Link2,
   Loader2,
   Lock,
   Paperclip,
@@ -29,8 +35,13 @@ import {
 } from "../features/mobile/androidBridge";
 import { isAndroidPlatform } from "../features/mobile/platform";
 import { CreatorBadge } from "../features/profile/CreatorBadge";
+import { openExternalUrl } from "../services/tauriBridge";
 import { useAppStore } from "../store/useAppStore";
 import type { ChatAttachment } from "../types/app";
+import {
+  copyTextToClipboard,
+  parseMessageTextSegments,
+} from "../utils/chatLinks";
 import { formatBytes, formatTimeShort } from "../utils/identity";
 import { meshManager } from "../webrtc/meshManager";
 import { UserAvatar } from "./UserAvatar";
@@ -41,8 +52,149 @@ interface ChatPanelProps {
   onMobileCall?: () => void;
 }
 
+interface MessageContextMenuState {
+  x: number;
+  y: number;
+  text: string;
+  linkUrl: string | null;
+}
+
 const INITIAL_VISIBLE_MESSAGES = 40;
 const LOAD_MORE_STEP = 40;
+const LONG_PRESS_DELAY_MS = 500;
+const LONG_PRESS_MOVE_LIMIT_PX = 10;
+
+const MessageTextContent = memo(function MessageTextContent({
+  text,
+}: {
+  text: string;
+}) {
+  const segments = useMemo(() => parseMessageTextSegments(text), [text]);
+  return (
+    <p className="chat-selectable-text select-text cursor-text whitespace-pre-wrap break-words">
+      {segments.map((seg, idx) =>
+        seg.kind === "link" ? (
+          <a
+            key={`${idx}:${seg.href}`}
+            href={seg.href}
+            data-chat-link={seg.href}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              void openExternalUrl(seg.href);
+            }}
+            className="cursor-pointer break-all text-blue-400 underline decoration-blue-400/50 underline-offset-2 transition hover:text-blue-300 hover:decoration-blue-300"
+          >
+            {seg.text}
+          </a>
+        ) : (
+          <span key={idx}>{seg.text}</span>
+        )
+      )}
+    </p>
+  );
+});
+
+const ChatComposerForm = memo(function ChatComposerForm({
+  mobileFullscreen,
+  onSendText,
+  onSendFile,
+}: {
+  mobileFullscreen: boolean;
+  onSendText: (text: string) => void;
+  onSendFile: (file: File) => void;
+}) {
+  const [draft, setDraft] = useState("");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!draft.trim()) return;
+    onSendText(draft);
+    setDraft("");
+  };
+
+  // Вставка скриншотов прямо из буфера обмена (Ctrl+V)
+  const handlePaste = (e: ClipboardEvent<HTMLInputElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (item && item.kind === "file") {
+        const file = item.getAsFile();
+        if (file) {
+          e.preventDefault();
+          const namedFile =
+            file.name && file.name !== "image.png"
+              ? file
+              : new File([file], `screenshot-${Date.now()}.png`, {
+                  type: file.type || "image/png",
+                });
+          onSendFile(namedFile);
+          return;
+        }
+      }
+    }
+  };
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      className={`flex shrink-0 items-center gap-2 border-t border-white/[0.06] p-3 ${
+        mobileFullscreen ? "safe-area-bottom" : ""
+      }`}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) {
+            onSendFile(file);
+          }
+          e.target.value = "";
+        }}
+      />
+
+      <button
+        type="button"
+        onClick={() => fileInputRef.current?.click()}
+        title="Отправить файл (P2P до 256 МБ)"
+        className={`flex shrink-0 items-center justify-center rounded-xl border border-white/[0.06] bg-[#0d0f12] text-zinc-400 transition hover:text-zinc-100 ${
+          mobileFullscreen ? "h-11 w-11" : "h-9 w-9"
+        }`}
+      >
+        <Paperclip className="h-4 w-4" />
+      </button>
+
+      <input
+        type="text"
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onPaste={handlePaste}
+        placeholder={
+          mobileFullscreen
+            ? "Написать сообщение..."
+            : "Сообщение или Ctrl+V скрин..."
+        }
+        className={`min-w-0 flex-1 rounded-xl border border-white/[0.06] bg-[#0d0f12] px-3 text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6] ${
+          mobileFullscreen ? "h-11 text-sm" : "h-9 text-xs"
+        }`}
+      />
+
+      <button
+        type="submit"
+        disabled={!draft.trim()}
+        className={`flex shrink-0 items-center justify-center rounded-xl bg-[#3b82f6] text-white transition hover:bg-blue-500 disabled:opacity-40 ${
+          mobileFullscreen ? "h-11 w-11" : "h-9 w-9"
+        }`}
+      >
+        <Send className="h-4 w-4" />
+      </button>
+    </form>
+  );
+});
 
 export function ChatPanel({
   mobileFullscreen = false,
@@ -58,6 +210,7 @@ export function ChatPanel({
   const messagesByChannel = useAppStore((s) => s.messagesByChannel);
   const dmReadyPeers = useAppStore((s) => s.dmReadyPeers);
   const dmConnectionState = useAppStore((s) => s.dmConnectionState);
+  const connectionState = useAppStore((s) => s.connectionState);
 
   const setChatOpen = useAppStore((s) => s.setChatOpen);
   const openCallChat = useAppStore((s) => s.openCallChat);
@@ -67,15 +220,19 @@ export function ChatPanel({
   const sendChatFile = useAppStore((s) => s.sendChatFile);
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const [draft, setDraft] = useState("");
   const [dragging, setDragging] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
+  const [contextMenu, setContextMenu] =
+    useState<MessageContextMenuState | null>(null);
   const [savingFileProgress, setSavingFileProgress] = useState<
     Record<string, number>
   >({});
   const downloadDebounceRef = useRef<Record<string, number>>({});
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const pendingScrollAnchorRef = useRef<{
     prevScrollHeight: number;
     prevScrollTop: number;
@@ -83,7 +240,6 @@ export function ChatPanel({
   const prevChannelRef = useRef<string>(activeChatChannel);
   const prevMessageCountRef = useRef<number>(0);
   const endRef = useRef<HTMLDivElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const useNativeAndroidSave = isAndroidPlatform() && hasNativeAndroidBridge();
 
@@ -134,11 +290,148 @@ export function ChatPanel({
 
   const messages = messagesByChannel[activeChatChannel] ?? [];
 
-  // Сбрасываем окно рендера при переключении канала, чтобы открытие длинных DM-чатов было мгновенным
+  // Сбрасываем окно рендера и контекстное меню при переключении канала
   useEffect(() => {
     setVisibleCount(INITIAL_VISIBLE_MESSAGES);
     pendingScrollAnchorRef.current = null;
+    setContextMenu(null);
   }, [activeChatChannel]);
+
+  const cancelLongPress = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressOriginRef.current = null;
+  }, []);
+
+  useEffect(() => () => cancelLongPress(), [cancelLongPress]);
+
+  // Закрытие кастомного контекстного меню по клику снаружи или клавише Escape
+  useEffect(() => {
+    if (!contextMenu) return;
+    const handlePointerDown = (e: Event) => {
+      const target = e.target as Node | null;
+      if (contextMenuRef.current && target && contextMenuRef.current.contains(target)) {
+        return;
+      }
+      setContextMenu(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setContextMenu(null);
+      }
+    };
+    window.addEventListener("pointerdown", handlePointerDown, { capture: true });
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDown, {
+        capture: true,
+      });
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [contextMenu]);
+
+  const openMessageContextMenu = useCallback(
+    (
+      clientX: number,
+      clientY: number,
+      targetEl: HTMLElement | null,
+      fullText: string
+    ) => {
+      const cleanFull = fullText.trim();
+      if (!cleanFull) return;
+
+      const linkEl = targetEl?.closest("a[data-chat-link]") ?? null;
+      const linkUrl = linkEl?.getAttribute("data-chat-link") ?? null;
+
+      let copyableText = cleanFull;
+      if (typeof window !== "undefined") {
+        const selected = window.getSelection()?.toString().trim() ?? "";
+        if (selected && cleanFull.includes(selected)) {
+          copyableText = selected;
+        }
+      }
+
+      const menuW = 196;
+      const menuH = linkUrl ? 92 : 48;
+      const maxX = Math.max(8, window.innerWidth - menuW - 8);
+      const maxY = Math.max(8, window.innerHeight - menuH - 8);
+      setContextMenu({
+        x: Math.max(8, Math.min(clientX, maxX)),
+        y: Math.max(8, Math.min(clientY, maxY)),
+        text: copyableText,
+        linkUrl,
+      });
+    },
+    []
+  );
+
+  const handleBubbleContextMenu = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>, msgText: string) => {
+      if (!msgText.trim()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openMessageContextMenu(
+        e.clientX,
+        e.clientY,
+        e.target as HTMLElement | null,
+        msgText
+      );
+    },
+    [openMessageContextMenu]
+  );
+
+  const handleBubbleTouchStart = useCallback(
+    (e: ReactTouchEvent<HTMLDivElement>, msgText: string) => {
+      if (!msgText.trim() || e.touches.length !== 1) return;
+      cancelLongPress();
+      const touch = e.touches[0];
+      if (!touch) return;
+      const startX = touch.clientX;
+      const startY = touch.clientY;
+      const targetEl = e.target as HTMLElement | null;
+      longPressOriginRef.current = { x: startX, y: startY };
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressTimerRef.current = null;
+        openMessageContextMenu(startX, startY, targetEl, msgText);
+      }, LONG_PRESS_DELAY_MS);
+    },
+    [cancelLongPress, openMessageContextMenu]
+  );
+
+  const handleBubbleTouchMove = useCallback(
+    (e: ReactTouchEvent<HTMLDivElement>) => {
+      const origin = longPressOriginRef.current;
+      const touch = e.touches[0];
+      if (!origin || !touch) return;
+      if (
+        Math.abs(touch.clientX - origin.x) > LONG_PRESS_MOVE_LIMIT_PX ||
+        Math.abs(touch.clientY - origin.y) > LONG_PRESS_MOVE_LIMIT_PX
+      ) {
+        cancelLongPress();
+      }
+    },
+    [cancelLongPress]
+  );
+
+  const handleCopyMenuAction = useCallback(
+    async (value: string) => {
+      setContextMenu(null);
+      const ok = await copyTextToClipboard(value);
+      if (ok) {
+        pushToast("Скопировано", "success");
+      }
+    },
+    [pushToast]
+  );
+
+  const handleSendFileCallback = useCallback(
+    (file: File) => {
+      void sendChatFile(file);
+    },
+    [sendChatFile]
+  );
 
   const visibleMessages = useMemo(
     () =>
@@ -227,36 +520,7 @@ export function ChatPanel({
     : "idle";
   const isDmRelayFallback = !isP2pReady && dmState === "relay_fallback";
   const isDmFailed = !isP2pReady && dmState === "failed";
-
-  const handleSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    if (!draft.trim()) return;
-    sendChatText(draft);
-    setDraft("");
-  };
-
-  // Вставка скриншотов прямо из буфера обмена (Ctrl+V)
-  const handlePaste = (e: ClipboardEvent<HTMLInputElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
-      if (item && item.kind === "file") {
-        const file = item.getAsFile();
-        if (file) {
-          e.preventDefault();
-          const namedFile =
-            file.name && file.name !== "image.png"
-              ? file
-              : new File([file], `screenshot-${Date.now()}.png`, {
-                  type: file.type || "image/png",
-                });
-          void sendChatFile(namedFile);
-          return;
-        }
-      }
-    }
-  };
+  const isNostrConnected = connectionState === "connected";
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -346,10 +610,14 @@ export function ChatPanel({
                         : isDmRelayFallback
                           ? "Переключение на TURN-релей..."
                           : isDmFailed
-                            ? "P2P-канал не установлен"
+                            ? isNostrConnected
+                              ? "Чат готов (Nostr E2E)"
+                              : "P2P-канал не установлен"
                             : targetFriend.status === "offline"
                               ? "Друг не в сети"
-                              : "Установка P2P-канала..."}
+                              : isNostrConnected
+                                ? "Чат готов · прогрев P2P..."
+                                : "Установка P2P-канала..."}
                     </span>
                     {isDmFailed && (
                       <button
@@ -390,8 +658,12 @@ export function ChatPanel({
                         : isDmRelayFallback
                           ? "Переключение на TURN-релей..."
                           : isDmFailed
-                            ? "P2P-канал не установлен"
-                            : "Установка P2P-канала..."}
+                            ? isNostrConnected
+                              ? "Чат готов (Nostr E2E)"
+                              : "P2P-канал не установлен"
+                            : isNostrConnected
+                              ? "Чат готов · прогрев P2P..."
+                              : "Установка P2P-канала..."}
                   </span>
                   {!isCallChannel && isDmFailed && (
                     <button
@@ -445,6 +717,9 @@ export function ChatPanel({
         <div
           ref={scrollContainerRef}
           onScroll={(e) => {
+            if (contextMenu) {
+              setContextMenu(null);
+            }
             if (
               hiddenCount > 0 &&
               e.currentTarget.scrollTop < 60 &&
@@ -553,6 +828,11 @@ export function ChatPanel({
                     </div>
 
                     <div
+                      onContextMenu={(e) => handleBubbleContextMenu(e, msg.text)}
+                      onTouchStart={(e) => handleBubbleTouchStart(e, msg.text)}
+                      onTouchMove={handleBubbleTouchMove}
+                      onTouchEnd={cancelLongPress}
+                      onTouchCancel={cancelLongPress}
                       className={`${
                         mobileFullscreen ? "max-w-[82vw]" : "max-w-[235px]"
                       } rounded-2xl border px-3 py-2 text-xs leading-relaxed ${
@@ -561,11 +841,7 @@ export function ChatPanel({
                           : "border-white/[0.06] bg-[#0d0f12] text-zinc-200"
                       }`}
                     >
-                    {msg.text && (
-                      <p className="whitespace-pre-wrap break-words">
-                        {msg.text}
-                      </p>
-                    )}
+                    {msg.text && <MessageTextContent text={msg.text} />}
 
                     {att && (
                       <div className="space-y-1.5">
@@ -675,63 +951,47 @@ export function ChatPanel({
           </div>
         )}
 
-        {/* Поле ввода */}
-        <form
-          onSubmit={handleSubmit}
-          className={`flex shrink-0 items-center gap-2 border-t border-white/[0.06] p-3 ${
-            mobileFullscreen ? "safe-area-bottom" : ""
-          }`}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) {
-                void sendChatFile(file);
-              }
-              e.target.value = "";
-            }}
-          />
+        {/* Поле ввода (изолированный компонент — ввод не перерендеривает ленту сообщений) */}
+        <ChatComposerForm
+          mobileFullscreen={mobileFullscreen}
+          onSendText={sendChatText}
+          onSendFile={handleSendFileCallback}
+        />
+      </aside>
 
+      {/* Кастомное компактное контекстное меню для сообщений чата */}
+      {contextMenu && (
+        <div
+          ref={contextMenuRef}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          className="fixed z-[70] min-w-[184px] overflow-hidden rounded-xl border border-white/[0.1] bg-[#181c23]/95 p-1 shadow-2xl backdrop-blur-md"
+        >
           <button
             type="button"
-            onClick={() => fileInputRef.current?.click()}
-            title="Отправить файл (P2P до 256 МБ)"
-            className={`flex shrink-0 items-center justify-center rounded-xl border border-white/[0.06] bg-[#0d0f12] text-zinc-400 transition hover:text-zinc-100 ${
-              mobileFullscreen ? "h-11 w-11" : "h-9 w-9"
-            }`}
+            onClick={() => void handleCopyMenuAction(contextMenu.text)}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-100 transition hover:bg-white/[0.08] active:bg-white/[0.12]"
           >
-            <Paperclip className="h-4 w-4" />
+            <Copy className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+            <span>Копировать текст</span>
           </button>
-
-          <input
-            type="text"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onPaste={handlePaste}
-            placeholder={
-              mobileFullscreen
-                ? "Написать сообщение..."
-                : "Сообщение или Ctrl+V скрин..."
-            }
-            className={`min-w-0 flex-1 rounded-xl border border-white/[0.06] bg-[#0d0f12] px-3 text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6] ${
-              mobileFullscreen ? "h-11 text-sm" : "h-9 text-xs"
-            }`}
-          />
-
-          <button
-            type="submit"
-            disabled={!draft.trim()}
-            className={`flex shrink-0 items-center justify-center rounded-xl bg-[#3b82f6] text-white transition hover:bg-blue-500 disabled:opacity-40 ${
-              mobileFullscreen ? "h-11 w-11" : "h-9 w-9"
-            }`}
-          >
-            <Send className="h-4 w-4" />
-          </button>
-        </form>
-      </aside>
+          {contextMenu.linkUrl && (
+            <button
+              type="button"
+              onClick={() =>
+                void handleCopyMenuAction(contextMenu.linkUrl ?? "")
+              }
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-100 transition hover:bg-white/[0.08] active:bg-white/[0.12]"
+            >
+              <Link2 className="h-3.5 w-3.5 shrink-0 text-blue-400" />
+              <span>Копировать ссылку</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Полноразмерный просмотр скриншота */}
       {lightboxUrl && (

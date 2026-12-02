@@ -519,7 +519,7 @@ export class NostrSignalingTransport {
     ) {
       this.lastResumeProbeAt = now;
       if (this.selfStatus !== "offline") {
-        this.publishOwnStatus(this.selfStatus, this.selfRoomId);
+        this.broadcastPresencePing();
       }
       this.probeAllFriends();
     }
@@ -1013,13 +1013,14 @@ export class NostrSignalingTransport {
 
   public publishOwnStatus(
     status: PresenceStatus,
-    roomId: string | null = this.selfRoomId
+    roomId: string | null = this.selfRoomId,
+    kind: "status_beacon" | "presence_ping" = "status_beacon"
   ): void {
     if (!this.profile || !this.secretKey || !this.running) return;
 
     const inlineAvatar = this.getSafeInlineAvatarUrl();
     const payload: StatusBeaconPayload = {
-      kind: "status_beacon",
+      kind,
       userId: this.profile.userId,
       nickname: this.profile.nickname,
       avatarColor: this.profile.avatarColor,
@@ -1049,6 +1050,16 @@ export class NostrSignalingTransport {
     );
 
     this.broadcastEvent(event);
+  }
+
+  /**
+   * Отправляет лёгкий широковещательный запрос `presence_ping` на канал статусов:
+   * все онлайн-друзья, подписанные на наш statusHash, мгновенно обновляют наш статус
+   * и без задержки таймера отвечают `presence_pong`.
+   */
+  public broadcastPresencePing(): void {
+    if (!this.profile || !this.secretKey || !this.running) return;
+    this.publishOwnStatus(this.selfStatus, this.selfRoomId, "presence_ping");
   }
 
   public announceOfflineGracefully(): void {
@@ -1168,25 +1179,27 @@ export class NostrSignalingTransport {
       this.subscribeSelfHistorySync(ws);
       this.emitHealth();
 
-      // Как только подключился релей — объявляем профиль (если не ждём восстановление по nsec), статус и опрашиваем друзей
+      // Моментально при подключении ПЕРВОГО же релея (без ожидания остальных 5 и без 250 мс таймера)
+      // шлём широковещательный presence_ping + прямой опрос друзей, чтобы статусы обновились мгновенно
       if (wasFirstConnected) {
+        this.broadcastPresencePing();
+        this.probeAllFriends();
+
         const t1 = window.setTimeout(() => {
           this.startupTimers.delete(t1);
           if (!this.running) return;
           if (!this.skipInitialProfilePublish) {
             this.publishProfileMetadata();
           }
-          this.publishOwnStatus(this.selfStatus, this.selfRoomId);
-          this.probeAllFriends();
         }, 250);
         this.startupTimers.add(t1);
-        // Повторный опрос через 2.5 сек, когда подключатся остальные резервные релеи
+        // Повторный опрос через 1.8 сек, когда подключатся остальные резервные релеи
         const t2 = window.setTimeout(() => {
           this.startupTimers.delete(t2);
           if (!this.running) return;
-          this.publishOwnStatus(this.selfStatus, this.selfRoomId);
+          this.broadcastPresencePing();
           this.probeAllFriends();
-        }, 2_500);
+        }, 1_800);
         this.startupTimers.add(t2);
       } else {
         this.publishOwnStatus(this.selfStatus, this.selfRoomId);
@@ -1249,7 +1262,7 @@ export class NostrSignalingTransport {
 
   private subscribeOwnInbox(ws: WebSocket): void {
     if (!this.selfInboxHash || ws.readyState !== WebSocket.OPEN) return;
-    const since = Math.floor(Date.now() / 1000) - 10;
+    const since = Math.floor(Date.now() / 1000) - 30;
     try {
       ws.send(
         JSON.stringify([
@@ -1279,7 +1292,8 @@ export class NostrSignalingTransport {
       return;
     }
 
-    const since = Math.floor(Date.now() / 1000) - 10;
+    // Запрашиваем свежие presence-события за последние 30 секунд для мгновенного отображения онлайн-друзей
+    const since = Math.floor(Date.now() / 1000) - 30;
     try {
       ws.send(
         JSON.stringify([
@@ -1561,7 +1575,7 @@ export class NostrSignalingTransport {
         }
       }
       if (this.historyDecryptQueue.length > 0) {
-        this.historyDecryptTimer = window.setTimeout(drainBatch, 0);
+        this.historyDecryptTimer = window.setTimeout(drainBatch, 8);
       }
     };
     this.historyDecryptTimer = window.setTimeout(drainBatch, 0);
@@ -1692,7 +1706,7 @@ export class NostrSignalingTransport {
     }
 
     if (
-      payload.kind !== "status_beacon" ||
+      (payload.kind !== "status_beacon" && payload.kind !== "presence_ping") ||
       normalizeId(payload.userId) !== normalizeId(friendUserId)
     ) {
       return;
@@ -1723,6 +1737,7 @@ export class NostrSignalingTransport {
       status: payload.status,
       roomId: payload.roomId,
       ts: payload.ts,
+      isPing: payload.kind === "presence_ping",
     };
 
     for (const listener of this.statusListeners) {

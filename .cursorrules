@@ -2,7 +2,7 @@
 
 > **ОБЯЗАТЕЛЬНО К ПРОЧТЕНИЮ ПЕРЕД КАЖДЫМ ЗАДАНИЕМ.**
 > Этот документ (и его точная копия `.cursorrules`) является единым источником правил для всех будущих сессий ИИ и разработчиков в репозитории `d:\sparta\`.
-> Актуальная версия реестра: **`v1.3.5`**.
+> Актуальная версия реестра: **`v1.3.6`**.
 
 ---
 
@@ -86,7 +86,7 @@
   - `DEFAULT_TURN_CREDENTIAL`: `eIlaKVtLBOCkjaW9`
   - `turnEnabled: true` по умолчанию. Запрещено удалять или очищать эти реквизиты.
 - **Сеть Nostr (`client/src/services/nostrSignaling.ts`, `client/src/features/nostr/multiDeviceSync.ts`, `client/src/features/nostr/historySync.ts`, `client/src/types/app.ts`):**
-  - Шифрование NIP-44 v2 (`secp256k1`, кэш парных ключей `getCachedConversationKey` и асинхронная пакетная расшифровка истории `enqueueHistorySyncDecrypt` по 6 событий за тик), метаданные профиля `kind: 0` (включая `about`, без перезаписи кастомного био старой строкой `"Andromeda P2P Messenger"`), резервный список контактов `kind: 3` + `kind: 30000` (`["d", "andromeda-friends"]`), кросс-девайсная синхронизация истории сообщений и журнала звонков `kind: 4444` (`["t", "andromeda-history-v1"]`, self-NIP-44, `since`, дедупликация по `event.id`/`msgId`/`callId`), эфемерный сигналинг `kind: 24242` (включая `chat_notify` с тегом `["t", "andromeda-msg"]`, `currentGame` в presence, маяк `18с`, sweep `5с` с порогом `48с`, реактивное обновление по любому сигналу/DataChannel, переподписка + `probeAllFriends` при `online`/`visibilitychange`, 4-сек ретрансляция `call_invite` во время 30-сек дозвона) и 6 проверенных релеев (`wss://nostr.mom`, `wss://nos.lol`, `wss://relay.angor.io`, `wss://relay.nostr.net`, `wss://nostr.bitcoiner.social`, `wss://offchain.pub`).
+  - Шифрование NIP-44 v2 (`secp256k1`, кэш парных ключей `getCachedConversationKey`, асинхронная пакетная расшифровка истории `enqueueHistorySyncDecrypt` по 6 событий/тик и батч-слияние 60 мс), метаданные профиля `kind: 0` (включая `about`, без перезаписи кастомного био старой строкой `"Andromeda P2P Messenger"`), резервный список контактов `kind: 3` + `kind: 30000` (`["d", "andromeda-friends"]`), кросс-девайсная синхронизация истории сообщений и журнала звонков `kind: 4444` (`["t", "andromeda-history-v1"]`, self-NIP-44, `since`, дедупликация по `event.id`/`msgId`/`callId`), эфемерный сигналинг `kind: 24242` (включая `chat_notify` с тегом `["t", "andromeda-msg"]`, `currentGame` в presence, локальный оптимистичный кеш `lastSeen` 30с, моментальный широковещательный `presence_ping` на первом же релее с `since` 30с и мгновенным `presence_pong`, маяк `18с`, sweep `5с` с порогом `48с`, реактивное обновление статуса по любому входящему сигналу/DataChannel, переподписка + `broadcastPresencePing`/`probeAllFriends` при `online`/`visibilitychange`, 4-сек ретрансляция `call_invite` во время 30-сек дозвона) и 6 проверенных релеев (`wss://nostr.mom`, `wss://nos.lol`, `wss://relay.angor.io`, `wss://relay.nostr.net`, `wss://nostr.bitcoiner.social`, `wss://offchain.pub`).
   - **Многоустройственная защита и параллельные P2P-сессии (ПК + Android на одном `npub`):** постоянный уникальный `CURRENT_DEVICE_ID` в `localStorage`; эхо-сигналы от собственного `pubkey` и собственного `CURRENT_DEVICE_ID` строго игнорируются; синхронизация ответа/отклонения вызова идёт по `enc: "self_sync"`, а DM `RTCPeerConnection`, `earlyIceCandidates` и `iceBatches` индексируются по составному ключу `peerId::remoteDeviceId` с 9-сек таймаутом, автопереключением на TURN-релей и ручной кнопкой «Переподключить».
 - **Игровой оверлей (`game-overlay`) — КРИТИЧНО ДЛЯ ЗАПУСКА НА WINDOWS:**
   - В `client/src-tauri/tauri.conf.json` в массиве `"windows"` должно быть **ТОЛЬКО одно статическое окно `"main"`**.
@@ -123,7 +123,7 @@
 
 ---
 
-## 5. Реестр уже реализованных функций и их расположения (на момент `v1.3.5`)
+## 5. Реестр уже реализованных функций и их расположения (на момент `v1.3.6`)
 
 ### 5.1. Верхняя системная панель окна (`TitleBar.tsx`)
 - **Слева:** логотип `Λ` и заголовок `Andromeda` (область перетаскивания окна `data-tauri-drag-region`).
@@ -161,8 +161,9 @@
   - Появляется только внутри активного звонка/комнаты; порядок кнопок строго зафиксирован: **Микрофон** (с бейджем активной клавиши `PTT`), **Наушники (Deafen)**, **«Стрим экрана» / «Стоп стрим»** (открывает `StreamConfigModal.tsx`, скрыта на Android), красная кнопка **«Выйти»**.
 
 ### 5.4. Боковая панель чата (`ChatPanel.tsx`, справа `320px`, сворачиваемая)
-- P2P DataChannel чат для активного звонка и личных сообщений (DM) с друзьями без сервера (оконный рендер последних 40 сообщений с догрузкой ранних вверх и сохранением позиции скролла, лимит канала 300 сообщений с автоматическим `URL.revokeObjectURL`, локальным сохранением и кросс-девайсной синхронизацией `Nostr kind: 4444` ПК ↔ Android).
-- Индикатор статуса канала DM (включая `Переключение на TURN-релей...` и кнопку **«Переподключить»** при 9-сек таймауте) и системные уведомления о сообщениях со звуком и текстом (Windows `notifications.rs` `Shell_NotifyIconW` / Android `CHANNEL_ID_MESSAGES` + `Nip44Decryptor.kt`, переход в чат по клику).
+- Гибридный P2P / Nostr чат для активного звонка и личных сообщений (DM) без сервера: поле ввода и отправка полностью разблокированы с 0-й мс (Optimistic UI, изолированный `ChatComposerForm`), фоновый прогрев P2P `RTCDataChannel` для онлайн-друзей, мгновенная доставка через P2P DataChannel или полный `NIP-44` Nostr с дедупликацией по `msgId`, оконный рендер последних 40 сообщений с догрузкой ранних вверх и сохранением позиции скролла, батчевое слияние `kind: 4444` и локальное сохранение через `requestIdleCallback`.
+- Выделение текста сообщений (`select-text`), автоматические кликабельные ссылки `http://` / `https://` (`chatLinks.ts`) с открытием в системном браузере (`open_external_url` Win32 `ShellExecuteW` / Android `ACTION_VIEW`), компактное кастомное меню по правому клику или долгому тапу («Копировать текст», «Копировать ссылку» с тостом «Скопировано»), при этом глобально (`appGuards.ts`) отключены браузерное контекстное меню и хоткеи перезагрузки `F5`/`Ctrl+R`/`Cmd+R` в production.
+- Индикатор статуса канала DM (включая `Чат готов · прогрев P2P...`, `Переключение на TURN-релей...` и кнопку **«Переподключить»** при 9-сек таймауте) и системные уведомления о сообщениях со звуком и текстом (Windows `notifications.rs` `Shell_NotifyIconW` / Android `CHANNEL_ID_MESSAGES` + `Nip44Decryptor.kt`, переход в чат по клику).
 - Отображение синхронизированных записей журнала звонков (входящие, исходящие, пропущенные, отклонённые с длительностью) прямо в хронологии личного чата и в блоке «История звонков» мобильной вкладки «Чаты и звонки».
 - Клик по аватару/нику в шапке DM открывает `FriendProfileModal.tsx`.
 - Живые GIF/фото аватарки собеседников и SAO-бейджи в шапке и в ленте сообщений.
@@ -233,7 +234,7 @@
   - `features/nostr/multiDeviceSync.ts`, `features/nostr/historySync.ts`, `features/nostr/NetworkStatusSummary.tsx`, `features/nostr/qrAuthProtocol.ts`
   - `features/diagnostics/blackBox.ts`
   - `features/mobile/platform.ts`, `features/mobile/MobileShell.tsx`, `features/mobile/MobileTabBar.tsx`, `features/mobile/MobileProfileView.tsx`, `features/mobile/androidBridge.ts`, `features/mobile/androidUpdater.ts`
-- **Утилиты:** `utils/avatar.ts`, `utils/identity.ts`, `utils/sounds.ts`
+- **Утилиты:** `utils/avatar.ts`, `utils/identity.ts`, `utils/sounds.ts`, `utils/chatLinks.ts`, `utils/appGuards.ts`
 - **UI-компоненты:** `TitleBar.tsx`, `Sidebar.tsx`, `CallStage.tsx`, `ControlDock.tsx`, `ChatPanel.tsx`, `StreamPlayer.tsx`, `StreamConfigModal.tsx`, `SettingsModal.tsx`, `OnboardingModal.tsx`, `LogoutConfirmModal.tsx`, `IncomingCallModal.tsx`, `InviteModal.tsx`, `GameOverlay.tsx`, `UserAvatar.tsx`, `ErrorBoundary.tsx`
 
 ### 5.9. Мобильный интерфейс и полнофункциональная Android-версия (`< 768px`, `features/mobile/`, `src-tauri/android-native/`)

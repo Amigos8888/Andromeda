@@ -97,6 +97,7 @@ interface NativeAndroidBridge {
   setScreenOrientation?: (mode: "unspecified" | "landscape" | "portrait") => void;
   downloadAndInstallApk?: (apkUrl: string, versionName: string) => void;
   shareDiagnosticFile?: (filePath: string) => void;
+  openExternalUrl?: (url: string) => boolean;
 }
 
 declare global {
@@ -740,4 +741,14 @@ export function subscribeAndroidForegroundServiceEvents(): () => void {
   window.addEventListener("andromeda-android-fg-service-event", listener);
   return () =>
     window.removeEventListener("andromeda-android-fg-service-event", listener);
+}
+
+export function openAndroidExternalUrl(url: string): boolean {
+  const bridge = getNativeBridge();
+  if (!bridge?.openExternalUrl) return false;
+  try {
+    return Boolean(bridge.openExternalUrl(url));
+  } catch {
+    return false;
+  }
 }

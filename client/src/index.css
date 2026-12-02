@@ -19,7 +19,14 @@
   input,
   textarea {
     user-select: text;
+    -webkit-user-select: text;
   }
+}
+
+.chat-selectable-text {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: none;
 }
 
 /* Полностью прозрачный фон и HiDPI-чёткость шрифтов для окна игрового оверлея (#/overlay) */

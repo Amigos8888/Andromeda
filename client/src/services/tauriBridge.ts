@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { openAndroidExternalUrl } from "../features/mobile/androidBridge";
+import { isAndroidPlatform } from "../features/mobile/platform";
 import type {
   CaptureSourcesResponse,
   GameOverlayPayload,
@@ -360,6 +362,42 @@ export async function onNotificationOpenChat(
   return listen<NotificationOpenChatEvent>("notification-open-chat", (event) =>
     handler(event.payload)
   );
+}
+
+/**
+ * Открывает внешнюю HTTP(S)-ссылку в системном браузере по умолчанию
+ * (Windows ShellExecuteW / Android ACTION_VIEW / web window.open).
+ */
+export async function openExternalUrl(rawUrl: string): Promise<boolean> {
+  const trimmed = rawUrl.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 2_048 ||
+    /[\r\n\0]/.test(trimmed) ||
+    !/^https?:\/\//i.test(trimmed)
+  ) {
+    return false;
+  }
+
+  if (isAndroidPlatform() && openAndroidExternalUrl(trimmed)) {
+    return true;
+  }
+
+  if (isTauriRuntime()) {
+    try {
+      await invoke("open_external_url", { url: trimmed });
+      return true;
+    } catch (err) {
+      console.warn("[ExternalUrl] open_external_url failed:", err);
+    }
+  }
+
+  try {
+    window.open(trimmed, "_blank", "noopener,noreferrer");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function isMainWindowForeground(): Promise<boolean> {

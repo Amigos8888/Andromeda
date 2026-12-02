@@ -211,6 +211,17 @@ export function mergeChatMessageChronologically(
     if (cur.attachment?.url && !incoming.attachment?.url) {
       return { list: prev, added: false };
     }
+    // Если сначала пришло сокращённое уведомление Nostr, а затем полный текст по P2P DataChannel — аккуратно обновляем без дубля
+    if (
+      !cur.callLog &&
+      !incoming.callLog &&
+      incoming.text.length > cur.text.length
+    ) {
+      const upgraded = prev.map((m, i) =>
+        i === exactIndex ? { ...m, text: incoming.text } : m
+      );
+      return { list: upgraded, added: false };
+    }
     return { list: prev, added: false };
   }
 

@@ -613,5 +613,28 @@ class MainActivity : TauriActivity() {
                 }
             }
         }
+
+        @JavascriptInterface
+        fun openExternalUrl(url: String): Boolean {
+            val trimmed = url.trim()
+            if (trimmed.isEmpty() || trimmed.length > 2048 || trimmed.contains('\r') || trimmed.contains('\n')) {
+                return false
+            }
+            val lower = trimmed.lowercase()
+            if (!lower.startsWith("https://") && !lower.startsWith("http://")) {
+                return false
+            }
+            runOnUiThread {
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                } catch (_: Throwable) {
+                    // Нет браузера или некорректный URI
+                }
+            }
+            return true
+        }
     }
 }

@@ -148,6 +148,7 @@ interface ManagedPeer {
   initialOfferFallbackTimer: number | null;
   dmConnectTimeoutTimer: number | null;
   dmRelayFallbackTried: boolean;
+  backgroundPrewarm: boolean;
   outboundStatsSnapshot: StatsSnapshot | null;
   inboundStatsSnapshot: StatsSnapshot | null;
 }
@@ -722,7 +723,8 @@ export class WebRtcMeshManager {
     peerName: string,
     initiateSignal = true,
     remoteDeviceId?: string,
-    forceReconnect = false
+    forceReconnect = false,
+    backgroundPrewarm = false
   ): void {
     if (peerId.toLowerCase() === this.localUserId.toLowerCase()) return;
 
@@ -747,6 +749,9 @@ export class WebRtcMeshManager {
         exact.pc.connectionState !== "failed" &&
         exact.pc.connectionState !== "closed"
       ) {
+        if (!backgroundPrewarm) {
+          exact.backgroundPrewarm = false;
+        }
         if (
           !exact.dataSession?.isOpen() &&
           !exact.polite &&
@@ -774,6 +779,11 @@ export class WebRtcMeshManager {
           p.pc.connectionState !== "closed"
       );
       if (anyActive) {
+        if (!backgroundPrewarm) {
+          for (const p of existingList) {
+            p.backgroundPrewarm = false;
+          }
+        }
         return;
       }
       for (const stale of existingList) {
@@ -801,20 +811,33 @@ export class WebRtcMeshManager {
       );
     }
 
-    this.callbacks?.onDmStateChange?.(peerId, "connecting");
-    this.createPeerConnection("dm", peerId, peerName, undefined, cleanDeviceId);
+    if (!backgroundPrewarm) {
+      this.callbacks?.onDmStateChange?.(peerId, "connecting");
+    }
+    const created = this.createPeerConnection(
+      "dm",
+      peerId,
+      peerName,
+      undefined,
+      cleanDeviceId
+    );
+    created.backgroundPrewarm = backgroundPrewarm;
   }
 
   public isDmConnected(peerId: string): boolean {
     return this.resolveDirectDataSessions(peerId).length > 0;
   }
 
-  public sendChatText(channelKey: string, text: string): ChatMessage | null {
+  public sendChatText(
+    channelKey: string,
+    text: string,
+    preset?: { id?: string; timestamp?: number }
+  ): ChatMessage | null {
     const trimmed = text.trim();
     if (!trimmed) return null;
 
-    const id = crypto.randomUUID();
-    const timestamp = Date.now();
+    const id = preset?.id || crypto.randomUUID();
+    const timestamp = preset?.timestamp ?? Date.now();
     const payload = {
       id,
       channel: (channelKey === "call" ? "call" : "dm") as "call" | "dm",
@@ -1426,6 +1449,7 @@ export class WebRtcMeshManager {
       initialOfferFallbackTimer: null,
       dmConnectTimeoutTimer: null,
       dmRelayFallbackTried: false,
+      backgroundPrewarm: false,
       outboundStatsSnapshot: null,
       inboundStatsSnapshot: null,
     };
@@ -1592,8 +1616,18 @@ export class WebRtcMeshManager {
         void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true));
         this.armDmConnectTimeout(peer);
       } else if (!this.isDmConnected(peer.peerId)) {
-        this.callbacks?.onDmStateChange?.(peer.peerId, "failed");
-        this.callbacks?.onDmReadyChange(peer.peerId, false);
+        if (peer.backgroundPrewarm) {
+          // Тихий сброс фонового прогрева — при открытии чата пользователь сразу получит свежую попытку
+          this.teardownPeer(peer);
+          if (peer.dmMapKey) {
+            this.dmPeers.delete(peer.dmMapKey);
+          }
+          this.callbacks?.onDmStateChange?.(peer.peerId, "idle");
+          this.callbacks?.onDmReadyChange(peer.peerId, false);
+        } else {
+          this.callbacks?.onDmStateChange?.(peer.peerId, "failed");
+          this.callbacks?.onDmReadyChange(peer.peerId, false);
+        }
       }
     }, DM_CONNECT_TIMEOUT_MS);
   }

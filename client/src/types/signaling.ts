@@ -38,7 +38,7 @@ export interface RTCIceCandidatePayload {
 }
 
 export interface StatusBeaconPayload {
-  kind: "status_beacon";
+  kind: "status_beacon" | "presence_ping";
   userId: string;
   nickname: string;
   avatarColor: string;
@@ -52,6 +52,13 @@ export interface StatusBeaconPayload {
 }
 
 export type DirectSignalBody =
+  | {
+      type: "presence_ping";
+      from: PeerProfile;
+      status: PresenceStatus;
+      roomId: string | null;
+      currentGame?: string | null;
+    }
   | {
       type: "presence_probe";
       from: PeerProfile;
@@ -187,6 +194,7 @@ export interface IncomingStatusBeacon {
   status: PresenceStatus;
   roomId: string | null;
   ts: number;
+  isPing?: boolean;
 }
 
 export interface IncomingProfileMetadata {
