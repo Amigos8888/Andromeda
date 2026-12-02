@@ -29,6 +29,13 @@ export interface AndroidForegroundServiceEventPayload {
   detail?: string;
 }
 
+export interface AndroidFileSaveResultPayload {
+  transferId: string;
+  ok: boolean;
+  savedLocation?: string;
+  error?: string;
+}
+
 interface NativeAndroidBridge {
   isNativeAndroid?: () => boolean;
   isForegroundServiceRunning?: () => boolean;
@@ -37,6 +44,14 @@ interface NativeAndroidBridge {
   requestNotificationPermission?: () => void;
   isIgnoringBatteryOptimizations?: () => boolean;
   requestIgnoreBatteryOptimizations?: () => boolean;
+  saveBackgroundRelayConfig?: (
+    inboxTagHash: string,
+    selfPubkey: string,
+    userId: string,
+    relaysJson: string,
+    friendsJson: string
+  ) => void;
+  clearBackgroundRelayConfig?: () => void;
   startOrUpdateForegroundService?: (
     mode: "online" | "in_call",
     title: string,
@@ -55,6 +70,14 @@ interface NativeAndroidBridge {
   ) => boolean;
   dismissIncomingCallNotification?: () => void;
   consumePendingCallAction?: () => string;
+  beginFileSave?: (
+    transferId: string,
+    fileName: string,
+    mimeType: string
+  ) => boolean;
+  appendFileSaveChunk?: (transferId: string, base64Chunk: string) => boolean;
+  commitFileSave?: (transferId: string) => boolean;
+  cancelFileSave?: (transferId: string) => void;
   setScreenOrientation?: (mode: "unspecified" | "landscape" | "portrait") => void;
   downloadAndInstallApk?: (apkUrl: string, versionName: string) => void;
   shareDiagnosticFile?: (filePath: string) => void;
@@ -65,6 +88,9 @@ declare global {
     __ANDROMEDA_ANDROID__?: NativeAndroidBridge;
     __ANDROMEDA_ANDROID_UPDATE_PROGRESS__?: (
       payload: AndroidUpdateProgressPayload
+    ) => void;
+    __ANDROMEDA_ANDROID_FILE_SAVE__?: (
+      payload: AndroidFileSaveResultPayload
     ) => void;
   }
 }
@@ -276,6 +302,45 @@ export type AndroidCallNotificationAction =
 export interface AndroidCallNotificationActionEvent {
   action: AndroidCallNotificationAction;
   roomId?: string;
+  callerPubkey?: string;
+}
+
+export function saveAndroidBackgroundRelayConfig(params: {
+  inboxTagHash: string;
+  selfPubkey: string;
+  userId: string;
+  relays: string[];
+  friends: Array<{ nostrPubkey?: string; nickname: string }>;
+}): void {
+  const bridge = getNativeBridge();
+  if (!bridge?.saveBackgroundRelayConfig) return;
+  try {
+    const friendsMap: Record<string, string> = {};
+    for (const f of params.friends) {
+      if (f.nostrPubkey && f.nostrPubkey.length === 64 && f.nickname.trim()) {
+        friendsMap[f.nostrPubkey.toLowerCase()] = f.nickname.trim();
+      }
+    }
+    bridge.saveBackgroundRelayConfig(
+      params.inboxTagHash,
+      params.selfPubkey,
+      params.userId,
+      JSON.stringify(params.relays),
+      JSON.stringify(friendsMap)
+    );
+  } catch (err) {
+    console.warn("[AndroidBridge] saveBackgroundRelayConfig failed:", err);
+  }
+}
+
+export function clearAndroidBackgroundRelayConfig(): void {
+  const bridge = getNativeBridge();
+  if (!bridge?.clearBackgroundRelayConfig) return;
+  try {
+    bridge.clearBackgroundRelayConfig();
+  } catch {
+    // Игнорируем
+  }
 }
 
 export function showAndroidIncomingCallNotification(params: {
@@ -320,14 +385,22 @@ export function consumeAndroidPendingCallAction(): AndroidCallNotificationAction
   try {
     const raw = bridge.consumePendingCallAction();
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as { action?: string; roomId?: string };
+    const parsed = JSON.parse(raw) as {
+      action?: string;
+      roomId?: string;
+      callerPubkey?: string;
+    };
     if (
       parsed.action === "toggle_mute" ||
       parsed.action === "leave_call" ||
       parsed.action === "answer_incoming_call" ||
       parsed.action === "reject_incoming_call"
     ) {
-      return { action: parsed.action, roomId: parsed.roomId };
+      return {
+        action: parsed.action,
+        roomId: parsed.roomId,
+        callerPubkey: parsed.callerPubkey,
+      };
     }
     return null;
   } catch {
@@ -341,7 +414,11 @@ export function subscribeAndroidCallNotificationActions(
   if (typeof window === "undefined") return () => {};
   const listener = (event: Event) => {
     const detail = (
-      event as CustomEvent<{ action?: string; roomId?: string }>
+      event as CustomEvent<{
+        action?: string;
+        roomId?: string;
+        callerPubkey?: string;
+      }>
     ).detail;
     if (
       detail?.action === "toggle_mute" ||
@@ -349,12 +426,174 @@ export function subscribeAndroidCallNotificationActions(
       detail?.action === "answer_incoming_call" ||
       detail?.action === "reject_incoming_call"
     ) {
-      handler({ action: detail.action, roomId: detail.roomId });
+      handler({
+        action: detail.action,
+        roomId: detail.roomId,
+        callerPubkey: detail.callerPubkey,
+      });
     }
   };
   window.addEventListener("andromeda-android-call-action", listener);
   return () =>
     window.removeEventListener("andromeda-android-call-action", listener);
+}
+
+const ANDROID_FILE_CHUNK_BYTES = 384 * 1024;
+const pendingFileSaveResolvers = new Map<
+  string,
+  (payload: AndroidFileSaveResultPayload) => void
+>();
+
+function ensureAndroidFileSaveCallbackBound(): void {
+  if (typeof window === "undefined") return;
+  if (!window.__ANDROMEDA_ANDROID_FILE_SAVE__) {
+    window.__ANDROMEDA_ANDROID_FILE_SAVE__ = (
+      payload: AndroidFileSaveResultPayload
+    ) => {
+      const resolver = pendingFileSaveResolvers.get(payload.transferId);
+      if (resolver) {
+        pendingFileSaveResolvers.delete(payload.transferId);
+        resolver(payload);
+      }
+    };
+  }
+}
+
+function readBlobSliceAsBase64(slice: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = res.indexOf(",");
+      resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+    };
+    reader.onerror = () => {
+      reject(new Error("Не удалось прочитать фрагмент файла"));
+    };
+    reader.readAsDataURL(slice);
+  });
+}
+
+function yieldToUiLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, 0);
+  });
+}
+
+/**
+ * Сохраняет вложение (фото/файл из blob: URL) на Android через нативный MediaStore API
+ * чанками по 384 КБ в фоновом потоке, полностью исключая зависание UI и лимит Binder.
+ */
+export async function saveAttachmentToAndroidStorage(params: {
+  blobUrl: string;
+  fileName: string;
+  mimeType: string;
+  onProgress?: (percent: number) => void;
+}): Promise<{ ok: boolean; savedLocation?: string; error?: string }> {
+  const bridge = getNativeBridge();
+  if (
+    !bridge?.beginFileSave ||
+    !bridge?.appendFileSaveChunk ||
+    !bridge?.commitFileSave
+  ) {
+    return { ok: false, error: "Нативный модуль сохранения недоступен" };
+  }
+
+  ensureAndroidFileSaveCallbackBound();
+
+  let blob: Blob;
+  try {
+    const response = await fetch(params.blobUrl);
+    if (!response.ok) {
+      return { ok: false, error: "Файл больше не доступен в памяти сессии" };
+    }
+    blob = await response.blob();
+  } catch {
+    return { ok: false, error: "Не удалось прочитать локальный файл" };
+  }
+
+  if (blob.size <= 0) {
+    return { ok: false, error: "Файл пустой" };
+  }
+
+  const transferId =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  const mimeType = params.mimeType || blob.type || "application/octet-stream";
+  const started = bridge.beginFileSave(transferId, params.fileName, mimeType);
+  if (!started) {
+    return {
+      ok: false,
+      error: "Разрешите доступ к хранилищу и нажмите «Скачать» ещё раз",
+    };
+  }
+
+  try {
+    params.onProgress?.(2);
+    const totalSize = blob.size;
+    let offset = 0;
+
+    while (offset < totalSize) {
+      const end = Math.min(totalSize, offset + ANDROID_FILE_CHUNK_BYTES);
+      const slice = blob.slice(offset, end);
+      const base64Chunk = await readBlobSliceAsBase64(slice);
+      const appended = bridge.appendFileSaveChunk(transferId, base64Chunk);
+      if (!appended) {
+        bridge.cancelFileSave?.(transferId);
+        return { ok: false, error: "Ошибка записи файла на устройство" };
+      }
+      offset = end;
+      const pct = Math.min(92, Math.max(5, Math.round((offset / totalSize) * 90)));
+      params.onProgress?.(pct);
+      // Отдаём управление UI-потоку между чанками, чтобы интерфейс оставался плавным
+      await yieldToUiLoop();
+    }
+
+    const resultPromise = new Promise<AndroidFileSaveResultPayload>((resolve) => {
+      const timeoutId = window.setTimeout(() => {
+        if (pendingFileSaveResolvers.delete(transferId)) {
+          resolve({
+            transferId,
+            ok: false,
+            error: "Превышено время ожидания сохранения файла",
+          });
+        }
+      }, 60_000);
+
+      pendingFileSaveResolvers.set(transferId, (payload) => {
+        window.clearTimeout(timeoutId);
+        resolve(payload);
+      });
+    });
+
+    params.onProgress?.(95);
+    const committed = bridge.commitFileSave(transferId);
+    if (!committed) {
+      pendingFileSaveResolvers.delete(transferId);
+      bridge.cancelFileSave?.(transferId);
+      return { ok: false, error: "Не удалось завершить сохранение файла" };
+    }
+
+    const result = await resultPromise;
+    if (result.ok) {
+      params.onProgress?.(100);
+      blackBox.addBreadcrumb(`android file saved: ${result.savedLocation ?? "storage"}`);
+      return { ok: true, savedLocation: result.savedLocation };
+    }
+    return {
+      ok: false,
+      error: result.error || "Не удалось сохранить файл",
+    };
+  } catch (err) {
+    pendingFileSaveResolvers.delete(transferId);
+    bridge.cancelFileSave?.(transferId);
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Ошибка сохранения файла",
+    };
+  }
 }
 
 export function subscribeAndroidForegroundServiceEvents(): () => void {

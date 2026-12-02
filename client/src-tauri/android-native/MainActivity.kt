@@ -28,6 +28,7 @@ class MainActivity : TauriActivity() {
     private var notificationPromptedOnLaunch = false
     private var pendingCallAction: String? = null
     private var pendingCallRoomId: String? = null
+    private var pendingCallCallerPubkey: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -38,9 +39,12 @@ class MainActivity : TauriActivity() {
             setTurnScreenOn(true)
         }
 
+        // Передаём управление Nostr-соединением обратно WebView (останавливаем нативный фоновый наблюдатель)
+        AndromedaCallService.setUiAttached(this, true)
+
         AndromedaCallService.actionListener = { action, roomId ->
             runOnUiThread {
-                dispatchCallActionToWebView(action, roomId)
+                dispatchCallActionToWebView(action, roomId, null)
             }
         }
         AndromedaCallService.stateListener = { eventType, mode, detail ->
@@ -72,6 +76,7 @@ class MainActivity : TauriActivity() {
         }
         val roomId = incoming.getStringExtra(AndromedaCallService.EXTRA_ROOM_ID)
         val callerName = incoming.getStringExtra(AndromedaCallService.EXTRA_CALLER_NAME)
+        val callerPubkey = incoming.getStringExtra(AndromedaCallService.EXTRA_CALLER_PUBKEY)
         incoming.action = Intent.ACTION_MAIN
 
         AndromedaCallService.dismissIncomingCall(this)
@@ -95,8 +100,9 @@ class MainActivity : TauriActivity() {
 
         pendingCallAction = "answer_incoming_call"
         pendingCallRoomId = roomId
+        pendingCallCallerPubkey = callerPubkey
         if (activeWebView != null) {
-            dispatchCallActionToWebView("answer_incoming_call", roomId)
+            dispatchCallActionToWebView("answer_incoming_call", roomId, callerPubkey)
         }
     }
 
@@ -127,23 +133,34 @@ class MainActivity : TauriActivity() {
 
     override fun onResume() {
         super.onResume()
+        AndromedaCallService.setUiAttached(this, true)
         activeWebView?.resumeTimers()
     }
 
     override fun onDestroy() {
-        if (isFinishing) {
-            AndromedaCallService.actionListener = null
-            AndromedaCallService.stateListener = null
-            AndromedaCallService.stop(this)
+        AndromedaCallService.actionListener = null
+        AndromedaCallService.stateListener = null
+        activeWebView = null
+        // НЕ останавливаем AndromedaCallService при закрытии UI: если пользователь авторизован,
+        // передаём эстафету нативному NostrBackgroundWatcher для приёма входящих звонков.
+        if (BackgroundRelayConfig.load(this) != null) {
+            AndromedaCallService.setUiAttached(this, false)
         }
         super.onDestroy()
     }
 
-    private fun dispatchCallActionToWebView(action: String, roomId: String? = null) {
+    private fun dispatchCallActionToWebView(
+        action: String,
+        roomId: String? = null,
+        callerPubkey: String? = null,
+    ) {
         val payload = JSONObject().apply {
             put("action", action)
             if (!roomId.isNullOrBlank()) {
                 put("roomId", roomId)
+            }
+            if (!callerPubkey.isNullOrBlank()) {
+                put("callerPubkey", callerPubkey)
             }
         }
         val js = "window.dispatchEvent(new CustomEvent('andromeda-android-call-action',{detail:$payload}));"
@@ -186,6 +203,36 @@ class MainActivity : TauriActivity() {
         runOnUiThread {
             activeWebView?.evaluateJavascript(js, null)
         }
+    }
+
+    private fun emitFileSaveResultToWebView(
+        transferId: String,
+        ok: Boolean,
+        savedLocation: String?,
+        error: String?,
+    ) {
+        val payload = JSONObject().apply {
+            put("transferId", transferId)
+            put("ok", ok)
+            if (!savedLocation.isNullOrBlank()) {
+                put("savedLocation", savedLocation)
+            }
+            if (!error.isNullOrBlank()) {
+                put("error", error)
+            }
+        }
+        val js = "window.__ANDROMEDA_ANDROID_FILE_SAVE__ && window.__ANDROMEDA_ANDROID_FILE_SAVE__($payload);"
+        runOnUiThread {
+            activeWebView?.evaluateJavascript(js, null)
+        }
+    }
+
+    private fun hasLegacyStoragePermission(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return true
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun hasNotificationPermission(): Boolean {
@@ -317,6 +364,29 @@ class MainActivity : TauriActivity() {
         }
 
         @JavascriptInterface
+        fun saveBackgroundRelayConfig(
+            inboxTagHash: String,
+            selfPubkey: String,
+            userId: String,
+            relaysJson: String,
+            friendsJson: String,
+        ) {
+            BackgroundRelayConfig.save(
+                this@MainActivity,
+                inboxTagHash,
+                selfPubkey,
+                userId,
+                relaysJson,
+                friendsJson
+            )
+        }
+
+        @JavascriptInterface
+        fun clearBackgroundRelayConfig() {
+            BackgroundRelayConfig.clear(this@MainActivity)
+        }
+
+        @JavascriptInterface
         fun startOrUpdateForegroundService(
             mode: String,
             title: String,
@@ -378,14 +448,63 @@ class MainActivity : TauriActivity() {
         fun consumePendingCallAction(): String {
             val action = pendingCallAction ?: return ""
             val roomId = pendingCallRoomId
+            val callerPubkey = pendingCallCallerPubkey
             pendingCallAction = null
             pendingCallRoomId = null
+            pendingCallCallerPubkey = null
             return JSONObject().apply {
                 put("action", action)
                 if (!roomId.isNullOrBlank()) {
                     put("roomId", roomId)
                 }
+                if (!callerPubkey.isNullOrBlank()) {
+                    put("callerPubkey", callerPubkey)
+                }
             }.toString()
+        }
+
+        @JavascriptInterface
+        fun beginFileSave(
+            transferId: String,
+            fileName: String,
+            mimeType: String,
+        ): Boolean {
+            if (!hasLegacyStoragePermission()) {
+                runOnUiThread {
+                    try {
+                        requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE)) { _ -> }
+                    } catch (_: Throwable) {
+                        // Игнорируем
+                    }
+                }
+                return false
+            }
+            return AndromedaFileSaver.beginSave(
+                this@MainActivity,
+                transferId,
+                fileName,
+                mimeType
+            )
+        }
+
+        @JavascriptInterface
+        fun appendFileSaveChunk(transferId: String, base64Chunk: String): Boolean {
+            return AndromedaFileSaver.appendChunk(transferId, base64Chunk)
+        }
+
+        @JavascriptInterface
+        fun commitFileSave(transferId: String): Boolean {
+            return AndromedaFileSaver.commitSave(
+                this@MainActivity,
+                transferId
+            ) { id, ok, savedLocation, error ->
+                emitFileSaveResultToWebView(id, ok, savedLocation, error)
+            }
+        }
+
+        @JavascriptInterface
+        fun cancelFileSave(transferId: String) {
+            AndromedaFileSaver.cancelSave(transferId)
         }
 
         @JavascriptInterface

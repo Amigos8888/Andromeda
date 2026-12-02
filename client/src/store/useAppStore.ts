@@ -2,8 +2,10 @@ import type { Update } from "@tauri-apps/plugin-updater";
 import { create } from "zustand";
 import { blackBox } from "../features/diagnostics/blackBox";
 import {
+  clearAndroidBackgroundRelayConfig,
   consumeAndroidPendingCallAction,
   dismissAndroidIncomingCallNotification,
+  saveAndroidBackgroundRelayConfig,
   showAndroidIncomingCallNotification,
   subscribeAndroidCallNotificationActions,
   subscribeAndroidForegroundServiceEvents,
@@ -16,6 +18,19 @@ import {
   type AndroidReleaseInfo,
 } from "../features/mobile/androidUpdater";
 import { isAndroidPlatform } from "../features/mobile/platform";
+import {
+  buildCallLogChatMessage,
+  chatMessageToSyncPayload,
+  loadPersistedHistory,
+  MAX_SYNCED_EVENT_IDS,
+  mergeCallLogChronologically,
+  mergeChatMessageChronologically,
+  resolveCanonicalChannelKey,
+  savePersistedHistory,
+  syncedPayloadToChatMessage,
+  type CallLogEntry,
+  type IncomingHistorySyncEvent,
+} from "../features/nostr/historySync";
 import {
   multiDeviceCallGuard,
   type SelfDeviceSyncPayload,
@@ -134,7 +149,9 @@ const STORAGE_KEYS = {
   showGameActivity: "sparta:showGameActivity:v1",
 } as const;
 
-const PRESENCE_STALE_MS = 70_000;
+const PRESENCE_STALE_MS = 48_000;
+const PRESENCE_SWEEP_INTERVAL_MS = 5_000;
+const OUTGOING_INVITE_REPEAT_MS = 4_000;
 const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1_000; // Каждые 15 минут
 const STARTUP_UPDATE_CHECK_DELAY_MS = 3_000; // Через 3 секунды после запуска
 const MAX_MESSAGES_PER_CHANNEL = 300;
@@ -258,6 +275,7 @@ interface AppStoreState {
   chatOpen: boolean;
   activeChatChannel: string;
   messagesByChannel: Record<string, ChatMessage[]>;
+  callLogs: CallLogEntry[];
   unreadByChannel: Record<string, number>;
   dmReadyPeers: Record<string, boolean>;
 
@@ -381,8 +399,34 @@ const initialFriends: FriendEntry[] = rawInitialFriends.map((f) => ({
   ...f,
   status: "offline",
   roomId: null,
+  currentGame: null,
   volume: typeof f.volume === "number" ? f.volume : 100,
 }));
+
+const initialHistorySnapshot = loadPersistedHistory(initialProfile?.nostrPubkey);
+const syncedHistoryEventIds = new Set<string>(
+  initialHistorySnapshot.syncedEventIds
+);
+const publishedHistoryMsgIds = new Set<string>();
+let lastHistorySyncSec = initialHistorySnapshot.lastSyncedSec;
+let historyPersistTimer: number | null = null;
+const friendLastHeartbeatAt = new Map<string, number>();
+let lastAndroidBgConfigSig = "";
+let pendingAndroidAutoAnswer: {
+  roomId?: string;
+  callerPubkey?: string;
+  expiresAt: number;
+} | null = null;
+
+interface ActiveCallTrackingMeta {
+  roomId: string;
+  direction: "incoming" | "outgoing";
+  startedAt: number;
+  answeredAt: number | null;
+  remotePeers: Map<string, { userId: string; nickname: string }>;
+  pendingTargets: Map<string, { userId: string; nickname: string }>;
+}
+let activeCallMeta: ActiveCallTrackingMeta | null = null;
 
 const initialAudio: AudioSettings = {
   ...DEFAULT_AUDIO_SETTINGS,
@@ -591,6 +635,254 @@ function syncAndroidForegroundServiceIfNeeded(state: AppStoreState): void {
     connectedRelays,
     totalRelays,
   });
+}
+
+function syncAndroidBackgroundRelayConfigIfNeeded(state: AppStoreState): void {
+  if (!isAndroidPlatform()) return;
+  if (!state.profile) {
+    if (lastAndroidBgConfigSig !== "") {
+      lastAndroidBgConfigSig = "";
+      clearAndroidBackgroundRelayConfig();
+    }
+    return;
+  }
+
+  const inboxTagHash = nostrSignaling.computeInboxTagHash(state.profile.userId);
+  const relays =
+    state.networkSettings.relays.length > 0
+      ? state.networkSettings.relays
+      : DEFAULT_NOSTR_RELAYS;
+  const friendsSig = state.friends
+    .filter((f) => f.nostrPubkey && f.nostrPubkey.length === 64)
+    .map((f) => `${f.nostrPubkey}:${f.nickname}`)
+    .sort()
+    .join("|");
+  const sig = `${inboxTagHash}|${state.profile.nostrPubkey}|${state.profile.userId}|${relays.join(",")}|${friendsSig}`;
+  if (sig === lastAndroidBgConfigSig) return;
+  lastAndroidBgConfigSig = sig;
+
+  saveAndroidBackgroundRelayConfig({
+    inboxTagHash,
+    selfPubkey: state.profile.nostrPubkey,
+    userId: state.profile.userId,
+    relays,
+    friends: state.friends,
+  });
+}
+
+function rememberSyncedHistoryEventId(eventId: string): void {
+  syncedHistoryEventIds.add(eventId);
+  while (syncedHistoryEventIds.size > MAX_SYNCED_EVENT_IDS) {
+    const first = syncedHistoryEventIds.values().next().value;
+    if (!first) break;
+    syncedHistoryEventIds.delete(first);
+  }
+}
+
+function schedulePersistHistory(state: AppStoreState, immediate = false): void {
+  const pubkey = state.profile?.nostrPubkey;
+  if (!pubkey) return;
+  if (historyPersistTimer !== null) {
+    window.clearTimeout(historyPersistTimer);
+    historyPersistTimer = null;
+  }
+  const flush = () => {
+    historyPersistTimer = null;
+    savePersistedHistory(pubkey, {
+      messagesByChannel: state.messagesByChannel,
+      callLogs: state.callLogs,
+      syncedEventIds: Array.from(syncedHistoryEventIds),
+      lastSyncedSec: lastHistorySyncSec,
+    });
+  };
+  if (immediate) {
+    flush();
+  } else {
+    historyPersistTimer = window.setTimeout(flush, 350);
+  }
+}
+
+function hydrateLocalHistoryForProfile(
+  pubkey: string,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((s: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): void {
+  const snap = loadPersistedHistory(pubkey);
+  syncedHistoryEventIds.clear();
+  for (const id of snap.syncedEventIds) {
+    syncedHistoryEventIds.add(id);
+  }
+  lastHistorySyncSec = snap.lastSyncedSec;
+  nostrSignaling.setHistorySyncSinceSec(lastHistorySyncSec);
+  set({
+    messagesByChannel: snap.messagesByChannel,
+    callLogs: snap.callLogs,
+  });
+}
+
+function publishAndPersistChatMessage(
+  msg: ChatMessage,
+  get: () => AppStoreState
+): void {
+  const st = get();
+  schedulePersistHistory(st, false);
+  if (!st.profile || publishedHistoryMsgIds.has(msg.id)) return;
+  const payload = chatMessageToSyncPayload(msg);
+  if (!payload) return;
+  publishedHistoryMsgIds.add(msg.id);
+  if (publishedHistoryMsgIds.size > 1_000) {
+    const first = publishedHistoryMsgIds.values().next().value;
+    if (first) publishedHistoryMsgIds.delete(first);
+  }
+  const eventId = nostrSignaling.publishHistorySyncRecord(payload);
+  if (eventId) {
+    rememberSyncedHistoryEventId(eventId);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (nowSec > lastHistorySyncSec) {
+      lastHistorySyncSec = nowSec;
+    }
+    schedulePersistHistory(get(), false);
+  }
+}
+
+function recordCallLogEntry(
+  entry: CallLogEntry,
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((s: AppStoreState) => Partial<AppStoreState>)
+  ) => void,
+  publishToNostr = true
+): void {
+  const st = get();
+  const canonicalChannel = resolveCanonicalChannelKey(entry.peerId, st.friends);
+  const callMsg = buildCallLogChatMessage(entry, canonicalChannel);
+
+  set((prev) => {
+    const mergedLogs = mergeCallLogChronologically(prev.callLogs, entry);
+    const mergedMsgs = mergeChatMessageChronologically(
+      prev.messagesByChannel[canonicalChannel],
+      callMsg
+    );
+    if (!mergedLogs.addedOrUpdated && !mergedMsgs.added) {
+      return {};
+    }
+    return {
+      callLogs: mergedLogs.list,
+      messagesByChannel: {
+        ...prev.messagesByChannel,
+        [canonicalChannel]: mergedMsgs.list,
+      },
+    };
+  });
+
+  if (publishToNostr && st.profile) {
+    const eventId = nostrSignaling.publishHistorySyncRecord({
+      v: 1,
+      kind: "call_log",
+      entry,
+    });
+    if (eventId) {
+      rememberSyncedHistoryEventId(eventId);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (nowSec > lastHistorySyncSec) {
+        lastHistorySyncSec = nowSec;
+      }
+    }
+  }
+  schedulePersistHistory(get(), false);
+}
+
+function runPresenceStalenessSweep(
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((s: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): void {
+  const st = get();
+  const now = Date.now();
+  let changed = false;
+
+  const updated = st.friends.map((f) => {
+    if (f.status === "offline") return f;
+    const key = normKey(f.userId);
+
+    // Собеседник в нашем текущем активном звонке всегда считается онлайн
+    if (
+      st.activeRoomId &&
+      st.participants.some((p) => sameId(p.userId, f.userId))
+    ) {
+      friendLastHeartbeatAt.set(key, now);
+      return f;
+    }
+
+    const lastBeat = friendLastHeartbeatAt.get(key) ?? f.lastSeenAt;
+    if (lastBeat === null || now - lastBeat > PRESENCE_STALE_MS) {
+      changed = true;
+      friendLastHeartbeatAt.delete(key);
+      return {
+        ...f,
+        status: "offline" as const,
+        roomId: null,
+        currentGame: null,
+      };
+    }
+    return f;
+  });
+
+  if (changed) {
+    set({ friends: updated });
+  }
+}
+
+function touchFriendHeartbeat(
+  userId: string,
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((s: AppStoreState) => Partial<AppStoreState>)
+  ) => void,
+  options?: { promoteIfOffline?: boolean; roomId?: string | null }
+): void {
+  const key = normKey(userId);
+  const now = Date.now();
+  friendLastHeartbeatAt.set(key, now);
+
+  const st = get();
+  const existing = st.friends.find((f) => sameId(f.userId, userId));
+  if (!existing) return;
+
+  const shouldPromote =
+    Boolean(options?.promoteIfOffline) && existing.status === "offline";
+  const nextStatus = shouldPromote
+    ? options?.roomId
+      ? ("in_call" as const)
+      : ("online" as const)
+    : existing.status;
+
+  if (!shouldPromote && existing.lastSeenAt !== null && now - existing.lastSeenAt < 5_000) {
+    return;
+  }
+
+  set((prev) => ({
+    friends: prev.friends.map((f) =>
+      sameId(f.userId, userId)
+        ? {
+            ...f,
+            status: nextStatus,
+            roomId: options?.roomId !== undefined ? options.roomId : f.roomId,
+            lastSeenAt: now,
+          }
+        : f
+    ),
+  }));
 }
 let configPersistTimer: number | null = null;
 let diskConfigHydrated = !isTauriRuntime();
@@ -849,6 +1141,7 @@ async function hydratePersistentAppConfigOnStart(
             typeof raw.nostrPubkey === "string" ? raw.nostrPubkey : undefined,
           status: "offline",
           roomId: null,
+          currentGame: null,
           known: Boolean(raw.known),
           lastSeenAt: typeof raw.lastSeenAt === "number" ? raw.lastSeenAt : null,
           volume: typeof raw.volume === "number" ? raw.volume : 100,
@@ -892,6 +1185,7 @@ async function hydratePersistentAppConfigOnStart(
     );
 
     if (profileRestoredFromDisk && restoredProfile) {
+      hydrateLocalHistoryForProfile(restoredProfile.nostrPubkey, set);
       configureMeshForProfile(restoredProfile, get, set);
       nostrSignaling.start(
         restoredProfile,
@@ -901,6 +1195,7 @@ async function hydratePersistentAppConfigOnStart(
         { skipInitialProfilePublish: !restoredProfile.avatarUrl }
       );
       syncAndroidForegroundServiceIfNeeded(get());
+      syncAndroidBackgroundRelayConfigIfNeeded(get());
       void hydratePersistentAvatarOnStart(restoredProfile, get, set);
     }
 
@@ -918,6 +1213,7 @@ let lastIncomingCallWinVisible = false;
 let lastIncomingCallRoomId = "";
 let lastSelfProfileEventTs = 0;
 const ringTimeouts = new Map<string, number>();
+const ringRepeatTimers = new Map<string, number>();
 let incomingExpireTimer: number | null = null;
 
 /**
@@ -1101,6 +1397,11 @@ function clearRingTimeout(targetId: string): void {
     window.clearTimeout(handle);
     ringTimeouts.delete(key);
   }
+  const repeatHandle = ringRepeatTimers.get(key);
+  if (repeatHandle !== undefined) {
+    window.clearInterval(repeatHandle);
+    ringRepeatTimers.delete(key);
+  }
 }
 
 function clearAllRingTimeouts(): void {
@@ -1108,6 +1409,10 @@ function clearAllRingTimeouts(): void {
     window.clearTimeout(handle);
   }
   ringTimeouts.clear();
+  for (const repeatHandle of ringRepeatTimers.values()) {
+    window.clearInterval(repeatHandle);
+  }
+  ringRepeatTimers.clear();
 }
 
 function buildIncomingCallWindowPayload(
@@ -1214,7 +1519,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   chatOpen: false,
   activeChatChannel: "call",
-  messagesByChannel: {},
+  messagesByChannel: initialHistorySnapshot.messagesByChannel,
+  callLogs: initialHistorySnapshot.callLogs,
   unreadByChannel: {},
   dmReadyPeers: {},
 
@@ -1345,8 +1651,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       handleSelfDeviceSync(sync, get, set);
     });
 
+    nostrSignaling.onHistorySync((syncEvent) => {
+      handleIncomingHistorySync(syncEvent, get, set);
+    });
+
     const onBeforeUnload = () => {
       const st = get();
+      schedulePersistHistory(st, true);
       if (st.activeRoomId) {
         for (const p of st.participants) {
           if (st.profile && !sameId(p.userId, st.profile.userId)) {
@@ -1357,14 +1668,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           }
         }
       }
-      nostrSignaling.announceOfflineGracefully();
-      if (isAndroidPlatform()) {
-        lastAndroidFgServiceSig = "off";
-        syncAndroidForegroundService({ mode: "off" });
+      // На Android при смахивании UI НЕ выключаем фоновый сервис и НЕ шлём offline:
+      // нативный NostrBackgroundWatcher продолжает ждать входящие звонки в фоне.
+      if (!isAndroidPlatform()) {
+        nostrSignaling.announceOfflineGracefully();
       }
       void flushPersistentAppConfigNow(get());
     };
     window.addEventListener("beforeunload", onBeforeUnload);
+
+    const onWindowOnline = () => {
+      runPresenceStalenessSweep(get, set);
+    };
+    window.addEventListener("online", onWindowOnline);
 
     const onWindowBlur = () => {
       set({ mainWindowObscured: true });
@@ -1377,18 +1693,28 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const onVisibilityChange = () => {
       if (document.hidden) {
         set({ mainWindowObscured: true });
+        schedulePersistHistory(get(), true);
         void flushPersistentAppConfigNow(get());
-      } else if (isAndroid) {
-        const pending = consumeAndroidPendingCallAction();
-        if (pending?.action === "answer_incoming_call") {
-          const inc = get().incomingCall;
-          if (inc && (!pending.roomId || inc.roomId === pending.roomId)) {
-            get().acceptIncomingCall();
-          }
-        } else if (pending?.action === "reject_incoming_call") {
-          const inc = get().incomingCall;
-          if (inc && (!pending.roomId || inc.roomId === pending.roomId)) {
-            get().declineIncomingCall();
+      } else {
+        runPresenceStalenessSweep(get, set);
+        if (isAndroid) {
+          const pending = consumeAndroidPendingCallAction();
+          if (pending?.action === "answer_incoming_call") {
+            const inc = get().incomingCall;
+            if (inc && (!pending.roomId || inc.roomId === pending.roomId)) {
+              get().acceptIncomingCall();
+            } else if (pending.roomId || pending.callerPubkey) {
+              pendingAndroidAutoAnswer = {
+                roomId: pending.roomId,
+                callerPubkey: pending.callerPubkey,
+                expiresAt: Date.now() + 35_000,
+              };
+            }
+          } else if (pending?.action === "reject_incoming_call") {
+            const inc = get().incomingCall;
+            if (inc && (!pending.roomId || inc.roomId === pending.roomId)) {
+              get().declineIncomingCall();
+            }
           }
         }
       }
@@ -1401,6 +1727,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       syncGameOverlayNow(nextState, false);
       syncIncomingCallWindowNow(nextState, false);
       syncAndroidForegroundServiceIfNeeded(nextState);
+      syncAndroidBackgroundRelayConfigIfNeeded(nextState);
       schedulePersistAppConfig(nextState, false);
     });
 
@@ -1411,6 +1738,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         | "answer_incoming_call"
         | "reject_incoming_call";
       roomId?: string;
+      callerPubkey?: string;
     }) => {
       if (event.action === "toggle_mute") {
         get().toggleMute();
@@ -1419,9 +1747,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       } else if (event.action === "answer_incoming_call") {
         const inc = get().incomingCall;
         if (inc && (!event.roomId || inc.roomId === event.roomId)) {
+          pendingAndroidAutoAnswer = null;
           get().acceptIncomingCall();
+        } else if (event.roomId || event.callerPubkey) {
+          // Холодный старт WebView после ответа с экрана блокировки: авто-принимаем ближайший call_invite
+          pendingAndroidAutoAnswer = {
+            roomId: event.roomId,
+            callerPubkey: event.callerPubkey,
+            expiresAt: Date.now() + 35_000,
+          };
         }
       } else if (event.action === "reject_incoming_call") {
+        pendingAndroidAutoAnswer = null;
         const inc = get().incomingCall;
         if (inc && (!event.roomId || inc.roomId === event.roomId)) {
           get().declineIncomingCall();
@@ -1505,38 +1842,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
     }
 
-    // Периодическая проверка устаревших онлайн-статусов (если друг резко потерял интернет)
+    // Периодическая проверка устаревших онлайн-статусов (каждые 5 сек с порогом 48 сек)
     if (presenceSweepTimer !== null) {
       window.clearInterval(presenceSweepTimer);
     }
     presenceSweepTimer = window.setInterval(() => {
-      const now = Date.now();
-      let changed = false;
-      const updated = get().friends.map((f) => {
-        if (
-          f.status !== "offline" &&
-          f.lastSeenAt !== null &&
-          now - f.lastSeenAt > PRESENCE_STALE_MS
-        ) {
-          changed = true;
-          return {
-            ...f,
-            status: "offline" as const,
-            roomId: null,
-            currentGame: null,
-          };
-        }
-        return f;
-      });
-      if (changed) {
-        set({ friends: updated });
-      }
-    }, 10_000);
+      runPresenceStalenessSweep(get, set);
+    }, PRESENCE_SWEEP_INTERVAL_MS);
 
     // Автоматический запуск бессерверной сети Nostr и восстановление вечной аватарки и конфига из app_data_dir()
     const { profile, networkSettings, friends, selfStatus, activeRoomId } =
       get();
     if (profile) {
+      nostrSignaling.setHistorySyncSinceSec(lastHistorySyncSec);
       configureMeshForProfile(profile, get, set);
       nostrSignaling.start(
         profile,
@@ -1546,6 +1864,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         { skipInitialProfilePublish: !profile.avatarUrl }
       );
       syncAndroidForegroundServiceIfNeeded(get());
+      syncAndroidBackgroundRelayConfigIfNeeded(get());
       void hydratePersistentAvatarOnStart(profile, get, set);
     }
     void hydratePersistentAppConfigOnStart(get, set);
@@ -1588,11 +1907,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     diskConfigHydrated = true;
     writeStorage(STORAGE_KEYS.profile, profile);
     writeStorage(STORAGE_KEYS.friends, []);
+    friendLastHeartbeatAt.clear();
+    publishedHistoryMsgIds.clear();
+    const restoredHistory = loadPersistedHistory(profile.nostrPubkey);
+    syncedHistoryEventIds.clear();
+    for (const id of restoredHistory.syncedEventIds) {
+      syncedHistoryEventIds.add(id);
+    }
+    lastHistorySyncSec = restoredHistory.lastSyncedSec;
+    nostrSignaling.setHistorySyncSinceSec(lastHistorySyncSec);
+
     set({
       profile,
       configHydrating: false,
       friends: [],
-      messagesByChannel: {},
+      messagesByChannel: restoredHistory.messagesByChannel,
+      callLogs: restoredHistory.callLogs,
       unreadByChannel: {},
       dmReadyPeers: {},
     });
@@ -1635,10 +1965,23 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     dismissIncomingCallArtifacts();
     soundFX.stopDialtone();
     revokeMessagesBlobUrls(get().messagesByChannel);
+    activeCallMeta = null;
+    pendingAndroidAutoAnswer = null;
+    friendLastHeartbeatAt.clear();
+    syncedHistoryEventIds.clear();
+    publishedHistoryMsgIds.clear();
+    lastHistorySyncSec = 0;
 
     nostrSignaling.announceOfflineGracefully();
     nostrSignaling.stop();
     meshManager.destroy();
+
+    if (isAndroidPlatform()) {
+      lastAndroidBgConfigSig = "";
+      clearAndroidBackgroundRelayConfig();
+      lastAndroidFgServiceSig = "off";
+      syncAndroidForegroundService({ mode: "off" });
+    }
 
     try {
       localStorage.removeItem(STORAGE_KEYS.profile);
@@ -1669,6 +2012,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       chatOpen: false,
       activeChatChannel: "call",
       messagesByChannel: {},
+      callLogs: [],
       unreadByChannel: {},
       dmReadyPeers: {},
       settingsOpen: false,
@@ -2042,6 +2386,26 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       joinedAt: now,
     };
 
+    const pendingTargetsMap = new Map<
+      string,
+      { userId: string; nickname: string }
+    >();
+    for (const tid of targets) {
+      const fr = st.friends.find((f) => sameId(f.userId, tid));
+      pendingTargetsMap.set(normKey(tid), {
+        userId: fr?.userId ?? tid,
+        nickname: fr?.nickname ?? (tid.split("#")[0] || tid),
+      });
+    }
+    activeCallMeta = {
+      roomId,
+      direction: "outgoing",
+      startedAt: now,
+      answeredAt: null,
+      remotePeers: new Map(),
+      pendingTargets: pendingTargetsMap,
+    };
+
     set({
       activeRoomId: roomId,
       callStartedAt: now,
@@ -2095,6 +2459,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           friend?.nostrPubkey
         );
         scheduleOutgoingRingTimeout(roomId, targetId, get, set);
+        scheduleOutgoingInviteRepeat(
+          roomId,
+          targetId,
+          callerProfile,
+          expiresAt,
+          friend?.nostrPubkey,
+          get
+        );
       }
     });
   },
@@ -2118,6 +2490,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       avatarUrl: profile.avatarUrl,
       nostrPubkey: profile.nostrPubkey,
     };
+
+    if (activeCallMeta && activeCallMeta.roomId === activeRoomId) {
+      activeCallMeta.pendingTargets.set(normKey(targetId), {
+        userId: friend?.userId ?? targetId,
+        nickname: friend?.nickname ?? (targetId.split("#")[0] || targetId),
+      });
+    }
 
     nostrSignaling.sendDirect(
       targetId,
@@ -2151,6 +2530,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }));
 
     scheduleOutgoingRingTimeout(activeRoomId, targetId, get, set);
+    scheduleOutgoingInviteRepeat(
+      activeRoomId,
+      targetId,
+      callerProfile,
+      expiresAt,
+      friend?.nostrPubkey,
+      get
+    );
     st.pushToast(`Отправлено приглашение ${friend?.nickname ?? targetId}`, "info");
   },
 
@@ -2190,9 +2577,28 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const existingPeers = incomingCall.participants.filter(
       (p) => !sameId(p.userId, profile.userId)
     );
+    const remotePeersMap = new Map<string, { userId: string; nickname: string }>();
     for (const p of existingPeers) {
       nostrSignaling.rememberPeerPubkey(p.userId, p.nostrPubkey);
+      remotePeersMap.set(normKey(p.userId), {
+        userId: p.userId,
+        nickname: p.nickname,
+      });
     }
+    if (remotePeersMap.size === 0) {
+      remotePeersMap.set(normKey(incomingCall.from.userId), {
+        userId: incomingCall.from.userId,
+        nickname: incomingCall.from.nickname,
+      });
+    }
+    activeCallMeta = {
+      roomId: incomingCall.roomId,
+      direction: "incoming",
+      startedAt: now,
+      answeredAt: now,
+      remotePeers: remotePeersMap,
+      pendingTargets: new Map(),
+    };
 
     const allParticipants = [...existingPeers, selfParticipant];
 
@@ -2238,6 +2644,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     dismissIncomingCallArtifacts();
     set({ incomingCall: null });
 
+    recordCallLogEntry(
+      {
+        id: `${incomingCall.roomId}:${normKey(incomingCall.from.userId)}`,
+        roomId: incomingCall.roomId,
+        peerId: incomingCall.from.userId,
+        peerName: incomingCall.from.nickname,
+        direction: "incoming",
+        outcome: "declined",
+        startedAt: Date.now(),
+        durationSec: 0,
+      },
+      get,
+      set
+    );
+
     nostrSignaling.publishSelfDeviceSync("call_declined", incomingCall.roomId);
 
     for (const peer of incomingCall.participants) {
@@ -2273,6 +2694,27 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       roomId,
     });
 
+    if (activeCallMeta && activeCallMeta.roomId === roomId) {
+      const targetInfo = activeCallMeta.pendingTargets.get(normKey(targetId));
+      activeCallMeta.pendingTargets.delete(normKey(targetId));
+      if (targetInfo) {
+        recordCallLogEntry(
+          {
+            id: `${roomId}:${normKey(targetInfo.userId)}`,
+            roomId,
+            peerId: targetInfo.userId,
+            peerName: targetInfo.nickname,
+            direction: "outgoing",
+            outcome: "cancelled",
+            startedAt: activeCallMeta.startedAt,
+            durationSec: 0,
+          },
+          get,
+          set
+        );
+      }
+    }
+
     set((prev) => ({
       pendingCallTargets: prev.pendingCallTargets.filter(
         (id) => !sameId(id, targetId)
@@ -2289,11 +2731,60 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   leaveCall: () => {
     const { activeRoomId, participants, pendingCallTargets, profile } = get();
+    const meta =
+      activeCallMeta && activeCallMeta.roomId === activeRoomId
+        ? activeCallMeta
+        : null;
+    activeCallMeta = null;
+
     clearAllRingTimeouts();
     soundFX.stopDialtone();
     soundFX.playPeerLeft();
 
     if (activeRoomId) {
+      if (meta) {
+        const now = Date.now();
+        if (meta.remotePeers.size > 0) {
+          const durationSec = Math.max(
+            1,
+            Math.round((now - (meta.answeredAt ?? meta.startedAt)) / 1000)
+          );
+          for (const peer of meta.remotePeers.values()) {
+            recordCallLogEntry(
+              {
+                id: `${activeRoomId}:${normKey(peer.userId)}`,
+                roomId: activeRoomId,
+                peerId: peer.userId,
+                peerName: peer.nickname,
+                direction: meta.direction,
+                outcome: "answered",
+                startedAt: meta.startedAt,
+                durationSec,
+              },
+              get,
+              set
+            );
+          }
+        }
+        for (const target of meta.pendingTargets.values()) {
+          if (meta.remotePeers.has(normKey(target.userId))) continue;
+          recordCallLogEntry(
+            {
+              id: `${activeRoomId}:${normKey(target.userId)}`,
+              roomId: activeRoomId,
+              peerId: target.userId,
+              peerName: target.nickname,
+              direction: "outgoing",
+              outcome: "cancelled",
+              startedAt: meta.startedAt,
+              durationSec: 0,
+            },
+            get,
+            set
+          );
+        }
+      }
+
       nostrSignaling.publishSelfDeviceSync("call_ended", activeRoomId);
       for (const peer of participants) {
         if (profile && sameId(peer.userId, profile.userId)) continue;
@@ -2465,12 +2956,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   openDmChat: (friendUserId) => {
     const friend = get().friends.find((f) => sameId(f.userId, friendUserId));
+    const canonicalChannel = friend?.userId ?? friendUserId;
     set((prev) => {
       const nextUnread = { ...prev.unreadByChannel };
+      delete nextUnread[canonicalChannel];
       delete nextUnread[friendUserId];
       return {
         chatOpen: true,
-        activeChatChannel: friendUserId,
+        activeChatChannel: canonicalChannel,
         unreadByChannel: nextUnread,
       };
     });
@@ -2493,7 +2986,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   sendChatText: (text) => {
-    const channelKey = get().activeChatChannel;
+    const channelKey = resolveCanonicalChannelKey(
+      get().activeChatChannel,
+      get().friends
+    );
     const sent = meshManager.sendChatText(channelKey, text);
     if (!sent) {
       get().pushToast(
@@ -2505,30 +3001,42 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
 
-    set((prev) => ({
-      messagesByChannel: {
-        ...prev.messagesByChannel,
-        [channelKey]: appendBoundedMessage(
-          prev.messagesByChannel[channelKey],
-          sent
-        ),
-      },
-    }));
+    const normalizedSent: ChatMessage = { ...sent, channelKey };
+    set((prev) => {
+      const merged = mergeChatMessageChronologically(
+        prev.messagesByChannel[channelKey],
+        normalizedSent
+      );
+      return {
+        messagesByChannel: {
+          ...prev.messagesByChannel,
+          [channelKey]: merged.list,
+        },
+      };
+    });
+    publishAndPersistChatMessage(normalizedSent, get);
   },
 
   sendChatFile: async (file) => {
-    const channelKey = get().activeChatChannel;
+    const channelKey = resolveCanonicalChannelKey(
+      get().activeChatChannel,
+      get().friends
+    );
     try {
       const msg = await meshManager.sendFileOrScreenshot(channelKey, file);
+      const normalizedMsg: ChatMessage = { ...msg, channelKey };
       set((prev) => ({
         messagesByChannel: {
           ...prev.messagesByChannel,
           [channelKey]: appendBoundedMessage(
             prev.messagesByChannel[channelKey],
-            msg
+            normalizedMsg
           ),
         },
       }));
+      if (normalizedMsg.attachment?.status === "completed") {
+        publishAndPersistChatMessage(normalizedMsg, get);
+      }
     } catch (err) {
       get().pushToast(
         err instanceof Error ? err.message : "Ошибка отправки файла",
@@ -2768,6 +3276,59 @@ function broadcastMediaStateToRoom(state: AppStoreState): void {
   }
 }
 
+function scheduleOutgoingInviteRepeat(
+  roomId: string,
+  targetId: string,
+  callerProfile: {
+    userId: string;
+    nickname: string;
+    avatarColor: string;
+    avatarUrl?: string;
+    nostrPubkey: string;
+  },
+  expiresAt: number,
+  explicitPubkey: string | undefined,
+  get: () => AppStoreState
+): void {
+  const key = targetId.trim().toLowerCase();
+  const prev = ringRepeatTimers.get(key);
+  if (prev !== undefined) {
+    window.clearInterval(prev);
+    ringRepeatTimers.delete(key);
+  }
+
+  // Повторяем call_invite каждые 4 сек во время дозвона:
+  // клиенты дедуплицируют по roomId, а проснувшийся после смахивания Android-клиент
+  // мгновенно подхватывает приглашение и авто-соединяется без повторного звонка.
+  const intervalId = window.setInterval(() => {
+    const st = get();
+    if (
+      Date.now() >= expiresAt ||
+      st.activeRoomId !== roomId ||
+      !st.pendingCallTargets.some((id) => sameId(id, targetId))
+    ) {
+      window.clearInterval(intervalId);
+      if (ringRepeatTimers.get(key) === intervalId) {
+        ringRepeatTimers.delete(key);
+      }
+      return;
+    }
+    nostrSignaling.sendDirect(
+      targetId,
+      {
+        type: "call_invite",
+        roomId,
+        from: callerProfile,
+        participants: st.participants,
+        expiresAt,
+      },
+      explicitPubkey
+    );
+  }, OUTGOING_INVITE_REPEAT_MS);
+
+  ringRepeatTimers.set(key, intervalId);
+}
+
 function scheduleOutgoingRingTimeout(
   roomId: string,
   targetId: string,
@@ -2782,6 +3343,11 @@ function scheduleOutgoingRingTimeout(
   const key = targetId.trim().toLowerCase();
   const handle = window.setTimeout(() => {
     ringTimeouts.delete(key);
+    const repeat = ringRepeatTimers.get(key);
+    if (repeat !== undefined) {
+      window.clearInterval(repeat);
+      ringRepeatTimers.delete(key);
+    }
     const st = get();
     if (st.activeRoomId !== roomId) return;
     if (!st.pendingCallTargets.some((id) => sameId(id, targetId))) return;
@@ -2791,14 +3357,33 @@ function scheduleOutgoingRingTimeout(
       roomId,
     });
 
+    const friend = st.friends.find((f) => sameId(f.userId, targetId));
+    const name = friend?.nickname ?? targetId;
+
+    if (activeCallMeta && activeCallMeta.roomId === roomId) {
+      activeCallMeta.pendingTargets.delete(normKey(targetId));
+    }
+    recordCallLogEntry(
+      {
+        id: `${roomId}:${normKey(friend?.userId ?? targetId)}`,
+        roomId,
+        peerId: friend?.userId ?? targetId,
+        peerName: name,
+        direction: "outgoing",
+        outcome: "missed",
+        startedAt: activeCallMeta?.startedAt ?? Date.now(),
+        durationSec: 0,
+      },
+      get,
+      set
+    );
+
     set((prev) => ({
       pendingCallTargets: prev.pendingCallTargets.filter(
         (id) => !sameId(id, targetId)
       ),
     }));
 
-    const name =
-      st.friends.find((f) => sameId(f.userId, targetId))?.nickname ?? targetId;
     st.pushToast(`${name} не ответил(а)`, "info");
 
     const after = get();
@@ -2812,6 +3397,55 @@ function scheduleOutgoingRingTimeout(
   }, CALL_INVITE_TTL_MS);
 
   ringTimeouts.set(key, handle);
+}
+
+function handleIncomingHistorySync(
+  syncEvent: IncomingHistorySyncEvent,
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((state: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): void {
+  if (syncedHistoryEventIds.has(syncEvent.eventId)) return;
+  rememberSyncedHistoryEventId(syncEvent.eventId);
+
+  if (syncEvent.createdAtSec > lastHistorySyncSec) {
+    lastHistorySyncSec = syncEvent.createdAtSec;
+  }
+
+  const st = get();
+  const payload = syncEvent.payload;
+
+  if (payload.kind === "chat_msg") {
+    const canonicalChannel = resolveCanonicalChannelKey(
+      payload.channelKey,
+      st.friends
+    );
+    const msg = syncedPayloadToChatMessage(payload, canonicalChannel);
+    publishedHistoryMsgIds.add(msg.id);
+
+    set((prev) => {
+      const merged = mergeChatMessageChronologically(
+        prev.messagesByChannel[canonicalChannel],
+        msg
+      );
+      if (!merged.added) return {};
+      return {
+        messagesByChannel: {
+          ...prev.messagesByChannel,
+          [canonicalChannel]: merged.list,
+        },
+      };
+    });
+    schedulePersistHistory(get(), false);
+    return;
+  }
+
+  if (payload.kind === "call_log") {
+    recordCallLogEntry(payload.entry, get, set, false);
+  }
 }
 
 async function hydratePersistentAvatarOnStart(
@@ -3050,6 +3684,13 @@ function upsertFriendLivePresence(
   const existing = get().friends.find((f) => sameId(f.userId, peer.userId));
   if (!existing) return;
 
+  const peerKey = normKey(peer.userId);
+  if (peer.status === "offline") {
+    friendLastHeartbeatAt.delete(peerKey);
+  } else {
+    friendLastHeartbeatAt.set(peerKey, Date.now());
+  }
+
   const wasOffline = existing.status === "offline";
   const nowOnline = peer.status === "online";
 
@@ -3202,6 +3843,7 @@ function handleSelfDeviceSync(
     // Если оба устройства успели принять вызов почти одновременно —
     // мягко отключаем текущее локально БЕЗ отправки room_leave собеседникам
     if (st.activeRoomId === sync.roomId) {
+      activeCallMeta = null;
       clearAllRingTimeouts();
       soundFX.stopDialtone();
       meshManager.leaveCallRoom();
@@ -3318,6 +3960,10 @@ function handleIncomingSignal(
 
     case "call_invite":
     case "call_incoming": {
+      touchFriendHeartbeat(fromId, get, set, {
+        promoteIfOffline: true,
+        roomId: body.roomId,
+      });
       if (Date.now() > body.expiresAt) return;
       if (st.activeRoomId === body.roomId) return;
       if (st.incomingCall?.roomId === body.roomId) return;
@@ -3349,6 +3995,21 @@ function handleIncomingSignal(
       });
 
       const isAndroid = isAndroidPlatform();
+      if (
+        isAndroid &&
+        pendingAndroidAutoAnswer &&
+        Date.now() <= pendingAndroidAutoAnswer.expiresAt &&
+        ((pendingAndroidAutoAnswer.roomId &&
+          pendingAndroidAutoAnswer.roomId === body.roomId) ||
+          (pendingAndroidAutoAnswer.callerPubkey &&
+            pendingAndroidAutoAnswer.callerPubkey.toLowerCase() ===
+              fromPubkey.toLowerCase()))
+      ) {
+        pendingAndroidAutoAnswer = null;
+        get().acceptIncomingCall();
+        return;
+      }
+
       if (isAndroid) {
         if (st.selfStatus !== "dnd") {
           if (document.hidden) {
@@ -3383,9 +4044,24 @@ function handleIncomingSignal(
 
       incomingExpireTimer = window.setTimeout(() => {
         incomingExpireTimer = null;
-        if (get().incomingCall?.roomId === body.roomId) {
+        const currentInc = get().incomingCall;
+        if (currentInc?.roomId === body.roomId) {
           dismissIncomingCallArtifacts();
           set({ incomingCall: null });
+          recordCallLogEntry(
+            {
+              id: `${body.roomId}:${normKey(currentInc.from.userId)}`,
+              roomId: body.roomId,
+              peerId: currentInc.from.userId,
+              peerName: currentInc.from.nickname,
+              direction: "incoming",
+              outcome: "missed",
+              startedAt: Date.now(),
+              durationSec: 0,
+            },
+            get,
+            set
+          );
         }
       }, remainingMs);
       return;
@@ -3393,13 +4069,32 @@ function handleIncomingSignal(
 
     case "call_cancel": {
       if (st.incomingCall?.roomId === body.roomId) {
+        const missedFrom = st.incomingCall.from;
         dismissIncomingCallArtifacts();
         set({ incomingCall: null });
+        recordCallLogEntry(
+          {
+            id: `${body.roomId}:${normKey(missedFrom.userId)}`,
+            roomId: body.roomId,
+            peerId: missedFrom.userId,
+            peerName: missedFrom.nickname,
+            direction: "incoming",
+            outcome: "missed",
+            startedAt: Date.now(),
+            durationSec: 0,
+          },
+          get,
+          set
+        );
       }
       return;
     }
 
     case "call_accept": {
+      touchFriendHeartbeat(fromId, get, set, {
+        promoteIfOffline: true,
+        roomId: body.roomId,
+      });
       if (st.activeRoomId !== body.roomId) return;
       clearRingTimeout(fromId);
       soundFX.stopDialtone();
@@ -3409,6 +4104,18 @@ function handleIncomingSignal(
         ...body.peer,
         nostrPubkey: fromPubkey,
       };
+
+      if (activeCallMeta && activeCallMeta.roomId === body.roomId) {
+        if (activeCallMeta.answeredAt === null) {
+          activeCallMeta.answeredAt = Date.now();
+        }
+        activeCallMeta.pendingTargets.delete(normKey(peerWithKey.userId));
+        activeCallMeta.pendingTargets.delete(normKey(fromId));
+        activeCallMeta.remotePeers.set(normKey(peerWithKey.userId), {
+          userId: peerWithKey.userId,
+          nickname: peerWithKey.nickname,
+        });
+      }
 
       const alreadyInRoom = st.participants.some((p) =>
         sameId(p.userId, peerWithKey.userId)
@@ -3446,10 +4153,20 @@ function handleIncomingSignal(
     }
 
     case "room_sync": {
+      touchFriendHeartbeat(fromId, get, set, {
+        promoteIfOffline: true,
+        roomId: body.roomId,
+      });
       if (st.activeRoomId !== body.roomId) return;
       const merged = [...st.participants];
       for (const peer of body.participants) {
         nostrSignaling.rememberPeerPubkey(peer.userId, peer.nostrPubkey);
+        if (!sameId(peer.userId, profile.userId) && activeCallMeta?.roomId === body.roomId) {
+          activeCallMeta.remotePeers.set(normKey(peer.userId), {
+            userId: peer.userId,
+            nickname: peer.nickname,
+          });
+        }
         if (!merged.some((p) => sameId(p.userId, peer.userId))) {
           merged.push(peer);
           if (!sameId(peer.userId, profile.userId)) {
@@ -3463,9 +4180,30 @@ function handleIncomingSignal(
 
     case "call_reject":
     case "call_decline": {
+      touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
       if (st.activeRoomId !== body.roomId) return;
       if (!st.pendingCallTargets.some((id) => sameId(id, fromId))) return;
       clearRingTimeout(fromId);
+
+      const matchedFriend = st.friends.find((f) => sameId(f.userId, fromId));
+      const name = matchedFriend?.nickname ?? fromId;
+      if (activeCallMeta && activeCallMeta.roomId === body.roomId) {
+        activeCallMeta.pendingTargets.delete(normKey(fromId));
+      }
+      recordCallLogEntry(
+        {
+          id: `${body.roomId}:${normKey(matchedFriend?.userId ?? fromId)}`,
+          roomId: body.roomId,
+          peerId: matchedFriend?.userId ?? fromId,
+          peerName: name,
+          direction: "outgoing",
+          outcome: body.reason === "timeout" ? "missed" : "declined",
+          startedAt: activeCallMeta?.startedAt ?? Date.now(),
+          durationSec: 0,
+        },
+        get,
+        set
+      );
 
       set((prev) => ({
         pendingCallTargets: prev.pendingCallTargets.filter(
@@ -3473,8 +4211,6 @@ function handleIncomingSignal(
         ),
       }));
 
-      const name =
-        st.friends.find((f) => sameId(f.userId, fromId))?.nickname ?? fromId;
       const reasonText =
         body.reason === "busy"
           ? `${name} в режиме «Не беспокоить»`
@@ -3495,6 +4231,7 @@ function handleIncomingSignal(
     }
 
     case "room_leave": {
+      touchFriendHeartbeat(fromId, get, set, { roomId: null });
       if (st.activeRoomId !== body.roomId) return;
       soundFX.playPeerLeft();
       meshManager.removeCallPeer(fromId);
@@ -3515,6 +4252,10 @@ function handleIncomingSignal(
     }
 
     case "media_state_update": {
+      touchFriendHeartbeat(fromId, get, set, {
+        promoteIfOffline: true,
+        roomId: body.roomId,
+      });
       if (st.activeRoomId !== body.roomId) return;
       set((prev) => ({
         participants: prev.participants.map((p) =>
@@ -3532,6 +4273,7 @@ function handleIncomingSignal(
     }
 
     case "rtc_offer": {
+      touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
       void meshManager.handleRemoteOffer(
         body.scope,
         fromId,
@@ -3543,6 +4285,7 @@ function handleIncomingSignal(
     }
 
     case "rtc_answer": {
+      touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
       void meshManager.handleRemoteAnswer(
         body.scope,
         fromId,
@@ -3554,6 +4297,7 @@ function handleIncomingSignal(
     }
 
     case "rtc_ice_batch": {
+      touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
       void meshManager.handleRemoteIceBatch(
         body.scope,
         fromId,
@@ -3587,6 +4331,7 @@ function handleIncomingSignal(
     }
 
     case "profile_update": {
+      touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
       const nextAvatarUrl = body.avatarUrl ?? undefined;
       let changedFriend = false;
       const nextFriends = get().friends.map((f) => {
@@ -3707,38 +4452,58 @@ function configureMeshForProfile(
       onLocalScreenEnded: () => {
         get().stopScreenShare();
       },
-      onChatMessage: (_peerId, message) => {
+      onChatMessage: (peerId, message) => {
+        touchFriendHeartbeat(peerId, get, set, { promoteIfOffline: true });
         if (get().selfStatus !== "dnd") {
           soundFX.playMessageReceived();
         }
+        const canonicalChannel = resolveCanonicalChannelKey(
+          message.channelKey,
+          get().friends
+        );
+        const normalizedMsg: ChatMessage = {
+          ...message,
+          channelKey: canonicalChannel,
+        };
         set((prev) => {
           const isVisible =
-            prev.chatOpen && prev.activeChatChannel === message.channelKey;
+            prev.chatOpen &&
+            sameId(prev.activeChatChannel, canonicalChannel);
           const nextUnread = { ...prev.unreadByChannel };
           if (!isVisible) {
-            nextUnread[message.channelKey] =
-              (nextUnread[message.channelKey] ?? 0) + 1;
+            nextUnread[canonicalChannel] =
+              (nextUnread[canonicalChannel] ?? 0) + 1;
           }
+          const merged = mergeChatMessageChronologically(
+            prev.messagesByChannel[canonicalChannel],
+            normalizedMsg
+          );
           return {
             messagesByChannel: {
               ...prev.messagesByChannel,
-              [message.channelKey]: appendBoundedMessage(
-                prev.messagesByChannel[message.channelKey],
-                message
-              ),
+              [canonicalChannel]: merged.list,
             },
             unreadByChannel: nextUnread,
           };
         });
+        publishAndPersistChatMessage(normalizedMsg, get);
       },
       onFileProgress: (channelKey, fileId, progress, status, objectUrl) => {
+        const canonicalChannel = resolveCanonicalChannelKey(
+          channelKey,
+          get().friends
+        );
+        let completedMsg: ChatMessage | null = null;
         set((prev) => {
-          const list = prev.messagesByChannel[channelKey];
+          const list =
+            prev.messagesByChannel[canonicalChannel] ??
+            prev.messagesByChannel[channelKey];
           if (!list) return {};
           const updated = list.map((m) => {
             if (m.attachment?.fileId !== fileId) return m;
-            return {
+            const nextMsg: ChatMessage = {
               ...m,
+              channelKey: canonicalChannel,
               attachment: {
                 ...m.attachment,
                 progress,
@@ -3746,16 +4511,26 @@ function configureMeshForProfile(
                 url: objectUrl ?? m.attachment.url,
               },
             };
+            if (status === "completed") {
+              completedMsg = nextMsg;
+            }
+            return nextMsg;
           });
           return {
             messagesByChannel: {
               ...prev.messagesByChannel,
-              [channelKey]: updated,
+              [canonicalChannel]: updated,
             },
           };
         });
+        if (completedMsg) {
+          publishAndPersistChatMessage(completedMsg, get);
+        }
       },
       onDmReadyChange: (peerId, ready) => {
+        if (ready) {
+          touchFriendHeartbeat(peerId, get, set, { promoteIfOffline: true });
+        }
         set((prev) => ({
           dmReadyPeers: { ...prev.dmReadyPeers, [peerId]: ready },
         }));

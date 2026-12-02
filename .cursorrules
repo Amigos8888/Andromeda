@@ -2,7 +2,7 @@
 
 > **ОБЯЗАТЕЛЬНО К ПРОЧТЕНИЮ ПЕРЕД КАЖДЫМ ЗАДАНИЕМ.**
 > Этот документ (и его точная копия `.cursorrules`) является единым источником правил для всех будущих сессий ИИ и разработчиков в репозитории `d:\sparta\`.
-> Актуальная версия реестра: **`v1.3.3`**.
+> Актуальная версия реестра: **`v1.3.4`**.
 
 ---
 
@@ -85,8 +85,8 @@
   - `DEFAULT_TURN_USERNAME`: `162a94bdeef2d2fea750a067`
   - `DEFAULT_TURN_CREDENTIAL`: `eIlaKVtLBOCkjaW9`
   - `turnEnabled: true` по умолчанию. Запрещено удалять или очищать эти реквизиты.
-- **Сеть Nostr (`client/src/services/nostrSignaling.ts`, `client/src/features/nostr/multiDeviceSync.ts`, `client/src/types/app.ts`):**
-  - Шифрование NIP-44 v2 (`secp256k1`), метаданные профиля `kind: 0` (включая `about`, без перезаписи кастомного био старой строкой `"Andromeda P2P Messenger"`), резервный список контактов `kind: 3` + `kind: 30000` (`["d", "andromeda-friends"]`), эфемерный сигналинг `kind: 24242` (включая `currentGame` в presence) и 6 проверенных релеев (`wss://nostr.mom`, `wss://nos.lol`, `wss://relay.angor.io`, `wss://relay.nostr.net`, `wss://nostr.bitcoiner.social`, `wss://offchain.pub`).
+- **Сеть Nostr (`client/src/services/nostrSignaling.ts`, `client/src/features/nostr/multiDeviceSync.ts`, `client/src/features/nostr/historySync.ts`, `client/src/types/app.ts`):**
+  - Шифрование NIP-44 v2 (`secp256k1`), метаданные профиля `kind: 0` (включая `about`, без перезаписи кастомного био старой строкой `"Andromeda P2P Messenger"`), резервный список контактов `kind: 3` + `kind: 30000` (`["d", "andromeda-friends"]`), кросс-девайсная синхронизация истории сообщений и журнала звонков `kind: 4444` (`["t", "andromeda-history-v1"]`, self-NIP-44, `since`, дедупликация по `event.id`/`msgId`/`callId`), эфемерный сигналинг `kind: 24242` (включая `currentGame` в presence, маяк `18с`, sweep `5с` с порогом `48с`, реактивное обновление по любому сигналу/DataChannel, переподписка + `probeAllFriends` при `online`/`visibilitychange`, 4-сек ретрансляция `call_invite` во время 30-сек дозвона) и 6 проверенных релеев (`wss://nostr.mom`, `wss://nos.lol`, `wss://relay.angor.io`, `wss://relay.nostr.net`, `wss://nostr.bitcoiner.social`, `wss://offchain.pub`).
   - **Многоустройственная защита (ПК + Android на одном `npub`):** эхо-сигналы от собственного `pubkey` и собственного `CURRENT_DEVICE_ID` строго игнорируются; синхронизация ответа/отклонения вызова между своими устройствами идёт по самошифрованному каналу `enc: "self_sync"`, а WebRTC Offer/Answer/ICE пинятся на `fromDeviceId` / `toDeviceId` без конфликтов.
 - **Игровой оверлей (`game-overlay`) — КРИТИЧНО ДЛЯ ЗАПУСКА НА WINDOWS:**
   - В `client/src-tauri/tauri.conf.json` в массиве `"windows"` должно быть **ТОЛЬКО одно статическое окно `"main"`**.
@@ -99,7 +99,7 @@
 - **Заморозка десктопа (`>= 768px`) и полнофункциональный Android (`< 768px` / `android-native/`):**
   - На экранах `>= 768px` (на ПК) дизайн, расположение кнопок и поведение десктопной версии неизменны.
   - На Android и экранах `< 768px` чисто десктопные функции (Игровой оверлей, Демонстрация экрана ПК, Win32 Push-to-Talk, Автозапуск с Windows, Windows RAM-тример, детектор процессов Windows, десктопный OTA) скрыты, при этом просмотр чужих стримов (включая полноэкранный поворот в альбомную ориентацию `sensorLandscape`), RNNoise AI + мягкий DSP, 7-сек запись проверки микрофона, чистая карточка профиля друга, статусы запущенных ПК-игр друзей, тихий `ICE Restart` при смене Wi-Fi ↔ 4G/5G, автономный «Чёрный ящик» (ZIP + Android Share Sheet) и встроенное OTA-обновление APK с GitHub Releases работают полностью.
-  - **Фоновая работа звонка и релеев Nostr на Android (`client/src-tauri/android-native/` ↔ `gen/android/app/src/main/`):** двухрежимный нативный Foreground Service `AndromedaCallService.kt` (`DATA_SYNC` в режиме ожидания `online` со статусным уведомлением `Andromeda • В сети` / `Подключено релеев: N/6 • Ожидание звонков и сообщений`, и `MICROPHONE | MEDIA_PLAYBACK` в режиме активного звонка `in_call` с таймером и интерактивными кнопками «Микрофон» / «Завершить звонок» прямо в шторке), удержание `PARTIAL_WAKE_LOCK` + `WifiLock`, мягкий запрос `POST_NOTIFICATIONS` на Android 13+, карточка отключения экономии батареи (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) в `MobileProfileView.tsx`, логирование `ANDROID_FG_SERVICE_*` в «Чёрный ящик» и защита `MainActivity.onPause()` / `onStop()` (`activeWebView?.onResume(); activeWebView?.resumeTimers()`), чтобы WebView, WebRTC микрофон и сокеты 6 релеев Nostr не засыпали при сворачивании. Все 5 нативных Android-файлов (`AndroidManifest.xml`, `file_paths.xml`, `MainActivity.kt`, `AndromedaCallService.kt`, `AndromedaUpdater.kt`) зеркалируются в Git-отслеживаемую папку `client/src-tauri/android-native/`.
+  - **Фоновая работа звонка, входящих вызовов при закрытом UI и сохранение файлов на Android (`client/src-tauri/android-native/` ↔ `gen/android/app/src/main/`):** постоянный двухрежимный Foreground Service `AndromedaCallService.kt` (`START_STICKY`, не останавливается при смахивании из недавних, только при выходе из профиля), удержание `PARTIAL_WAKE_LOCK` + `WifiLock`, автономный нативный Kotlin WebSocket-наблюдатель `NostrBackgroundWatcher.kt` (RFC 6455 поверх TLS без внешних Gradle-зависимостей и без хранения `nsec`), полноэкранный lock-screen экран входящего вызова `IncomingCallActivity.kt` (`Full-Screen Intent`, `setShowWhenLocked`, `setTurnScreenOn`, «Ответить» с холодным автоприёмом / «Сбросить» без открытия UI), нативное фоновое сохранение фото/файлов через Android MediaStore API / Scoped Storage (`AndromedaFileSaver.kt`: `Pictures/Andromeda` и `Downloads/Andromeda`, чанки `384 КБ`, debounce + прогресс), мягкий запрос `POST_NOTIFICATIONS` на Android 13+, карточка отключения экономии батареи в `MobileProfileView.tsx`, логирование `ANDROID_FG_SERVICE_*` в «Чёрный ящик» и защита `MainActivity.onPause()` / `onStop()`. Все 8 нативных Android-файлов (`AndroidManifest.xml`, `file_paths.xml`, `MainActivity.kt`, `AndromedaCallService.kt`, `AndromedaUpdater.kt`, `NostrBackgroundWatcher.kt`, `IncomingCallActivity.kt`, `AndromedaFileSaver.kt`) зеркалируются в Git-отслеживаемую папку `client/src-tauri/android-native/`.
 - **Профиль, живые GIF-аватарки, SAO-бейджи, `nsec` и гарантированное сохранение конфига:**
   - Живые `.gif` и анимированные `.webp` (до `3 МБ`) НЕ пропускать через `<canvas>` (иначе пропадёт анимация); статичные фото (`PNG`/`JPG`/статичный `WebP`) обрезать до `256×256` (~70 КБ).
   - **Постоянное атомарное хранилище (`storage.rs` + `useAppStore.ts`):** все настройки пользователя, ключи `nsec`/`npub`, профиль, контакты, аудиоустройства, уровни громкости, RNNoise/DSP, сеть, оверлей и аватар хранятся в постоянной системной папке `app.path().app_data_dir()` (`config.json`, резервный снимок `config.json.bak` и `avatars/`, с автоматической миграцией из старой `app_config_dir()` и `localStorage` при обновлении Windows/Android), с безопасным `#[serde(default)]`, рекурсивным `deep_merge_json`, защитой от перезаписи профиля до стартовой гидратации (`diskConfigHydrated` + `explicitLogout`), принудительным сохранением перед OTA-обновлением и атомарной записью через `.tmp` + `sync_all()` + `MoveFileExW` (Windows) / `fs::rename` (Android/Unix).
@@ -123,7 +123,7 @@
 
 ---
 
-## 5. Реестр уже реализованных функций и их расположения (на момент `v1.3.3`)
+## 5. Реестр уже реализованных функций и их расположения (на момент `v1.3.4`)
 
 ### 5.1. Верхняя системная панель окна (`TitleBar.tsx`)
 - **Слева:** логотип `Λ` и заголовок `Andromeda` (область перетаскивания окна `data-tauri-drag-region`).
@@ -161,10 +161,11 @@
   - Появляется только внутри активного звонка/комнаты; порядок кнопок строго зафиксирован: **Микрофон** (с бейджем активной клавиши `PTT`), **Наушники (Deafen)**, **«Стрим экрана» / «Стоп стрим»** (открывает `StreamConfigModal.tsx`, скрыта на Android), красная кнопка **«Выйти»**.
 
 ### 5.4. Боковая панель чата (`ChatPanel.tsx`, справа `320px`, сворачиваемая)
-- P2P DataChannel чат для активного звонка и личных сообщений (DM) с друзьями без сервера (история канала ограничена 300 сообщениями с автоматическим `URL.revokeObjectURL` и очисткой буферов при обрыве канала).
+- P2P DataChannel чат для активного звонка и личных сообщений (DM) с друзьями без сервера (история канала ограничена 300 сообщениями с автоматическим `URL.revokeObjectURL`, локальным сохранением и кросс-девайсной синхронизацией `Nostr kind: 4444` ПК ↔ Android).
+- Отображение синхронизированных записей журнала звонков (входящие, исходящие, пропущенные, отклонённые с длительностью) прямо в хронологии личного чата и в блоке «История звонков» мобильной вкладки «Чаты и звонки».
 - Клик по аватару/нику в шапке DM открывает `FriendProfileModal.tsx`.
 - Живые GIF/фото аватарки собеседников и SAO-бейджи в шапке и в ленте сообщений.
-- Отправка текста, вставка скриншотов через `Ctrl+V`, drag-and-drop файлов и просмотр изображений.
+- Отправка текста, вставка скриншотов через `Ctrl+V`, drag-and-drop файлов и просмотр изображений; на Android кнопка «Скачать» сохраняет файлы и фото в фоновом потоке через нативный **MediaStore API** (`Pictures/Andromeda` и `Downloads/Andromeda`, `AndromedaFileSaver.kt`) с debounce, прогрессом и toast-уведомлением.
 
 ### 5.5. Окно настроек Andromeda (`SettingsModal.tsx`, единый фиксированный размер `max-w-[840px] h-[640px]` на ПК / `h-[90dvh]` на Android, левое меню из 4 вкладок + нижняя полоса OTA)
 1. **Вкладка «Звук и уведомления» (`tab === "audio"`):**
@@ -215,7 +216,7 @@
   - `game_activity.rs` — полностью автоматический 3-уровневый детектор любых игр Windows раз в `10` сек: (1) Steam (`HKCU\Software\Valve\Steam\RunningAppID` + `libraryfolders.vdf` + `appmanifest_<AppID>.acf`), (2) сканирование игровых папок/лаунчеров с чтением PE-метаданных (`ProductName`/`FileDescription`) и фильтрацией античитов/хелперов + Minecraft Java, (3) детектор полноэкранных окон и DX11/DX12/Vulkan/OpenGL процессов (инди-игры/репаки со строгим белым списком исключений, включая `wallpaper32.exe`/`wallpaper64.exe`/Wallpaper Engine AppID `431960` + Alt+Tab sticky PID), событие `"game-activity-changed"`, Android-заглушка возвращает `None`.
   - `diagnostics.rs` — кроссплатформенный автономный «Чёрный ящик» (JSONL с `HARDWARE_PROFILE`, ротация 5 файлов / 15 МБ, скраббинг секретов, чистый Rust ZIP-экспортер `export_black_box_zip`: на Windows на Рабочий стол + открытие в Проводнике, на Android в `app_cache_dir()/diagnostics/` для Share Sheet).
   - `state.rs` — потокобезопасное состояние рантайма звонка, стрима и PTT.
-  - `android-native/` — Git-зеркало нативного Android-слоя (`AndroidManifest.xml`, `res/xml/file_paths.xml`, `MainActivity.kt`, `AndromedaCallService.kt`, `AndromedaUpdater.kt`).
+  - `android-native/` — Git-зеркало нативного Android-слоя (`AndroidManifest.xml`, `res/xml/file_paths.xml`, `MainActivity.kt`, `AndromedaCallService.kt`, `AndromedaUpdater.kt`, `NostrBackgroundWatcher.kt`, `IncomingCallActivity.kt`, `AndromedaFileSaver.kt`).
 
 ### 5.8. Карта существующих файлов проекта (`client/src/`)
 - **Точки входа и стили:** `main.tsx`, `App.tsx`, `index.css`
@@ -227,7 +228,7 @@
   - `features/overlay/overlayMetrics.ts`
   - `features/updater/WhatsNewModal.tsx`
   - `features/profile/avatarUploader.ts`, `features/profile/localAvatarCache.ts`, `features/profile/presenceStatus.ts`, `features/profile/NsecQrModal.tsx`, `features/profile/PcQrLoginModal.tsx`, `features/profile/QrCameraScannerModal.tsx`, `features/profile/qrCodeEncoder.ts`, `features/profile/saoBadges.ts`, `features/profile/CreatorBadge.tsx`, `features/profile/FriendProfileModal.tsx`, `features/profile/GameActivityCard.tsx`
-  - `features/nostr/multiDeviceSync.ts`, `features/nostr/NetworkStatusSummary.tsx`, `features/nostr/qrAuthProtocol.ts`
+  - `features/nostr/multiDeviceSync.ts`, `features/nostr/historySync.ts`, `features/nostr/NetworkStatusSummary.tsx`, `features/nostr/qrAuthProtocol.ts`
   - `features/diagnostics/blackBox.ts`
   - `features/mobile/platform.ts`, `features/mobile/MobileShell.tsx`, `features/mobile/MobileTabBar.tsx`, `features/mobile/MobileProfileView.tsx`, `features/mobile/androidBridge.ts`, `features/mobile/androidUpdater.ts`
 - **Утилиты:** `utils/avatar.ts`, `utils/identity.ts`, `utils/sounds.ts`

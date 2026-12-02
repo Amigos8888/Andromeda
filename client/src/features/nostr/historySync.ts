@@ -1,0 +1,428 @@
+import type { ChatMessage, FriendEntry } from "../../types/app";
+
+/**
+ * Постоянный тип события Nostr (NIP-01 regular storable event, диапазон 1000..9999)
+ * для кросс-девайсной синхронизации истории чатов и журнала звонков между ПК и Android
+ * под одним аккаунтом (pubkey / nsec). Полезная нагрузка строго шифруется NIP-44
+ * на собственную пару ключей (self-encryption): публичные релеи видят только шифротекст.
+ */
+export const HISTORY_SYNC_EVENT_KIND = 4444;
+export const HISTORY_SYNC_TAG = "andromeda-history-v1";
+export const MAX_PERSISTED_MESSAGES_PER_CHANNEL = 300;
+export const MAX_PERSISTED_CALL_LOGS = 200;
+export const MAX_SYNCED_EVENT_IDS = 1_500;
+
+export type CallLogDirection = "incoming" | "outgoing";
+export type CallLogOutcome = "answered" | "missed" | "declined" | "cancelled";
+
+export interface CallLogEntry {
+  id: string;
+  roomId: string;
+  peerId: string;
+  peerName: string;
+  direction: CallLogDirection;
+  outcome: CallLogOutcome;
+  startedAt: number;
+  durationSec: number;
+}
+
+export interface SyncedChatMessagePayload {
+  v: 1;
+  kind: "chat_msg";
+  msgId: string;
+  channelKey: string;
+  senderId: string;
+  senderName: string;
+  senderColor: string;
+  text: string;
+  timestamp: number;
+  attachmentMeta?: {
+    fileId: string;
+    name: string;
+    mimeType: string;
+    size: number;
+  };
+}
+
+export interface SyncedCallLogPayload {
+  v: 1;
+  kind: "call_log";
+  entry: CallLogEntry;
+}
+
+export type HistorySyncPayload =
+  | SyncedChatMessagePayload
+  | SyncedCallLogPayload;
+
+export interface IncomingHistorySyncEvent {
+  eventId: string;
+  createdAtSec: number;
+  payload: HistorySyncPayload;
+}
+
+export interface PersistedHistorySnapshot {
+  messagesByChannel: Record<string, ChatMessage[]>;
+  callLogs: CallLogEntry[];
+  syncedEventIds: string[];
+  lastSyncedSec: number;
+}
+
+function storageKeyForPubkey(pubkey: string): string {
+  return `sparta:history:v1:${pubkey.trim().toLowerCase()}`;
+}
+
+function normId(id: string): string {
+  return id.trim().toLowerCase();
+}
+
+export function resolveCanonicalChannelKey(
+  rawChannelKey: string,
+  friends: FriendEntry[]
+): string {
+  const trimmed = rawChannelKey.trim();
+  if (!trimmed || trimmed.toLowerCase() === "call") return "call";
+  const matched = friends.find((f) => normId(f.userId) === normId(trimmed));
+  return matched ? matched.userId : trimmed;
+}
+
+export function formatCallDurationShort(durationSec: number): string {
+  const safe = Math.max(0, Math.round(durationSec));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export function formatCallLogSummary(entry: {
+  direction: CallLogDirection;
+  outcome: CallLogOutcome;
+  durationSec: number;
+}): string {
+  if (entry.outcome === "answered") {
+    const dir = entry.direction === "incoming" ? "Входящий звонок" : "Исходящий звонок";
+    return entry.durationSec > 0
+      ? `${dir} · ${formatCallDurationShort(entry.durationSec)}`
+      : dir;
+  }
+  if (entry.outcome === "missed") {
+    return entry.direction === "incoming"
+      ? "Пропущенный входящий звонок"
+      : "Собеседник не ответил";
+  }
+  if (entry.outcome === "declined") {
+    return entry.direction === "incoming"
+      ? "Входящий звонок отклонён"
+      : "Звонок отклонён собеседником";
+  }
+  return "Исходящий звонок отменён";
+}
+
+export function buildCallLogChatMessage(
+  entry: CallLogEntry,
+  canonicalChannelKey: string
+): ChatMessage {
+  return {
+    id: `calllog:${entry.id}`,
+    channelKey: canonicalChannelKey,
+    senderId: entry.direction === "incoming" ? entry.peerId : "__self_call__",
+    senderName: entry.peerName,
+    senderColor: entry.outcome === "missed" || entry.outcome === "declined" ? "#ef4444" : "#10b981",
+    text: formatCallLogSummary(entry),
+    timestamp: entry.startedAt,
+    callLog: {
+      direction: entry.direction,
+      outcome: entry.outcome,
+      durationSec: entry.durationSec,
+    },
+  };
+}
+
+export function chatMessageToSyncPayload(
+  msg: ChatMessage
+): SyncedChatMessagePayload | null {
+  if (msg.callLog) return null;
+  const cleanText = msg.text.trim();
+  const hasCompletedAttachment =
+    msg.attachment && msg.attachment.status === "completed";
+  if (!cleanText && !hasCompletedAttachment) return null;
+
+  return {
+    v: 1,
+    kind: "chat_msg",
+    msgId: msg.id,
+    channelKey: msg.channelKey,
+    senderId: msg.senderId,
+    senderName: msg.senderName,
+    senderColor: msg.senderColor,
+    text: cleanText.slice(0, 8_000),
+    timestamp: msg.timestamp,
+    ...(hasCompletedAttachment && msg.attachment
+      ? {
+          attachmentMeta: {
+            fileId: msg.attachment.fileId,
+            name: msg.attachment.name.slice(0, 180),
+            mimeType: msg.attachment.mimeType.slice(0, 100),
+            size: msg.attachment.size,
+          },
+        }
+      : {}),
+  };
+}
+
+export function syncedPayloadToChatMessage(
+  payload: SyncedChatMessagePayload,
+  canonicalChannelKey: string
+): ChatMessage {
+  return {
+    id: payload.msgId,
+    channelKey: canonicalChannelKey,
+    senderId: payload.senderId,
+    senderName: payload.senderName,
+    senderColor: payload.senderColor || "#3b82f6",
+    text: payload.text || "",
+    timestamp: payload.timestamp,
+    ...(payload.attachmentMeta
+      ? {
+          attachment: {
+            fileId: payload.attachmentMeta.fileId,
+            name: payload.attachmentMeta.name,
+            mimeType: payload.attachmentMeta.mimeType,
+            size: payload.attachmentMeta.size,
+            progress: 100,
+            status: "completed" as const,
+          },
+        }
+      : {}),
+  };
+}
+
+export function mergeChatMessageChronologically(
+  existing: ChatMessage[] | undefined,
+  incoming: ChatMessage
+): { list: ChatMessage[]; added: boolean } {
+  const prev = existing ?? [];
+  const exactIndex = prev.findIndex((m) => m.id === incoming.id);
+  if (exactIndex >= 0) {
+    const cur = prev[exactIndex];
+    // Не затираем локальный blob: URL уже существующего файла метаданными из синхронизации
+    if (cur.attachment?.url && !incoming.attachment?.url) {
+      return { list: prev, added: false };
+    }
+    return { list: prev, added: false };
+  }
+
+  // Защита от дублей по отправителю + тексту + близкому timestamp (в пределах 1.5с)
+  if (!incoming.callLog && !incoming.attachment) {
+    const dup = prev.some(
+      (m) =>
+        !m.callLog &&
+        !m.attachment &&
+        normId(m.senderId) === normId(incoming.senderId) &&
+        m.text === incoming.text &&
+        Math.abs(m.timestamp - incoming.timestamp) <= 1_500
+    );
+    if (dup) return { list: prev, added: false };
+  }
+
+  const next = [...prev, incoming].sort((a, b) => {
+    if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
+    return a.id.localeCompare(b.id);
+  });
+
+  const bounded =
+    next.length > MAX_PERSISTED_MESSAGES_PER_CHANNEL
+      ? next.slice(next.length - MAX_PERSISTED_MESSAGES_PER_CHANNEL)
+      : next;
+
+  return { list: bounded, added: true };
+}
+
+export function mergeCallLogChronologically(
+  existing: CallLogEntry[],
+  incoming: CallLogEntry
+): { list: CallLogEntry[]; addedOrUpdated: boolean } {
+  const idx = existing.findIndex((c) => c.id === incoming.id);
+  if (idx >= 0) {
+    const cur = existing[idx];
+    // Если пришла более полная запись (например, answered с длительностью поверх cancelled/missed)
+    const shouldUpgrade =
+      (incoming.outcome === "answered" && cur.outcome !== "answered") ||
+      incoming.durationSec > cur.durationSec;
+    if (!shouldUpgrade) {
+      return { list: existing, addedOrUpdated: false };
+    }
+    const next = existing.map((c, i) => (i === idx ? incoming : c));
+    next.sort((a, b) => b.startedAt - a.startedAt);
+    return { list: next, addedOrUpdated: true };
+  }
+
+  const next = [...existing, incoming].sort((a, b) => b.startedAt - a.startedAt);
+  const bounded =
+    next.length > MAX_PERSISTED_CALL_LOGS
+      ? next.slice(0, MAX_PERSISTED_CALL_LOGS)
+      : next;
+  return { list: bounded, addedOrUpdated: true };
+}
+
+function stripTransientBlobUrls(
+  messagesByChannel: Record<string, ChatMessage[]>
+): Record<string, ChatMessage[]> {
+  const clean: Record<string, ChatMessage[]> = {};
+  for (const [channel, list] of Object.entries(messagesByChannel)) {
+    if (!Array.isArray(list) || list.length === 0) continue;
+    clean[channel] = list
+      .slice(-MAX_PERSISTED_MESSAGES_PER_CHANNEL)
+      .map((msg) => {
+        if (!msg.attachment) return msg;
+        const url = msg.attachment.url;
+        const safeUrl = url && !url.startsWith("blob:") ? url : undefined;
+        return {
+          ...msg,
+          attachment: {
+            ...msg.attachment,
+            url: safeUrl,
+            status:
+              msg.attachment.status === "sending" ||
+              msg.attachment.status === "receiving"
+                ? "failed"
+                : msg.attachment.status,
+          },
+        };
+      });
+  }
+  return clean;
+}
+
+export function loadPersistedHistory(
+  pubkey: string | undefined | null
+): PersistedHistorySnapshot {
+  const empty: PersistedHistorySnapshot = {
+    messagesByChannel: {},
+    callLogs: [],
+    syncedEventIds: [],
+    lastSyncedSec: 0,
+  };
+  if (!pubkey || pubkey.length !== 64) return empty;
+
+  try {
+    const raw = localStorage.getItem(storageKeyForPubkey(pubkey));
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<PersistedHistorySnapshot>;
+    const messagesByChannel =
+      parsed.messagesByChannel && typeof parsed.messagesByChannel === "object"
+        ? stripTransientBlobUrls(parsed.messagesByChannel)
+        : {};
+    const callLogs = Array.isArray(parsed.callLogs)
+      ? parsed.callLogs
+          .filter(
+            (c): c is CallLogEntry =>
+              Boolean(c) &&
+              typeof c.id === "string" &&
+              typeof c.peerId === "string" &&
+              typeof c.startedAt === "number"
+          )
+          .slice(0, MAX_PERSISTED_CALL_LOGS)
+      : [];
+    const syncedEventIds = Array.isArray(parsed.syncedEventIds)
+      ? parsed.syncedEventIds
+          .filter((id): id is string => typeof id === "string")
+          .slice(-MAX_SYNCED_EVENT_IDS)
+      : [];
+    const lastSyncedSec =
+      typeof parsed.lastSyncedSec === "number" &&
+      Number.isFinite(parsed.lastSyncedSec) &&
+      parsed.lastSyncedSec > 0
+        ? Math.floor(parsed.lastSyncedSec)
+        : 0;
+
+    return {
+      messagesByChannel,
+      callLogs,
+      syncedEventIds,
+      lastSyncedSec,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export function savePersistedHistory(
+  pubkey: string | undefined | null,
+  snapshot: PersistedHistorySnapshot
+): void {
+  if (!pubkey || pubkey.length !== 64) return;
+  try {
+    const payload: PersistedHistorySnapshot = {
+      messagesByChannel: stripTransientBlobUrls(snapshot.messagesByChannel),
+      callLogs: snapshot.callLogs.slice(0, MAX_PERSISTED_CALL_LOGS),
+      syncedEventIds: snapshot.syncedEventIds.slice(-MAX_SYNCED_EVENT_IDS),
+      lastSyncedSec: Math.max(0, Math.floor(snapshot.lastSyncedSec)),
+    };
+    localStorage.setItem(storageKeyForPubkey(pubkey), JSON.stringify(payload));
+  } catch {
+    // При переполнении квоты localStorage пробуем урезанную версию (последние 80 сообщений на канал)
+    try {
+      const compactChannels: Record<string, ChatMessage[]> = {};
+      for (const [k, list] of Object.entries(snapshot.messagesByChannel)) {
+        compactChannels[k] = list.slice(-80);
+      }
+      localStorage.setItem(
+        storageKeyForPubkey(pubkey),
+        JSON.stringify({
+          messagesByChannel: stripTransientBlobUrls(compactChannels),
+          callLogs: snapshot.callLogs.slice(0, 80),
+          syncedEventIds: snapshot.syncedEventIds.slice(-600),
+          lastSyncedSec: Math.max(0, Math.floor(snapshot.lastSyncedSec)),
+        })
+      );
+    } catch {
+      // Игнорируем ошибку квоты
+    }
+  }
+}
+
+export function isValidHistorySyncPayload(
+  raw: unknown
+): raw is HistorySyncPayload {
+  if (!raw || typeof raw !== "object") return false;
+  const obj = raw as Record<string, unknown>;
+  if (obj.v !== 1) return false;
+
+  if (obj.kind === "chat_msg") {
+    return (
+      typeof obj.msgId === "string" &&
+      obj.msgId.length > 0 &&
+      typeof obj.channelKey === "string" &&
+      obj.channelKey.length > 0 &&
+      typeof obj.senderId === "string" &&
+      typeof obj.senderName === "string" &&
+      typeof obj.text === "string" &&
+      typeof obj.timestamp === "number" &&
+      Number.isFinite(obj.timestamp)
+    );
+  }
+
+  if (obj.kind === "call_log") {
+    const e = obj.entry as Record<string, unknown> | undefined;
+    if (!e || typeof e !== "object") return false;
+    return (
+      typeof e.id === "string" &&
+      e.id.length > 0 &&
+      typeof e.roomId === "string" &&
+      typeof e.peerId === "string" &&
+      typeof e.peerName === "string" &&
+      (e.direction === "incoming" || e.direction === "outgoing") &&
+      (e.outcome === "answered" ||
+        e.outcome === "missed" ||
+        e.outcome === "declined" ||
+        e.outcome === "cancelled") &&
+      typeof e.startedAt === "number" &&
+      typeof e.durationSec === "number"
+    );
+  }
+
+  return false;
+}

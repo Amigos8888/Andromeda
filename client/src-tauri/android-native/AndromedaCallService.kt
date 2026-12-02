@@ -1,6 +1,7 @@
 package app.sparta.messenger
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -14,15 +15,19 @@ import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import java.util.LinkedHashSet
 
 /**
- * Нативная фоновая служба Android (Foreground Service) для бесшовной работы Andromeda в фоне:
- * - Режим "online" (DATA_SYNC): удерживает процессор, Wi-Fi и 6 Nostr-релеев в свёрнутом виде,
- *   показывает тихое постоянное уведомление «Andromeda • В сети».
+ * Нативная фоновая служба Android (Foreground Service) для бесшовной работы Andromeda в фоне
+ * и при полном закрытии UI (смахивании из списка недавних):
+ * - Режим "online" (DATA_SYNC): удерживает процессор, Wi-Fi и Nostr-релеи; при закрытии UI
+ *   автоматически запускает нативный NostrBackgroundWatcher для приёма входящих звонков.
  * - Режим "in_call" (MICROPHONE | MEDIA_PLAYBACK): удерживает микрофон, WebRTC и аудиодвижок
  *   при сворачивании и блокировке экрана, показывает уведомление «Andromeda • Идёт разговор»
  *   с таймером и кнопками «Микрофон (Вкл/Выкл)» и «Завершить звонок».
@@ -45,6 +50,8 @@ class AndromedaCallService : Service() {
         const val ACTION_LEAVE_CALL = "app.sparta.messenger.action.CALL_LEAVE_CALL"
         const val ACTION_ANSWER_INCOMING_CALL = "app.sparta.messenger.action.ANSWER_INCOMING_CALL"
         const val ACTION_REJECT_INCOMING_CALL = "app.sparta.messenger.action.REJECT_INCOMING_CALL"
+        const val ACTION_UI_ATTACHED = "app.sparta.messenger.action.UI_ATTACHED"
+        const val ACTION_UI_DETACHED = "app.sparta.messenger.action.UI_DETACHED"
 
         const val EXTRA_MODE = "extra_mode"
         const val EXTRA_TITLE = "extra_title"
@@ -55,8 +62,11 @@ class AndromedaCallService : Service() {
         const val EXTRA_TOTAL_RELAYS = "extra_total_relays"
         const val EXTRA_ROOM_ID = "extra_room_id"
         const val EXTRA_CALLER_NAME = "extra_caller_name"
+        const val EXTRA_CALLER_PUBKEY = "extra_caller_pubkey"
 
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
+        private const val SCREEN_WAKE_LOCK_TIMEOUT_MS = 10_000L
+        private const val MAX_DISMISSED_ROOMS = 60
         private val INCOMING_VIBRATION_PATTERN = longArrayOf(0L, 700L, 450L, 700L, 900L)
 
         @Volatile
@@ -76,6 +86,56 @@ class AndromedaCallService : Service() {
         @Volatile
         var activeIncomingRoomId: String? = null
             private set
+
+        @Volatile
+        var isUiAttached: Boolean = false
+            private set
+
+        private val dismissedRoomIds = LinkedHashSet<String>()
+        private val screenLockGuard = Any()
+        private var screenWakeLock: PowerManager.WakeLock? = null
+
+        fun markRoomDismissed(roomId: String?) {
+            val clean = roomId?.trim().orEmpty()
+            if (clean.isEmpty()) return
+            synchronized(dismissedRoomIds) {
+                dismissedRoomIds.add(clean)
+                while (dismissedRoomIds.size > MAX_DISMISSED_ROOMS) {
+                    val first = dismissedRoomIds.iterator().next()
+                    dismissedRoomIds.remove(first)
+                }
+            }
+        }
+
+        fun isRoomDismissed(roomId: String?): Boolean {
+            val clean = roomId?.trim().orEmpty()
+            if (clean.isEmpty()) return false
+            synchronized(dismissedRoomIds) {
+                return dismissedRoomIds.contains(clean)
+            }
+        }
+
+        fun setUiAttached(context: Context, attached: Boolean) {
+            isUiAttached = attached
+            if (!attached && BackgroundRelayConfig.load(context) == null) {
+                return
+            }
+            if (attached && !isRunning) {
+                return
+            }
+            val intent = Intent(context, AndromedaCallService::class.java).apply {
+                action = if (attached) ACTION_UI_ATTACHED else ACTION_UI_DETACHED
+            }
+            try {
+                if (!attached && !isRunning && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (_: Throwable) {
+                // Игнорируем OEM-ограничение старта в фоне
+            }
+        }
 
         fun ensureIncomingCallChannel(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -108,13 +168,58 @@ class AndromedaCallService : Service() {
             }
         }
 
+        private fun acquireScreenWakeLock(context: Context) {
+            synchronized(screenLockGuard) {
+                try {
+                    val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE)
+                        as? PowerManager ?: return
+                    if (pm.isInteractive) return
+                    if (screenWakeLock?.isHeld == true) {
+                        screenWakeLock?.release()
+                    }
+                    @Suppress("DEPRECATION")
+                    val flags = PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                        PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                        PowerManager.ON_AFTER_RELEASE
+                    screenWakeLock = pm.newWakeLock(flags, "Andromeda::IncomingCallWakeLock").apply {
+                        setReferenceCounted(false)
+                        acquire(SCREEN_WAKE_LOCK_TIMEOUT_MS)
+                    }
+                } catch (_: Throwable) {
+                    // На некоторых устройствах пробуждение экрана выполняется напрямую через Full-Screen Intent
+                }
+            }
+        }
+
+        private fun releaseScreenWakeLock() {
+            synchronized(screenLockGuard) {
+                try {
+                    if (screenWakeLock?.isHeld == true) {
+                        screenWakeLock?.release()
+                    }
+                } catch (_: Throwable) {
+                    // Игнорируем
+                }
+                screenWakeLock = null
+            }
+        }
+
         fun showIncomingCall(
             context: Context,
             roomId: String,
             callerName: String,
             subtitle: String,
             timeoutMs: Long,
+            callerPubkey: String = "",
         ): Boolean {
+            if (isRoomDismissed(roomId)) {
+                return false
+            }
+            // Дедупликация повторных 4-секундных call_invite импульсов той же комнаты
+            if (activeIncomingRoomId != null && activeIncomingRoomId == roomId) {
+                return true
+            }
+
             ensureIncomingCallChannel(context)
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 ?: return false
@@ -124,16 +229,24 @@ class AndromedaCallService : Service() {
             val safeSubtitle = subtitle.ifBlank { "Входящий голосовой вызов Andromeda" }
             val safeTimeout = timeoutMs.coerceIn(5_000L, 60_000L)
 
+            // Будим выключенный экран перед показом Full-Screen Intent
+            acquireScreenWakeLock(context)
+
             val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
 
-            val fullScreenIntent = Intent(context, MainActivity::class.java).apply {
+            // Full-Screen Intent открывает нативный lock-screen экран входящего вызова (IncomingCallActivity)
+            val fullScreenIntent = Intent(context, IncomingCallActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    Intent.FLAG_ACTIVITY_NO_USER_ACTION
                 putExtra(EXTRA_ROOM_ID, roomId)
                 putExtra(EXTRA_CALLER_NAME, safeCaller)
+                putExtra(EXTRA_CALLER_PUBKEY, callerPubkey)
+                putExtra(EXTRA_SUBTITLE, safeSubtitle)
+                putExtra(IncomingCallActivity.EXTRA_TIMEOUT_MS, safeTimeout)
+                putExtra(IncomingCallActivity.EXTRA_PLAY_FALLBACK_RINGTONE, false)
             }
             val fullScreenPendingIntent = PendingIntent.getActivity(
                 context,
@@ -151,6 +264,7 @@ class AndromedaCallService : Service() {
                     Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                 putExtra(EXTRA_ROOM_ID, roomId)
                 putExtra(EXTRA_CALLER_NAME, safeCaller)
+                putExtra(EXTRA_CALLER_PUBKEY, callerPubkey)
             }
             val answerPendingIntent = PendingIntent.getActivity(
                 context,
@@ -194,21 +308,40 @@ class AndromedaCallService : Service() {
             // Непрерывный рингтон и вибрация до ответа, сброса или таймаута
             notification.flags = notification.flags or Notification.FLAG_INSISTENT
 
-            return try {
+            var notificationPosted = false
+            try {
                 manager.notify(INCOMING_CALL_NOTIFICATION_ID, notification)
-                true
+                notificationPosted = true
             } catch (err: Throwable) {
                 stateListener?.invoke(
                     "error",
                     currentServiceMode,
                     err.message ?: "incoming call notify failed"
                 )
-                false
             }
+
+            // Если экран заблокирован/выключен или уведомление не удалось показать — дополнительно запускаем IncomingCallActivity
+            val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val km = context.applicationContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val screenLockedOrOff = (pm != null && !pm.isInteractive) || (km != null && km.isKeyguardLocked)
+            if (screenLockedOrOff || !notificationPosted) {
+                try {
+                    val directIntent = Intent(fullScreenIntent).apply {
+                        putExtra(IncomingCallActivity.EXTRA_PLAY_FALLBACK_RINGTONE, !notificationPosted)
+                    }
+                    context.applicationContext.startActivity(directIntent)
+                } catch (_: Throwable) {
+                    // На Android 10+ при разблокированном экране Android показывает heads-up уведомление с Full-Screen Intent
+                }
+            }
+
+            return notificationPosted
         }
 
         fun dismissIncomingCall(context: Context) {
             activeIncomingRoomId = null
+            releaseScreenWakeLock()
+            IncomingCallActivity.dismissActive()
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 ?: return
             try {
@@ -273,8 +406,10 @@ class AndromedaCallService : Service() {
         }
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var backgroundWatcher: NostrBackgroundWatcher? = null
 
     private var currentMode: String = MODE_ONLINE
     private var currentTitle: String = "Andromeda • В сети"
@@ -295,13 +430,42 @@ class AndromedaCallService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                stopBackgroundWatcher()
                 dismissIncomingCall(this)
                 stopSelfCleanly()
                 return START_NOT_STICKY
             }
 
+            ACTION_UI_ATTACHED -> {
+                isUiAttached = true
+                stopBackgroundWatcher()
+                return if (isRunning) START_STICKY else START_NOT_STICKY
+            }
+
+            ACTION_UI_DETACHED -> {
+                isUiAttached = false
+                if (currentMode != MODE_IN_CALL) {
+                    val cfg = BackgroundRelayConfig.load(this)
+                    if (cfg != null) {
+                        currentMode = MODE_ONLINE
+                        currentTitle = "Andromeda • В сети"
+                        currentTotalRelays = cfg.relays.size
+                        currentSubtitle = formatOnlineSubtitle(0, currentTotalRelays, true)
+                        acquireLocks()
+                        val promoted = startForegroundSafely(buildNotification(), currentMode)
+                        if (promoted) {
+                            isRunning = true
+                            currentServiceMode = currentMode
+                        }
+                        startBackgroundWatcherIfNeeded()
+                    }
+                }
+                return if (isRunning) START_STICKY else START_NOT_STICKY
+            }
+
             ACTION_REJECT_INCOMING_CALL -> {
                 val roomId = intent.getStringExtra(EXTRA_ROOM_ID) ?: activeIncomingRoomId
+                markRoomDismissed(roomId)
                 dismissIncomingCall(this)
                 actionListener?.invoke("reject_incoming_call", roomId)
                 return if (isRunning) START_STICKY else START_NOT_STICKY
@@ -323,33 +487,60 @@ class AndromedaCallService : Service() {
                 currentMuted = false
                 currentStartedAtMs = 0L
                 currentTitle = "Andromeda • В сети"
-                currentSubtitle = formatOnlineSubtitle(currentConnectedRelays, currentTotalRelays)
+                currentSubtitle = formatOnlineSubtitle(currentConnectedRelays, currentTotalRelays, !isUiAttached)
                 val notification = buildNotification()
                 startForegroundSafely(notification, currentMode)
                 currentServiceMode = currentMode
+                if (!isUiAttached) {
+                    startBackgroundWatcherIfNeeded()
+                }
                 stateListener?.invoke("state_changed", currentMode, "notification_leave_call")
                 return START_STICKY
             }
 
-            ACTION_START_OR_UPDATE, null -> {
+            null -> {
+                // Перезапуск START_STICKY системой после выгрузки процесса: восстанавливаем фоновый Nostr-наблюдатель
+                val cfg = BackgroundRelayConfig.load(this)
+                if (cfg == null) {
+                    stopSelfCleanly()
+                    return START_NOT_STICKY
+                }
+                currentMode = MODE_ONLINE
+                currentTitle = "Andromeda • В сети"
+                currentConnectedRelays = 0
+                currentTotalRelays = cfg.relays.size
+                currentSubtitle = formatOnlineSubtitle(0, currentTotalRelays, true)
+                acquireLocks()
+                val promoted = startForegroundSafely(buildNotification(), currentMode)
+                if (promoted) {
+                    isRunning = true
+                    currentServiceMode = currentMode
+                    if (!isUiAttached) {
+                        startBackgroundWatcherIfNeeded()
+                    }
+                }
+                return START_STICKY
+            }
+
+            ACTION_START_OR_UPDATE -> {
                 val wasRunning = isRunning
                 val prevMode = currentServiceMode
 
-                val incomingMode = intent?.getStringExtra(EXTRA_MODE)
+                val incomingMode = intent.getStringExtra(EXTRA_MODE)
                 if (incomingMode == MODE_IN_CALL || incomingMode == MODE_ONLINE) {
                     currentMode = incomingMode
                 }
 
-                val incomingConnected = intent?.getIntExtra(EXTRA_CONNECTED_RELAYS, -1) ?: -1
+                val incomingConnected = intent.getIntExtra(EXTRA_CONNECTED_RELAYS, -1)
                 if (incomingConnected >= 0) {
                     currentConnectedRelays = incomingConnected
                 }
-                val incomingTotal = intent?.getIntExtra(EXTRA_TOTAL_RELAYS, -1) ?: -1
+                val incomingTotal = intent.getIntExtra(EXTRA_TOTAL_RELAYS, -1)
                 if (incomingTotal > 0) {
                     currentTotalRelays = incomingTotal
                 }
 
-                val incomingTitle = intent?.getStringExtra(EXTRA_TITLE)
+                val incomingTitle = intent.getStringExtra(EXTRA_TITLE)
                 if (!incomingTitle.isNullOrBlank()) {
                     currentTitle = incomingTitle
                 } else {
@@ -360,17 +551,18 @@ class AndromedaCallService : Service() {
                     }
                 }
 
-                val incomingSubtitle = intent?.getStringExtra(EXTRA_SUBTITLE)
+                val incomingSubtitle = intent.getStringExtra(EXTRA_SUBTITLE)
                 if (!incomingSubtitle.isNullOrBlank()) {
                     currentSubtitle = incomingSubtitle
                 } else if (currentMode == MODE_ONLINE) {
-                    currentSubtitle = formatOnlineSubtitle(currentConnectedRelays, currentTotalRelays)
+                    currentSubtitle = formatOnlineSubtitle(currentConnectedRelays, currentTotalRelays, false)
                 }
 
-                currentMuted = intent?.getBooleanExtra(EXTRA_MUTED, currentMuted) ?: currentMuted
+                currentMuted = intent.getBooleanExtra(EXTRA_MUTED, currentMuted)
 
                 if (currentMode == MODE_IN_CALL) {
-                    val incomingStartedAt = intent?.getLongExtra(EXTRA_STARTED_AT, 0L) ?: 0L
+                    stopBackgroundWatcher()
+                    val incomingStartedAt = intent.getLongExtra(EXTRA_STARTED_AT, 0L)
                     if (incomingStartedAt > 0L) {
                         currentStartedAtMs = incomingStartedAt
                     } else if (currentStartedAtMs == 0L) {
@@ -378,6 +570,9 @@ class AndromedaCallService : Service() {
                     }
                 } else {
                     currentStartedAtMs = 0L
+                    if (isUiAttached) {
+                        stopBackgroundWatcher()
+                    }
                 }
 
                 acquireLocks()
@@ -409,13 +604,28 @@ class AndromedaCallService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15+ (API 35+): корректно освобождаем квоту dataSync FGS без системного краша
         stateListener?.invoke("timeout", currentMode, "fgsType=$fgsType")
+        stopBackgroundWatcher()
         stopSelfCleanly()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Если пользователь явно смахнул приложение вне звонка — чисто останавливаем фоновую службу
+        // При смахивании приложения из недавних НЕ убиваем службу:
+        // если пользователь авторизован, переводим сервис в автономный нативный Nostr-наблюдатель
+        // для мгновенного приёма входящих звонков и пробуждения экрана.
+        isUiAttached = false
         if (currentMode != MODE_IN_CALL) {
-            stopSelfCleanly()
+            val cfg = BackgroundRelayConfig.load(this)
+            if (cfg != null) {
+                currentMode = MODE_ONLINE
+                currentTitle = "Andromeda • В сети"
+                currentTotalRelays = cfg.relays.size
+                currentSubtitle = formatOnlineSubtitle(0, currentTotalRelays, true)
+                acquireLocks()
+                startForegroundSafely(buildNotification(), currentMode)
+                startBackgroundWatcherIfNeeded()
+            } else {
+                stopSelfCleanly()
+            }
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -424,6 +634,7 @@ class AndromedaCallService : Service() {
         val wasRunning = isRunning
         isRunning = false
         currentServiceMode = "stopped"
+        stopBackgroundWatcher()
         dismissIncomingCall(this)
         releaseLocks()
         if (wasRunning) {
@@ -432,15 +643,69 @@ class AndromedaCallService : Service() {
         super.onDestroy()
     }
 
-    private fun formatOnlineSubtitle(connected: Int, total: Int): String {
+    private fun startBackgroundWatcherIfNeeded() {
+        if (isUiAttached || currentMode == MODE_IN_CALL) return
+        val cfg = BackgroundRelayConfig.load(this) ?: return
+
+        val watcher = backgroundWatcher ?: NostrBackgroundWatcher(
+            context = applicationContext,
+            onIncomingCall = { roomId, callerPubkey, callerName ->
+                mainHandler.post {
+                    if (isUiAttached) return@post
+                    showIncomingCall(
+                        context = this@AndromedaCallService,
+                        roomId = roomId,
+                        callerName = callerName,
+                        subtitle = "Входящий голосовой вызов Andromeda",
+                        timeoutMs = 30_000L,
+                        callerPubkey = callerPubkey,
+                    )
+                }
+            },
+            onCallEnded = { roomId ->
+                mainHandler.post {
+                    if (roomId == null || activeIncomingRoomId == roomId) {
+                        dismissIncomingCall(this@AndromedaCallService)
+                    }
+                }
+            },
+            onRelayCountChanged = { connected, total ->
+                mainHandler.post {
+                    if (!isUiAttached && currentMode == MODE_ONLINE && isRunning) {
+                        currentConnectedRelays = connected
+                        currentTotalRelays = total
+                        currentSubtitle = formatOnlineSubtitle(connected, total, true)
+                        updateNotification()
+                    }
+                }
+            },
+        ).also { backgroundWatcher = it }
+
+        watcher.start(cfg)
+    }
+
+    private fun stopBackgroundWatcher() {
+        backgroundWatcher?.stop()
+    }
+
+    private fun formatOnlineSubtitle(
+        connected: Int,
+        total: Int,
+        backgroundOnly: Boolean = false,
+    ): String {
         val safeTotal = if (total > 0) total else 6
         val safeConnected = connected.coerceIn(0, safeTotal)
-        return "Подключено релеев: $safeConnected/$safeTotal • Ожидание звонков и сообщений"
+        return if (backgroundOnly) {
+            "Подключено релеев: $safeConnected/$safeTotal • Фоновый приём звонков"
+        } else {
+            "Подключено релеев: $safeConnected/$safeTotal • Ожидание звонков и сообщений"
+        }
     }
 
     private fun stopSelfCleanly() {
         isRunning = false
         currentServiceMode = "stopped"
+        stopBackgroundWatcher()
         releaseLocks()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -609,7 +874,7 @@ class AndromedaCallService : Service() {
 
         if (currentMode != MODE_IN_CALL) {
             val subtitleText = currentSubtitle.ifBlank {
-                formatOnlineSubtitle(currentConnectedRelays, currentTotalRelays)
+                formatOnlineSubtitle(currentConnectedRelays, currentTotalRelays, !isUiAttached)
             }
             return NotificationCompat.Builder(this, CHANNEL_ID_ONLINE)
                 .setSmallIcon(R.mipmap.ic_launcher)

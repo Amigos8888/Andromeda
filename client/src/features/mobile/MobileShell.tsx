@@ -6,6 +6,9 @@ import {
   MessageSquare,
   Phone,
   PhoneCall,
+  PhoneIncoming,
+  PhoneMissed,
+  PhoneOutgoing,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -20,6 +23,8 @@ import { ControlDock } from "../../components/ControlDock";
 import { UserAvatar } from "../../components/UserAvatar";
 import { useAppStore } from "../../store/useAppStore";
 import { USER_ID_REGEX } from "../../types/signaling";
+import { formatTimeShort } from "../../utils/identity";
+import { formatCallLogSummary } from "../nostr/historySync";
 import { CreatorBadge } from "../profile/CreatorBadge";
 import {
   statusDotClass,
@@ -47,6 +52,7 @@ export function MobileShell() {
   const participants = useAppStore((s) => s.participants);
   const unreadByChannel = useAppStore((s) => s.unreadByChannel);
   const messagesByChannel = useAppStore((s) => s.messagesByChannel);
+  const callLogs = useAppStore((s) => s.callLogs);
   const chatOpen = useAppStore((s) => s.chatOpen);
   const activeChatChannel = useAppStore((s) => s.activeChatChannel);
   const androidUpdateRelease = useAppStore((s) => s.androidUpdateRelease);
@@ -612,6 +618,67 @@ export function MobileShell() {
                 })
               )}
             </div>
+
+            {/* Синхронизированная история звонков (ПК ↔ Android) */}
+            {callLogs.length > 0 && (
+              <div className="space-y-2">
+                <div className="px-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  История звонков
+                </div>
+                <div className="space-y-1.5">
+                  {callLogs.slice(0, 10).map((entry) => {
+                    const isMissed =
+                      entry.outcome === "missed" || entry.outcome === "declined";
+                    return (
+                      <div
+                        key={entry.id}
+                        className="flex items-center gap-3 rounded-2xl border border-white/[0.06] bg-[#14171c] px-3.5 py-2.5"
+                      >
+                        <div
+                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                            isMissed
+                              ? "bg-red-500/15 text-red-400"
+                              : entry.direction === "incoming"
+                                ? "bg-[#10b981]/15 text-[#10b981]"
+                                : "bg-[#3b82f6]/15 text-[#3b82f6]"
+                          }`}
+                        >
+                          {isMissed ? (
+                            <PhoneMissed className="h-4 w-4" />
+                          ) : entry.direction === "incoming" ? (
+                            <PhoneIncoming className="h-4 w-4" />
+                          ) : (
+                            <PhoneOutgoing className="h-4 w-4" />
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate text-sm font-medium text-zinc-100">
+                              {entry.peerName}
+                            </span>
+                            <span className="shrink-0 font-mono text-[10px] text-zinc-500">
+                              {formatTimeShort(entry.startedAt)}
+                            </span>
+                          </div>
+                          <div className="truncate text-xs text-zinc-500">
+                            {formatCallLogSummary(entry)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={connectionState !== "connected"}
+                          onClick={() => handleCallFriend(entry.peerId)}
+                          title="Перезвонить"
+                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/[0.06] bg-white/[0.03] text-[#10b981] active:bg-[#10b981]/20 disabled:opacity-40"
+                        >
+                          <Phone className="h-4 w-4" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -101,6 +101,12 @@ export interface ChatAttachment {
   status: "sending" | "receiving" | "completed" | "failed";
 }
 
+export interface ChatMessageCallLogMeta {
+  direction: "incoming" | "outgoing";
+  outcome: "answered" | "missed" | "declined" | "cancelled";
+  durationSec: number;
+}
+
 export interface ChatMessage {
   id: string;
   channelKey: string; // "call" или friendUserId для личного P2P чата
@@ -111,6 +117,7 @@ export interface ChatMessage {
   text: string;
   timestamp: number;
   attachment?: ChatAttachment;
+  callLog?: ChatMessageCallLogMeta;
 }
 
 export interface IncomingCallState {

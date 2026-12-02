@@ -10,6 +10,13 @@ import { blackBox } from "../features/diagnostics/blackBox";
 import { isAndroidForegroundServiceActive } from "../features/mobile/androidBridge";
 import { isAndroidPlatform } from "../features/mobile/platform";
 import {
+  HISTORY_SYNC_EVENT_KIND,
+  HISTORY_SYNC_TAG,
+  isValidHistorySyncPayload,
+  type HistorySyncPayload,
+  type IncomingHistorySyncEvent,
+} from "../features/nostr/historySync";
+import {
   CURRENT_DEVICE_ID,
   type SelfDeviceSyncAction,
   type SelfDeviceSyncPayload,
@@ -43,11 +50,14 @@ const INBOX_SUB_ID = "sparta-inbox";
 const STATUS_SUB_ID = "sparta-status";
 const PROFILE_SUB_ID = "sparta-profiles";
 const SELF_RESTORE_SUB_ID = "sparta-self-restore";
+const HISTORY_SYNC_SUB_ID = "sparta-history-sync";
 const PING_SUB_ID = "sparta-ping";
 
-const PRESENCE_BEACON_INTERVAL_MS = 25_000;
-const RELAY_KEEPALIVE_INTERVAL_MS = 25_000;
-const RELAY_ZOMBIE_TIMEOUT_MS = 65_000;
+const PRESENCE_BEACON_INTERVAL_MS = 18_000;
+const RELAY_KEEPALIVE_INTERVAL_MS = 20_000;
+const RELAY_ZOMBIE_TIMEOUT_MS = 50_000;
+const RESUME_PROBE_COOLDOWN_MS = 4_000;
+const HISTORY_INITIAL_LOOKBACK_SEC = 30 * 24 * 60 * 60;
 const ICE_BATCH_DELAY_MS = 140;
 const ICE_BATCH_MAX_SIZE = 12;
 const EVENT_MAX_AGE_SEC = 75;
@@ -62,6 +72,7 @@ type StatusBeaconListener = (beacon: IncomingStatusBeacon) => void;
 type ProfileMetadataListener = (meta: IncomingProfileMetadata) => void;
 type SelfContactsRestoreListener = (backup: IncomingSelfContactsBackup) => void;
 type SelfDeviceSyncListener = (sync: SelfDeviceSyncPayload) => void;
+type HistorySyncListener = (event: IncomingHistorySyncEvent) => void;
 type RelayHealthListener = (
   state: RelayConnectionState,
   relays: RelayHealth[]
@@ -145,6 +156,8 @@ export class NostrSignalingTransport {
   private keepAliveTimer: number | null = null;
   private resumeHooksBound = false;
   private running = false;
+  private lastResumeProbeAt = 0;
+  private historySyncSinceSec = 0;
 
   private readonly handleOnlineResume = () => {
     if (!this.running) return;
@@ -178,7 +191,31 @@ export class NostrSignalingTransport {
   private selfProfileRestoreListeners = new Set<ProfileMetadataListener>();
   private selfContactsRestoreListeners = new Set<SelfContactsRestoreListener>();
   private selfDeviceSyncListeners = new Set<SelfDeviceSyncListener>();
+  private historySyncListeners = new Set<HistorySyncListener>();
   private healthListeners = new Set<RelayHealthListener>();
+
+  public onHistorySync(listener: HistorySyncListener): () => void {
+    this.historySyncListeners.add(listener);
+    return () => {
+      this.historySyncListeners.delete(listener);
+    };
+  }
+
+  public setHistorySyncSinceSec(sinceSec: number): void {
+    const clean =
+      typeof sinceSec === "number" && Number.isFinite(sinceSec) && sinceSec > 0
+        ? Math.floor(sinceSec)
+        : 0;
+    this.historySyncSinceSec = clean;
+  }
+
+  public getSelfInboxHash(): string {
+    return this.selfInboxHash;
+  }
+
+  public computeInboxTagHash(userId: string): string {
+    return inboxTagHash(userId);
+  }
 
   public onSignal(listener: SignalListener): () => void {
     this.signalListeners.add(listener);
@@ -396,6 +433,7 @@ export class NostrSignalingTransport {
   public reconnectDisconnectedRelaysImmediately(): void {
     if (!this.running) return;
     let reconnectedAny = false;
+    let openRelaysCount = 0;
     for (const managed of this.relays.values()) {
       const ws = managed.ws;
       const isBroken =
@@ -407,7 +445,8 @@ export class NostrSignalingTransport {
         reconnectedAny = true;
         this.forceReconnectRelay(managed);
       } else if (ws.readyState === WebSocket.OPEN) {
-        // Быстрая проверка «живости» уже открытого сокета после выхода из сна
+        openRelaysCount += 1;
+        // Быстрая проверка «живости» и принудительное восстановление подписок после сна/сети
         try {
           managed.lastPingSentAt = Date.now();
           ws.send(
@@ -423,11 +462,25 @@ export class NostrSignalingTransport {
               },
             ])
           );
+          this.subscribeOwnInbox(ws);
+          this.subscribeFriendStatuses(ws);
+          this.subscribeSelfHistorySync(ws);
         } catch {
           reconnectedAny = true;
           this.forceReconnectRelay(managed);
         }
       }
+    }
+    const now = Date.now();
+    if (
+      openRelaysCount > 0 &&
+      now - this.lastResumeProbeAt >= RESUME_PROBE_COOLDOWN_MS
+    ) {
+      this.lastResumeProbeAt = now;
+      if (this.selfStatus !== "offline") {
+        this.publishOwnStatus(this.selfStatus, this.selfRoomId);
+      }
+      this.probeAllFriends();
     }
     if (reconnectedAny) {
       blackBox.addBreadcrumb("nostr: instant reconnect");
@@ -636,14 +689,23 @@ export class NostrSignalingTransport {
       encMode = "id";
     }
 
+    const tags: string[][] = [
+      ["p", inboxTagHash(targetId)],
+      ["enc", encMode],
+    ];
+    if (body.type === "call_invite") {
+      tags.push(["t", "andromeda-call"]);
+      tags.push(["room", body.roomId]);
+    } else if (body.type === "call_cancel") {
+      tags.push(["t", "andromeda-call-end"]);
+      tags.push(["room", body.roomId]);
+    }
+
     const event = finalizeEvent(
       {
         kind: SPARTA_EVENT_KIND,
         created_at: Math.floor(Date.now() / 1000),
-        tags: [
-          ["p", inboxTagHash(targetId)],
-          ["enc", encMode],
-        ],
+        tags,
         content: ciphertext,
       },
       this.secretKey
@@ -832,20 +894,77 @@ export class NostrSignalingTransport {
     );
     const ciphertext = nip44.encrypt(JSON.stringify(payload), convKey);
 
+    const tags: string[][] = [
+      ["p", this.selfInboxHash],
+      ["enc", "self_sync"],
+      ["room", roomId],
+    ];
+    if (action === "call_answered" || action === "call_declined") {
+      tags.push(["t", "andromeda-call-end"]);
+    }
+
     const event = finalizeEvent(
       {
         kind: SPARTA_EVENT_KIND,
         created_at: Math.floor(Date.now() / 1000),
-        tags: [
-          ["p", this.selfInboxHash],
-          ["enc", "self_sync"],
-        ],
+        tags,
         content: ciphertext,
       },
       this.secretKey
     );
 
     return this.broadcastEvent(event);
+  }
+
+  /**
+   * Публикует зашифрованную NIP-44 запись истории сообщений или журнала звонков
+   * (постоянный NIP-01 kind: 4444) для автоматической кросс-девайсной синхронизации ПК ↔ Android.
+   */
+  public publishHistorySyncRecord(payload: HistorySyncPayload): string | null {
+    if (!this.profile || !this.secretKey || !this.running) {
+      return null;
+    }
+
+    try {
+      const convKey = nip44.getConversationKey(
+        this.secretKey,
+        this.profile.nostrPubkey
+      );
+      const ciphertext = nip44.encrypt(JSON.stringify(payload), convKey);
+      const createdAtSec = Math.floor(Date.now() / 1000);
+
+      const event = finalizeEvent(
+        {
+          kind: HISTORY_SYNC_EVENT_KIND,
+          created_at: createdAtSec,
+          tags: [
+            ["p", this.profile.nostrPubkey],
+            ["t", HISTORY_SYNC_TAG],
+          ],
+          content: ciphertext,
+        },
+        this.secretKey
+      );
+
+      this.rememberSeenEventId(event.id);
+      if (createdAtSec > this.historySyncSinceSec) {
+        this.historySyncSinceSec = createdAtSec;
+      }
+      this.broadcastEvent(event);
+      return event.id;
+    } catch (err) {
+      console.warn("[Nostr] Failed to publish history sync record:", err);
+      return null;
+    }
+  }
+
+  public requestHistorySyncNow(): void {
+    if (!this.running) return;
+    for (const managed of this.relays.values()) {
+      if (managed.ws && managed.ws.readyState === WebSocket.OPEN) {
+        this.subscribeSelfHistorySync(managed.ws);
+      }
+    }
   }
 
   public publishOwnStatus(
@@ -996,6 +1115,7 @@ export class NostrSignalingTransport {
       this.subscribeFriendStatuses(ws);
       this.subscribeFriendProfiles(ws);
       this.subscribeSelfRestore(ws);
+      this.subscribeSelfHistorySync(ws);
       this.emitHealth();
 
       // Как только подключился релей — объявляем профиль (если не ждём восстановление по nsec), статус и опрашиваем друзей
@@ -1173,6 +1293,34 @@ export class NostrSignalingTransport {
     }
   }
 
+  private subscribeSelfHistorySync(ws: WebSocket): void {
+    if (!this.profile?.nostrPubkey || ws.readyState !== WebSocket.OPEN) return;
+    const nowSec = Math.floor(Date.now() / 1000);
+    // При наличии локальной отметки запрашиваем дельту с запасом 60 сек на рассинхрон часов
+    const since =
+      this.historySyncSinceSec > 0
+        ? Math.max(0, this.historySyncSinceSec - 60)
+        : Math.max(0, nowSec - HISTORY_INITIAL_LOOKBACK_SEC);
+
+    try {
+      ws.send(
+        JSON.stringify([
+          "REQ",
+          HISTORY_SYNC_SUB_ID,
+          {
+            kinds: [HISTORY_SYNC_EVENT_KIND],
+            authors: [this.profile.nostrPubkey],
+            "#t": [HISTORY_SYNC_TAG],
+            since,
+            limit: 250,
+          },
+        ])
+      );
+    } catch (err) {
+      console.warn("[Nostr] Failed to subscribe history sync:", err);
+    }
+  }
+
   private broadcastEvent(event: NostrEvent): boolean {
     const serialized = JSON.stringify(["EVENT", event]);
     let sentCount = 0;
@@ -1255,6 +1403,13 @@ export class NostrSignalingTransport {
         }
         if (!verifyEvent(event)) return;
         this.handleIncomingSelfContacts(event);
+      } else if (event.kind === HISTORY_SYNC_EVENT_KIND) {
+        const hasTag = event.tags.some(
+          (t) => t[0] === "t" && t[1] === HISTORY_SYNC_TAG
+        );
+        if (hasTag && verifyEvent(event)) {
+          this.handleIncomingHistorySync(event);
+        }
       } else if (event.kind === SPARTA_EVENT_KIND) {
         const encTag = event.tags.find((t) => t[0] === "enc")?.[1];
         if (encTag === "self_sync") {
@@ -1337,6 +1492,46 @@ export class NostrSignalingTransport {
 
     for (const listener of this.selfDeviceSyncListeners) {
       listener(payload);
+    }
+  }
+
+  private handleIncomingHistorySync(event: NostrEvent): void {
+    if (!this.profile || !this.secretKey) return;
+
+    let plaintext: string;
+    try {
+      const convKey = nip44.getConversationKey(
+        this.secretKey,
+        this.profile.nostrPubkey
+      );
+      plaintext = nip44.decrypt(event.content, convKey);
+    } catch {
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(plaintext);
+    } catch {
+      return;
+    }
+
+    if (!isValidHistorySyncPayload(parsed)) {
+      return;
+    }
+
+    if (event.created_at > this.historySyncSinceSec) {
+      this.historySyncSinceSec = event.created_at;
+    }
+
+    const syncEvent: IncomingHistorySyncEvent = {
+      eventId: event.id,
+      createdAtSec: event.created_at,
+      payload: parsed,
+    };
+
+    for (const listener of this.historySyncListeners) {
+      listener(syncEvent);
     }
   }
 

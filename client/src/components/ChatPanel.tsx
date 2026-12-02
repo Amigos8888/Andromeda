@@ -10,14 +10,24 @@ import {
   ArrowLeft,
   Download,
   FileText,
+  Loader2,
   Lock,
   Paperclip,
   Phone,
+  PhoneIncoming,
+  PhoneMissed,
+  PhoneOutgoing,
   Send,
   X,
 } from "lucide-react";
+import {
+  hasNativeAndroidBridge,
+  saveAttachmentToAndroidStorage,
+} from "../features/mobile/androidBridge";
+import { isAndroidPlatform } from "../features/mobile/platform";
 import { CreatorBadge } from "../features/profile/CreatorBadge";
 import { useAppStore } from "../store/useAppStore";
+import type { ChatAttachment } from "../types/app";
 import { formatBytes, formatTimeShort } from "../utils/identity";
 import { meshManager } from "../webrtc/meshManager";
 import { UserAvatar } from "./UserAvatar";
@@ -47,12 +57,64 @@ export function ChatPanel({
   const openFriendProfile = useAppStore((s) => s.openFriendProfile);
   const sendChatText = useAppStore((s) => s.sendChatText);
   const sendChatFile = useAppStore((s) => s.sendChatFile);
+  const pushToast = useAppStore((s) => s.pushToast);
 
   const [draft, setDraft] = useState("");
   const [dragging, setDragging] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [savingFileProgress, setSavingFileProgress] = useState<
+    Record<string, number>
+  >({});
+  const downloadDebounceRef = useRef<Record<string, number>>({});
   const endRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const useNativeAndroidSave = isAndroidPlatform() && hasNativeAndroidBridge();
+
+  const handleAndroidDownloadAttachment = async (att: ChatAttachment) => {
+    if (!att.url) return;
+    const now = Date.now();
+    const lastClick = downloadDebounceRef.current[att.fileId] ?? 0;
+    if (
+      savingFileProgress[att.fileId] !== undefined ||
+      now - lastClick < 700
+    ) {
+      return;
+    }
+    downloadDebounceRef.current[att.fileId] = now;
+    setSavingFileProgress((prev) => ({ ...prev, [att.fileId]: 1 }));
+
+    try {
+      const res = await saveAttachmentToAndroidStorage({
+        blobUrl: att.url,
+        fileName: att.name,
+        mimeType: att.mimeType,
+        onProgress: (pct) => {
+          setSavingFileProgress((prev) =>
+            prev[att.fileId] === undefined
+              ? prev
+              : { ...prev, [att.fileId]: pct }
+          );
+        },
+      });
+      if (res.ok) {
+        pushToast(
+          res.savedLocation
+            ? `Сохранено в ${res.savedLocation}`
+            : `Файл «${att.name}» сохранён`,
+          "success"
+        );
+      } else {
+        pushToast(res.error || "Не удалось сохранить файл", "error");
+      }
+    } finally {
+      setSavingFileProgress((prev) => {
+        const next = { ...prev };
+        delete next[att.fileId];
+        return next;
+      });
+    }
+  };
 
   const messages = messagesByChannel[activeChatChannel] ?? [];
 
@@ -242,6 +304,38 @@ export function ChatPanel({
             </div>
           ) : (
             messages.map((msg) => {
+              if (msg.callLog) {
+                const isMissed =
+                  msg.callLog.outcome === "missed" ||
+                  msg.callLog.outcome === "declined";
+                return (
+                  <div
+                    key={msg.id}
+                    className="flex items-center justify-center py-0.5"
+                  >
+                    <div
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] ${
+                        isMissed
+                          ? "border-red-500/25 bg-red-500/10 text-red-300"
+                          : "border-white/[0.08] bg-white/[0.03] text-zinc-300"
+                      }`}
+                    >
+                      {isMissed ? (
+                        <PhoneMissed className="h-3.5 w-3.5 shrink-0 text-red-400" />
+                      ) : msg.callLog.direction === "incoming" ? (
+                        <PhoneIncoming className="h-3.5 w-3.5 shrink-0 text-[#10b981]" />
+                      ) : (
+                        <PhoneOutgoing className="h-3.5 w-3.5 shrink-0 text-[#3b82f6]" />
+                      )}
+                      <span>{msg.text}</span>
+                      <span className="text-[10px] text-zinc-500">
+                        · {formatTimeShort(msg.timestamp)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              }
+
               const isSelf = msg.senderId === profile?.userId;
               const att = msg.attachment;
               const isImage = att?.mimeType.startsWith("image/");
@@ -354,8 +448,27 @@ export function ChatPanel({
                                   } ${att.progress}%`}
                             </div>
                           </div>
-                        ) : (
-                          att.url && (
+                        ) : att.url ? (
+                          useNativeAndroidSave ? (
+                            <button
+                              type="button"
+                              disabled={savingFileProgress[att.fileId] !== undefined}
+                              onClick={() => void handleAndroidDownloadAttachment(att)}
+                              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-300 transition active:bg-blue-500/20 disabled:opacity-60"
+                            >
+                              {savingFileProgress[att.fileId] !== undefined ? (
+                                <>
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  Сохранение {savingFileProgress[att.fileId]}%
+                                </>
+                              ) : (
+                                <>
+                                  <Download className="h-3.5 w-3.5" />
+                                  Скачать ({formatBytes(att.size)})
+                                </>
+                              )}
+                            </button>
+                          ) : (
                             <a
                               href={att.url}
                               download={att.name}
@@ -365,6 +478,10 @@ export function ChatPanel({
                               Скачать ({formatBytes(att.size)})
                             </a>
                           )
+                        ) : (
+                          <div className="text-[10px] text-zinc-500">
+                            Передано в P2P-сессии ({formatBytes(att.size)})
+                          </div>
                         )}
                       </div>
                     )}
