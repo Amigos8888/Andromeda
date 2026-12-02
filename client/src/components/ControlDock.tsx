@@ -31,6 +31,10 @@ export function ControlDock({ mobileMode = false }: ControlDockProps = {}) {
 
   const isStreaming = Boolean(localScreenStream);
 
+  if (!activeRoomId) {
+    return null;
+  }
+
   return (
     <footer
       className={`flex shrink-0 items-center justify-center border-t border-white/[0.06] bg-[#14171c]/90 px-4 backdrop-blur-md ${

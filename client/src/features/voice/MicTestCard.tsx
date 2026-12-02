@@ -56,13 +56,12 @@ function pickRecorderMimeType(): string | undefined {
 }
 
 /**
- * Карточка проверки микрофона («Проверить микрофон» + 7-секундная запись самопроверки):
+ * Карточка проверки микрофона («Записать 7 сек» через RNNoise AI + DSP):
  * Пропускает выбранный микрофон через тот же единый студийный DSP-тракт
  * (High-Pass 80 Hz -> RNNoise AI -> Плавный Noise Gate 400/260 мс с мягким floor -> Компрессор -24 dB / ratio 2.5),
- * рисует плавную шкалу уровня, позволяет слышать себя в наушниках или записать 7-сек фрагмент в памяти.
+ * рисует плавную шкалу уровня, записывает 7-сек фрагмент в ОЗУ и сразу воспроизводит его.
  */
 export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
-  const [testing, setTesting] = useState(false);
   const [recording, setRecording] = useState(false);
   const [recordSecondsLeft, setRecordSecondsLeft] = useState(0);
   const [recordedUrl, setRecordedUrl] = useState<string | null>(null);
@@ -75,7 +74,6 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
 
   const ctxRef = useRef<SinkableTestAudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const processedDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const rnnoiseRef = useRef<RnnoiseSuppressorHandle | null>(null);
   const monitorGainRef = useRef<GainNode | null>(null);
   const gateGainRef = useRef<GainNode | null>(null);
@@ -85,7 +83,6 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordChunksRef = useRef<Blob[]>([]);
   const recordIntervalRef = useRef<number | null>(null);
-  const recordStartedOwnGraphRef = useRef(false);
   const recordedUrlRef = useRef<string | null>(null);
   const playbackAudioRef = useRef<SinkableAudioElement | null>(null);
 
@@ -141,7 +138,6 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       streamRef.current = null;
     }
 
-    processedDestRef.current = null;
     monitorGainRef.current = null;
     gateGainRef.current = null;
     analyserRef.current = null;
@@ -152,7 +148,6 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       void ctx.close().catch(() => {});
     }
 
-    setTesting(false);
     setRnnoiseReady(false);
     setLevelDb(-100);
   }, []);
@@ -186,7 +181,6 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       recorderRef.current = null;
     }
     recordChunksRef.current = [];
-    recordStartedOwnGraphRef.current = false;
     setRecording(false);
     setRecordSecondsLeft(0);
     teardownGraph();
@@ -227,7 +221,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
     [onNotify, stopPlayback]
   );
 
-  // Обновляем RNNoise AI, Noise Gate и громкость самопрослушивания на лету
+  // Обновляем RNNoise AI, Noise Gate и аудиовыход на лету
   useEffect(() => {
     rnnoiseRef.current?.setEnabled(audioSettings.noiseSuppression);
     const ctx = ctxRef.current;
@@ -248,12 +242,12 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
     audioSettings.outputDeviceId,
   ]);
 
+  // Переключение «Слышать себя» во время 7-секундной записи
   useEffect(() => {
     const ctx = ctxRef.current;
     const gain = monitorGainRef.current;
     if (ctx && gain && ctx.state === "running") {
-      const monitorOn = hearSelf && !recording;
-      gain.gain.setTargetAtTime(monitorOn ? 1 : 0, ctx.currentTime, 0.015);
+      gain.gain.setTargetAtTime(hearSelf && recording ? 1 : 0, ctx.currentTime, 0.015);
     }
   }, [hearSelf, recording]);
 
@@ -265,170 +259,147 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
     };
   }, [stopAll, revokeRecordedSample]);
 
-  const startAudioGraph = useCallback(
-    async (muteMonitorInitially: boolean): Promise<MediaStream> => {
-      const s = settingsRef.current;
-      // Браузерный/системный WebRTC NS всегда выключен — работает исключительно RNNoise AI
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: s.echoCancellation,
-          noiseSuppression: false,
-          autoGainControl: s.autoGainControl,
-          channelCount: 1,
-          sampleRate: 48_000,
-          ...(s.inputDeviceId && s.inputDeviceId !== "default"
-            ? { deviceId: { ideal: s.inputDeviceId } }
-            : {}),
-        },
-        video: false,
-      });
+  const startAudioGraph = useCallback(async (): Promise<MediaStream> => {
+    const s = settingsRef.current;
+    // Браузерный/системный WebRTC NS всегда выключен — работает исключительно RNNoise AI
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: s.echoCancellation,
+        noiseSuppression: false,
+        autoGainControl: s.autoGainControl,
+        channelCount: 1,
+        sampleRate: 48_000,
+        ...(s.inputDeviceId && s.inputDeviceId !== "default"
+          ? { deviceId: { ideal: s.inputDeviceId } }
+          : {}),
+      },
+      video: false,
+    });
 
-      const ctx = new AudioContext({
-        latencyHint: "interactive",
-      }) as SinkableTestAudioContext;
-      if (ctx.state !== "running") {
-        await ctx.resume();
-      }
-      if (typeof ctx.setSinkId === "function") {
-        const target =
-          !s.outputDeviceId || s.outputDeviceId === "default"
-            ? ""
-            : s.outputDeviceId;
-        await ctx.setSinkId(target).catch(() => {});
-      }
+    const ctx = new AudioContext({
+      latencyHint: "interactive",
+    }) as SinkableTestAudioContext;
+    if (ctx.state !== "running") {
+      await ctx.resume();
+    }
+    if (typeof ctx.setSinkId === "function") {
+      const target =
+        !s.outputDeviceId || s.outputDeviceId === "default"
+          ? ""
+          : s.outputDeviceId;
+      await ctx.setSinkId(target).catch(() => {});
+    }
 
-      const source = ctx.createMediaStreamSource(stream);
+    const source = ctx.createMediaStreamSource(stream);
 
-      const highPass = ctx.createBiquadFilter();
-      highPass.type = "highpass";
-      highPass.frequency.value = 80;
-      highPass.Q.value = 0.707;
+    const highPass = ctx.createBiquadFilter();
+    highPass.type = "highpass";
+    highPass.frequency.value = 80;
+    highPass.Q.value = 0.707;
 
-      const rnnoise = await createRnnoiseSuppressor(ctx, s.noiseSuppression);
+    const rnnoise = await createRnnoiseSuppressor(ctx, s.noiseSuppression);
 
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.4;
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    analyser.smoothingTimeConstant = 0.4;
 
-      const gateGain = ctx.createGain();
-      const initialFloor = s.noiseSuppression
-        ? NOISE_GATE_FLOOR_WITH_RNNOISE
-        : NOISE_GATE_FLOOR_DIRECT;
-      gateGain.gain.value = s.noiseGateEnabled ? initialFloor : 1;
+    const gateGain = ctx.createGain();
+    const initialFloor = s.noiseSuppression
+      ? NOISE_GATE_FLOOR_WITH_RNNOISE
+      : NOISE_GATE_FLOOR_DIRECT;
+    gateGain.gain.value = s.noiseGateEnabled ? initialFloor : 1;
 
-      const compressor = ctx.createDynamicsCompressor();
-      compressor.threshold.value = -24;
-      compressor.knee.value = 24;
-      compressor.ratio.value = 2.5;
-      compressor.attack.value = 0.005;
-      compressor.release.value = 0.16;
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -24;
+    compressor.knee.value = 24;
+    compressor.ratio.value = 2.5;
+    compressor.attack.value = 0.005;
+    compressor.release.value = 0.16;
 
-      const processedDest = ctx.createMediaStreamDestination();
+    const processedDest = ctx.createMediaStreamDestination();
 
-      const monitorGain = ctx.createGain();
-      monitorGain.gain.value =
-        !muteMonitorInitially && hearSelfRef.current ? 1 : 0;
+    const monitorGain = ctx.createGain();
+    monitorGain.gain.value = hearSelfRef.current ? 1 : 0;
 
-      source.connect(highPass);
-      if (rnnoise) {
-        highPass.connect(rnnoise.node);
-        rnnoise.node.connect(analyser);
-        rnnoise.node.connect(gateGain);
-      } else {
-        highPass.connect(analyser);
-        highPass.connect(gateGain);
-      }
-      gateGain.connect(compressor);
-      compressor.connect(processedDest);
-      compressor.connect(monitorGain);
-      monitorGain.connect(ctx.destination);
+    source.connect(highPass);
+    if (rnnoise) {
+      highPass.connect(rnnoise.node);
+      rnnoise.node.connect(analyser);
+      rnnoise.node.connect(gateGain);
+    } else {
+      highPass.connect(analyser);
+      highPass.connect(gateGain);
+    }
+    gateGain.connect(compressor);
+    compressor.connect(processedDest);
+    compressor.connect(monitorGain);
+    monitorGain.connect(ctx.destination);
 
-      ctxRef.current = ctx;
-      streamRef.current = stream;
-      processedDestRef.current = processedDest;
-      rnnoiseRef.current = rnnoise;
-      monitorGainRef.current = monitorGain;
-      gateGainRef.current = gateGain;
-      analyserRef.current = analyser;
+    ctxRef.current = ctx;
+    streamRef.current = stream;
+    rnnoiseRef.current = rnnoise;
+    monitorGainRef.current = monitorGain;
+    gateGainRef.current = gateGain;
+    analyserRef.current = analyser;
 
-      setRnnoiseReady(Boolean(rnnoise));
+    setRnnoiseReady(Boolean(rnnoise));
 
-      const samples = new Float32Array(analyser.fftSize);
-      let gateOpen = !s.noiseGateEnabled;
-      let gateHoldUntil = 0;
+    const samples = new Float32Array(analyser.fftSize);
+    let gateOpen = !s.noiseGateEnabled;
+    let gateHoldUntil = 0;
 
-      const tick = () => {
-        if (!analyserRef.current || !ctxRef.current) return;
-        analyserRef.current.getFloatTimeDomainData(samples);
-        const rms = computeRms(samples);
-        const db = rmsToDb(rms);
-        setLevelDb(db);
+    const tick = () => {
+      if (!analyserRef.current || !ctxRef.current) return;
+      analyserRef.current.getFloatTimeDomainData(samples);
+      const rms = computeRms(samples);
+      const db = rmsToDb(rms);
+      setLevelDb(db);
 
-        const curSettings = settingsRef.current;
-        const now = performance.now();
-        if (curSettings.noiseGateEnabled && gateGainRef.current) {
-          const threshold = gateOpen
-            ? curSettings.noiseGateThresholdDb - NOISE_GATE_HYSTERESIS_DB
-            : curSettings.noiseGateThresholdDb;
-          const floorGain = curSettings.noiseSuppression
-            ? NOISE_GATE_FLOOR_WITH_RNNOISE
-            : NOISE_GATE_FLOOR_DIRECT;
+      const curSettings = settingsRef.current;
+      const now = performance.now();
+      if (curSettings.noiseGateEnabled && gateGainRef.current) {
+        const threshold = gateOpen
+          ? curSettings.noiseGateThresholdDb - NOISE_GATE_HYSTERESIS_DB
+          : curSettings.noiseGateThresholdDb;
+        const floorGain = curSettings.noiseSuppression
+          ? NOISE_GATE_FLOOR_WITH_RNNOISE
+          : NOISE_GATE_FLOOR_DIRECT;
 
-          if (db >= threshold) {
-            gateHoldUntil = now + NOISE_GATE_HOLD_MS;
-            if (!gateOpen) {
-              gateOpen = true;
-              gateGainRef.current.gain.cancelScheduledValues(
-                ctxRef.current.currentTime
-              );
-              gateGainRef.current.gain.setTargetAtTime(
-                1,
-                ctxRef.current.currentTime,
-                0.006
-              );
-            }
-          } else if (gateOpen && now > gateHoldUntil) {
-            gateOpen = false;
+        if (db >= threshold) {
+          gateHoldUntil = now + NOISE_GATE_HOLD_MS;
+          if (!gateOpen) {
+            gateOpen = true;
             gateGainRef.current.gain.cancelScheduledValues(
               ctxRef.current.currentTime
             );
-            gateGainRef.current.gain.setValueAtTime(
-              gateGainRef.current.gain.value,
-              ctxRef.current.currentTime
-            );
-            gateGainRef.current.gain.linearRampToValueAtTime(
-              floorGain,
-              ctxRef.current.currentTime + NOISE_GATE_RELEASE_SEC
+            gateGainRef.current.gain.setTargetAtTime(
+              1,
+              ctxRef.current.currentTime,
+              0.006
             );
           }
+        } else if (gateOpen && now > gateHoldUntil) {
+          gateOpen = false;
+          gateGainRef.current.gain.cancelScheduledValues(
+            ctxRef.current.currentTime
+          );
+          gateGainRef.current.gain.setValueAtTime(
+            gateGainRef.current.gain.value,
+            ctxRef.current.currentTime
+          );
+          gateGainRef.current.gain.linearRampToValueAtTime(
+            floorGain,
+            ctxRef.current.currentTime + NOISE_GATE_RELEASE_SEC
+          );
         }
-
-        rafRef.current = window.requestAnimationFrame(tick);
-      };
+      }
 
       rafRef.current = window.requestAnimationFrame(tick);
-      return processedDest.stream;
-    },
-    []
-  );
+    };
 
-  const startLiveTest = async () => {
-    stopAll();
-    stopPlayback();
-    setErrorText(null);
-    try {
-      await startAudioGraph(false);
-      setTesting(true);
-    } catch (err) {
-      stopAll();
-      const msg =
-        err instanceof Error
-          ? err.message
-          : "Не удалось получить доступ к микрофону";
-      setErrorText(msg);
-      onNotify?.("Не удалось запустить проверку микрофона", "error");
-    }
-  };
+    rafRef.current = window.requestAnimationFrame(tick);
+    return processedDest.stream;
+  }, []);
 
   const startSevenSecRecording = async () => {
     if (recordingRef.current) {
@@ -443,28 +414,10 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
 
     setErrorText(null);
     revokeRecordedSample();
-
-    const alreadyLiveTesting = Boolean(
-      ctxRef.current && processedDestRef.current && testing
-    );
-    recordStartedOwnGraphRef.current = !alreadyLiveTesting;
+    teardownGraph();
 
     try {
-      let processedStream: MediaStream;
-      if (alreadyLiveTesting && processedDestRef.current) {
-        processedStream = processedDestRef.current.stream;
-        // На время записи приглушаем «Слышать себя», чтобы не ловить эхо
-        if (monitorGainRef.current && ctxRef.current) {
-          monitorGainRef.current.gain.setTargetAtTime(
-            0,
-            ctxRef.current.currentTime,
-            0.01
-          );
-        }
-      } else {
-        teardownGraph();
-        processedStream = await startAudioGraph(true);
-      }
+      const processedStream = await startAudioGraph();
 
       const mimeType = pickRecorderMimeType();
       const recorder = mimeType
@@ -482,9 +435,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
         clearRecordTimer();
         setRecording(false);
         setRecordSecondsLeft(0);
-        if (recordStartedOwnGraphRef.current) {
-          teardownGraph();
-        }
+        teardownGraph();
         setErrorText("Ошибка записи аудиофрагмента");
       };
 
@@ -493,21 +444,9 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
         recorderRef.current = null;
         setRecording(false);
         setRecordSecondsLeft(0);
+        teardownGraph();
 
         const chunks = recordChunksRef.current.splice(0);
-        const shouldTeardown = recordStartedOwnGraphRef.current;
-        recordStartedOwnGraphRef.current = false;
-
-        if (shouldTeardown) {
-          teardownGraph();
-        } else if (monitorGainRef.current && ctxRef.current && hearSelfRef.current) {
-          monitorGainRef.current.gain.setTargetAtTime(
-            1,
-            ctxRef.current.currentTime,
-            0.02
-          );
-        }
-
         if (chunks.length === 0) return;
 
         const blobType = mimeType || chunks[0]?.type || "audio/webm";
@@ -551,7 +490,6 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
     0,
     Math.min(100, Math.round(((levelDb + 72) / 62) * 100))
   );
-  const meterActive = testing || recording;
 
   return (
     <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
@@ -562,93 +500,60 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
             <span>Проверка микрофона (RNNoise AI + DSP)</span>
           </div>
           <p className="mt-0.5 text-[11px] text-zinc-500">
-            Оцените реальный звук голоса после RNNoise AI и DSP — в реальном
-            времени или через 7-сек запись.
+            Оцените реальный звук голоса после RNNoise AI и DSP через 7-сек
+            запись в памяти.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={recording}
-            onClick={() => {
-              if (testing) {
-                stopAll();
-              } else {
-                void startLiveTest();
-              }
-            }}
-            className={`inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
-              testing
-                ? "border border-red-500/40 bg-red-500/15 text-red-300 hover:bg-red-500/25"
-                : "bg-[#10b981] text-[#06150f] hover:bg-emerald-400"
-            }`}
-          >
-            {testing ? (
-              <>
-                <Square className="h-3 w-3 fill-current" />
-                Остановить проверку
-              </>
-            ) : (
-              <>
-                <Mic className="h-3.5 w-3.5" />
-                Проверить микрофон
-              </>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void startSevenSecRecording()}
-            className={`inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
-              recording
-                ? "border-rose-500/50 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
-                : "border-[#3b82f6]/40 bg-[#3b82f6]/15 text-blue-200 hover:bg-[#3b82f6]/25"
-            }`}
-          >
-            {recording ? (
-              <>
-                <span className="h-2 w-2 animate-pulse rounded-full bg-rose-400" />
-                <span>Запись... {recordSecondsLeft} сек</span>
-              </>
-            ) : (
-              <>
-                <CircleDot className="h-3.5 w-3.5 text-[#3b82f6]" />
-                <span>Записать 7 сек</span>
-              </>
-            )}
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => void startSevenSecRecording()}
+          className={`inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+            recording
+              ? "border border-rose-500/50 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
+              : "bg-[#10b981] text-[#06150f] hover:bg-emerald-400"
+          }`}
+        >
+          {recording ? (
+            <>
+              <span className="h-2 w-2 animate-pulse rounded-full bg-rose-400" />
+              <span>Запись... {recordSecondsLeft} сек</span>
+            </>
+          ) : (
+            <>
+              <CircleDot className="h-3.5 w-3.5" />
+              <span>Записать 7 сек</span>
+            </>
+          )}
+        </button>
       </div>
 
-      {/* Индикатор уровня в реальном времени */}
+      {/* Индикатор уровня сигнала */}
       <div className="space-y-1.5">
         <div className="flex items-center justify-between gap-2 text-[11px]">
           <span className="truncate text-zinc-400">
             {recording
-              ? `Идёт запись через RNNoise AI + DSP (осталось ${recordSecondsLeft} сек)...`
-              : testing
-                ? rnnoiseReady && audioSettings.noiseSuppression
-                  ? "Уровень сигнала (RNNoise AI активен)"
-                  : "Уровень сигнала (прямой тракт DSP)"
-                : "Нажмите «Проверить микрофон» или «Записать 7 сек»"}
+              ? rnnoiseReady && audioSettings.noiseSuppression
+                ? `Уровень сигнала (RNNoise AI активен · осталось ${recordSecondsLeft} сек)`
+                : `Уровень сигнала (прямой тракт DSP · осталось ${recordSecondsLeft} сек)`
+              : "Нажмите «Записать 7 сек», чтобы увидеть уровень и прослушать запись"}
           </span>
           <span className="shrink-0 font-mono text-zinc-300">
-            {meterActive ? `${Math.round(levelDb)} dB` : "—"}
+            {recording ? `${Math.round(levelDb)} dB` : "—"}
           </span>
         </div>
         <div className="h-2 w-full overflow-hidden rounded-full bg-white/[0.07]">
           <div
             className={`h-full transition-[width] duration-75 ${
               recording
-                ? "bg-rose-400"
-                : levelPercent > 82
+                ? levelPercent > 82
                   ? "bg-amber-400"
                   : levelPercent > 12
                     ? "bg-[#10b981]"
-                    : "bg-zinc-600"
+                    : "bg-rose-400/80"
+                : "bg-zinc-600"
             }`}
-            style={{ width: `${meterActive ? levelPercent : 0}%` }}
+            style={{ width: `${recording ? levelPercent : 0}%` }}
           />
         </div>
       </div>

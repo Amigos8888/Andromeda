@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   Bell,
   Check,
+  ChevronDown,
   Copy,
   Download,
   Eye,
@@ -37,8 +38,8 @@ import {
 import { AVATAR_PALETTE, encodeNsec, formatBytes } from "../../utils/identity";
 import { soundFX } from "../../utils/sounds";
 import { audioEngine } from "../../webrtc/audioEngine";
+import { NetworkStatusSummary } from "../nostr/NetworkStatusSummary";
 import { CreatorBadge } from "../profile/CreatorBadge";
-import { DirectAvatarUrlInput } from "../profile/DirectAvatarUrlInput";
 import { MicTestCard } from "../voice/MicTestCard";
 import { shareAndroidDiagnosticFile } from "./androidBridge";
 
@@ -130,6 +131,7 @@ export function MobileProfileView({
     networkSettings.turnCredential
   );
   const [forceRelay, setForceRelay] = useState(networkSettings.forceRelay);
+  const [advancedNetworkOpen, setAdvancedNetworkOpen] = useState(false);
 
   useEffect(() => {
     setSection(initialSection);
@@ -446,19 +448,10 @@ export function MobileProfileView({
                     className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 text-xs font-medium text-red-300"
                   >
                     <Trash2 className="h-4 w-4" />
-                    Удалить
+                    Удалить аватар
                   </button>
                 )}
               </div>
-
-              <DirectAvatarUrlInput
-                currentAvatarUrl={profile.avatarUrl}
-                disabled={uploadingAvatar}
-                onApplyUrl={(url, persistMeta) =>
-                  setProfileAvatar(url, persistMeta)
-                }
-                onNotify={pushToast}
-              />
 
               <div>
                 <label className="mb-1.5 block text-xs text-zinc-400">
@@ -963,127 +956,163 @@ export function MobileProfileView({
 
         {section === "network" && (
           <>
-            {/* Релеи Nostr */}
-            <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-xs font-semibold text-zinc-200">
-                  Релеи Nostr (NIP-44 E2E)
-                </div>
-                <button
-                  type="button"
-                  onClick={handleResetNetwork}
-                  className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] text-zinc-300"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  Сброс
-                </button>
-              </div>
+            {/* Компактная карточка состояния сети */}
+            <NetworkStatusSummary
+              relays={relays}
+              turnEnabled={turnEnabled}
+              forceRelay={forceRelay}
+              compactMobile
+            />
 
-              <div className="space-y-1.5">
-                {relays.map((r) => (
-                  <div
-                    key={r.url}
-                    className="flex items-center justify-between rounded-xl border border-white/[0.05] bg-[#0d0f12] px-3 py-2 text-xs"
-                  >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <span
-                        className={`h-2 w-2 shrink-0 rounded-full ${
-                          r.status === "connected"
-                            ? "bg-[#10b981]"
-                            : r.status === "connecting"
-                              ? "animate-pulse bg-amber-400"
-                              : "bg-zinc-600"
-                        }`}
-                      />
-                      <span className="truncate font-mono text-zinc-300">
-                        {r.url.replace("wss://", "")}
-                      </span>
-                    </span>
-                    <span className="ml-2 shrink-0 font-mono text-[11px] text-zinc-500">
-                      {r.latencyMs !== null ? `${r.latencyMs}ms` : "—"}
-                    </span>
+            {/* Сворачиваемый спойлер расширенных настроек сети (по умолчанию закрыт) */}
+            <div className="overflow-hidden rounded-2xl border border-white/[0.06] bg-[#14171c]">
+              <button
+                type="button"
+                aria-expanded={advancedNetworkOpen}
+                onClick={() => setAdvancedNetworkOpen((v) => !v)}
+                className="flex min-h-[52px] w-full items-center justify-between gap-3 px-4 py-3 text-left transition active:bg-white/[0.04]"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-zinc-200">
+                    Расширенные настройки сети
                   </div>
-                ))}
-              </div>
-
-              <textarea
-                rows={3}
-                value={relaysText}
-                onChange={(e) => setRelaysText(e.target.value)}
-                className="w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 py-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-[#3b82f6]"
-              />
-            </div>
-
-            {/* TURN */}
-            <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
-              <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
-                <Shield className="h-4 w-4 text-[#3b82f6]" />
-                TURN-сервер (Мобильный интернет / CGNAT)
-              </div>
-              <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 text-xs text-zinc-200">
-                <span>Включить резервный TURN (Metered)</span>
-                <input
-                  type="checkbox"
-                  checked={turnEnabled}
-                  onChange={(e) => setTurnEnabled(e.target.checked)}
-                  className="h-5 w-5 shrink-0 accent-[#3b82f6]"
+                  <div className="mt-0.5 text-[11px] text-zinc-500">
+                    Релеи Nostr, резервный TURN и режим 4G/5G / Starlink
+                  </div>
+                </div>
+                <ChevronDown
+                  className={`h-4 w-4 shrink-0 text-zinc-400 transition-transform duration-200 ${
+                    advancedNetworkOpen ? "rotate-180 text-zinc-200" : ""
+                  }`}
                 />
-              </label>
+              </button>
 
-              {turnEnabled && (
-                <div className="space-y-2.5">
-                  <textarea
-                    rows={2}
-                    value={turnUrls}
-                    onChange={(e) => setTurnUrls(e.target.value)}
-                    className="w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 py-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-[#3b82f6]"
-                  />
-                  <input
-                    type="text"
-                    value={turnUsername}
-                    onChange={(e) => setTurnUsername(e.target.value)}
-                    placeholder="Username"
-                    className="min-h-[44px] w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 font-mono text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
-                  />
-                  <input
-                    type="password"
-                    value={turnCredential}
-                    onChange={(e) => setTurnCredential(e.target.value)}
-                    placeholder="Credential"
-                    className="min-h-[44px] w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 font-mono text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
-                  />
+              {advancedNetworkOpen && (
+                <div className="space-y-4 border-t border-white/[0.06] p-4">
+                  {/* Бессерверный сигналинг Nostr */}
+                  <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-semibold text-zinc-200">
+                        Бессерверный сигналинг Nostr (NIP-44 E2E)
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleResetNetwork}
+                        className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] text-zinc-300"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        По умолчанию
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {relays.map((r) => (
+                        <div
+                          key={r.url}
+                          className="flex items-center justify-between rounded-xl border border-white/[0.05] bg-[#14171c] px-3 py-2 text-xs"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span
+                              className={`h-2 w-2 shrink-0 rounded-full ${
+                                r.status === "connected"
+                                  ? "bg-[#10b981]"
+                                  : r.status === "connecting"
+                                    ? "animate-pulse bg-amber-400"
+                                    : "bg-zinc-600"
+                              }`}
+                            />
+                            <span className="truncate font-mono text-zinc-300">
+                              {r.url.replace("wss://", "")}
+                            </span>
+                          </span>
+                          <span className="ml-2 shrink-0 font-mono text-[11px] text-zinc-500">
+                            {r.latencyMs !== null ? `${r.latencyMs}ms` : "—"}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+
+                    <textarea
+                      rows={3}
+                      value={relaysText}
+                      onChange={(e) => setRelaysText(e.target.value)}
+                      className="w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-[#3b82f6]"
+                    />
+                  </div>
+
+                  {/* Резервный TURN */}
+                  <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+                      <Shield className="h-4 w-4 text-[#3b82f6]" />
+                      Резервный TURN-сервер (Мобильный интернет / CGNAT)
+                    </div>
+                    <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 text-xs text-zinc-200">
+                      <span>Включить резервный TURN (Metered)</span>
+                      <input
+                        type="checkbox"
+                        checked={turnEnabled}
+                        onChange={(e) => setTurnEnabled(e.target.checked)}
+                        className="h-5 w-5 shrink-0 accent-[#3b82f6]"
+                      />
+                    </label>
+
+                    {turnEnabled && (
+                      <div className="space-y-2.5">
+                        <textarea
+                          rows={2}
+                          value={turnUrls}
+                          onChange={(e) => setTurnUrls(e.target.value)}
+                          className="w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-[#3b82f6]"
+                        />
+                        <input
+                          type="text"
+                          value={turnUsername}
+                          onChange={(e) => setTurnUsername(e.target.value)}
+                          placeholder="Username"
+                          className="min-h-[44px] w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 font-mono text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+                        />
+                        <input
+                          type="password"
+                          value={turnCredential}
+                          onChange={(e) => setTurnCredential(e.target.value)}
+                          placeholder="Credential"
+                          className="min-h-[44px] w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 font-mono text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
+                        />
+                      </div>
+                    )}
+
+                    <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 border-t border-white/[0.06] pt-3 text-xs text-zinc-200">
+                      <div>
+                        <div className="font-medium">
+                          Режим совместимости 4G/5G / Starlink (Force TURN)
+                        </div>
+                        <div className="text-[11px] text-zinc-500">
+                          Принудительно направляет медиа через TURN-ретранслятор
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={forceRelay}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setForceRelay(next);
+                          if (next && !turnEnabled) setTurnEnabled(true);
+                        }}
+                        className="h-5 w-5 shrink-0 accent-amber-500"
+                      />
+                    </label>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleSaveNetwork}
+                    className="flex min-h-[44px] w-full items-center justify-center rounded-xl bg-[#3b82f6] text-xs font-semibold text-white transition active:bg-blue-500"
+                  >
+                    Сохранить настройки сети
+                  </button>
                 </div>
               )}
-
-              <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 border-t border-white/[0.06] pt-3 text-xs text-zinc-200">
-                <div>
-                  <div className="font-medium">
-                    Режим совместимости 4G/5G / Starlink (Force TURN)
-                  </div>
-                  <div className="text-[11px] text-zinc-500">
-                    Принудительно направляет медиа через TURN-ретранслятор
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={forceRelay}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setForceRelay(next);
-                    if (next && !turnEnabled) setTurnEnabled(true);
-                  }}
-                  className="h-5 w-5 shrink-0 accent-amber-500"
-                />
-              </label>
             </div>
-
-            <button
-              type="button"
-              onClick={handleSaveNetwork}
-              className="flex min-h-[44px] w-full items-center justify-center rounded-xl bg-[#3b82f6] text-xs font-semibold text-white transition active:bg-blue-500"
-            >
-              Сохранить настройки сети
-            </button>
           </>
         )}
       </div>

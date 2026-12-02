@@ -186,7 +186,7 @@ pub fn update_crash_logger_dir(app: &AppHandle) {
 // с безопасным deep merge, #[serde(default)] и атомарной записью через .tmp
 // ---------------------------------------------------------------------------
 
-const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
+const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -268,6 +268,16 @@ pub fn load_persistent_app_config(
         return Ok(Some(cfg));
     }
 
+    // Резервное восстановление из config.json.bak при сбое питания/перезаписи
+    let backup_path = primary_dir.join("config.json.bak");
+    if let Some(mut cfg) = read_config_from_path(&backup_path) {
+        cfg.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
+        if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
+            let _ = atomic_write_bytes(&primary_path, &bytes);
+        }
+        return Ok(Some(cfg));
+    }
+
     // Безопасная миграция с legacy app_config_dir(), если файл был создан старой версией
     if let Some(legacy_dir) = resolve_legacy_config_dir(app) {
         if legacy_dir != primary_dir {
@@ -287,7 +297,7 @@ pub fn load_persistent_app_config(
 
 pub fn save_persistent_app_config(
     app: &AppHandle,
-    incoming: serde_json::Value,
+    mut incoming: serde_json::Value,
 ) -> Result<(), String> {
     let _guard = config_io_mutex()
         .lock()
@@ -295,8 +305,37 @@ pub fn save_persistent_app_config(
 
     let primary_dir = resolve_persistent_dir(app)?;
     let config_path = primary_dir.join("config.json");
+    let backup_path = primary_dir.join("config.json.bak");
 
-    let existing = read_config_from_path(&config_path).unwrap_or_default();
+    let existing = read_config_from_path(&config_path)
+        .or_else(|| read_config_from_path(&backup_path))
+        .unwrap_or_default();
+
+    // Защита от случайного затирания профиля/ключей (nsec/npub) пустым состоянием до гидратации:
+    // очищать существующий profile разрешается только при явном выходе из аккаунта (explicitLogout: true).
+    let explicit_logout = incoming
+        .as_object()
+        .and_then(|map| map.get("explicitLogout"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if let Some(map) = incoming.as_object_mut() {
+        map.remove("explicitLogout");
+        if !explicit_logout && existing.profile.is_some() {
+            if let Some(serde_json::Value::Null) = map.get("profile") {
+                map.remove("profile");
+            }
+        }
+    }
+
+    // Перед заменой рабочего конфига сохраняем предыдущий валидный снимок в config.json.bak
+    if existing.profile.is_some() && config_path.exists() {
+        if let Ok(prev_bytes) = fs::read(&config_path) {
+            if !prev_bytes.is_empty() {
+                let _ = atomic_write_bytes(&backup_path, &prev_bytes);
+            }
+        }
+    }
+
     let mut merged_val = serde_json::to_value(existing)
         .map_err(|e| format!("Failed to serialize base config: {e}"))?;
 
@@ -578,10 +617,19 @@ pub fn load_persistent_avatar(
         return Ok(Some(rec));
     }
 
-    // Безопасная обратная совместимость со старыми версиями (<= v1.2.1), хранившими аватар в app_config_dir()
+    // Безопасная миграция со старых версий (<= v1.2.1), хранивших аватар в app_config_dir()
     if let Some(legacy_dir) = resolve_legacy_config_dir(app) {
         if legacy_dir != base_dir {
             if let Some(rec) = load_avatar_from_dir(&legacy_dir, expected_pubkey.as_deref()) {
+                let _ = save_persistent_avatar(
+                    app,
+                    PersistentAvatarSavePayload {
+                        pubkey: rec.pubkey.clone(),
+                        hosted_url: rec.hosted_url.clone(),
+                        data_url: rec.data_url.clone(),
+                        mime_type: rec.mime_type.clone(),
+                    },
+                );
                 return Ok(Some(rec));
             }
         }

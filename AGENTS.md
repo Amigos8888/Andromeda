@@ -2,7 +2,7 @@
 
 > **ОБЯЗАТЕЛЬНО К ПРОЧТЕНИЮ ПЕРЕД КАЖДЫМ ЗАДАНИЕМ.**
 > Этот документ (и его точная копия `.cursorrules`) является единым источником правил для всех будущих сессий ИИ и разработчиков в репозитории `d:\sparta\`.
-> Актуальная версия реестра: **`v1.2.2`**.
+> Актуальная версия реестра: **`v1.2.3`**.
 
 ---
 
@@ -24,7 +24,7 @@
   - `client/src/features/video/` — демонстрация экрана, захват видео и системного звука, плеер и телеметрия;
   - `client/src/features/overlay/` — игровой оверлей (`game-overlay`), синхронизация состояния и виджет поверх игр;
   - `client/src/features/profile/` — профиль, живые GIF/WebP аватарки, карточка друга (`FriendProfileModal.tsx`), блок игровой активности (`GameActivityCard.tsx`), SAO-бейджи (`saoBadges.ts`, `CreatorBadge.tsx`), ключи `nsec`, QR-код входа с телефона (`NsecQrModal.tsx`, `qrCodeEncoder.ts`), выход/вход, постоянное хранение в `AppData`;
-  - `client/src/features/nostr/` — релеи Nostr, шифрование NIP-44, контакты (`kind: 3` / `kind: 30000`), синхронизация ПК+телефон (`multiDeviceSync.ts`), статусы, игровая активность, P2P-чат;
+  - `client/src/features/nostr/` — релеи Nostr, шифрование NIP-44, контакты (`kind: 3` / `kind: 30000`), синхронизация ПК+телефон (`multiDeviceSync.ts`), компактный статус сети (`NetworkStatusSummary.tsx`), статусы, игровая активность, P2P-чат;
   - `client/src/features/mobile/` — определение Android и узкого экрана (`< 768px`), мобильная оболочка с нижней панелью вкладок (`MobileShell.tsx`, `MobileTabBar.tsx`, `MobileProfileView.tsx`, `platform.ts`), нативный JS-мост Android (`androidBridge.ts`) и OTA-обновлятель APK (`androidUpdater.ts`);
   - `client/src/features/diagnostics/` — автономный «Чёрный ящик» (`blackBox.ts`), телеметрия железа/WebRTC/FPS и выгрузка `.zip`;
   - `client/src/features/updater/` — проверка, загрузка и установка OTA-обновлений с GitHub Releases.
@@ -79,7 +79,7 @@
   - **Фоновая работа звонка и релеев Nostr на Android (`client/src-tauri/android-native/` ↔ `gen/android/app/src/main/`):** `AndromedaCallService.kt` (Foreground Service `microphone|mediaPlayback|connectedDevice` с `PARTIAL_WAKE_LOCK`, `WifiLock` и постоянным уведомлением с таймером и кнопками «Микрофон» / «Отключиться`) + `MainActivity.kt` (переопределение `onPause()` с немедленным `activeWebView?.onResume(); activeWebView?.resumeTimers()`, чтобы WebView, WebRTC микрофон и сокеты 6 релеев Nostr не засыпали при сворачивании). Все нативные Android-файлы (`AndroidManifest.xml`, `file_paths.xml`, `MainActivity.kt`, `AndromedaCallService.kt`, `AndromedaUpdater.kt`) зеркалируются в Git-отслеживаемую папку `client/src-tauri/android-native/`.
 - **Профиль, живые GIF-аватарки, SAO-бейджи, `nsec` и гарантированное сохранение конфига:**
   - Живые `.gif` и анимированные `.webp` (до `3 МБ`) НЕ пропускать через `<canvas>` (иначе пропадёт анимация); статичные фото (`PNG`/`JPG`/статичный `WebP`) обрезать до `256×256` (~70 КБ).
-  - **Постоянное атомарное хранилище (`storage.rs` + `useAppStore.ts`):** все настройки пользователя, ключи `nsec`/`npub`, профиль, контакты, аудиоустройства, уровни громкости, RNNoise/DSP, сеть, оверлей и аватар хранятся в постоянной системной папке `app.path().app_data_dir()` (`config.json` + `avatars/`, с автоматической миграцией из старой `app_config_dir()` и `localStorage` при обновлении Windows/Android), с безопасным `#[serde(default)]`, рекурсивным `deep_merge_json` и атомарной записью через `.tmp` + `sync_all()` + `MoveFileExW` (Windows) / `fs::rename` (Android/Unix).
+  - **Постоянное атомарное хранилище (`storage.rs` + `useAppStore.ts`):** все настройки пользователя, ключи `nsec`/`npub`, профиль, контакты, аудиоустройства, уровни громкости, RNNoise/DSP, сеть, оверлей и аватар хранятся в постоянной системной папке `app.path().app_data_dir()` (`config.json`, резервный снимок `config.json.bak` и `avatars/`, с автоматической миграцией из старой `app_config_dir()` и `localStorage` при обновлении Windows/Android), с безопасным `#[serde(default)]`, рекурсивным `deep_merge_json`, защитой от перезаписи профиля до стартовой гидратации (`diskConfigHydrated` + `explicitLogout`), принудительным сохранением перед OTA-обновлением и атомарной записью через `.tmp` + `sync_all()` + `MoveFileExW` (Windows) / `fs::rename` (Android/Unix).
   - **СТРОГИЙ ЗАПРЕТ НА СЕКРЕТЫ:** в репозитории, коде, логах и коммитах НИКОГДА не хранить приватные ключи `nsec1...`, пароли или ключи подписи. SAO-бейджи (`saoBadges.ts`) привязаны исключительно к публичным 64-hex ключам `pubkey`.
   - Выход с подтверждением, показ/копирование `nsec1...` и повторный вход по `nsec1...` / 64-hex с восстановлением `kind: 0` и `kind: 3` без перезаписи пустым профилем.
 - **Автономная диагностика «Чёрный ящик» (`diagnostics.rs` + `blackBox.ts`) и правило аппаратной адаптивности:**
@@ -89,6 +89,7 @@
 - **OTA-автообновления и совместимость:**
   - НЕ менять `identifier` (`app.sparta.messenger`) и URL обновлений (`https://github.com/Amigosnoir/sparta/releases/latest/download/latest.json`) в `tauri.conf.json`.
   - Сохранять тихую проверку обновлений через `3 секунды` после запуска и каждые `15 минут`.
+  - **Чистый 3-файловый релиз на GitHub Releases:** каждый релиз `vX.X.X` содержит строго 3 файла — `Andromeda-vX.X.X-setup.exe`, `Andromeda-vX.X.X.apk` и единый `latest.json` (с `platforms["windows-x86_64"]` + minisign `signature` и `platforms["android-aarch64"]` с `version`, `url`, строковым `signature` для совместимости с `tauri-plugin-updater` и `size`). `androidUpdater.ts` читает `latest.json` первым с резервным фолбэком на GitHub API.
 - **Безопасный код в Rust (`client/src-tauri/src/`):**
   - **ЗАПРЕЩЕНО** использовать `.unwrap()` и `.expect()` во всём Rust-коде `client/src-tauri/src/` (проверять через `cargo clippy -- -W clippy::unwrap_used -W clippy::expect_used -D warnings`). Использовать только безопасную обработку `Result` / `Option` (`if let Some(...)`, `if let Ok(...)`, `.unwrap_or_default()`, `.map_err(...)`).
   - Сохранять panic-hook запись в `app_config_dir()/crash.log` (`storage.rs`) и корректную фокусировку в `tauri-plugin-single-instance`.
@@ -99,7 +100,7 @@
 
 ---
 
-## 5. Реестр уже реализованных функций и их расположения (на момент `v1.2.2`)
+## 5. Реестр уже реализованных функций и их расположения (на момент `v1.2.3`)
 
 ### 5.1. Верхняя системная панель окна (`TitleBar.tsx`)
 - **Слева:** логотип `Λ` и заголовок `Andromeda` (область перетаскивания окна `data-tauri-drag-region`).
@@ -134,7 +135,8 @@
   - Кнопка «Скрыть» (свернуть окно просмотра стрима без выхода из трансляции).
   - Нижняя панель плеера: для чужого стрима — отдельная громкость звука стрима (`0–200%`); для своего стрима — переключение `60 / 30 FPS` и «Плавность / Качество» на лету; справа — `Picture-in-Picture` (PiP) и полноэкранный режим с GPU-композитированием (`translateZ(0)`, `will-change: transform`, фикс зелёного экрана; на Android/телефоне полноэкранный режим занимает `fixed inset-0 h-[100dvh] w-screen bg-black` с `object-contain`, `safe-area`, автоматическим переворотом в альбомную ориентацию `sensorLandscape`, скрытием системных панелей и авторазворотом при физическом повороте телефона).
 - **Нижняя панель управления звонком (`ControlDock.tsx`):**
-  - Порядок кнопок строго зафиксирован: **Микрофон** (с бейджем активной клавиши `PTT`), **Наушники (Deafen)**, **«Стрим экрана» / «Стоп стрим»** (открывает `StreamConfigModal.tsx`), красная кнопка **«Выйти»** (видна во время звонка).
+  - Полностью скрыта и удалена из DOM на стартовом экране ожидания («Andromeda готова к звонкам», когда `activeRoomId === null`), без пустого отступа снизу.
+  - Появляется только внутри активного звонка/комнаты; порядок кнопок строго зафиксирован: **Микрофон** (с бейджем активной клавиши `PTT`), **Наушники (Deafen)**, **«Стрим экрана» / «Стоп стрим»** (открывает `StreamConfigModal.tsx`, скрыта на Android), красная кнопка **«Выйти»**.
 
 ### 5.4. Боковая панель чата (`ChatPanel.tsx`, справа `320px`, сворачиваемая)
 - P2P DataChannel чат для активного звонка и личных сообщений (DM) с друзьями без сервера (история канала ограничена 300 сообщениями с автоматическим `URL.revokeObjectURL` и очисткой буферов при обрыве канала).
@@ -145,7 +147,7 @@
 ### 5.5. Окно настроек Andromeda (`SettingsModal.tsx`, левое меню из 4 вкладок + нижняя полоса OTA)
 1. **Вкладка «Звук и уведомления» (`tab === "audio"`):**
    - Выбор микрофона (с кнопкой обновления списка устройств) и наушников/динамиков.
-   - Карточка **«Проверка микрофона (RNNoise AI + DSP)»** (`MicTestCard.tsx`): живой тест микрофона через единый мягкий тракт `High-Pass 80 Hz -> RNNoise AI -> Плавный Noise Gate -> Мягкий Компрессор`, индикатор уровня в dB, переключатель «Слышать себя» с предупреждением об эхе, кнопка **«Записать 7 сек»** (обратный отсчёт `7... 6... 5...`, запись обработанного звука в ОЗУ без записи на диск, автоматическое проигрывание 1 раз, кнопки «Повторить» и «Записать заново`) и автоостановка с освобождением `ObjectURL` и микрофона при переключении вкладки/закрытии.
+   - Карточка **«Проверка микрофона (RNNoise AI + DSP)»** (`MicTestCard.tsx`): акцентная зелёная кнопка **«Записать 7 сек»** справа в шапке (без отдельной кнопки «Проверить микрофон»), обратный отсчёт `7... 6... 5...`, живой индикатор уровня сигнала с подсказкой `Нажмите «Записать 7 сек», чтобы увидеть уровень и прослушать запись`, запись в ОЗУ через единый мягкий тракт `High-Pass 80 Hz -> RNNoise AI -> Плавный Noise Gate -> Мягкий Компрессор`, автоматическое проигрывание, плашка **«Тестовая запись готова (в памяти)»** с кнопками **«Повторить»** и **«Записать заново»**, а также нижняя строка с чекбоксом **«Слышать себя»** и предупреждением про наушники; автоостановка и очистка `ObjectURL`/микрофона при уходе со вкладки.
    - Карточка **«Звуки интерфейса Andromeda»**: быстрая кнопка **«Отключить все звуки интерфейса»**, ползунок громкости звуков приложения (`0%–100%`, по умолчанию `80%`) и кнопка **«Проверить звук»** (включая «Go Live» звук старта трансляции экрана в `sounds.ts`).
    - Выбор битрейта голоса Opus (`64 / 96 / 128 kbps`, 48 kHz, 10ms, FEC + DTX).
    - Блок **«Обработка голоса (DSP)»**: **«Нейросетевое шумоподавление (RNNoise AI)»** (переключается на лету без разрыва звонка, браузерный WebRTC NS всегда выключен), Эхоподавление (AEC), Авторегулировка усиления (AGC), **«Студийный DSP (Noise Gate + Компрессор + 80 Hz)»** с живым индикатором уровня и ползунком порога (`-75..-20 dB`, по умолчанию `-58 dB`).
@@ -157,13 +159,11 @@
    - Режим отображения участников: **«Показывать всех в комнате»** / **«Только говорящих сейчас»**.
    - Размер виджета (**«Компактный»** / **«Обычный»**), ползунок прозрачности фона (`30%–100%`, по умолчанию `75%`) и живое мини-превью капсулы.
 3. **Вкладка «Релеи Nostr и TURN» (`tab === "network"`):**
-   - Живые индикаторы состояния и пинга 6 публичных релеев Nostr, поле редактирования списка релеев и кнопка «По умолчанию».
-   - Настройки резервного TURN-сервера (вшитый Metered TURN включён по умолчанию, URLs, Username, Credential, кнопка «По умолчанию»).
-   - Тумблер **«Режим совместимости со Starlink / CGNAT (Force TURN Relay)»** (`iceTransportPolicy: 'relay'`).
-   - Кнопка **«Сохранить настройки сети»**.
+   - Компактная статус-карточка **«Состояние сети»** (`NetworkStatusSummary.tsx`): зелёный индикатор, число активных релеев онлайн со средним пингом (`N/6 релеев онлайн · ~XX мс`) и статус резервного TURN (`Резервный TURN включён`).
+   - Сворачиваемый спойлер **«Расширенные настройки сети»** (по умолчанию закрытый), внутри которого находятся подробные блоки «Бессерверный сигналинг Nostr» (живые индикаторы, поле релеев, «По умолчанию»), «Резервный TURN-сервер» (вшитый Metered TURN, URLs, Username, Credential, Force TURN Relay для Starlink/CGNAT, «По умолчанию») и кнопка **«Сохранить настройки сети»**.
 4. **Вкладка «Профиль и ОЗУ» (`tab === "profile"`):**
    - Постоянный ID (`Ник#1234`) с кнопкой копирования и публичный ключ `secp256k1`.
-   - Карточка живого превью профиля и загрузки аватара: кнопка **«Загрузить аватар / GIF»** (`GIF`, анимированный `WebP`, `PNG`, `JPG` до 3 МБ; цепочка серверов Blossom/NIP-96: `blossom.primal.net/upload` `kind: 24242` → `nostr.build/api/v2/nip96/upload` `kind: 27235` → `cdn.satellite.earth` → резервные узлы; локальное кэширование в `app_config_dir()` + Nostr `kind: 0`), кнопка **«Удалить аватар»** и поле **«Прямая ссылка на GIF / фото (необязательно)»** (`DirectAvatarUrlInput.tsx`).
+   - Карточка живого превью профиля и загрузки аватара: только кнопки **«Загрузить аватар / GIF»** (`GIF`, анимированный `WebP`, `PNG`, `JPG` до 3 МБ; цепочка серверов Blossom/NIP-96: `blossom.primal.net/upload` `kind: 24242` → `nostr.build/api/v2/nip96/upload` `kind: 27235` → `cdn.satellite.earth` → резервные узлы; локальное кэширование в `app_data_dir()` + Nostr `kind: 0`) и **«Удалить аватар»** (поле прямой ссылки полностью убрано).
    - Поле никнейма, поле **«О себе»** (сохраняется в Nostr `kind: 0`), палитра цвета аватарки и кнопка **«Сохранить профиль»**.
    - Карточка **«Ключ восстановления аккаунта»**: скрытое поле `nsec1...`, кнопки **«Показать / Скрыть»**, **«Скопировать ключ»**, на ПК кнопка **«Показать QR»** (открывает безопасное окно `NsecQrModal.tsx` с предупреждением безопасности и автоскрытием через 60 сек для входа с телефона) и красная кнопка **«Выйти из профиля»**.
    - Карточка **«Игровая активность»** (`GameActivityCard.tsx`, только на ПК): 100% автоматическое определение текущей игры (`Играет в ...`) и тумблер **«Показывать статус запущенной игры друзьям»** (`showGameActivity`), без ручного добавления окон.
@@ -201,8 +201,8 @@
 - **Сервисы:** `services/nostrSignaling.ts`, `services/tauriBridge.ts`, `services/updaterService.ts`
 - **Модули `features/`:**
   - `features/voice/rnnoiseWorklet.ts`, `features/voice/noiseSuppressor.ts`, `features/voice/MicTestCard.tsx`
-  - `features/profile/avatarUploader.ts`, `features/profile/DirectAvatarUrlInput.tsx`, `features/profile/localAvatarCache.ts`, `features/profile/NsecQrModal.tsx`, `features/profile/qrCodeEncoder.ts`, `features/profile/saoBadges.ts`, `features/profile/CreatorBadge.tsx`, `features/profile/FriendProfileModal.tsx`, `features/profile/GameActivityCard.tsx`
-  - `features/nostr/multiDeviceSync.ts`
+  - `features/profile/avatarUploader.ts`, `features/profile/localAvatarCache.ts`, `features/profile/NsecQrModal.tsx`, `features/profile/qrCodeEncoder.ts`, `features/profile/saoBadges.ts`, `features/profile/CreatorBadge.tsx`, `features/profile/FriendProfileModal.tsx`, `features/profile/GameActivityCard.tsx`
+  - `features/nostr/multiDeviceSync.ts`, `features/nostr/NetworkStatusSummary.tsx`
   - `features/diagnostics/blackBox.ts`
   - `features/mobile/platform.ts`, `features/mobile/MobileShell.tsx`, `features/mobile/MobileTabBar.tsx`, `features/mobile/MobileProfileView.tsx`, `features/mobile/androidBridge.ts`, `features/mobile/androidUpdater.ts`
 - **Утилиты:** `utils/avatar.ts`, `utils/identity.ts`, `utils/sounds.ts`

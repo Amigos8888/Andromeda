@@ -53,6 +53,7 @@ export interface PersistedAppConfigSnapshot {
   selfStatus?: string | null;
   overlaySettings?: Record<string, unknown>;
   showGameActivity?: boolean | null;
+  explicitLogout?: boolean;
 }
 
 export interface PttConfigResponse {

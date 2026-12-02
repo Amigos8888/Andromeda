@@ -35,23 +35,102 @@ jobs:
         working-directory: client
         run: npm ci
 
-      - name: Build, sign and publish GitHub Release
-        uses: tauri-apps/tauri-action@v0
+      - name: Build and sign Windows NSIS installer
+        working-directory: client
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          projectPath: client
-          tagName: "v__VERSION__"
-          releaseName: "Andromeda v__VERSION__"
-          releaseBody: |
-            ### Что нового в Andromeda v__VERSION__ (Windows + Android)
-            - **Упрощённая автоматическая «Игровая активность» (ПК):** убрана ручная привязка окон — автодетектор игр работает полностью автоматически (`Steam`, папки игр + PE-метаданные, DirectX/Vulkan/OpenGL), в исключения добавлен `Wallpaper Engine` (`wallpaper32.exe`, `wallpaper64.exe`, AppID `431960`); в Настройках остались только индикатор текущей игры и тумблер видимости для друзей.
-            - **7-секундная запись проверки микрофона и мягкий `RNNoise AI + DSP` (Windows + Android):** в `MicTestCard` добавлена кнопка **«Записать 7 сек»** с обратным отсчётом, автовоспроизведением обработанного звука и кнопками «Повторить» / «Записать заново» в памяти; смягчён `Noise Gate` (`hold 400 мс`, `release 260 мс`, гистерезис `4 dB`, мягкий floor `-22 dB` при активном RNNoise AI, порог по умолчанию `-58 dB`), браузерный WebRTC NS всегда отключён.
-            - **Большое обновление Android (`1.1.2 -> 1.2.2`):** перенесены все улучшения ПК (RNNoise AI + DSP, 7-сек тест микрофона, тихий ICE Restart при смене Wi-Fi ↔ 4G/5G, чистая карточка профиля, статус игр друзей с ПК, «Чёрный ящик» с выгрузкой через Share Sheet); добавлен нативный **Android Foreground Service** (`WakeLock`/`WifiLock` + удержание WebView и 6 Nostr-релеев в фоне + постоянное уведомление в шторке с кнопками «Микрофон» и «Отключиться»); добавлено **OTA-обновление APK по воздуху** через GitHub Releases + `FileProvider`; исправлен полноэкранный просмотр стрима при повороте телефона (`100dvh` + `sensorLandscape` + `safe-area`).
-            - **Гарантированное сохранение настроек и ключей при обновлениях (Windows + Android):** ключи `nsec`/`npub`, профиль, друзья, аудиоустройства, громкость и настройки `RNNoise` атомарно сохраняются через `.tmp` в постоянной директории `app_data_dir()/config.json` с `#[serde(default)]` и безопасным `deep merge` при обновлении версий.
-          releaseDraft: false
-          prerelease: false
-          includeUpdaterJson: true
-          updaterJsonPreferNsis: true
+        run: npx tauri build
+
+      - name: Prepare clean release assets and unified latest.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = Get-Content -Raw "client/package.json" | ConvertFrom-Json
+          $version = $pkg.version
+          $tag = "v$version"
+          $repo = "${{ github.repository }}"
+
+          $nsisDir = "client/src-tauri/target/release/bundle/nsis"
+          $rawExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $rawExe) {
+            throw "NSIS installer (*-setup.exe) not found in $nsisDir"
+          }
+          $sigPath = "$($rawExe.FullName).sig"
+          if (-not (Test-Path $sigPath)) {
+            throw "Updater signature not found at $sigPath"
+          }
+
+          $signature = (Get-Content -Raw $sigPath).Trim()
+          if (-not $signature) {
+            throw "Updater signature file is empty"
+          }
+
+          $outDir = "release-assets"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          $cleanExeName = "Andromeda-v$version-setup.exe"
+          $cleanExePath = Join-Path $outDir $cleanExeName
+          Copy-Item -Path $rawExe.FullName -Destination $cleanExePath -Force
+
+          $notes = @(
+            "### Что нового в Andromeda v$version (Windows + Android)",
+            "- **Упрощённая проверка микрофона (Windows + Android):** в блоке «Проверка микрофона (RNNoise AI + DSP)» оставлена единая акцентная зелёная кнопка **«Записать 7 сек»**, живой индикатор уровня, плашка «Тестовая запись готова (в памяти)» с кнопками «Повторить» / «Записать заново» и чекбокс «Слышать себя» с предупреждением о наушниках.",
+            "- **Чистый главный экран ожидания (Windows + Android):** нижняя панель управления (`ControlDock`) полностью убрана с экрана «Andromeda готова к звонкам» вместе с нижним отступом — панель появляется только внутри активного звонка или комнаты.",
+            "- **Компактный профиль и настройки сети (Windows + Android):** убрано поле прямой ссылки на аватар; вкладка сети показывает компактную карточку **«Состояние сети»** (релеи онлайн, средний пинг, статус TURN), а подробные списки релеев и параметры TURN скрыты под закрытым по умолчанию спойлером **«Расширенные настройки сети»**.",
+            "- **Гарантированное сохранение настроек при обновлениях (Windows + Android):** конфиг и ключи хранятся в постоянной папке `app_data_dir()` с атомарной записью через `.tmp`, автоматическим резервным снимком `config.json.bak`, защитой от перезаписи до гидратации и мгновенным сохранением перед OTA-обновлением.",
+            "- **Единый OTA-релиз (3 файла):** в релизе публикуются ровно 3 файла — `Andromeda-v$version-setup.exe`, `Andromeda-v$version.apk` и единый `latest.json` для автообновления Windows и Android."
+          ) -join "`n"
+
+          $manifest = [ordered]@{
+            version   = $version
+            notes     = $notes
+            pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{
+              "windows-x86_64"  = [ordered]@{
+                signature = $signature
+                url       = "https://github.com/$repo/releases/download/$tag/$cleanExeName"
+              }
+              "android-aarch64" = [ordered]@{
+                version   = $version
+                url       = "https://github.com/$repo/releases/download/$tag/Andromeda-v$version.apk"
+                signature = "android-apk-v$version"
+              }
+            }
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $manifestJson = $manifest | ConvertTo-Json -Depth 6
+          [System.IO.File]::WriteAllText((Join-Path $outDir "latest.json"), $manifestJson, $utf8NoBom)
+          [System.IO.File]::WriteAllText((Join-Path $outDir "release-notes.md"), $notes, $utf8NoBom)
+
+          Write-Output "Prepared clean assets:"
+          Get-ChildItem $outDir | Select-Object Name, Length
+
+      - name: Publish clean GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = Get-Content -Raw "client/package.json" | ConvertFrom-Json
+          $version = $pkg.version
+          $tag = "v$version"
+          $exeFile = "release-assets/Andromeda-v$version-setup.exe"
+          $manifestFile = "release-assets/latest.json"
+          $notesFile = "release-assets/release-notes.md"
+
+          $exists = $false
+          try {
+            gh release view $tag | Out-Null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release edit $tag --title "Andromeda $tag" --notes-file $notesFile --draft=false --prerelease=false
+            gh release upload $tag $exeFile $manifestFile --clobber
+          } else {
+            gh release create $tag $exeFile $manifestFile --title "Andromeda $tag" --notes-file $notesFile
+          }

@@ -33,6 +33,7 @@ import {
   focusMainWindow,
   getCurrentGame,
   isMainWindowForeground,
+  isTauriRuntime,
   loadPersistentAppConfig,
   loadPersistentAvatar,
   onGameActivityChanged,
@@ -278,6 +279,7 @@ interface AppStoreState {
   androidUpdateProgress: AndroidUpdateProgressPayload | null;
 
   initialized: boolean;
+  configHydrating: boolean;
   initializeApp: () => void;
 
   checkForUpdates: (silent?: boolean) => Promise<void>;
@@ -546,6 +548,7 @@ function syncAndroidForegroundCallIfNeeded(state: AppStoreState): void {
   });
 }
 let configPersistTimer: number | null = null;
+let diskConfigHydrated = !isTauriRuntime();
 let lastPersistedConfigRefs: {
   profile: UserProfile | null;
   friends: FriendEntry[];
@@ -560,7 +563,8 @@ let lastPersistedConfigRefs: {
 } | null = null;
 
 function buildPersistedConfigSnapshot(
-  state: AppStoreState
+  state: AppStoreState,
+  explicitLogout = false
 ): PersistedAppConfigSnapshot {
   return {
     profile: state.profile
@@ -591,13 +595,48 @@ function buildPersistedConfigSnapshot(
       unknown
     >,
     showGameActivity: state.showGameActivity,
+    ...(explicitLogout ? { explicitLogout: true } : {}),
   };
+}
+
+function flushPersistentAppConfigNow(
+  state: AppStoreState,
+  explicitLogout = false
+): Promise<void> {
+  if (!diskConfigHydrated && !explicitLogout) {
+    return Promise.resolve();
+  }
+  if (configPersistTimer !== null) {
+    window.clearTimeout(configPersistTimer);
+    configPersistTimer = null;
+  }
+  lastPersistedConfigRefs = {
+    profile: state.profile,
+    friends: state.friends,
+    audioSettings: state.audioSettings,
+    networkSettings: state.networkSettings,
+    streamConfig: state.streamConfig,
+    streamVolume: state.streamVolume,
+    peerVolumes: state.peerVolumes,
+    selfStatus: state.selfStatus,
+    overlaySettings: state.overlaySettings,
+    showGameActivity: state.showGameActivity,
+  };
+  return savePersistentAppConfig(
+    buildPersistedConfigSnapshot(state, explicitLogout)
+  );
 }
 
 function schedulePersistAppConfig(
   state: AppStoreState,
-  immediate = false
+  immediate = false,
+  explicitLogout = false
 ): void {
+  // Никогда не перезаписываем config.json на диске до завершения стартовой гидратации
+  if (!diskConfigHydrated && !explicitLogout) {
+    return;
+  }
+
   const prev = lastPersistedConfigRefs;
   if (
     !immediate &&
@@ -636,7 +675,9 @@ function schedulePersistAppConfig(
 
   const flush = () => {
     configPersistTimer = null;
-    void savePersistentAppConfig(buildPersistedConfigSnapshot(state));
+    void savePersistentAppConfig(
+      buildPersistedConfigSnapshot(state, explicitLogout)
+    );
   };
 
   if (immediate) {
@@ -654,165 +695,176 @@ async function hydratePersistentAppConfigOnStart(
       | ((s: AppStoreState) => Partial<AppStoreState>)
   ) => void
 ): Promise<void> {
-  const diskCfg = await loadPersistentAppConfig();
-  const current = get();
+  try {
+    const diskCfg = await loadPersistentAppConfig();
+    const current = get();
 
-  if (!diskCfg) {
-    // Первая миграция (например, обновление Android 1.1.2 -> 1.2.2):
-    // сохраняем все текущие данные из WebView в постоянный app_data_dir()/config.json
-    schedulePersistAppConfig(current, true);
-    return;
-  }
+    if (!diskCfg) {
+      // Первая миграция (например, обновление со старой версии):
+      // сохраняем все текущие данные из WebView в постоянный app_data_dir()/config.json
+      diskConfigHydrated = true;
+      set({ configHydrating: false });
+      schedulePersistAppConfig(current, true);
+      return;
+    }
 
-  // Восстанавливаем настройки (deep merge с дефолтами), если localStorage был очищен при обновлении
-  const hasLocalAudio = Boolean(localStorage.getItem(STORAGE_KEYS.audio));
-  const mergedAudio: AudioSettings = {
-    ...DEFAULT_AUDIO_SETTINGS,
-    ...((diskCfg.audioSettings ?? {}) as Partial<AudioSettings>),
-    ...(hasLocalAudio ? current.audioSettings : {}),
-  };
+    // Восстанавливаем настройки (deep merge с дефолтами), если localStorage был очищен при обновлении
+    const hasLocalAudio = Boolean(localStorage.getItem(STORAGE_KEYS.audio));
+    const mergedAudio: AudioSettings = {
+      ...DEFAULT_AUDIO_SETTINGS,
+      ...((diskCfg.audioSettings ?? {}) as Partial<AudioSettings>),
+      ...(hasLocalAudio ? current.audioSettings : {}),
+    };
 
-  const hasLocalNetwork = Boolean(localStorage.getItem(STORAGE_KEYS.network));
-  const diskNet = (diskCfg.networkSettings ?? {}) as Partial<NetworkSettings>;
-  const mergedNetwork: NetworkSettings = {
-    ...DEFAULT_NETWORK_SETTINGS,
-    ...diskNet,
-    ...(hasLocalNetwork ? current.networkSettings : {}),
-    relays:
-      hasLocalNetwork && current.networkSettings.relays.length > 0
-        ? current.networkSettings.relays
-        : Array.isArray(diskNet.relays) && diskNet.relays.length > 0
-          ? diskNet.relays
-          : [...DEFAULT_NOSTR_RELAYS],
-  };
+    const hasLocalNetwork = Boolean(localStorage.getItem(STORAGE_KEYS.network));
+    const diskNet = (diskCfg.networkSettings ?? {}) as Partial<NetworkSettings>;
+    const mergedNetwork: NetworkSettings = {
+      ...DEFAULT_NETWORK_SETTINGS,
+      ...diskNet,
+      ...(hasLocalNetwork ? current.networkSettings : {}),
+      relays:
+        hasLocalNetwork && current.networkSettings.relays.length > 0
+          ? current.networkSettings.relays
+          : Array.isArray(diskNet.relays) && diskNet.relays.length > 0
+            ? diskNet.relays
+            : [...DEFAULT_NOSTR_RELAYS],
+    };
 
-  const hasLocalStream = Boolean(localStorage.getItem(STORAGE_KEYS.stream));
-  const mergedStream = sanitizeStreamConfig({
-    ...DEFAULT_STREAM_CONFIG,
-    ...((diskCfg.streamConfig ?? {}) as Partial<StreamQualityConfig>),
-    ...(hasLocalStream ? current.streamConfig : {}),
-  });
+    const hasLocalStream = Boolean(localStorage.getItem(STORAGE_KEYS.stream));
+    const mergedStream = sanitizeStreamConfig({
+      ...DEFAULT_STREAM_CONFIG,
+      ...((diskCfg.streamConfig ?? {}) as Partial<StreamQualityConfig>),
+      ...(hasLocalStream ? current.streamConfig : {}),
+    });
 
-  const hasLocalOverlay = Boolean(localStorage.getItem(STORAGE_KEYS.overlay));
-  const mergedOverlay = sanitizeOverlaySettings({
-    ...((diskCfg.overlaySettings ?? {}) as Partial<OverlaySettings>),
-    ...(hasLocalOverlay ? current.overlaySettings : {}),
-  });
+    const hasLocalOverlay = Boolean(localStorage.getItem(STORAGE_KEYS.overlay));
+    const mergedOverlay = sanitizeOverlaySettings({
+      ...((diskCfg.overlaySettings ?? {}) as Partial<OverlaySettings>),
+      ...(hasLocalOverlay ? current.overlaySettings : {}),
+    });
 
-  const mergedPeerVolumes: Record<string, number> = {
-    ...(diskCfg.peerVolumes ?? {}),
-    ...current.peerVolumes,
-  };
+    const mergedPeerVolumes: Record<string, number> = {
+      ...(diskCfg.peerVolumes ?? {}),
+      ...current.peerVolumes,
+    };
 
-  const mergedStreamVolume =
-    localStorage.getItem(STORAGE_KEYS.streamVolume) !== null
-      ? current.streamVolume
-      : typeof diskCfg.streamVolume === "number"
-        ? diskCfg.streamVolume
-        : current.streamVolume;
+    const mergedStreamVolume =
+      localStorage.getItem(STORAGE_KEYS.streamVolume) !== null
+        ? current.streamVolume
+        : typeof diskCfg.streamVolume === "number"
+          ? diskCfg.streamVolume
+          : current.streamVolume;
 
-  const mergedSelfStatus: UserSelfStatus =
-    localStorage.getItem(STORAGE_KEYS.selfStatus) !== null
-      ? current.selfStatus
-      : diskCfg.selfStatus === "dnd" || diskCfg.selfStatus === "invisible"
-        ? diskCfg.selfStatus
-        : current.selfStatus;
+    const mergedSelfStatus: UserSelfStatus =
+      localStorage.getItem(STORAGE_KEYS.selfStatus) !== null
+        ? current.selfStatus
+        : diskCfg.selfStatus === "dnd" || diskCfg.selfStatus === "invisible"
+          ? diskCfg.selfStatus
+          : current.selfStatus;
 
-  const mergedShowGame =
-    localStorage.getItem(STORAGE_KEYS.showGameActivity) !== null
-      ? current.showGameActivity
-      : typeof diskCfg.showGameActivity === "boolean"
-        ? diskCfg.showGameActivity
-        : current.showGameActivity;
+    const mergedShowGame =
+      localStorage.getItem(STORAGE_KEYS.showGameActivity) !== null
+        ? current.showGameActivity
+        : typeof diskCfg.showGameActivity === "boolean"
+          ? diskCfg.showGameActivity
+          : current.showGameActivity;
 
-  // Профиль: если localStorage пустой (например, после очистки кэша WebView), восстанавливаем из app_data_dir()
-  let restoredProfile: UserProfile | null = current.profile;
-  let profileRestoredFromDisk = false;
-  if (!restoredProfile && diskCfg.profile && typeof diskCfg.profile === "object") {
-    const candidate = ensureProfileKeys(
-      diskCfg.profile as Partial<UserProfile>
+    // Профиль: если localStorage пустой (например, после очистки кэша WebView), восстанавливаем из app_data_dir()
+    let restoredProfile: UserProfile | null = current.profile;
+    let profileRestoredFromDisk = false;
+    if (!restoredProfile && diskCfg.profile && typeof diskCfg.profile === "object") {
+      const candidate = ensureProfileKeys(
+        diskCfg.profile as Partial<UserProfile>
+      );
+      if (candidate) {
+        restoredProfile = candidate;
+        profileRestoredFromDisk = true;
+        writeStorage(STORAGE_KEYS.profile, candidate);
+      }
+    }
+
+    // Друзья: объединяем список из localStorage и app_data_dir() без дубликатов
+    const mergedFriends: FriendEntry[] = [...current.friends];
+    if (Array.isArray(diskCfg.friends)) {
+      for (const raw of diskCfg.friends) {
+        const uid = typeof raw.userId === "string" ? raw.userId.trim() : "";
+        if (!uid) continue;
+        if (mergedFriends.some((f) => sameId(f.userId, uid))) continue;
+        mergedFriends.push({
+          userId: uid,
+          nickname:
+            typeof raw.nickname === "string" && raw.nickname.trim()
+              ? raw.nickname
+              : uid.split("#")[0] || uid,
+          avatarColor:
+            typeof raw.avatarColor === "string" ? raw.avatarColor : "#3b82f6",
+          avatarUrl: typeof raw.avatarUrl === "string" ? raw.avatarUrl : undefined,
+          about: typeof raw.about === "string" ? raw.about : undefined,
+          nostrPubkey:
+            typeof raw.nostrPubkey === "string" ? raw.nostrPubkey : undefined,
+          status: "offline",
+          roomId: null,
+          known: Boolean(raw.known),
+          lastSeenAt: typeof raw.lastSeenAt === "number" ? raw.lastSeenAt : null,
+          volume: typeof raw.volume === "number" ? raw.volume : 100,
+        });
+      }
+    }
+
+    writeStorage(STORAGE_KEYS.audio, mergedAudio);
+    writeStorage(STORAGE_KEYS.network, mergedNetwork);
+    writeStorage(STORAGE_KEYS.stream, mergedStream);
+    writeStorage(STORAGE_KEYS.overlay, mergedOverlay);
+    writeStorage(STORAGE_KEYS.peerVolumes, mergedPeerVolumes);
+    writeStorage(STORAGE_KEYS.streamVolume, mergedStreamVolume);
+    writeStorage(STORAGE_KEYS.selfStatus, mergedSelfStatus);
+    writeStorage(STORAGE_KEYS.showGameActivity, mergedShowGame);
+    if (mergedFriends.length > 0) {
+      writeStorage(STORAGE_KEYS.friends, mergedFriends);
+    }
+
+    diskConfigHydrated = true;
+    set({
+      configHydrating: false,
+      profile: restoredProfile,
+      friends: mergedFriends,
+      audioSettings: mergedAudio,
+      networkSettings: mergedNetwork,
+      streamConfig: mergedStream,
+      streamVolume: mergedStreamVolume,
+      peerVolumes: mergedPeerVolumes,
+      selfStatus: mergedSelfStatus,
+      overlaySettings: mergedOverlay,
+      showGameActivity: mergedShowGame,
+    });
+
+    audioEngine.hydratePeerVolumes(mergedPeerVolumes);
+    audioEngine.setStreamVolume(mergedStreamVolume);
+    audioEngine.updateSettings(mergedAudio);
+    soundFX.setUiSoundSettings(
+      mergedAudio.uiSoundsVolume,
+      mergedAudio.uiSoundsMuted
     );
-    if (candidate) {
-      restoredProfile = candidate;
-      profileRestoredFromDisk = true;
-      writeStorage(STORAGE_KEYS.profile, candidate);
+
+    if (profileRestoredFromDisk && restoredProfile) {
+      configureMeshForProfile(restoredProfile, get, set);
+      nostrSignaling.start(
+        restoredProfile,
+        mergedNetwork.relays,
+        mergedFriends,
+        resolvePublishedPresence(mergedSelfStatus, get().activeRoomId),
+        { skipInitialProfilePublish: !restoredProfile.avatarUrl }
+      );
+      void hydratePersistentAvatarOnStart(restoredProfile, get, set);
+    }
+
+    schedulePersistAppConfig(get(), true);
+  } finally {
+    diskConfigHydrated = true;
+    if (get().configHydrating) {
+      set({ configHydrating: false });
     }
   }
-
-  // Друзья: объединяем список из localStorage и app_data_dir() без дубликатов
-  const mergedFriends: FriendEntry[] = [...current.friends];
-  if (Array.isArray(diskCfg.friends)) {
-    for (const raw of diskCfg.friends) {
-      const uid = typeof raw.userId === "string" ? raw.userId.trim() : "";
-      if (!uid) continue;
-      if (mergedFriends.some((f) => sameId(f.userId, uid))) continue;
-      mergedFriends.push({
-        userId: uid,
-        nickname:
-          typeof raw.nickname === "string" && raw.nickname.trim()
-            ? raw.nickname
-            : uid.split("#")[0] || uid,
-        avatarColor:
-          typeof raw.avatarColor === "string" ? raw.avatarColor : "#3b82f6",
-        avatarUrl: typeof raw.avatarUrl === "string" ? raw.avatarUrl : undefined,
-        about: typeof raw.about === "string" ? raw.about : undefined,
-        nostrPubkey:
-          typeof raw.nostrPubkey === "string" ? raw.nostrPubkey : undefined,
-        status: "offline",
-        roomId: null,
-        known: Boolean(raw.known),
-        lastSeenAt: typeof raw.lastSeenAt === "number" ? raw.lastSeenAt : null,
-        volume: typeof raw.volume === "number" ? raw.volume : 100,
-      });
-    }
-  }
-
-  writeStorage(STORAGE_KEYS.audio, mergedAudio);
-  writeStorage(STORAGE_KEYS.network, mergedNetwork);
-  writeStorage(STORAGE_KEYS.stream, mergedStream);
-  writeStorage(STORAGE_KEYS.overlay, mergedOverlay);
-  writeStorage(STORAGE_KEYS.peerVolumes, mergedPeerVolumes);
-  writeStorage(STORAGE_KEYS.streamVolume, mergedStreamVolume);
-  writeStorage(STORAGE_KEYS.selfStatus, mergedSelfStatus);
-  writeStorage(STORAGE_KEYS.showGameActivity, mergedShowGame);
-  if (mergedFriends.length > 0) {
-    writeStorage(STORAGE_KEYS.friends, mergedFriends);
-  }
-
-  set({
-    profile: restoredProfile,
-    friends: mergedFriends,
-    audioSettings: mergedAudio,
-    networkSettings: mergedNetwork,
-    streamConfig: mergedStream,
-    streamVolume: mergedStreamVolume,
-    peerVolumes: mergedPeerVolumes,
-    selfStatus: mergedSelfStatus,
-    overlaySettings: mergedOverlay,
-    showGameActivity: mergedShowGame,
-  });
-
-  audioEngine.hydratePeerVolumes(mergedPeerVolumes);
-  audioEngine.setStreamVolume(mergedStreamVolume);
-  audioEngine.updateSettings(mergedAudio);
-  soundFX.setUiSoundSettings(
-    mergedAudio.uiSoundsVolume,
-    mergedAudio.uiSoundsMuted
-  );
-
-  if (profileRestoredFromDisk && restoredProfile) {
-    configureMeshForProfile(restoredProfile, get, set);
-    nostrSignaling.start(
-      restoredProfile,
-      mergedNetwork.relays,
-      mergedFriends,
-      resolvePublishedPresence(mergedSelfStatus, get().activeRoomId),
-      { skipInitialProfilePublish: !restoredProfile.avatarUrl }
-    );
-    void hydratePersistentAvatarOnStart(restoredProfile, get, set);
-  }
-
-  schedulePersistAppConfig(get(), true);
 }
 let lastOverlayConfigKey = "";
 let lastOverlayPayloadSig = "";
@@ -1085,6 +1137,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   androidUpdateProgress: null,
 
   initialized: false,
+  configHydrating: isTauriRuntime() && !initialProfile,
 
   initializeApp: () => {
     if (get().initialized) return;
@@ -1184,6 +1237,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         }
       }
       nostrSignaling.announceOfflineGracefully();
+      void flushPersistentAppConfigNow(get());
     };
     window.addEventListener("beforeunload", onBeforeUnload);
 
@@ -1198,6 +1252,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const onVisibilityChange = () => {
       if (document.hidden) {
         set({ mainWindowObscured: true });
+        void flushPersistentAppConfigNow(get());
       }
     };
     window.addEventListener("blur", onWindowBlur);
@@ -1335,9 +1390,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   completeOnboarding: (nickname, avatarColor) => {
     lastSelfProfileEventTs = 0;
+    diskConfigHydrated = true;
     const profile = generateUserProfile(nickname, avatarColor);
     writeStorage(STORAGE_KEYS.profile, profile);
-    set({ profile });
+    set({ profile, configHydrating: false });
 
     configureMeshForProfile(profile, get, set);
     nostrSignaling.start(
@@ -1347,6 +1403,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       resolvePublishedPresence(get().selfStatus, get().activeRoomId)
     );
 
+    schedulePersistAppConfig(get(), true);
     get().pushToast(`Готово! Ваш ID: ${profile.userId}`, "success");
   },
 
@@ -1365,10 +1422,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }
     }
 
+    diskConfigHydrated = true;
     writeStorage(STORAGE_KEYS.profile, profile);
     writeStorage(STORAGE_KEYS.friends, []);
     set({
       profile,
+      configHydrating: false,
       friends: [],
       messagesByChannel: {},
       unreadByChannel: {},
@@ -1385,6 +1444,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       { skipInitialProfilePublish: true }
     );
 
+    schedulePersistAppConfig(get(), true);
     get().pushToast(
       "Вход выполнен! Восстанавливаем профиль, аватар и контакты из Nostr...",
       "success"
@@ -1457,7 +1517,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       overlayTestSecondsLeft: 0,
     });
 
-    schedulePersistAppConfig(get(), true);
+    await flushPersistentAppConfigNow(get(), true);
     get().pushToast("Вы вышли из профиля Andromeda", "info");
   },
 
@@ -2351,6 +2411,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   installAndroidUpdate: () => {
     const release = get().androidUpdateRelease;
     if (!release) return;
+    void flushPersistentAppConfigNow(get());
     set({
       androidUpdateProgress: {
         phase: "downloading",
@@ -2458,6 +2519,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     });
 
     try {
+      await flushPersistentAppConfigNow(get());
       await downloadAndInstallUpdate(
         update,
         (progress) => {

@@ -22,6 +22,7 @@ import { useAppStore } from "./store/useAppStore";
 
 export function App() {
   const profile = useAppStore((s) => s.profile);
+  const configHydrating = useAppStore((s) => s.configHydrating);
   const friends = useAppStore((s) => s.friends);
   const activeRoomId = useAppStore((s) => s.activeRoomId);
   const connectionState = useAppStore((s) => s.connectionState);
@@ -57,7 +58,11 @@ export function App() {
 
       {!profile ? (
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
-          <OnboardingModal />
+          {configHydrating ? (
+            <div className="flex flex-1 items-center justify-center bg-[#0d0f12]" />
+          ) : (
+            <OnboardingModal />
+          )}
         </div>
       ) : (
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
@@ -69,13 +74,13 @@ export function App() {
               {/* Левая панель 240px (неизменная десктопная вёрстка >= 768px) */}
               <Sidebar />
 
-              {/* Центральная зона + сворачиваемый чат + нижний док */}
+              {/* Центральная зона + сворачиваемый чат + нижний док (только в активном звонке) */}
               <div className="flex min-w-0 flex-1 flex-col">
                 <div className="flex min-h-0 flex-1 overflow-hidden">
                   <CallStage />
                   <ChatPanel />
                 </div>
-                <ControlDock />
+                {activeRoomId && <ControlDock />}
               </div>
             </>
           )}
@@ -108,7 +113,9 @@ export function App() {
               className={`pointer-events-none fixed z-50 flex flex-col gap-2 ${
                 isMobileViewport
                   ? "left-3 right-3 top-3 safe-area-top items-stretch"
-                  : "bottom-20 right-5"
+                  : activeRoomId
+                    ? "bottom-20 right-5"
+                    : "bottom-5 right-5"
               }`}
             >
               {toasts.map((t) => (
