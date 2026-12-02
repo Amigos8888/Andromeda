@@ -1,5 +1,6 @@
 import {
   memo,
+  startTransition,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -37,7 +38,7 @@ import { isAndroidPlatform } from "../features/mobile/platform";
 import { CreatorBadge } from "../features/profile/CreatorBadge";
 import { openExternalUrl } from "../services/tauriBridge";
 import { useAppStore } from "../store/useAppStore";
-import type { ChatAttachment } from "../types/app";
+import type { ChatAttachment, ChatMessage } from "../types/app";
 import {
   copyTextToClipboard,
   parseMessageTextSegments,
@@ -59,10 +60,221 @@ interface MessageContextMenuState {
   linkUrl: string | null;
 }
 
-const INITIAL_VISIBLE_MESSAGES = 40;
-const LOAD_MORE_STEP = 40;
+const EMPTY_MESSAGES: ChatMessage[] = [];
+const FIRST_FRAME_MESSAGES = 16;
+const INITIAL_VISIBLE_MESSAGES = 50;
+const LOAD_MORE_STEP = 50;
 const LONG_PRESS_DELAY_MS = 500;
 const LONG_PRESS_MOVE_LIMIT_PX = 10;
+
+interface ChatMessageRowProps {
+  msg: ChatMessage;
+  isSelf: boolean;
+  displayNickname: string;
+  displayColor: string;
+  resolvedAvatarUrl: string | undefined;
+  mobileFullscreen: boolean;
+  useNativeAndroidSave: boolean;
+  savingProgress: number | undefined;
+  onOpenLightbox: (url: string) => void;
+  onAndroidDownload: (att: ChatAttachment) => void;
+  onBubbleContextMenu: (
+    e: ReactMouseEvent<HTMLDivElement>,
+    msgText: string
+  ) => void;
+  onBubbleTouchStart: (
+    e: ReactTouchEvent<HTMLDivElement>,
+    msgText: string
+  ) => void;
+  onBubbleTouchMove: (e: ReactTouchEvent<HTMLDivElement>) => void;
+  onCancelLongPress: () => void;
+}
+
+const ChatMessageRow = memo(function ChatMessageRow({
+  msg,
+  isSelf,
+  displayNickname,
+  displayColor,
+  resolvedAvatarUrl,
+  mobileFullscreen,
+  useNativeAndroidSave,
+  savingProgress,
+  onOpenLightbox,
+  onAndroidDownload,
+  onBubbleContextMenu,
+  onBubbleTouchStart,
+  onBubbleTouchMove,
+  onCancelLongPress,
+}: ChatMessageRowProps) {
+  if (msg.callLog) {
+    const isMissed =
+      msg.callLog.outcome === "missed" || msg.callLog.outcome === "declined";
+    return (
+      <div className="flex items-center justify-center py-0.5">
+        <div
+          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] ${
+            isMissed
+              ? "border-red-500/25 bg-red-500/10 text-red-300"
+              : "border-white/[0.08] bg-white/[0.03] text-zinc-300"
+          }`}
+        >
+          {isMissed ? (
+            <PhoneMissed className="h-3.5 w-3.5 shrink-0 text-red-400" />
+          ) : msg.callLog.direction === "incoming" ? (
+            <PhoneIncoming className="h-3.5 w-3.5 shrink-0 text-[#10b981]" />
+          ) : (
+            <PhoneOutgoing className="h-3.5 w-3.5 shrink-0 text-[#3b82f6]" />
+          )}
+          <span>{msg.text}</span>
+          <span className="text-[10px] text-zinc-500">
+            · {formatTimeShort(msg.timestamp)}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  const att = msg.attachment;
+  const isImage = att?.mimeType.startsWith("image/");
+
+  return (
+    <div
+      className={`flex items-end gap-2 ${
+        isSelf ? "flex-row-reverse" : "flex-row"
+      }`}
+    >
+      <UserAvatar
+        nickname={displayNickname}
+        avatarColor={displayColor}
+        avatarUrl={resolvedAvatarUrl}
+        className="h-6 w-6 text-[10px]"
+      />
+
+      <div
+        className={`flex min-w-0 flex-col ${
+          isSelf ? "items-end" : "items-start"
+        }`}
+      >
+        <div className="mb-1 flex items-center gap-1.5 px-1 text-[10px] text-zinc-500">
+          <span
+            className="font-medium"
+            style={{ color: isSelf ? "#93c5fd" : msg.senderColor }}
+          >
+            {isSelf ? "Вы" : msg.senderName}
+          </span>
+          <span>{formatTimeShort(msg.timestamp)}</span>
+        </div>
+
+        <div
+          onContextMenu={(e) => onBubbleContextMenu(e, msg.text)}
+          onTouchStart={(e) => onBubbleTouchStart(e, msg.text)}
+          onTouchMove={onBubbleTouchMove}
+          onTouchEnd={onCancelLongPress}
+          onTouchCancel={onCancelLongPress}
+          className={`${
+            mobileFullscreen ? "max-w-[82vw]" : "max-w-[235px]"
+          } rounded-2xl border px-3 py-2 text-xs leading-relaxed ${
+            isSelf
+              ? "border-[#3b82f6]/30 bg-[#3b82f6]/15 text-zinc-100"
+              : "border-white/[0.06] bg-[#0d0f12] text-zinc-200"
+          }`}
+        >
+          {msg.text && <MessageTextContent text={msg.text} />}
+
+          {att && (
+            <div className="space-y-1.5">
+              {isImage && att.url && att.status === "completed" ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (att.url) onOpenLightbox(att.url);
+                  }}
+                  className="block overflow-hidden rounded-lg border border-white/[0.08]"
+                >
+                  <img
+                    src={att.url}
+                    alt={att.name}
+                    loading="lazy"
+                    decoding="async"
+                    className="max-h-44 w-full object-cover transition hover:opacity-90"
+                  />
+                </button>
+              ) : (
+                <div className="flex items-center gap-2 rounded-lg bg-white/[0.04] p-2">
+                  <FileText className="h-4 w-4 shrink-0 text-[#3b82f6]" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-medium text-zinc-200">
+                      {att.name}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      {formatBytes(att.size)}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {att.status !== "completed" ? (
+                <div className="space-y-1">
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                    <div
+                      className={`h-full transition-all ${
+                        att.status === "failed"
+                          ? "bg-red-500"
+                          : "bg-[#10b981]"
+                      }`}
+                      style={{ width: `${att.progress}%` }}
+                    />
+                  </div>
+                  <div className="text-[10px] text-zinc-400">
+                    {att.status === "failed"
+                      ? "Ошибка передачи"
+                      : `${
+                          att.status === "sending" ? "Отправка" : "Загрузка"
+                        } ${att.progress}%`}
+                  </div>
+                </div>
+              ) : att.url ? (
+                useNativeAndroidSave ? (
+                  <button
+                    type="button"
+                    disabled={savingProgress !== undefined}
+                    onClick={() => onAndroidDownload(att)}
+                    className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-300 transition active:bg-blue-500/20 disabled:opacity-60"
+                  >
+                    {savingProgress !== undefined ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Сохранение {savingProgress}%
+                      </>
+                    ) : (
+                      <>
+                        <Download className="h-3.5 w-3.5" />
+                        Скачать ({formatBytes(att.size)})
+                      </>
+                    )}
+                  </button>
+                ) : (
+                  <a
+                    href={att.url}
+                    download={att.name}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-400 transition hover:text-blue-300"
+                  >
+                    <Download className="h-3 w-3" />
+                    Скачать ({formatBytes(att.size)})
+                  </a>
+                )
+              ) : (
+                <div className="text-[10px] text-zinc-500">
+                  Передано в P2P-сессии ({formatBytes(att.size)})
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
 
 const MessageTextContent = memo(function MessageTextContent({
   text,
@@ -207,7 +419,9 @@ export function ChatPanel({
   const participants = useAppStore((s) => s.participants);
   const chatOpen = useAppStore((s) => s.chatOpen);
   const activeChatChannel = useAppStore((s) => s.activeChatChannel);
-  const messagesByChannel = useAppStore((s) => s.messagesByChannel);
+  const messages = useAppStore(
+    (s) => s.messagesByChannel[s.activeChatChannel] ?? EMPTY_MESSAGES
+  );
   const dmReadyPeers = useAppStore((s) => s.dmReadyPeers);
   const dmConnectionState = useAppStore((s) => s.dmConnectionState);
   const connectionState = useAppStore((s) => s.connectionState);
@@ -222,7 +436,7 @@ export function ChatPanel({
 
   const [dragging, setDragging] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
-  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
+  const [visibleCount, setVisibleCount] = useState(FIRST_FRAME_MESSAGES);
   const [contextMenu, setContextMenu] =
     useState<MessageContextMenuState | null>(null);
   const [savingFileProgress, setSavingFileProgress] = useState<
@@ -243,59 +457,93 @@ export function ChatPanel({
 
   const useNativeAndroidSave = isAndroidPlatform() && hasNativeAndroidBridge();
 
-  const handleAndroidDownloadAttachment = async (att: ChatAttachment) => {
-    if (!att.url) return;
-    const now = Date.now();
-    const lastClick = downloadDebounceRef.current[att.fileId] ?? 0;
-    if (
-      savingFileProgress[att.fileId] !== undefined ||
-      now - lastClick < 700
-    ) {
-      return;
-    }
-    downloadDebounceRef.current[att.fileId] = now;
-    setSavingFileProgress((prev) => ({ ...prev, [att.fileId]: 1 }));
-
-    try {
-      const res = await saveAttachmentToAndroidStorage({
-        blobUrl: att.url,
-        fileName: att.name,
-        mimeType: att.mimeType,
-        onProgress: (pct) => {
-          setSavingFileProgress((prev) =>
-            prev[att.fileId] === undefined
-              ? prev
-              : { ...prev, [att.fileId]: pct }
-          );
-        },
-      });
-      if (res.ok) {
-        pushToast(
-          res.savedLocation
-            ? `Сохранено в ${res.savedLocation}`
-            : `Файл «${att.name}» сохранён`,
-          "success"
-        );
-      } else {
-        pushToast(res.error || "Не удалось сохранить файл", "error");
+  const handleAndroidDownloadAttachment = useCallback(
+    async (att: ChatAttachment) => {
+      if (!att.url) return;
+      const now = Date.now();
+      const lastClick = downloadDebounceRef.current[att.fileId] ?? 0;
+      if (now - lastClick < 700) {
+        return;
       }
-    } finally {
-      setSavingFileProgress((prev) => {
-        const next = { ...prev };
-        delete next[att.fileId];
-        return next;
-      });
+      downloadDebounceRef.current[att.fileId] = now;
+      setSavingFileProgress((prev) =>
+        prev[att.fileId] !== undefined ? prev : { ...prev, [att.fileId]: 1 }
+      );
+
+      try {
+        const res = await saveAttachmentToAndroidStorage({
+          blobUrl: att.url,
+          fileName: att.name,
+          mimeType: att.mimeType,
+          onProgress: (pct) => {
+            setSavingFileProgress((prev) =>
+              prev[att.fileId] === undefined
+                ? prev
+                : { ...prev, [att.fileId]: pct }
+            );
+          },
+        });
+        if (res.ok) {
+          pushToast(
+            res.savedLocation
+              ? `Сохранено в ${res.savedLocation}`
+              : `Файл «${att.name}» сохранён`,
+            "success"
+          );
+        } else {
+          pushToast(res.error || "Не удалось сохранить файл", "error");
+        }
+      } finally {
+        setSavingFileProgress((prev) => {
+          const next = { ...prev };
+          delete next[att.fileId];
+          return next;
+        });
+      }
+    },
+    [pushToast]
+  );
+
+  const handleAndroidDownloadSync = useCallback(
+    (att: ChatAttachment) => {
+      void handleAndroidDownloadAttachment(att);
+    },
+    [handleAndroidDownloadAttachment]
+  );
+
+  const handleOpenLightbox = useCallback((url: string) => {
+    setLightboxUrl(url);
+  }, []);
+
+  // O(1) карта аватаров участников и друзей (вместо O(N*M) поиска на каждом сообщении)
+  const avatarBySenderNorm = useMemo(() => {
+    const map = new Map<string, string | undefined>();
+    for (const f of friends) {
+      map.set(f.userId.trim().toLowerCase(), f.avatarUrl);
     }
-  };
+    for (const p of participants) {
+      map.set(p.userId.trim().toLowerCase(), p.avatarUrl);
+    }
+    return map;
+  }, [friends, participants]);
 
-  const messages = messagesByChannel[activeChatChannel] ?? [];
-
-  // Сбрасываем окно рендера и контекстное меню при переключении канала
+  // Двухфазное открытие панели (< 16 мс): 1-й кадр рендерит последние 16 сообщений,
+  // на следующем rAF через startTransition плавно раскрывает до 50 без фриза главного потока
   useEffect(() => {
-    setVisibleCount(INITIAL_VISIBLE_MESSAGES);
     pendingScrollAnchorRef.current = null;
     setContextMenu(null);
-  }, [activeChatChannel]);
+    if (!chatOpen && !mobileFullscreen) {
+      setVisibleCount(FIRST_FRAME_MESSAGES);
+      return;
+    }
+    setVisibleCount(FIRST_FRAME_MESSAGES);
+    const rafId = window.requestAnimationFrame(() => {
+      startTransition(() => {
+        setVisibleCount((prev) => Math.max(prev, INITIAL_VISIBLE_MESSAGES));
+      });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeChatChannel, chatOpen, mobileFullscreen]);
 
   const cancelLongPress = useCallback(() => {
     if (longPressTimerRef.current !== null) {
@@ -493,7 +741,10 @@ export function ChatPanel({
         !container ||
         container.scrollHeight - container.scrollTop - container.clientHeight < 140;
       if (isSelfLatest || nearBottom) {
-        endRef.current?.scrollIntoView({ behavior: "smooth" });
+        const rafId = window.requestAnimationFrame(() => {
+          endRef.current?.scrollIntoView({ behavior: "smooth" });
+        });
+        return () => window.cancelAnimationFrame(rafId);
       }
     }
     return undefined;
@@ -544,6 +795,7 @@ export function ChatPanel({
         }}
         onDragLeave={() => setDragging(false)}
         onDrop={handleDrop}
+        style={{ contain: "layout style" }}
         className={`relative flex flex-col bg-[#14171c] ${
           mobileFullscreen
             ? "min-h-0 w-full flex-1"
@@ -716,6 +968,7 @@ export function ChatPanel({
         {/* Сообщения */}
         <div
           ref={scrollContainerRef}
+          style={{ contain: "layout style" }}
           onScroll={(e) => {
             if (contextMenu) {
               setContextMenu(null);
@@ -748,195 +1001,45 @@ export function ChatPanel({
                 </div>
               )}
               {visibleMessages.map((msg) => {
-              if (msg.callLog) {
-                const isMissed =
-                  msg.callLog.outcome === "missed" ||
-                  msg.callLog.outcome === "declined";
-                return (
-                  <div
-                    key={msg.id}
-                    className="flex items-center justify-center py-0.5"
-                  >
-                    <div
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] ${
-                        isMissed
-                          ? "border-red-500/25 bg-red-500/10 text-red-300"
-                          : "border-white/[0.08] bg-white/[0.03] text-zinc-300"
-                      }`}
-                    >
-                      {isMissed ? (
-                        <PhoneMissed className="h-3.5 w-3.5 shrink-0 text-red-400" />
-                      ) : msg.callLog.direction === "incoming" ? (
-                        <PhoneIncoming className="h-3.5 w-3.5 shrink-0 text-[#10b981]" />
-                      ) : (
-                        <PhoneOutgoing className="h-3.5 w-3.5 shrink-0 text-[#3b82f6]" />
-                      )}
-                      <span>{msg.text}</span>
-                      <span className="text-[10px] text-zinc-500">
-                        · {formatTimeShort(msg.timestamp)}
-                      </span>
-                    </div>
-                  </div>
-                );
-              }
-
-              const isSelf = msg.senderId === profile?.userId;
-              const att = msg.attachment;
-              const isImage = att?.mimeType.startsWith("image/");
-              const senderNorm = msg.senderId.trim().toLowerCase();
-              const liveParticipant = participants.find(
-                (p) => p.userId.trim().toLowerCase() === senderNorm
-              );
-              const liveFriend = friends.find(
-                (f) => f.userId.trim().toLowerCase() === senderNorm
-              );
-              const resolvedAvatarUrl = isSelf
-                ? profile?.avatarUrl
-                : liveParticipant
-                  ? liveParticipant.avatarUrl
-                  : liveFriend
-                    ? liveFriend.avatarUrl
+                const isSelf = msg.senderId === profile?.userId;
+                const senderNorm = msg.senderId.trim().toLowerCase();
+                const resolvedAvatarUrl = isSelf
+                  ? profile?.avatarUrl
+                  : avatarBySenderNorm.has(senderNorm)
+                    ? avatarBySenderNorm.get(senderNorm)
                     : msg.senderAvatarUrl;
-
-              return (
-                <div
-                  key={msg.id}
-                  className={`flex items-end gap-2 ${
-                    isSelf ? "flex-row-reverse" : "flex-row"
-                  }`}
-                >
-                  <UserAvatar
-                    nickname={isSelf ? (profile?.nickname ?? msg.senderName) : msg.senderName}
-                    avatarColor={isSelf ? (profile?.avatarColor ?? msg.senderColor) : msg.senderColor}
-                    avatarUrl={resolvedAvatarUrl}
-                    className="h-6 w-6 text-[10px]"
+                return (
+                  <ChatMessageRow
+                    key={msg.id}
+                    msg={msg}
+                    isSelf={isSelf}
+                    displayNickname={
+                      isSelf
+                        ? (profile?.nickname ?? msg.senderName)
+                        : msg.senderName
+                    }
+                    displayColor={
+                      isSelf
+                        ? (profile?.avatarColor ?? msg.senderColor)
+                        : msg.senderColor
+                    }
+                    resolvedAvatarUrl={resolvedAvatarUrl}
+                    mobileFullscreen={mobileFullscreen}
+                    useNativeAndroidSave={useNativeAndroidSave}
+                    savingProgress={
+                      msg.attachment
+                        ? savingFileProgress[msg.attachment.fileId]
+                        : undefined
+                    }
+                    onOpenLightbox={handleOpenLightbox}
+                    onAndroidDownload={handleAndroidDownloadSync}
+                    onBubbleContextMenu={handleBubbleContextMenu}
+                    onBubbleTouchStart={handleBubbleTouchStart}
+                    onBubbleTouchMove={handleBubbleTouchMove}
+                    onCancelLongPress={cancelLongPress}
                   />
-
-                  <div
-                    className={`flex min-w-0 flex-col ${
-                      isSelf ? "items-end" : "items-start"
-                    }`}
-                  >
-                    <div className="mb-1 flex items-center gap-1.5 px-1 text-[10px] text-zinc-500">
-                      <span
-                        className="font-medium"
-                        style={{ color: isSelf ? "#93c5fd" : msg.senderColor }}
-                      >
-                        {isSelf ? "Вы" : msg.senderName}
-                      </span>
-                      <span>{formatTimeShort(msg.timestamp)}</span>
-                    </div>
-
-                    <div
-                      onContextMenu={(e) => handleBubbleContextMenu(e, msg.text)}
-                      onTouchStart={(e) => handleBubbleTouchStart(e, msg.text)}
-                      onTouchMove={handleBubbleTouchMove}
-                      onTouchEnd={cancelLongPress}
-                      onTouchCancel={cancelLongPress}
-                      className={`${
-                        mobileFullscreen ? "max-w-[82vw]" : "max-w-[235px]"
-                      } rounded-2xl border px-3 py-2 text-xs leading-relaxed ${
-                        isSelf
-                          ? "border-[#3b82f6]/30 bg-[#3b82f6]/15 text-zinc-100"
-                          : "border-white/[0.06] bg-[#0d0f12] text-zinc-200"
-                      }`}
-                    >
-                    {msg.text && <MessageTextContent text={msg.text} />}
-
-                    {att && (
-                      <div className="space-y-1.5">
-                        {isImage && att.url && att.status === "completed" ? (
-                          <button
-                            type="button"
-                            onClick={() => setLightboxUrl(att.url ?? null)}
-                            className="block overflow-hidden rounded-lg border border-white/[0.08]"
-                          >
-                            <img
-                              src={att.url}
-                              alt={att.name}
-                              loading="lazy"
-                              decoding="async"
-                              className="max-h-44 w-full object-cover transition hover:opacity-90"
-                            />
-                          </button>
-                        ) : (
-                          <div className="flex items-center gap-2 rounded-lg bg-white/[0.04] p-2">
-                            <FileText className="h-4 w-4 shrink-0 text-[#3b82f6]" />
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate font-medium text-zinc-200">
-                                {att.name}
-                              </div>
-                              <div className="text-[10px] text-zinc-500">
-                                {formatBytes(att.size)}
-                              </div>
-                            </div>
-                          </div>
-                        )}
-
-                        {att.status !== "completed" ? (
-                          <div className="space-y-1">
-                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
-                              <div
-                                className={`h-full transition-all ${
-                                  att.status === "failed"
-                                    ? "bg-red-500"
-                                    : "bg-[#10b981]"
-                                }`}
-                                style={{ width: `${att.progress}%` }}
-                              />
-                            </div>
-                            <div className="text-[10px] text-zinc-400">
-                              {att.status === "failed"
-                                ? "Ошибка передачи"
-                                : `${
-                                    att.status === "sending"
-                                      ? "Отправка"
-                                      : "Загрузка"
-                                  } ${att.progress}%`}
-                            </div>
-                          </div>
-                        ) : att.url ? (
-                          useNativeAndroidSave ? (
-                            <button
-                              type="button"
-                              disabled={savingFileProgress[att.fileId] !== undefined}
-                              onClick={() => void handleAndroidDownloadAttachment(att)}
-                              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-300 transition active:bg-blue-500/20 disabled:opacity-60"
-                            >
-                              {savingFileProgress[att.fileId] !== undefined ? (
-                                <>
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  Сохранение {savingFileProgress[att.fileId]}%
-                                </>
-                              ) : (
-                                <>
-                                  <Download className="h-3.5 w-3.5" />
-                                  Скачать ({formatBytes(att.size)})
-                                </>
-                              )}
-                            </button>
-                          ) : (
-                            <a
-                              href={att.url}
-                              download={att.name}
-                              className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-400 transition hover:text-blue-300"
-                            >
-                              <Download className="h-3 w-3" />
-                              Скачать ({formatBytes(att.size)})
-                            </a>
-                          )
-                        ) : (
-                          <div className="text-[10px] text-zinc-500">
-                            Передано в P2P-сессии ({formatBytes(att.size)})
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-              );
-            })}
+                );
+              })}
             </>
           )}
           <div ref={endRef} />

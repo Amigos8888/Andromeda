@@ -13,6 +13,7 @@ mod performance;
 mod ptt;
 mod state;
 mod storage;
+mod system_audio;
 mod tray;
 
 use capture::CaptureSourcesResponse;
@@ -23,6 +24,7 @@ use serde::Serialize;
 use state::AppRuntimeState;
 use std::sync::{atomic::Ordering, Arc};
 use storage::{PersistedAppConfig, PersistentAvatarRecord, PersistentAvatarSavePayload};
+use system_audio::SystemAudioStartInfo;
 use tauri::{AppHandle, State};
 
 #[cfg(not(target_os = "android"))]
@@ -221,8 +223,23 @@ fn append_diagnostic_event(app: AppHandle, entry: serde_json::Value) -> Result<(
 }
 
 #[tauri::command]
-fn export_black_box_zip(app: AppHandle, label: Option<String>) -> Result<String, String> {
-    diagnostics::export_black_box_zip(&app, label)
+async fn export_black_box_zip(app: AppHandle, label: Option<String>) -> Result<String, String> {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        diagnostics::export_black_box_zip(&app_clone, label)
+    })
+    .await
+    .map_err(|err| format!("Ошибка фоновой упаковки чёрного ящика: {err}"))?
+}
+
+#[tauri::command]
+fn start_system_audio_loopback(app: AppHandle) -> Result<SystemAudioStartInfo, String> {
+    system_audio::start_system_audio_loopback(app)
+}
+
+#[tauri::command]
+fn stop_system_audio_loopback() -> bool {
+    system_audio::stop_system_audio_loopback()
 }
 
 #[tauri::command]
@@ -349,6 +366,7 @@ pub fn run() {
                         }
                     }
                     WindowEvent::Destroyed => {
+                        let _ = system_audio::stop_system_audio_loopback();
                         overlay::close_overlay_window(window.app_handle());
                         incoming_call::close_incoming_call_window(window.app_handle());
                     }
@@ -392,6 +410,8 @@ pub fn run() {
             get_hardware_profile,
             append_diagnostic_event,
             export_black_box_zip,
+            start_system_audio_loopback,
+            stop_system_audio_loopback,
             open_external_url,
         ])
         .run(tauri::generate_context!());

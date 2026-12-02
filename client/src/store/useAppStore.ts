@@ -3664,6 +3664,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   installAndroidUpdate: () => {
     const release = get().androidUpdateRelease;
     if (!release) return;
+    // Перед установкой APK корректно завершаем активный звонок, чтобы у собеседника не зависал ICE
+    if (get().activeRoomId) {
+      get().leaveCall();
+    }
     void flushPersistentAppConfigNow(get());
     set({
       androidUpdateProgress: {
@@ -3782,12 +3786,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             updateTotalBytes: progress.totalBytes,
           });
         },
-        () => {
-          // Корректно закрываем активный звонок и объявляем статус offline перед перезапуском
-          if (get().activeRoomId) {
+        async () => {
+          // Корректно закрываем активный звонок (room_leave + закрытие PeerConnection) и объявляем offline
+          // ДО запуска NSIS-установщика, давая 350 мс на отправку фреймов WebSocket по сети
+          const hadCall = Boolean(get().activeRoomId);
+          if (hadCall) {
             get().leaveCall();
           }
           nostrSignaling.announceOfflineGracefully();
+          schedulePersistHistory(get(), true);
+          await flushPersistentAppConfigNow(get());
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, hadCall ? 350 : 120);
+          });
         }
       );
     } catch (err) {

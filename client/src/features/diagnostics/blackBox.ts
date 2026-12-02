@@ -250,7 +250,7 @@ class BlackBoxDiagnostics {
   private lastLagReportAt = 0;
   private lastStreamDegradedAt = 0;
 
-  private appVersion = "1.3.6";
+  private appVersion = "1.3.7";
   private osTag: "windows" | "android" = "windows";
   private hwCompact = "initializing";
   private hardwareProfileEntry: Record<string, unknown> | null = null;
@@ -409,6 +409,30 @@ class BlackBoxDiagnostics {
       this.telemetryTimer = window.setInterval(() => {
         void this.collectAndWriteTelemetry();
       }, TELEMETRY_INTERVAL_MS);
+    } catch {
+      // Игнорируем
+    }
+  }
+
+  public clearActiveVideoTelemetry(): void {
+    try {
+      if (this.latestRtcSnapshot && this.latestRtcSnapshot.video) {
+        const { video: _unused, ...rest } = this.latestRtcSnapshot;
+        void _unused;
+        this.latestRtcSnapshot = rest;
+      }
+      for (const pc of Array.from(this.trackedPcs)) {
+        const prev = this.prevPcStats.get(pc);
+        if (prev) {
+          this.prevPcStats.set(pc, {
+            ...prev,
+            videoBytes: 0,
+            videoTs: 0,
+            framesDropped: 0,
+            lastFps: 0,
+          });
+        }
+      }
     } catch {
       // Игнорируем
     }
@@ -807,10 +831,46 @@ class BlackBoxDiagnostics {
       }
 
       let bestSnapshot: CompactRtcSnapshot | null = null;
+      let bestSnapshotScore = -1;
       const now = performance.now();
 
       for (const pc of Array.from(this.trackedPcs)) {
         try {
+          const hasLiveOutboundVideo = pc
+            .getSenders()
+            .some(
+              (s) =>
+                s.track &&
+                s.track.kind === "video" &&
+                s.track.readyState === "live"
+            );
+          const hasLiveInboundVideo = pc
+            .getReceivers()
+            .some(
+              (r) =>
+                r.track &&
+                r.track.kind === "video" &&
+                r.track.readyState === "live" &&
+                !r.track.muted
+            );
+          const hasLiveAudio =
+            pc
+              .getSenders()
+              .some(
+                (s) =>
+                  s.track &&
+                  s.track.kind === "audio" &&
+                  s.track.readyState === "live"
+              ) ||
+            pc
+              .getReceivers()
+              .some(
+                (r) =>
+                  r.track &&
+                  r.track.kind === "audio" &&
+                  r.track.readyState === "live"
+              );
+
           const stats = await pc.getStats();
           let candidateType: "host" | "srflx" | "relay" | "unknown" = "unknown";
           let rttMs = 0;
@@ -827,7 +887,10 @@ class BlackBoxDiagnostics {
           } = { value: "none" };
 
           const localCandidates = new Map<string, string>();
+          const remoteCandidates = new Map<string, string>();
+          let selectedPairId = "";
           let selectedPair: Record<string, unknown> | null = null;
+          let selectedPairScore = -1;
 
           stats.forEach((report: Record<string, unknown>) => {
             if (report.type === "local-candidate" && typeof report.id === "string") {
@@ -838,11 +901,42 @@ class BlackBoxDiagnostics {
                   : "unknown"
               );
             } else if (
-              report.type === "candidate-pair" &&
-              (report.selected === true || report.state === "succeeded")
+              report.type === "remote-candidate" &&
+              typeof report.id === "string"
             ) {
-              if (!selectedPair || report.selected === true) {
-                selectedPair = report;
+              remoteCandidates.set(
+                report.id,
+                typeof report.candidateType === "string"
+                  ? report.candidateType
+                  : "unknown"
+              );
+            } else if (
+              report.type === "transport" &&
+              typeof report.selectedCandidatePairId === "string" &&
+              report.selectedCandidatePairId.length > 0
+            ) {
+              selectedPairId = report.selectedCandidatePairId;
+            }
+          });
+
+          stats.forEach((report: Record<string, unknown>) => {
+            if (report.type === "candidate-pair") {
+              const isExact =
+                selectedPairId.length > 0 && report.id === selectedPairId;
+              const isSelected = report.selected === true;
+              const isNominated = report.nominated === true;
+              const isSucceeded = report.state === "succeeded";
+              if (isExact || isSelected || isNominated || isSucceeded) {
+                const pairScore =
+                  (isExact ? 1000 : 0) +
+                  (isSelected ? 400 : 0) +
+                  (isNominated ? 200 : 0) +
+                  (isSucceeded ? 100 : 0) +
+                  (typeof report.currentRoundTripTime === "number" ? 10 : 0);
+                if (pairScore > selectedPairScore) {
+                  selectedPairScore = pairScore;
+                  selectedPair = report;
+                }
               }
             } else if (
               report.type === "inbound-rtp" &&
@@ -857,7 +951,7 @@ class BlackBoxDiagnostics {
               packetsLost += Math.max(0, lost);
               packetsTotal += Math.max(0, lost) + Math.max(0, rec);
 
-              if (report.kind === "video") {
+              if (report.kind === "video" && hasLiveInboundVideo) {
                 videoWidth =
                   typeof report.frameWidth === "number"
                     ? report.frameWidth
@@ -883,7 +977,9 @@ class BlackBoxDiagnostics {
               }
             } else if (
               report.type === "outbound-rtp" &&
-              report.kind === "video"
+              report.kind === "video" &&
+              hasLiveOutboundVideo &&
+              report.active !== false
             ) {
               videoWidth =
                 typeof report.frameWidth === "number"
@@ -915,11 +1011,20 @@ class BlackBoxDiagnostics {
             if (typeof sp.currentRoundTripTime === "number") {
               rttMs = Math.round(sp.currentRoundTripTime * 1_000);
             }
-            if (typeof sp.localCandidateId === "string") {
-              candidateType = normalizeCandidateType(
-                localCandidates.get(sp.localCandidateId)
-              );
-            }
+            const localCand =
+              typeof sp.localCandidateId === "string"
+                ? normalizeCandidateType(localCandidates.get(sp.localCandidateId))
+                : "unknown";
+            const remoteCand =
+              typeof sp.remoteCandidateId === "string"
+                ? normalizeCandidateType(remoteCandidates.get(sp.remoteCandidateId))
+                : "unknown";
+            candidateType =
+              localCand === "relay" || remoteCand === "relay"
+                ? "relay"
+                : localCand !== "unknown"
+                  ? localCand
+                  : remoteCand;
           }
 
           const prev = this.prevPcStats.get(pc);
@@ -929,7 +1034,7 @@ class BlackBoxDiagnostics {
 
           if (prev) {
             const dtMs = videoTs - prev.videoTs;
-            if (dtMs > 200 && videoBytes >= prev.videoBytes) {
+            if (dtMs > 200 && videoBytes >= prev.videoBytes && prev.videoTs > 0) {
               bitrateKbps = Math.round(
                 ((videoBytes - prev.videoBytes) * 8) / dtMs
               );
@@ -942,17 +1047,20 @@ class BlackBoxDiagnostics {
             }
           }
 
+          const hasActiveVideoTrack = hasLiveOutboundVideo || hasLiveInboundVideo;
           this.prevPcStats.set(pc, {
-            videoBytes,
-            videoTs,
-            framesDropped,
+            videoBytes: hasActiveVideoTrack ? videoBytes : 0,
+            videoTs: hasActiveVideoTrack ? videoTs : 0,
+            framesDropped: hasActiveVideoTrack ? framesDropped : 0,
             packetsLost,
             packetsTotal,
-            lastFps: videoFps,
+            lastFps: hasActiveVideoTrack ? videoFps : 0,
           });
 
           const qualityReason = qualityReasonRef.value;
-          const hasVideo = videoWidth > 0 || videoFps > 0 || bitrateKbps > 0;
+          const hasVideo =
+            hasActiveVideoTrack &&
+            (videoWidth > 0 || videoFps > 0 || bitrateKbps > 0);
           const snapshot: CompactRtcSnapshot = {
             iceState: pc.iceConnectionState,
             candidateType,
@@ -971,8 +1079,19 @@ class BlackBoxDiagnostics {
               : {}),
           };
 
-          if (!bestSnapshot || (hasVideo && !bestSnapshot.video)) {
+          const isConnectedIce =
+            pc.iceConnectionState === "connected" ||
+            pc.iceConnectionState === "completed";
+          const pcScore =
+            (hasVideo ? 1_000 : 0) +
+            (hasLiveAudio ? 400 : 0) +
+            (isConnectedIce ? 200 : 0) +
+            (candidateType !== "unknown" ? 50 : 0) +
+            (rttMs > 0 ? 20 : 0);
+
+          if (!bestSnapshot || pcScore > bestSnapshotScore) {
             bestSnapshot = snapshot;
+            bestSnapshotScore = pcScore;
           }
 
           // Автоматическая фиксация деградации стрима (STREAM_DEGRADED)
@@ -1184,6 +1303,39 @@ class BlackBoxDiagnostics {
     try {
       const snapshot = await this.telemetryCollector();
       if (!snapshot || (!snapshot.inCall && !snapshot.screenSharing)) return;
+
+      const hasAnyActiveVideo =
+        snapshot.screenSharing ||
+        snapshot.peers.some((p) => Boolean(p.inboundVideo || p.outboundVideo));
+      if (!hasAnyActiveVideo) {
+        this.clearActiveVideoTelemetry();
+      }
+
+      // Если latestRtcSnapshot ещё не успел обновиться для активного голосового звонка —
+      // синхронизируем iceState, candidateType и rttMs прямо из свежих peers[]
+      const activePeer =
+        snapshot.peers.find(
+          (p) => p.iceState === "connected" || p.iceState === "completed"
+        ) ?? snapshot.peers[0];
+      if (activePeer) {
+        const peerCand = normalizeCandidateType(activePeer.transportType);
+        if (
+          !this.latestRtcSnapshot ||
+          this.latestRtcSnapshot.iceState === "new" ||
+          (this.latestRtcSnapshot.candidateType === "unknown" &&
+            peerCand !== "unknown")
+        ) {
+          this.latestRtcSnapshot = {
+            iceState: activePeer.iceState,
+            candidateType: peerCand,
+            rttMs: activePeer.rttMs,
+            packetLossPct: this.latestRtcSnapshot?.packetLossPct ?? 0,
+            ...(hasAnyActiveVideo && this.latestRtcSnapshot?.video
+              ? { video: this.latestRtcSnapshot.video }
+              : {}),
+          };
+        }
+      }
 
       const anomalies: string[] = [];
       if (snapshot.audioContextState !== "running") {

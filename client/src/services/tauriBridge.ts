@@ -364,6 +364,48 @@ export async function onNotificationOpenChat(
   );
 }
 
+export interface SystemAudioPcmEvent {
+  pcmB64: string;
+  frames: number;
+  sampleRate: number;
+  channels: number;
+}
+
+export interface SystemAudioStartInfo {
+  sampleRate: number;
+  channels: number;
+  sourceSampleRate: number;
+  sourceChannels: number;
+}
+
+export async function startSystemAudioLoopback(): Promise<SystemAudioStartInfo | null> {
+  if (!isTauriRuntime() || isAndroidPlatform()) return null;
+  try {
+    return await invoke<SystemAudioStartInfo>("start_system_audio_loopback");
+  } catch (err) {
+    console.warn("[SystemAudio] WASAPI loopback start failed:", err);
+    return null;
+  }
+}
+
+export async function stopSystemAudioLoopback(): Promise<boolean> {
+  if (!isTauriRuntime() || isAndroidPlatform()) return false;
+  try {
+    return await invoke<boolean>("stop_system_audio_loopback");
+  } catch {
+    return false;
+  }
+}
+
+export async function onSystemAudioPcm(
+  handler: (payload: SystemAudioPcmEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime() || isAndroidPlatform()) return () => {};
+  return listen<SystemAudioPcmEvent>("system-audio-pcm", (event) =>
+    handler(event.payload)
+  );
+}
+
 /**
  * Открывает внешнюю HTTP(S)-ссылку в системном браузере по умолчанию
  * (Windows ShellExecuteW / Android ACTION_VIEW / web window.open).

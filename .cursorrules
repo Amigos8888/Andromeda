@@ -2,7 +2,7 @@
 
 > **ОБЯЗАТЕЛЬНО К ПРОЧТЕНИЮ ПЕРЕД КАЖДЫМ ЗАДАНИЕМ.**
 > Этот документ (и его точная копия `.cursorrules`) является единым источником правил для всех будущих сессий ИИ и разработчиков в репозитории `d:\sparta\`.
-> Актуальная версия реестра: **`v1.3.6`**.
+> Актуальная версия реестра: **`v1.3.7`**.
 
 ---
 
@@ -73,10 +73,10 @@
   - **Нейросетевое шумоподавление RNNoise AI (`@shiguredo/rnnoise-wasm`):** браузерный WebRTC `noiseSuppression` ВСЕГДА выключен (`noiseSuppression: false` в `getUserMedia` на Windows и Android, чтобы не дублировать шумодав). Вместо него работает локальный WASM `AudioWorkletNode` (`rnnoiseWorklet.ts` + `noiseSuppressor.ts`, 480 сэмплов @ 48 кГц с нулевыми аллокациями в `process()` и ресемплингом для устройств не 48 кГц) внутри единого мягкого студийного DSP-тракта (`High-Pass 80 Hz -> RNNoise AI -> Плавный Noise Gate: порог по умолчанию -58 dB, hold 400 мс, release 260 мс, гистерезис 4 dB, мягкий пол затухания 0.08 / -22 dB при активном RNNoise -> Мягкий компрессор -24 dB / knee 24 / ratio 2.5`), общего для звонка и `MicTestCard.tsx` (включая 7-секундную запись и воспроизведение в ОЗУ). При отсутствии `AudioWorklet`/WASM выполняется безопасный пропуск без фолбэка на браузерный WebRTC NS.
   - **Защита голоса в полноэкранных играх (`audioEngine.ts`):** во время звонка сохранять тихий keepalive-осциллятор (`20 Hz`, `0.00001`), 1-сек watchdog `AudioContext.state !== "running"`, автовосстановление трека микрофона (`track.onended` / `track.onmute` / `devicechange` → `voiceSender.replaceTrack`) без разрыва звонка и перезапуск `<audio>.play()` при фокусе/переподключении ICE.
   - **Гарантированный детектор речи собеседников (`audioEngine.ts` + `meshManager.ts`):** анализатор удалённого аудио привязан к `track.id` (пересоздаётся при повторных `ontrack`, ICE-restart и `addtrack`/`removetrack`), использует `await ctx.resume()` перед `MediaStreamAudioSourceNode` + `AnalyserNode(fftSize=256)` с тихим `vadSinkGain(0.00001)` + `RTCRtpReceiver.getSynchronizationSources()` `audioLevel`, порог `RMS >= 0.012`, удержание `250 мс`.
-  - **Железобетонный тихий автореконнект P2P (`meshManager.ts` + `audioEngine.ts`):** отслеживает `pc.iceConnectionState`, `pc.connectionState`, `window.online` и `navigator.connection.onchange`; при `disconnected > 2.5с` или немедленно при `failed` запускает тихий `pc.restartIce()` + `offer({ iceRestart: true })` (с откатом зависшего `have-local-offer`) без выброса из комнаты; защита от шторма — не чаще `1` раза в `4с` на пира, до `5` попыток с экспоненциальным backoff и автосбросом при `connected`; после восстановления проверяет `AnalyserNode` и `<audio>.play()` (`verifyRemoteVoicePlayback`) и пишет события `WEBRTC_ICE_RESTART_*` в «Чёрный ящик».
-- **Демонстрация экрана CBR-Lock 60 FPS (`screenCapture.ts`, `sdpUtils.ts`, `meshManager.ts`, `performance.rs`, `StreamPlayer.tsx`):**
-  - Фиксация разрешения без неподдерживаемых `min`-ограничений (`getDisplayMedia` и `applyLockedTrackConstraints`: `width/height: { ideal, max }`, `frameRate: { ideal, max }`, `resizeMode: "none"`, `contentHint = "motion"` — НИКОГДА не передавать `min` в `getDisplayMedia`), `scaleResolutionDownBy: 1.0`, `degradationPreference: "maintain-framerate"`, debounce + состояние загрузки на кнопке старта (`StreamConfigModal.tsx`, `screenShareStartInFlight`).
-  - Фиксатор битрейта CBR-Lock + SDP `a=fmtp` (`x-google-min/start/max-bitrate`) + 1.5-сек watchdog `screenWatchdogTimer`: `1080p/Native/2K/4K @ 60 FPS` → `min 20 / max 25 Мбит/с`; `720p` или `30 FPS` → `min 12 / max 15 Мбит/с`.
+  - **Железобетонный тихий автореконнект P2P (`meshManager.ts` + `audioEngine.ts`):** отслеживает `pc.iceConnectionState`, `pc.connectionState`, `window.online` и `navigator.connection.onchange`; применяет `2.8с` debounce на кратковременный `disconnected` и немедленный рестарт при `failed` (`pc.restartIce()` + `offer({ iceRestart: true })`, защита от шторма 1 раз в `4с`, до `5` попыток); монотонный `iceRestartGeneration` и мгновенная очистка всех таймеров (`clearIceRestartTimers`) при `iceConnectionState === connected/completed` полностью исключают ложный `WEBRTC_ICE_RESTART_EXHAUSTED` после `RECOVERED`; при OTA-обновлении во время звонка выполняется двухшаговый `download` → `leaveCall()` + 350 мс → `install`.
+- **Демонстрация экрана 60 FPS и системный звук (`screenCapture.ts`, `sdpUtils.ts`, `meshManager.ts`, `systemAudioBridge.ts`, `system_audio.rs`, `performance.rs`, `StreamPlayer.tsx`):**
+  - Фиксация разрешения без неподдерживаемых `min`-ограничений (`getDisplayMedia` и `applyLockedTrackConstraints`: `width/height: { ideal, max }`, `frameRate: { ideal, max }`, `resizeMode: "none"`, адаптивный `contentHint = "detail" | "motion"` — НИКОГДА не передавать `min` или жёсткие `sampleRate`/`channelCount` в `getDisplayMedia`), жёсткий порог `scaleResolutionDownBy <= 2.0` и защита нижнего порога разрешения (`protectResolutionFloor` → `maintain-resolution` не допускает мыла `320x200`), debounce на кнопке старта (`StreamConfigModal.tsx`).
+  - Плавный ramp-up битрейта на старте (`0–2с: 45%`, `2–4.5с: 75%`, `4.5с+: 100%`) + SDP `b=AS`/`b=TIAS` и `a=fmtp` (`x-google-min/start/max-bitrate`) на **все** видеокодеки + раздельные потолки для 30/60 FPS и TURN `relay` + нативный **WASAPI Shared Loopback** fallback системного звука (`system_audio.rs` + `systemAudioBridge.ts`) без прерывания видеотрека.
   - Во время стрима на Windows включается `HIGH_PRIORITY_CLASS` и отключается EcoQoS (`set_screen_share_priority` в `performance.rs`), при остановке стрима/выходе из звонка всё штатно откатывается.
   - Полная изоляция `screenVideoSender` и `screenAudioSender` (отдельные `sendonly` трансиверы) от голосового `voiceSender`.
   - В `tauri.conf.json` сохранять флаги `additionalBrowserArgs` (включая `--enable-hardware-overlays --disable-frame-rate-limit --disable-gpu-vsync` и GPU/anti-throttling флаги), а в `StreamPlayer.tsx` — GPU-композитирование `<video>` (`translateZ(0)`, `will-change: transform`, фикс зелёного экрана и бейджи `GPU`/`CPU`).
@@ -123,7 +123,7 @@
 
 ---
 
-## 5. Реестр уже реализованных функций и их расположения (на момент `v1.3.6`)
+## 5. Реестр уже реализованных функций и их расположения (на момент `v1.3.7`)
 
 ### 5.1. Верхняя системная панель окна (`TitleBar.tsx`)
 - **Слева:** логотип `Λ` и заголовок `Andromeda` (область перетаскивания окна `data-tauri-drag-region`).
@@ -212,12 +212,13 @@
   - `overlay.rs` — ленивое создание/позиционирование/Win32 topmost+click-through+keepalive/расчёт высоты без обрезки/закрытие окна `game-overlay`.
   - `incoming_call.rs` — ленивое создание/позиционирование поверх всех окон и закрытие компактного плавающего окна входящего вызова `incoming-call` (Windows, изолировано под `#[cfg(not(target_os = "android"))]`).
   - `notifications.rs` — нативные системные Toast-уведомления Windows (`Shell_NotifyIconW` / `NIF_INFO`) о входящих сообщениях даже при свёрнутом в трей окне с переходом в нужный чат по клику (`NIN_BALLOONUSERCLICK` → `"notification-open-chat"`, безопасная no-op заглушка на Android).
+  - `system_audio.rs` — нативный WASAPI Shared Loopback захват системного звука Windows (48 кГц стерео PCM16 → событие `"system-audio-pcm"`, безопасный fallback для `getDisplayMedia` при ошибке аудиоисточника или захвате окна, no-op заглушка на Android).
   - `storage.rs` — panic-hook логгер `crash.log`, постоянное хранение аватаров (`save_persistent_avatar`, `load_persistent_avatar`, `clear_persistent_avatar`) и атомарный конфиг `config.json` (`load_persistent_app_config`, `save_persistent_app_config` с `#[serde(default)]`, `deep_merge_json`, `.tmp` + `sync_all()` + `MoveFileExW` / `fs::rename`) в `app_data_dir()` с миграцией из `app_config_dir()`.
   - `ptt.rs` — глобальный нативный Win32-хук клавиатуры и боковых кнопок мыши для Push-to-Talk поверх игр.
   - `capture.rs` — перечисление мониторов и окон Windows для захвата экрана.
   - `performance.rs` — повышение приоритета процесса (`HIGH_PRIORITY_CLASS` + отключение EcoQoS во время стрима, `ABOVE_NORMAL` в звонке) и оптимизация рабочего набора ОЗУ (`trim_working_set`).
   - `game_activity.rs` — полностью автоматический 3-уровневый детектор любых игр Windows раз в `10` сек: (1) Steam (`HKCU\Software\Valve\Steam\RunningAppID` + `libraryfolders.vdf` + `appmanifest_<AppID>.acf`), (2) сканирование игровых папок/лаунчеров с чтением PE-метаданных (`ProductName`/`FileDescription`) и фильтрацией античитов/хелперов + Minecraft Java, (3) детектор полноэкранных окон и DX11/DX12/Vulkan/OpenGL процессов (инди-игры/репаки со строгим белым списком исключений, включая `wallpaper32.exe`/`wallpaper64.exe`/Wallpaper Engine AppID `431960` + Alt+Tab sticky PID), событие `"game-activity-changed"`, Android-заглушка возвращает `None`.
-  - `diagnostics.rs` — кроссплатформенный автономный «Чёрный ящик» (JSONL с `HARDWARE_PROFILE`, ротация 5 файлов / 15 МБ, скраббинг секретов, чистый Rust ZIP-экспортер `export_black_box_zip`: на Windows на Рабочий стол + открытие в Проводнике, на Android в `app_cache_dir()/diagnostics/` для Share Sheet).
+  - `diagnostics.rs` — кроссплатформенный автономный «Чёрный ящик» (JSONL с `HARDWARE_PROFILE`, ротация 5 файлов / 15 МБ, скраббинг секретов, чистый Rust ZIP-экспортер `export_black_box_zip` в асинхронном `tauri::async_runtime::spawn_blocking`: на Windows на Рабочий стол + открытие в Проводнике, на Android в `app_cache_dir()/diagnostics/` для Share Sheet).
   - `state.rs` — потокобезопасное состояние рантайма звонка, стрима и PTT.
   - `android-native/` — Git-зеркало нативного Android-слоя (10 файлов: `AndroidManifest.xml`, `file_paths.xml`, `MainActivity.kt`, `AndromedaCallService.kt`, `AndromedaUpdater.kt`, `NostrBackgroundWatcher.kt`, `IncomingCallActivity.kt`, `AndromedaFileSaver.kt`, `Nip44Decryptor.kt`, `AndromedaSoundPlayer.kt`).
 
@@ -228,6 +229,7 @@
 - **Сервисы:** `services/nostrSignaling.ts`, `services/tauriBridge.ts`, `services/updaterService.ts`
 - **Модули `features/`:**
   - `features/voice/rnnoiseWorklet.ts`, `features/voice/noiseSuppressor.ts`, `features/voice/MicTestCard.tsx`, `features/voice/IncomingCallWindow.tsx`
+  - `features/video/systemAudioBridge.ts`
   - `features/overlay/overlayMetrics.ts`
   - `features/updater/WhatsNewModal.tsx`
   - `features/profile/avatarUploader.ts`, `features/profile/localAvatarCache.ts`, `features/profile/presenceStatus.ts`, `features/profile/NsecQrModal.tsx`, `features/profile/PcQrLoginModal.tsx`, `features/profile/QrCameraScannerModal.tsx`, `features/profile/qrCodeEncoder.ts`, `features/profile/saoBadges.ts`, `features/profile/CreatorBadge.tsx`, `features/profile/FriendProfileModal.tsx`, `features/profile/GameActivityCard.tsx`

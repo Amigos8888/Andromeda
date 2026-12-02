@@ -255,36 +255,63 @@ function tuneVideoSection(
     }
   }
 
-  // Форсируем высокий стартовый и минимальный коридор битрейта (CBR-Lock: 20/22/25 Mbps для 1080p/Native 60 FPS)
+  // Корректный коридор битрейта по выбранному режиму (30 FPS vs 60 FPS) с адекватным стартом,
+  // чтобы кодер не стартовал с 300 kbps (10-сек провал FPS) и не перегружал канал 22 Mbps всплеском
   const maxKbps = Math.max(
-    15_000,
-    Math.min(40_000, Math.round(maxBitrateMbps * 1_000))
+    4_000,
+    Math.min(35_000, Math.round(maxBitrateMbps * 1_000))
   );
   const minKbps = Math.min(
     maxKbps,
-    Math.max(12_000, Math.round((minBitrateMbps ?? 20) * 1_000))
+    Math.max(1_000, Math.round((minBitrateMbps ?? 2.0) * 1_000))
   );
   const startKbps = Math.min(
     maxKbps,
-    Math.max(minKbps, Math.round((startBitrateMbps ?? 22) * 1_000))
+    Math.max(minKbps, Math.round((startBitrateMbps ?? 4.0) * 1_000))
   );
 
   const updatedLines = [...lines];
   updatedLines[0] = [...headerParts, ...orderedPayloadTypes].join(" ");
 
-  // Выставляем потолок битрейта b=AS:15000 (или выше для 4K) для видеосекции, удаляя старые b=AS / b=TIAS
+  // Выставляем потолок битрейта b=AS и b=TIAS для видеосекции, удаляя старые значения
   const filteredLines = updatedLines.filter(
     (line) => !line.startsWith("b=AS:") && !line.startsWith("b=TIAS:")
   );
   const cLineIdx = filteredLines.findIndex((l) => l.startsWith("c="));
   const insertAt = cLineIdx >= 0 ? cLineIdx + 1 : 1;
-  filteredLines.splice(insertAt, 0, `b=AS:${maxKbps}`);
+  filteredLines.splice(
+    insertAt,
+    0,
+    `b=AS:${maxKbps}`,
+    `b=TIAS:${maxKbps * 1_000}`
+  );
 
-  // Прописываем подсказки начального/максимального битрейта libwebrtc на приоритетный кодек
-  if (primaryVideoPt) {
-    const fmtpPrefix = `a=fmtp:${primaryVideoPt} `;
+  // Прописываем подсказки начального/минимального/максимального битрейта на ВСЕ основные видеокодеки
+  // (все профили H264, AV1, VP9, VP8), чтобы любой согласованный профиль стартовал без провала FPS
+  const targetVideoPts: string[] = [];
+  for (const pt of orderedPayloadTypes) {
+    if (rtxSet.has(pt)) continue;
+    const upper = (rtpmapByPt.get(pt) ?? "").toUpperCase();
+    if (
+      upper === "H264" ||
+      upper === "AV1" ||
+      upper === "AV1X" ||
+      upper === "VP9" ||
+      upper === "VP8" ||
+      upper === "H265" ||
+      upper === "HEVC"
+    ) {
+      targetVideoPts.push(pt);
+    }
+  }
+  if (targetVideoPts.length === 0 && primaryVideoPt) {
+    targetVideoPts.push(primaryVideoPt);
+  }
+
+  const bitrateHints = `x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
+  for (const videoPt of targetVideoPts) {
+    const fmtpPrefix = `a=fmtp:${videoPt} `;
     const idx = filteredLines.findIndex((l) => l.startsWith(fmtpPrefix));
-    const bitrateHints = `x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
     if (idx >= 0) {
       const existing = filteredLines[idx] ?? "";
       const stripped = existing
@@ -304,7 +331,7 @@ function tuneVideoSection(
           : `${fmtpPrefix}${bitrateHints}`;
     } else {
       const rtpIdx = filteredLines.findIndex((l) =>
-        l.startsWith(`a=rtpmap:${primaryVideoPt} `)
+        l.startsWith(`a=rtpmap:${videoPt} `)
       );
       if (rtpIdx >= 0) {
         filteredLines.splice(rtpIdx + 1, 0, `${fmtpPrefix}${bitrateHints}`);

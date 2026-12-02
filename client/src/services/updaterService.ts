@@ -7,15 +7,16 @@ import { isTauriRuntime } from "./tauriBridge";
 const UNIFIED_OTA_MANIFEST_URL =
   "https://github.com/Amigosnoir/sparta/releases/latest/download/latest.json";
 
-export const FALLBACK_APP_VERSION = "1.3.6";
+export const FALLBACK_APP_VERSION = "1.3.7";
 
 export const DEFAULT_PATCH_NOTES_LINES: readonly string[] = [
   "Что добавлено:",
-  "• Выделение и копирование текста сообщений в чате на Windows и Android, кликабельные ссылки с открытием в системном браузере и компактное контекстное меню «Копировать текст» / «Копировать ссылку» по правому клику или долгому нажатию.",
-  "• Мгновенный вход в личный чат и отправка сообщений с первой секунды без ожидания установки прямого соединения: канал прогревается в фоне, а текст доставляется сразу.",
+  "• Нативный резервный захват системного звука на Windows при демонстрации экрана: если стандартный аудиозахват окна или драйвера даёт сбой, звук подключается автоматически без перезапуска трансляции.",
+  "• Фоновая упаковка диагностического архива без подвисаний интерфейса.",
   "Что исправлено:",
-  "• Друзья, которые уже в сети, теперь отображаются «В сети» сразу при запуске приложения без стартовой задержки и мигания статуса.",
-  "• Полностью убрано стандартное браузерное меню («Обновить», «Печать» и др.) и заблокированы случайные перезагрузки страницы по клавишам F5 и Ctrl+R во время звонка.",
+  "• Стабилизирована демонстрация экрана: плавный разгон битрейта и защита минимальной чёткости убирают падение картинки в мыло и стартовые просадки частоты кадров.",
+  "• Устранены лишние разрывы и гонки переподключения во время звонка, а установка обновления во время разговора теперь корректно завершает звонок до перезапуска.",
+  "• Убран лаг при открытии «Чата звонка» и повышена точность диагностической статистики звонков и стримов.",
 ];
 
 export interface UpdateDownloadProgress {
@@ -121,12 +122,15 @@ export async function checkForAppUpdate(): Promise<Update | null> {
 export async function downloadAndInstallUpdate(
   update: Update,
   onProgress: (progress: UpdateDownloadProgress) => void,
-  beforeRelaunch?: () => void
+  beforeInstall?: () => Promise<void> | void
 ): Promise<void> {
   let totalBytes = 0;
   let downloadedBytes = 0;
 
-  await update.downloadAndInstall((event) => {
+  // Двухшаговая установка (download -> graceful hangup звонка -> install):
+  // на Windows NSIS завершает процесс сразу в update.install(), поэтому звонок
+  // обязан корректно закрыться ДО запуска установщика.
+  await update.download((event) => {
     switch (event.event) {
       case "Started": {
         totalBytes = event.data.contentLength ?? 0;
@@ -165,6 +169,9 @@ export async function downloadAndInstallUpdate(
     }
   });
 
-  beforeRelaunch?.();
+  if (beforeInstall) {
+    await beforeInstall();
+  }
+  await update.install();
   await relaunch();
 }
