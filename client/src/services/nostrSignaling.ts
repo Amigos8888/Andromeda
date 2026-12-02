@@ -7,6 +7,8 @@ import {
 } from "nostr-tools/pure";
 import { bytesToHex, hexToBytes, utf8Encoder } from "nostr-tools/utils";
 import { blackBox } from "../features/diagnostics/blackBox";
+import { isAndroidForegroundServiceActive } from "../features/mobile/androidBridge";
+import { isAndroidPlatform } from "../features/mobile/platform";
 import {
   CURRENT_DEVICE_ID,
   type SelfDeviceSyncAction,
@@ -144,12 +146,26 @@ export class NostrSignalingTransport {
   private resumeHooksBound = false;
   private running = false;
 
-  private readonly handleImmediateResume = () => {
+  private readonly handleOnlineResume = () => {
+    if (!this.running) return;
+    // При активной фоновой службе Android переподключаем релеи даже в свёрнутом состоянии
+    if (
+      typeof document !== "undefined" &&
+      document.visibilityState === "hidden" &&
+      !(isAndroidPlatform() && isAndroidForegroundServiceActive())
+    ) {
+      return;
+    }
+    this.reconnectDisconnectedRelaysImmediately();
+  };
+
+  private readonly handleVisibilityResume = () => {
     if (!this.running) return;
     if (
       typeof document !== "undefined" &&
       document.visibilityState === "hidden"
     ) {
+      // На Android с активным Foreground Service сокеты релеев и keep-alive не прерываются в фоне
       return;
     }
     this.reconnectDisconnectedRelaysImmediately();
@@ -284,15 +300,27 @@ export class NostrSignalingTransport {
   private bindResumeListeners(): void {
     if (this.resumeHooksBound || typeof window === "undefined") return;
     this.resumeHooksBound = true;
-    window.addEventListener("online", this.handleImmediateResume);
-    document.addEventListener("visibilitychange", this.handleImmediateResume);
+    window.addEventListener("online", this.handleOnlineResume);
+    document.addEventListener("visibilitychange", this.handleVisibilityResume);
+    const navConn = (
+      navigator as Navigator & {
+        connection?: EventTarget;
+      }
+    ).connection;
+    navConn?.addEventListener?.("change", this.handleOnlineResume);
   }
 
   private unbindResumeListeners(): void {
     if (!this.resumeHooksBound || typeof window === "undefined") return;
     this.resumeHooksBound = false;
-    window.removeEventListener("online", this.handleImmediateResume);
-    document.removeEventListener("visibilitychange", this.handleImmediateResume);
+    window.removeEventListener("online", this.handleOnlineResume);
+    document.removeEventListener("visibilitychange", this.handleVisibilityResume);
+    const navConn = (
+      navigator as Navigator & {
+        connection?: EventTarget;
+      }
+    ).connection;
+    navConn?.removeEventListener?.("change", this.handleOnlineResume);
   }
 
   private startKeepAliveLoop(): void {

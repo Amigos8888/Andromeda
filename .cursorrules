@@ -2,7 +2,7 @@
 
 > **ОБЯЗАТЕЛЬНО К ПРОЧТЕНИЮ ПЕРЕД КАЖДЫМ ЗАДАНИЕМ.**
 > Этот документ (и его точная копия `.cursorrules`) является единым источником правил для всех будущих сессий ИИ и разработчиков в репозитории `d:\sparta\`.
-> Актуальная версия реестра: **`v1.3.0`**.
+> Актуальная версия реестра: **`v1.3.1`**.
 
 ---
 
@@ -10,16 +10,22 @@
 
 ### Раздел А — Работа с картой функций (`FEATURES.md`)
 - Перед планированием или написанием любого нового кода агент **обязан первым делом прочитать `d:\sparta\FEATURES.md`**, чтобы не дублировать уже существующий функционал и не ломать текущую архитектуру.
-- Перед каждым релизом агент **обязан обновить `d:\sparta\FEATURES.md`**, добавив туда все новые функции и изменив описание доработанных модулей.
+- Перед каждым релизом агент **обязан обновить `d:\sparta\FEATURES.md`**, добавив туда все новые функции, точные версии технологий и обновив блок **«Краткая сводка для ИИ-ассистента»**.
 
-### Раздел Б — Регламент публикации релизов на GitHub
-- **Строго 3 файла в GitHub Releases:** в каждый релиз `v<версия>` загружать **только 3 файла** и ничего лишнего (никаких `.msi`, `.nsis.zip`, дубликатов `.exe` или отдельных `.sig`):
+### Раздел Б — Регламент публикации релизов на GitHub (ПОСТОЯННОЕ ПРАВИЛО)
+- **Правило строго 3 файлов в GitHub Releases:** в каждый опубликованный релиз `v<версия>` разрешено загружать **только 3 файла** и ни одного лишнего (никаких `.msi`, `.nsis.zip`, отдельных `.sig`, дубликатов `.exe`, временных черновиков/drafts):
   1. `Andromeda-v<версия>-setup.exe`
   2. `Andromeda-v<версия>.apk`
   3. `latest.json`
-- **Запрещено копировать `.apk` на Рабочий стол:** никогда не копировать собранный `.apk` на Рабочий стол (`Desktop`) — файл сразу публикуется только в GitHub Releases (из артефакта сборки или временной директории).
-- **Кодировка UTF-8 без кракозябр:** `latest.json` и текст описания релиза должны создаваться и загружаться строго в **UTF-8 без BOM** (`[System.IO.File]::WriteAllText(..., [System.Text.UTF8Encoding]::new($false))` или Node.js `fs.writeFileSync(..., "utf8")`), чтобы никогда не появлялись символы `Ð§Ñ‚Ð¾...`.
-- **Формат описания обновления (на GitHub и в поле `notes` внутри `latest.json`):** писать **только простым, понятным русским языком для обычных пользователей** в виде двух списков **«Что добавлено:»** и **«Что исправлено:»** с обычными маркерами `•`. **Категорически запрещено** писать технические коды, хэши коммитов, имена файлов, названия функций/компонентов (`SettingsModal.tsx`, `NIP-44`, `UTF-8`, `aarch64` и т.п.) и сырые символы Markdown (`###`, `**`, `` ` ``).
+  - **Обязательная пост-проверка:** сразу после публикации выполнить `gh release view v<версия>` и проверить список ассетов — при наличии любого лишнего файла немедленно удалить его (`gh release delete-asset`), а сам релиз обязан быть опубликован (`isDraft: false`).
+- **Запрещено копировать `.apk` на Рабочий стол:** никогда не копировать собранный `.apk` на Рабочий стол (`Desktop`) — файл сразу публикуется только в GitHub Releases из артефакта сборки или временной директории.
+- **Кодировка UTF-8 без кракозябр:** `latest.json` и файл описания релиза `release-notes.md` обязаны создаваться и загружаться строго в **UTF-8 без BOM** (`[System.IO.File]::WriteAllText(..., [System.Text.UTF8Encoding]::new($false))` или Node.js `fs.writeFileSync(..., "utf8")`), чтобы никогда не появлялись символы `Ð§Ñ‚Ð¾...`.
+- **Правило красивого оформления описания релиза на GitHub (body страницы GitHub Releases):** оформлять на понятном русском языке строго в единой структурированной форме с эмодзи-заголовками и буллитами:
+  - `### ✨ Что нового (Добавлено)`
+  - `### 🛠 Исправлено`
+  - `### ⚡ Улучшено и оптимизировано`
+  - `### 📦 Состав релиза` (краткое перечисление `Andromeda-v<версия>-setup.exe`, `Andromeda-v<версия>.apk` и `latest.json` для автообновления по воздуху)
+- **Формат поля `notes` внутри `latest.json` (для встроенного окна обновления `UpdateModal.tsx` и Android OTA):** писать **только простым, понятным русским языком для обычных пользователей** в виде списков **«Что добавлено:»** и **«Что исправлено:»** с обычными маркерами `•`. **Запрещено** писать в `latest.json` технические коды, хэши коммитов, имена файлов/компонентов (`SettingsModal.tsx`, `NIP-44`, `UTF-8`, `aarch64`) и сырые символы Markdown (`###`, `**`, `` ` ``).
 
 ---
 
@@ -93,7 +99,7 @@
 - **Заморозка десктопа (`>= 768px`) и полнофункциональный Android (`< 768px` / `android-native/`):**
   - На экранах `>= 768px` (на ПК) дизайн, расположение кнопок и поведение десктопной версии неизменны.
   - На Android и экранах `< 768px` чисто десктопные функции (Игровой оверлей, Демонстрация экрана ПК, Win32 Push-to-Talk, Автозапуск с Windows, Windows RAM-тример, детектор процессов Windows, десктопный OTA) скрыты, при этом просмотр чужих стримов (включая полноэкранный поворот в альбомную ориентацию `sensorLandscape`), RNNoise AI + мягкий DSP, 7-сек запись проверки микрофона, чистая карточка профиля друга, статусы запущенных ПК-игр друзей, тихий `ICE Restart` при смене Wi-Fi ↔ 4G/5G, автономный «Чёрный ящик» (ZIP + Android Share Sheet) и встроенное OTA-обновление APK с GitHub Releases работают полностью.
-  - **Фоновая работа звонка и релеев Nostr на Android (`client/src-tauri/android-native/` ↔ `gen/android/app/src/main/`):** `AndromedaCallService.kt` (Foreground Service `microphone|mediaPlayback|connectedDevice` с `PARTIAL_WAKE_LOCK`, `WifiLock` и постоянным уведомлением с таймером и кнопками «Микрофон» / «Отключиться`) + `MainActivity.kt` (переопределение `onPause()` с немедленным `activeWebView?.onResume(); activeWebView?.resumeTimers()`, чтобы WebView, WebRTC микрофон и сокеты 6 релеев Nostr не засыпали при сворачивании). Все нативные Android-файлы (`AndroidManifest.xml`, `file_paths.xml`, `MainActivity.kt`, `AndromedaCallService.kt`, `AndromedaUpdater.kt`) зеркалируются в Git-отслеживаемую папку `client/src-tauri/android-native/`.
+  - **Фоновая работа звонка и релеев Nostr на Android (`client/src-tauri/android-native/` ↔ `gen/android/app/src/main/`):** двухрежимный нативный Foreground Service `AndromedaCallService.kt` (`DATA_SYNC` в режиме ожидания `online` со статусным уведомлением `Andromeda • В сети` / `Подключено релеев: N/6 • Ожидание звонков и сообщений`, и `MICROPHONE | MEDIA_PLAYBACK` в режиме активного звонка `in_call` с таймером и интерактивными кнопками «Микрофон» / «Завершить звонок» прямо в шторке), удержание `PARTIAL_WAKE_LOCK` + `WifiLock`, мягкий запрос `POST_NOTIFICATIONS` на Android 13+, карточка отключения экономии батареи (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) в `MobileProfileView.tsx`, логирование `ANDROID_FG_SERVICE_*` в «Чёрный ящик» и защита `MainActivity.onPause()` / `onStop()` (`activeWebView?.onResume(); activeWebView?.resumeTimers()`), чтобы WebView, WebRTC микрофон и сокеты 6 релеев Nostr не засыпали при сворачивании. Все 5 нативных Android-файлов (`AndroidManifest.xml`, `file_paths.xml`, `MainActivity.kt`, `AndromedaCallService.kt`, `AndromedaUpdater.kt`) зеркалируются в Git-отслеживаемую папку `client/src-tauri/android-native/`.
 - **Профиль, живые GIF-аватарки, SAO-бейджи, `nsec` и гарантированное сохранение конфига:**
   - Живые `.gif` и анимированные `.webp` (до `3 МБ`) НЕ пропускать через `<canvas>` (иначе пропадёт анимация); статичные фото (`PNG`/`JPG`/статичный `WebP`) обрезать до `256×256` (~70 КБ).
   - **Постоянное атомарное хранилище (`storage.rs` + `useAppStore.ts`):** все настройки пользователя, ключи `nsec`/`npub`, профиль, контакты, аудиоустройства, уровни громкости, RNNoise/DSP, сеть, оверлей и аватар хранятся в постоянной системной папке `app.path().app_data_dir()` (`config.json`, резервный снимок `config.json.bak` и `avatars/`, с автоматической миграцией из старой `app_config_dir()` и `localStorage` при обновлении Windows/Android), с безопасным `#[serde(default)]`, рекурсивным `deep_merge_json`, защитой от перезаписи профиля до стартовой гидратации (`diskConfigHydrated` + `explicitLogout`), принудительным сохранением перед OTA-обновлением и атомарной записью через `.tmp` + `sync_all()` + `MoveFileExW` (Windows) / `fs::rename` (Android/Unix).
@@ -112,12 +118,12 @@
   - Сохранять panic-hook запись в `app_config_dir()/crash.log` (`storage.rs`) и корректную фокусировку в `tauri-plugin-single-instance`.
 - **Сборка и CI:**
   - Всегда проверять `npm.cmd run build` (`tsc --noEmit && vite build`), `cargo clippy --offline --all-targets -- -W clippy::unwrap_used -W clippy::expect_used -D warnings` и `cargo check --offline --target aarch64-linux-android` с 0 ошибок и 0 предупреждений перед коммитом.
-  - Обновлять единую версию одновременно в `client/package.json`, `client/package-lock.json`, `client/src-tauri/tauri.conf.json`, `client/src-tauri/Cargo.toml` и `client/src/services/updaterService.ts`.
+  - Обновлять единую версию одновременно в `client/package.json`, `client/package-lock.json`, `client/src-tauri/tauri.conf.json`, `client/src-tauri/Cargo.toml`, `client/src/services/updaterService.ts`, `client/src/features/diagnostics/blackBox.ts` и `.github/workflows/release.yml`.
   - **Локальные кэши разработки перенесены на `D:\DevCache\`** (для экономии места на системном диске `C:`): все сборки Rust и Android обязаны использовать `ANDROID_HOME=D:\DevCache\Android\Sdk`, `ANDROID_SDK_ROOT=D:\DevCache\Android\Sdk`, `NDK_HOME=D:\DevCache\Android\Sdk\ndk\27.2.12479018`, `GRADLE_USER_HOME=D:\DevCache\gradle`, `CARGO_HOME=D:\DevCache\cargo`, `RUSTUP_HOME=D:\DevCache\rustup` и пути в `PATH` (`D:\DevCache\cargo\bin`, `D:\DevCache\Android\Sdk\platform-tools`, `D:\DevCache\Android\Sdk\cmdline-tools\latest\bin`); не воссоздавать `.cargo`, `.rustup`, `.gradle` или `Android\Sdk` на диске `C:`.
 
 ---
 
-## 5. Реестр уже реализованных функций и их расположения (на момент `v1.3.0`)
+## 5. Реестр уже реализованных функций и их расположения (на момент `v1.3.1`)
 
 ### 5.1. Верхняя системная панель окна (`TitleBar.tsx`)
 - **Слева:** логотип `Λ` и заголовок `Andromeda` (область перетаскивания окна `data-tauri-drag-region`).
@@ -218,7 +224,7 @@
 - **Сервисы:** `services/nostrSignaling.ts`, `services/tauriBridge.ts`, `services/updaterService.ts`
 - **Модули `features/`:**
   - `features/voice/rnnoiseWorklet.ts`, `features/voice/noiseSuppressor.ts`, `features/voice/MicTestCard.tsx`
-  - `features/profile/avatarUploader.ts`, `features/profile/localAvatarCache.ts`, `features/profile/NsecQrModal.tsx`, `features/profile/PcQrLoginModal.tsx`, `features/profile/QrCameraScannerModal.tsx`, `features/profile/qrCodeEncoder.ts`, `features/profile/saoBadges.ts`, `features/profile/CreatorBadge.tsx`, `features/profile/FriendProfileModal.tsx`, `features/profile/GameActivityCard.tsx`
+  - `features/profile/avatarUploader.ts`, `features/profile/localAvatarCache.ts`, `features/profile/presenceStatus.ts`, `features/profile/NsecQrModal.tsx`, `features/profile/PcQrLoginModal.tsx`, `features/profile/QrCameraScannerModal.tsx`, `features/profile/qrCodeEncoder.ts`, `features/profile/saoBadges.ts`, `features/profile/CreatorBadge.tsx`, `features/profile/FriendProfileModal.tsx`, `features/profile/GameActivityCard.tsx`
   - `features/nostr/multiDeviceSync.ts`, `features/nostr/NetworkStatusSummary.tsx`, `features/nostr/qrAuthProtocol.ts`
   - `features/diagnostics/blackBox.ts`
   - `features/mobile/platform.ts`, `features/mobile/MobileShell.tsx`, `features/mobile/MobileTabBar.tsx`, `features/mobile/MobileProfileView.tsx`, `features/mobile/androidBridge.ts`, `features/mobile/androidUpdater.ts`
@@ -229,5 +235,5 @@
 - **Адаптивная навигация (`MobileShell.tsx`, `MobileTabBar.tsx`):** на экранах `< 768px` вместо одновременного показа боковой и правой панелей работает нижняя панель вкладок **«Друзья»**, **«Чаты / Звонок»**, **«Профиль / Настройки»** с `100dvh`, `overflow-x-hidden` и `windowSoftInputMode="adjustResize"`; нажатие на друга открывает чистую карточку профиля друга (`FriendProfileModal.tsx`) и полноэкранный чат/звонок с крупной кнопкой **«← Назад»**.
 - **Сенсорная эргономика и отступы:** кнопки управления звонком и действиями увеличены до `>= 44×44px` (`min-h-[44px]` / `48×48px`), подключены `viewport-fit=cover` и безопасные отступы смартфона (`env(safe-area-inset-top)`, `env(safe-area-inset-bottom)`).
 - **Скрытие чисто десктопных функций на Android / `< 768px`:** скрыты «Игровой оверлей», «Демонстрация экрана ПК», Win32 Push-to-Talk, «Автозапуск с Windows», Windows RAM-тример и локальный детектор процессов Windows; при этом на Android полностью работают RNNoise AI + мягкий DSP, 7-сек запись проверки микрофона (`MicTestCard.tsx`), отображение игр друзей с ПК, тихий автореконнект P2P (`ICE Restart` при смене Wi-Fi ↔ 4G/5G), просмотр чужих стримов с полноэкранным переворотом (`sensorLandscape` + `object-contain`), автономная диагностика «Чёрный ящик» (ZIP + Android Share Sheet) и встроенное OTA-обновление APK с GitHub Releases (`AndromedaUpdater.kt` + `androidUpdater.ts`).
-- **Нативный фоновый сервис и WebView keep-alive (`AndromedaCallService.kt`, `MainActivity.kt`, `AndroidManifest.xml`):** при активном звонке поднимается Foreground Service (`microphone|mediaPlayback|connectedDevice`) с `PARTIAL_WAKE_LOCK`, `WifiLock` и постоянным уведомлением с таймером и кнопками «Микрофон» / «Отключиться»; `MainActivity.onPause()` удерживает WebView активным (`activeWebView?.onResume(); activeWebView?.resumeTimers()`), чтобы звонок и Nostr-релеи не разрывались при сворачивании и блокировке экрана.
+- **Нативный фоновый сервис и WebView keep-alive (`AndromedaCallService.kt`, `MainActivity.kt`, `AndroidManifest.xml`, `MobileProfileView.tsx`):** двухрежимный Foreground Service работает и в режиме ожидания в сети (`DATA_SYNC`: `Andromeda • В сети` / `Подключено релеев: N/6 • Ожидание звонков и сообщений`), и в активном звонке (`MICROPHONE | MEDIA_PLAYBACK`: `Andromeda • Идёт разговор` с живым таймером и кнопками «Микрофон» / «Завершить звонок» прямо в шторке без открытия окна, возвращаясь в режим `online` после выхода из звонка); удерживаются `PARTIAL_WAKE_LOCK` + `WifiLock`, `MainActivity.onPause()` / `onStop()` держат WebView и JS-таймеры активными, в настройках профиля Android доступна карточка «Фоновая работа на Android» (отключение экономии батареи + разрешение уведомлений), а все переключения службы пишутся в «Чёрный ящик».
 - **Изоляция Rust-ядра под Android (`src-tauri/`):** зависимости в `Cargo.toml` разделены на кроссплатформенные и `[target.'cfg(not(target_os = "android"))'.dependencies]`; десктопные модули `overlay.rs`, `tray.rs`, `ptt.rs`, `capture.rs`, `performance.rs`, `game_activity.rs`, `state.rs` и `lib.rs` изолированы через `#[cfg(not(target_os = "android"))]` с безопасными заглушками для Android; `storage.rs` и `diagnostics.rs` работают нативно на обеих платформах; добавлен `capabilities/mobile.json`.

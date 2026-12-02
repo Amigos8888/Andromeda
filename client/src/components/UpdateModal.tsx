@@ -6,63 +6,9 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { sanitizeReleaseNotes } from "../services/updaterService";
 import { useAppStore } from "../store/useAppStore";
 import { formatBytes } from "../utils/identity";
-
-/**
- * Безопасно восстанавливает UTF-8 текст при случайной двойной кодировке и
- * очищает описание обновления от сырых символов Markdown (###, **, `, _),
- * превращая список изменений в аккуратные читаемые строки.
- */
-function sanitizeReleaseNotes(raw: string | null | undefined): string[] {
-  const fallback = [
-    "Улучшения стабильности, оптимизация производительности и исправления ошибок.",
-  ];
-  if (!raw || !raw.trim()) return fallback;
-
-  let text = raw.replace(/\r\n/g, "\n").replace(/\u0007/g, "");
-
-  // Защита от случайных кракозябр (UTF-8, прочитанный как Latin-1)
-  if (/(?:Ð.|Ñ.){3,}/.test(text)) {
-    try {
-      const bytes = new Uint8Array(text.length);
-      let convertible = true;
-      for (let i = 0; i < text.length; i += 1) {
-        const code = text.charCodeAt(i);
-        if (code > 255) {
-          convertible = false;
-          break;
-        }
-        bytes[i] = code;
-      }
-      if (convertible) {
-        const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-        if (decoded.trim()) {
-          text = decoded;
-        }
-      }
-    } catch {
-      // Оставляем исходный текст
-    }
-  }
-
-  const cleanedLines = text
-    .split("\n")
-    .map((line) => {
-      let s = line.trim();
-      if (!s) return "";
-      // Убираем заголовки Markdown (#, ##, ###)
-      s = s.replace(/^#{1,6}\s+/, "");
-      // Убираем жирный/курсив/инлайн-код Markdown (**, __, `)
-      s = s.replace(/\*\*/g, "").replace(/__/g, "").replace(/`/g, "");
-      // Приводим дефисы и звёздочки списка к аккуратному маркеру •
-      s = s.replace(/^[-*]\s+/, "• ");
-      return s.trim();
-    })
-    .filter(Boolean);
-
-  return cleanedLines.length > 0 ? cleanedLines : fallback;
-}
 
 export function UpdateModal() {
   const open = useAppStore((s) => s.updateModalOpen);

@@ -2,11 +2,15 @@ package app.sparta.messenger
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.enableEdgeToEdge
@@ -21,9 +25,7 @@ import java.io.File
 class MainActivity : TauriActivity() {
 
     private var activeWebView: WebView? = null
-
-    @Volatile
-    private var inActiveCall: Boolean = false
+    private var notificationPromptedOnLaunch = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -32,6 +34,19 @@ class MainActivity : TauriActivity() {
         AndromedaCallService.actionListener = { action ->
             runOnUiThread {
                 dispatchCallActionToWebView(action)
+            }
+        }
+        AndromedaCallService.stateListener = { eventType, mode, detail ->
+            runOnUiThread {
+                dispatchServiceEventToWebView(eventType, mode, detail)
+            }
+        }
+
+        // На Android 13+ мягко запрашиваем разрешение на уведомления сразу после запуска
+        window.decorView.post {
+            if (!notificationPromptedOnLaunch) {
+                notificationPromptedOnLaunch = true
+                ensureNotificationPermissionIfNeeded()
             }
         }
     }
@@ -56,6 +71,11 @@ class MainActivity : TauriActivity() {
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        activeWebView?.resumeTimers()
+    }
+
     override fun onResume() {
         super.onResume()
         activeWebView?.resumeTimers()
@@ -64,6 +84,7 @@ class MainActivity : TauriActivity() {
     override fun onDestroy() {
         if (isFinishing) {
             AndromedaCallService.actionListener = null
+            AndromedaCallService.stateListener = null
             AndromedaCallService.stop(this)
         }
         super.onDestroy()
@@ -72,6 +93,22 @@ class MainActivity : TauriActivity() {
     private fun dispatchCallActionToWebView(action: String) {
         val safeAction = JSONObject.quote(action)
         val js = "window.dispatchEvent(new CustomEvent('andromeda-android-call-action',{detail:{action:$safeAction}}));"
+        activeWebView?.evaluateJavascript(js, null)
+    }
+
+    private fun dispatchServiceEventToWebView(
+        eventType: String,
+        mode: String,
+        detail: String?,
+    ) {
+        val payload = JSONObject().apply {
+            put("event", eventType)
+            put("mode", mode)
+            if (!detail.isNullOrBlank()) {
+                put("detail", detail)
+            }
+        }
+        val js = "window.dispatchEvent(new CustomEvent('andromeda-android-fg-service-event',{detail:$payload}));"
         activeWebView?.evaluateJavascript(js, null)
     }
 
@@ -97,17 +134,60 @@ class MainActivity : TauriActivity() {
         }
     }
 
-    private fun ensureNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        val granted = ContextCompat.checkSelfPermission(
+    private fun hasNotificationPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.POST_NOTIFICATIONS
         ) == PackageManager.PERMISSION_GRANTED
-        if (!granted) {
+    }
+
+    private fun ensureNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (hasNotificationPermission()) return
+        try {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) { granted ->
+                if (granted != true) {
+                    dispatchServiceEventToWebView(
+                        "permission_denied",
+                        AndromedaCallService.currentServiceMode,
+                        "POST_NOTIFICATIONS"
+                    )
+                }
+            }
+        } catch (err: Throwable) {
+            dispatchServiceEventToWebView(
+                "error",
+                AndromedaCallService.currentServiceMode,
+                err.message ?: "POST_NOTIFICATIONS request failed"
+            )
+        }
+    }
+
+    private fun isBatteryOptimizationIgnored(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return try {
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun openIgnoreBatteryOptimizationDialog(): Boolean {
+        if (isBatteryOptimizationIgnored()) return true
+        return try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+            true
+        } catch (_: Throwable) {
             try {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) { _ -> }
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                true
             } catch (_: Throwable) {
-                // Игнорируем
+                false
             }
         }
     }
@@ -155,28 +235,60 @@ class MainActivity : TauriActivity() {
         fun isNativeAndroid(): Boolean = true
 
         @JavascriptInterface
-        fun startOrUpdateCallService(
-            title: String,
-            subtitle: String,
-            muted: Boolean,
-            startedAtMs: Long,
-        ) {
-            inActiveCall = true
+        fun isForegroundServiceRunning(): Boolean = AndromedaCallService.isRunning
+
+        @JavascriptInterface
+        fun getForegroundServiceMode(): String = AndromedaCallService.currentServiceMode
+
+        @JavascriptInterface
+        fun isNotificationPermissionGranted(): Boolean = hasNotificationPermission()
+
+        @JavascriptInterface
+        fun requestNotificationPermission() {
             runOnUiThread {
                 ensureNotificationPermissionIfNeeded()
-                AndromedaCallService.startOrUpdate(
-                    this@MainActivity,
-                    title,
-                    subtitle,
-                    muted,
-                    startedAtMs
-                )
             }
         }
 
         @JavascriptInterface
-        fun stopCallService() {
-            inActiveCall = false
+        fun isIgnoringBatteryOptimizations(): Boolean = isBatteryOptimizationIgnored()
+
+        @JavascriptInterface
+        fun requestIgnoreBatteryOptimizations(): Boolean {
+            var launched = false
+            runOnUiThread {
+                launched = openIgnoreBatteryOptimizationDialog()
+            }
+            return launched || !isBatteryOptimizationIgnored()
+        }
+
+        @JavascriptInterface
+        fun startOrUpdateForegroundService(
+            mode: String,
+            title: String,
+            subtitle: String,
+            muted: Boolean,
+            startedAtMs: Long,
+            connectedRelays: Int,
+            totalRelays: Int,
+        ): Boolean {
+            runOnUiThread {
+                AndromedaCallService.startOrUpdate(
+                    this@MainActivity,
+                    mode,
+                    title,
+                    subtitle,
+                    muted,
+                    startedAtMs,
+                    connectedRelays,
+                    totalRelays
+                )
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun stopForegroundService() {
             runOnUiThread {
                 AndromedaCallService.stop(this@MainActivity)
             }
@@ -208,13 +320,6 @@ class MainActivity : TauriActivity() {
                 } catch (_: Throwable) {
                     // Игнорируем
                 }
-            }
-        }
-
-        @JavascriptInterface
-        fun requestNotificationPermission() {
-            runOnUiThread {
-                ensureNotificationPermissionIfNeeded()
             }
         }
     }

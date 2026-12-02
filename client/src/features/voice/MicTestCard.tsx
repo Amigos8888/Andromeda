@@ -10,7 +10,11 @@ import {
   Volume2,
 } from "lucide-react";
 import type { AudioSettings } from "../../types/app";
-import { computeRms, rmsToDb } from "../../webrtc/audioEngine";
+import {
+  VOICE_DSP_CONFIG,
+  computeRms,
+  rmsToDb,
+} from "../../webrtc/audioEngine";
 import { isAndroidPlatform } from "../mobile/platform";
 import {
   createRnnoiseSuppressor,
@@ -30,14 +34,6 @@ interface MicTestCardProps {
   onNotify?: (text: string, tone?: "info" | "success" | "error") => void;
 }
 
-const NOISE_GATE_HOLD_MS = 400;
-const ANDROID_NOISE_GATE_HOLD_MS = 550;
-const NOISE_GATE_RELEASE_SEC = 0.26;
-const NOISE_GATE_HYSTERESIS_DB = 4;
-const NOISE_GATE_FLOOR_WITH_RNNOISE = 0.08;
-const ANDROID_NOISE_GATE_FLOOR_WITH_RNNOISE = 0.14;
-const NOISE_GATE_FLOOR_DIRECT = 0.04;
-const ANDROID_JITTER_BUFFER_MS = 75;
 const SAMPLE_RECORD_SECONDS = 7;
 
 function pickRecorderMimeType(): string | undefined {
@@ -324,7 +320,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       ctx,
       s.noiseSuppression,
       undefined,
-      isAndroid ? ANDROID_JITTER_BUFFER_MS : 0
+      isAndroid ? VOICE_DSP_CONFIG.androidJitterBufferMs : 0
     );
 
     const analyser = ctx.createAnalyser();
@@ -334,9 +330,9 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
     const gateGain = ctx.createGain();
     const initialFloor = s.noiseSuppression
       ? isAndroid
-        ? ANDROID_NOISE_GATE_FLOOR_WITH_RNNOISE
-        : NOISE_GATE_FLOOR_WITH_RNNOISE
-      : NOISE_GATE_FLOOR_DIRECT;
+        ? VOICE_DSP_CONFIG.androidNoiseGateFloorWithRnnoise
+        : VOICE_DSP_CONFIG.noiseGateFloorWithRnnoise
+      : VOICE_DSP_CONFIG.noiseGateFloorDirect;
     gateGain.gain.value = s.noiseGateEnabled ? initialFloor : 1;
 
     const compressor = ctx.createDynamicsCompressor();
@@ -392,16 +388,16 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
           ? Math.max(-75, curSettings.noiseGateThresholdDb - 6)
           : curSettings.noiseGateThresholdDb;
         const threshold = gateOpen
-          ? baseThresh - NOISE_GATE_HYSTERESIS_DB
+          ? baseThresh - VOICE_DSP_CONFIG.noiseGateHysteresisDb
           : baseThresh;
         const floorGain = curSettings.noiseSuppression
           ? isAndroid
-            ? ANDROID_NOISE_GATE_FLOOR_WITH_RNNOISE
-            : NOISE_GATE_FLOOR_WITH_RNNOISE
-          : NOISE_GATE_FLOOR_DIRECT;
+            ? VOICE_DSP_CONFIG.androidNoiseGateFloorWithRnnoise
+            : VOICE_DSP_CONFIG.noiseGateFloorWithRnnoise
+          : VOICE_DSP_CONFIG.noiseGateFloorDirect;
         const holdMs = isAndroid
-          ? ANDROID_NOISE_GATE_HOLD_MS
-          : NOISE_GATE_HOLD_MS;
+          ? VOICE_DSP_CONFIG.androidNoiseGateHoldMs
+          : VOICE_DSP_CONFIG.noiseGateHoldMs;
 
         if (db >= threshold) {
           gateHoldUntil = now + holdMs;
@@ -427,7 +423,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
           );
           gateGainRef.current.gain.linearRampToValueAtTime(
             floorGain,
-            ctxRef.current.currentTime + NOISE_GATE_RELEASE_SEC
+            ctxRef.current.currentTime + VOICE_DSP_CONFIG.noiseGateReleaseSec
           );
         }
       }

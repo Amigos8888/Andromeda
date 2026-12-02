@@ -328,9 +328,6 @@ export class WebRtcMeshManager {
           audioEngine.stopMicrophone();
           return null;
         }
-        console.info(
-          `[WebRTC][room] localStream ready (tracks=${stream.getAudioTracks().length}, id=${stream.id})`
-        );
         return stream;
       } catch (err) {
         console.warn(
@@ -481,9 +478,6 @@ export class WebRtcMeshManager {
           this.ensureLocalAudioTrackAttached(peer);
         }
       }
-      console.info(
-        `[WebRTC][room] Microphone auto-recovered without dropping call (${reason})`
-      );
     } catch (err) {
       blackBox.logError(
         "MIC_RECOVERY_FAILED",
@@ -924,9 +918,6 @@ export class WebRtcMeshManager {
       const existing = this.earlyIceCandidates.get(earlyKey) ?? [];
       existing.push(...normalizedBatch);
       this.earlyIceCandidates.set(earlyKey, existing);
-      console.info(
-        `[WebRTC][${fromId}] buffered ${normalizedBatch.length} early ICE candidates (total=${existing.length})`
-      );
       return;
     }
     if (
@@ -1282,10 +1273,6 @@ export class WebRtcMeshManager {
       this.dmPeers.set(key, managed);
     }
 
-    console.info(
-      `[WebRTC][${peerId}] peer created (scope=${scope}, polite=${polite}, policy=${iceConfig.iceTransportPolicy}, earlyIce=${earlyCandidates.length})`
-    );
-
     if (!polite) {
       const dcLabel =
         scope === "call" ? "sparta-call-data" : "sparta-dm-data";
@@ -1365,9 +1352,6 @@ export class WebRtcMeshManager {
           !managed.pc.remoteDescription &&
           !managed.pc.localDescription
         ) {
-          console.info(
-            `[WebRTC][${managed.peerId}] polite fallback: initiating Offer after wait`
-          );
           void this.enqueueSignaling(managed, () =>
             this.negotiateOffer(managed)
           );
@@ -1543,9 +1527,6 @@ export class WebRtcMeshManager {
       peer.pc.signalingState === "have-local-offer"
     ) {
       try {
-        console.info(
-          `[WebRTC][${peer.peerId}] rolling back stale local offer before ICE restart`
-        );
         await peer.pc.setLocalDescription({ type: "rollback" });
       } catch (rbErr) {
         console.warn(
@@ -1628,9 +1609,6 @@ export class WebRtcMeshManager {
           undefined,
           peer.remoteDeviceId
         );
-        console.info(
-          `[WebRTC][${peer.peerId}] Offer sent (iceRestart=${iceRestart}, hasVoice=${Boolean(peer.voiceSender)})`
-        );
       }
     } catch (err) {
       console.warn(
@@ -1668,16 +1646,10 @@ export class WebRtcMeshManager {
 
       peer.ignoreOffer = !peer.polite && offerCollision;
       if (peer.ignoreOffer) {
-        console.info(
-          `[WebRTC][${peer.peerId}] glare: impolite peer ignoring colliding Offer (state=${peer.pc.signalingState})`
-        );
         return;
       }
 
       if (offerCollision && peer.polite && peer.pc.signalingState !== "stable") {
-        console.info(
-          `[WebRTC][${peer.peerId}] glare: polite peer rolling back local Offer (state=${peer.pc.signalingState})`
-        );
         await peer.pc.setLocalDescription({ type: "rollback" });
       }
 
@@ -1724,9 +1696,6 @@ export class WebRtcMeshManager {
         });
       }
       peer.isSettingRemoteDescription = false;
-      console.info(
-        `[WebRTC][${peer.peerId}] remoteDescription set (type=${description.type})`
-      );
 
       // Строго после setRemoteDescription применяем все отложенные ICE-кандидаты (включая ранние TURN relay)
       const earlyCandidates = this.takeEarlyIceCandidates(
@@ -1736,18 +1705,13 @@ export class WebRtcMeshManager {
       );
       const queued = [...earlyCandidates, ...peer.pendingIceCandidates.splice(0)];
       if (queued.length > 0) {
-        let applied = 0;
         for (const cand of queued) {
           try {
             await peer.pc.addIceCandidate(cand);
-            applied += 1;
           } catch {
             // Устаревший кандидат от отката — пропускаем
           }
         }
-        console.info(
-          `[WebRTC][${peer.peerId}] flushed ${applied}/${queued.length} ICE candidates`
-        );
       }
 
       if (description.type === "offer") {
@@ -1799,9 +1763,6 @@ export class WebRtcMeshManager {
             },
             undefined,
             peer.remoteDeviceId
-          );
-          console.info(
-            `[WebRTC][${peer.peerId}] Answer sent (hasVoice=${Boolean(peer.voiceSender)})`
           );
         }
       }
@@ -1890,10 +1851,6 @@ export class WebRtcMeshManager {
           stream.id === peer.remoteScreenStream.id) ||
         (peer.remoteVoiceStreamId !== null &&
           peer.remoteVoiceStreamId !== stream.id);
-
-      console.info(
-        `[WebRTC][${peer.peerId}] ontrack audio received (streamId=${stream.id}, screenAudio=${isScreenAudio}, muted=${event.track.muted})`
-      );
 
       event.track.onunmute = () => {
         void audioEngine.resumeContextIfNeeded();
@@ -2105,9 +2062,6 @@ export class WebRtcMeshManager {
         peer.iceRestartStartedAt = peer.lastIceRestartAt;
       }
 
-      console.info(
-        `[WebRTC][${peer.peerId}] silent ICE restart #${peer.iceRestartAttempts}/${MAX_ICE_RESTART_ATTEMPTS} (reason=${reason}, ice=${iceState}, conn=${connState})`
-      );
       blackBox.logEvent(
         "WEBRTC_ICE_RESTART_TRIGGERED",
         {
@@ -2180,9 +2134,6 @@ export class WebRtcMeshManager {
   ): void {
     const iceState = peer.pc.iceConnectionState;
     const connState = peer.pc.connectionState;
-    console.info(
-      `[WebRTC][${peer.peerId}] ${source} state -> ice=${iceState}, conn=${connState}`
-    );
 
     const isConnected =
       (iceState === "connected" || iceState === "completed") &&
@@ -2208,9 +2159,6 @@ export class WebRtcMeshManager {
       peer.iceRestartStartedAt = null;
 
       if (wasRecovering) {
-        console.info(
-          `[WebRTC][${peer.peerId}] silent ICE restart recovered (attempts=${attemptsUsed}, duration=${durationMs}ms)`
-        );
         blackBox.logEvent(
           "WEBRTC_ICE_RESTART_RECOVERED",
           {

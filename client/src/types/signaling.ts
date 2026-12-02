@@ -3,7 +3,6 @@ export const CALL_INVITE_TTL_MS = 45_000;
 export const USER_ID_REGEX = /^[\p{L}\p{N}_-]{2,24}#\d{4}$/u;
 
 export type PresenceStatus = "offline" | "online" | "in_call" | "dnd";
-export type OnlineStatus = Exclude<PresenceStatus, "offline">;
 export type SignalScope = "call" | "dm";
 
 export interface PeerProfile {

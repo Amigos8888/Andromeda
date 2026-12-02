@@ -91,21 +91,6 @@ export function encodeNsec(secretKeyHex: string): string {
   }
 }
 
-export function encodeNpub(pubkeyHex: string): string {
-  if (!pubkeyHex || pubkeyHex.length !== 64) return "";
-  try {
-    return nip19.npubEncode(pubkeyHex);
-  } catch {
-    return pubkeyHex;
-  }
-}
-
-export function shortenNpub(npub: string): string {
-  if (!npub) return "";
-  if (npub.length <= 22) return npub;
-  return `${npub.slice(0, 12)}...${npub.slice(-8)}`;
-}
-
 export function formatLastSeen(ts: number | null): string {
   if (!ts || !Number.isFinite(ts)) {
     return "Давно не был(а) в сети";

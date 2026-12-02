@@ -19,46 +19,17 @@ import { ChatPanel } from "../../components/ChatPanel";
 import { ControlDock } from "../../components/ControlDock";
 import { UserAvatar } from "../../components/UserAvatar";
 import { useAppStore } from "../../store/useAppStore";
-import type { FriendEntry } from "../../types/app";
 import { USER_ID_REGEX } from "../../types/signaling";
 import { CreatorBadge } from "../profile/CreatorBadge";
+import {
+  statusDotClass,
+  statusLabel,
+  statusRank,
+} from "../profile/presenceStatus";
 import { MobileProfileView } from "./MobileProfileView";
 import { MobileTabBar, type MobileTabId } from "./MobileTabBar";
 
 type MobileScreenMode = "tabs" | "dm" | "call" | "call_chat";
-
-function statusRank(status: FriendEntry["status"]): number {
-  if (status === "in_call") return 0;
-  if (status === "online") return 1;
-  if (status === "dnd") return 2;
-  return 3;
-}
-
-function statusDotClass(status: FriendEntry["status"]): string {
-  switch (status) {
-    case "online":
-      return "bg-[#10b981]";
-    case "in_call":
-      return "bg-[#3b82f6]";
-    case "dnd":
-      return "bg-red-500";
-    default:
-      return "bg-zinc-600";
-  }
-}
-
-function statusLabel(status: FriendEntry["status"]): string {
-  switch (status) {
-    case "online":
-      return "В сети";
-    case "in_call":
-      return "В звонке";
-    case "dnd":
-      return "Не беспокоить";
-    default:
-      return "Не в сети";
-  }
-}
 
 /**
  * Мобильная оболочка Andromeda для узких экранов (< 768px):

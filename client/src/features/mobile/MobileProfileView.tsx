@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
+  BatteryCharging,
   Bell,
   Camera,
   Check,
@@ -27,11 +28,11 @@ import {
 } from "lucide-react";
 import { UserAvatar } from "../../components/UserAvatar";
 import { exportBlackBoxZip } from "../../services/tauriBridge";
+import { sanitizeReleaseNotes } from "../../services/updaterService";
 import { useAppStore } from "../../store/useAppStore";
 import {
   DEFAULT_NETWORK_SETTINGS,
   DEFAULT_NOSTR_RELAYS,
-  type UserSelfStatus,
 } from "../../types/app";
 import {
   processAvatarFile,
@@ -48,37 +49,19 @@ import {
 } from "../nostr/qrAuthProtocol";
 import { CreatorBadge } from "../profile/CreatorBadge";
 import { NsecQrModal } from "../profile/NsecQrModal";
+import { SELF_STATUS_OPTIONS } from "../profile/presenceStatus";
 import { QrCameraScannerModal } from "../profile/QrCameraScannerModal";
 import { MicTestCard } from "../voice/MicTestCard";
-import { shareAndroidDiagnosticFile } from "./androidBridge";
+import {
+  hasNativeAndroidBridge,
+  isAndroidIgnoringBatteryOptimizations,
+  isAndroidNotificationPermissionGranted,
+  requestAndroidIgnoreBatteryOptimizations,
+  requestAndroidNotificationPermission,
+  shareAndroidDiagnosticFile,
+} from "./androidBridge";
 
 type MobileProfileSection = "profile" | "audio" | "network";
-
-const SELF_STATUS_OPTIONS: Array<{
-  id: UserSelfStatus;
-  label: string;
-  desc: string;
-  dotClass: string;
-}> = [
-  {
-    id: "online",
-    label: "В сети",
-    desc: "Обычный режим со звуком",
-    dotClass: "bg-[#10b981]",
-  },
-  {
-    id: "dnd",
-    label: "Не беспокоить",
-    desc: "Тихий режим без звуков",
-    dotClass: "bg-red-500",
-  },
-  {
-    id: "invisible",
-    label: "Невидимый / Офлайн",
-    desc: "Для друзей вы «Не в сети»",
-    dotClass: "bg-zinc-500",
-  },
-];
 
 interface MobileProfileViewProps {
   initialSection?: MobileProfileSection;
@@ -145,6 +128,29 @@ export function MobileProfileView({
   );
   const [forceRelay, setForceRelay] = useState(networkSettings.forceRelay);
   const [advancedNetworkOpen, setAdvancedNetworkOpen] = useState(false);
+
+  const isNativeAndroid = hasNativeAndroidBridge();
+  const [batteryOptIgnored, setBatteryOptIgnored] = useState(() =>
+    isAndroidIgnoringBatteryOptimizations()
+  );
+  const [notifPermGranted, setNotifPermGranted] = useState(() =>
+    isAndroidNotificationPermissionGranted()
+  );
+
+  useEffect(() => {
+    if (!isNativeAndroid) return;
+    const refreshSystemFlags = () => {
+      setBatteryOptIgnored(isAndroidIgnoringBatteryOptimizations());
+      setNotifPermGranted(isAndroidNotificationPermissionGranted());
+    };
+    refreshSystemFlags();
+    window.addEventListener("focus", refreshSystemFlags);
+    document.addEventListener("visibilitychange", refreshSystemFlags);
+    return () => {
+      window.removeEventListener("focus", refreshSystemFlags);
+      document.removeEventListener("visibilitychange", refreshSystemFlags);
+    };
+  }, [isNativeAndroid]);
 
   useEffect(() => {
     setSection(initialSection);
@@ -709,6 +715,29 @@ export function MobileProfileView({
                     )}
                   </div>
 
+                  {androidUpdateRelease.notes && (
+                    <div className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3 text-[11px] leading-relaxed text-zinc-300">
+                      {sanitizeReleaseNotes(androidUpdateRelease.notes).map(
+                        (line, idx) => {
+                          const isHeading =
+                            line.endsWith(":") && !line.startsWith("•");
+                          return (
+                            <p
+                              key={idx}
+                              className={
+                                isHeading
+                                  ? `${idx > 0 ? "pt-1.5" : ""} font-semibold text-zinc-100`
+                                  : "text-zinc-300"
+                              }
+                            >
+                              {line}
+                            </p>
+                          );
+                        }
+                      )}
+                    </div>
+                  )}
+
                   {androidUpdateProgress &&
                     (androidUpdateProgress.phase === "downloading" ||
                       androidUpdateProgress.phase === "installing") && (
@@ -783,6 +812,64 @@ export function MobileProfileView({
                 )}
               </button>
             </div>
+
+            {/* Фоновая работа и энергосбережение Android */}
+            {isNativeAndroid && (
+              <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                    <BatteryCharging className="h-4 w-4 text-[#10b981]" />
+                    Фоновая работа на Android
+                  </div>
+                  <span
+                    className={`rounded-md border px-2 py-0.5 text-[10px] font-medium ${
+                      batteryOptIgnored
+                        ? "border-[#10b981]/35 bg-[#10b981]/10 text-emerald-300"
+                        : "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                    }`}
+                  >
+                    {batteryOptIgnored ? "Без ограничений" : "Экономия батареи"}
+                  </span>
+                </div>
+                <p className="text-[11px] leading-relaxed text-zinc-500">
+                  Постоянная служба удерживает 6 релеев Nostr и голосовой звонок
+                  в свёрнутом режиме. Отключите экономию батареи для Andromeda,
+                  чтобы система не усыпляла связь при блокировке экрана.
+                </p>
+
+                <div className="grid grid-cols-1 gap-2">
+                  {!batteryOptIgnored && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        requestAndroidIgnoreBatteryOptimizations();
+                        pushToast(
+                          "Разрешите фоновую работу без ограничений в системном окне",
+                          "info"
+                        );
+                      }}
+                      className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 text-xs font-semibold text-amber-200 active:bg-amber-500/25"
+                    >
+                      <BatteryCharging className="h-4 w-4" />
+                      Отключить экономию батареи
+                    </button>
+                  )}
+
+                  {!notifPermGranted && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        requestAndroidNotificationPermission();
+                      }}
+                      className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#3b82f6]/40 bg-[#3b82f6]/15 text-xs font-semibold text-blue-200 active:bg-[#3b82f6]/25"
+                    >
+                      <Bell className="h-4 w-4" />
+                      Разрешить уведомления в шторке
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Автономная диагностика «Чёрный ящик» на Android */}
             <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">

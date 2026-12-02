@@ -250,7 +250,7 @@ class BlackBoxDiagnostics {
   private lastLagReportAt = 0;
   private lastStreamDegradedAt = 0;
 
-  private appVersion = "1.3.0";
+  private appVersion = "1.3.1";
   private osTag: "windows" | "android" = "windows";
   private hwCompact = "initializing";
   private hardwareProfileEntry: Record<string, unknown> | null = null;

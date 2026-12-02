@@ -18,55 +18,87 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
 /**
- * Нативная фоновая служба Android (Foreground Service) для удержания
- * голосового P2P-звонка, микрофона и всех 6 Nostr-релеев при сворачивании приложения.
- * Показывает постоянное уведомление в шторке (как в Discord) с кнопками «Микрофон» и «Отключиться».
+ * Нативная фоновая служба Android (Foreground Service) для бесшовной работы Andromeda в фоне:
+ * - Режим "online" (DATA_SYNC): удерживает процессор, Wi-Fi и 6 Nostr-релеев в свёрнутом виде,
+ *   показывает тихое постоянное уведомление «Andromeda • В сети».
+ * - Режим "in_call" (MICROPHONE | MEDIA_PLAYBACK): удерживает микрофон, WebRTC и аудиодвижок
+ *   при сворачивании и блокировке экрана, показывает уведомление «Andromeda • Идёт разговор»
+ *   с таймером и кнопками «Микрофон (Вкл/Выкл)» и «Завершить звонок».
  */
 class AndromedaCallService : Service() {
 
     companion object {
-        const val CHANNEL_ID = "andromeda_voice_call"
+        const val CHANNEL_ID_ONLINE = "andromeda_background_online"
+        const val CHANNEL_ID_CALL = "andromeda_voice_call"
         const val NOTIFICATION_ID = 4242
 
-        const val ACTION_START_OR_UPDATE = "app.sparta.messenger.action.CALL_START_OR_UPDATE"
-        const val ACTION_STOP = "app.sparta.messenger.action.CALL_STOP"
+        const val MODE_ONLINE = "online"
+        const val MODE_IN_CALL = "in_call"
+
+        const val ACTION_START_OR_UPDATE = "app.sparta.messenger.action.FG_START_OR_UPDATE"
+        const val ACTION_STOP = "app.sparta.messenger.action.FG_STOP"
         const val ACTION_TOGGLE_MUTE = "app.sparta.messenger.action.CALL_TOGGLE_MUTE"
         const val ACTION_LEAVE_CALL = "app.sparta.messenger.action.CALL_LEAVE_CALL"
 
+        const val EXTRA_MODE = "extra_mode"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_SUBTITLE = "extra_subtitle"
         const val EXTRA_MUTED = "extra_muted"
         const val EXTRA_STARTED_AT = "extra_started_at"
+        const val EXTRA_CONNECTED_RELAYS = "extra_connected_relays"
+        const val EXTRA_TOTAL_RELAYS = "extra_total_relays"
+
+        private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
 
         @Volatile
         var actionListener: ((String) -> Unit)? = null
 
         @Volatile
+        var stateListener: ((eventType: String, mode: String, detail: String?) -> Unit)? = null
+
+        @Volatile
         var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var currentServiceMode: String = "stopped"
             private set
 
         fun startOrUpdate(
             context: Context,
+            mode: String,
             title: String,
             subtitle: String,
             muted: Boolean,
             startedAtMs: Long,
-        ) {
+            connectedRelays: Int,
+            totalRelays: Int,
+        ): Boolean {
+            val normalizedMode = if (mode == MODE_IN_CALL) MODE_IN_CALL else MODE_ONLINE
             val intent = Intent(context, AndromedaCallService::class.java).apply {
                 action = ACTION_START_OR_UPDATE
+                putExtra(EXTRA_MODE, normalizedMode)
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_SUBTITLE, subtitle)
                 putExtra(EXTRA_MUTED, muted)
                 putExtra(EXTRA_STARTED_AT, startedAtMs)
+                putExtra(EXTRA_CONNECTED_RELAYS, connectedRelays)
+                putExtra(EXTRA_TOTAL_RELAYS, totalRelays)
             }
-            try {
+            return try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)
                 }
-            } catch (_: Throwable) {
-                // Игнорируем ограничения OEM при немедленном закрытии приложения
+                true
+            } catch (err: Throwable) {
+                stateListener?.invoke(
+                    "error",
+                    normalizedMode,
+                    err.message ?: "startForegroundService rejected"
+                )
+                false
             }
         }
 
@@ -89,16 +121,20 @@ class AndromedaCallService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var currentTitle: String = "Andromeda • В голосовом канале"
-    private var currentSubtitle: String = "Голосовой P2P-звонок активен"
+
+    private var currentMode: String = MODE_ONLINE
+    private var currentTitle: String = "Andromeda • В сети"
+    private var currentSubtitle: String = "Подключено релеев: 0/6 • Ожидание звонков и сообщений"
     private var currentMuted: Boolean = false
     private var currentStartedAtMs: Long = 0L
+    private var currentConnectedRelays: Int = 0
+    private var currentTotalRelays: Int = 6
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        ensureNotificationChannel()
+        ensureNotificationChannels()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -107,52 +143,140 @@ class AndromedaCallService : Service() {
                 stopSelfCleanly()
                 return START_NOT_STICKY
             }
+
             ACTION_TOGGLE_MUTE -> {
-                currentMuted = !currentMuted
-                actionListener?.invoke("toggle_mute")
-                updateNotification()
+                if (currentMode == MODE_IN_CALL) {
+                    currentMuted = !currentMuted
+                    actionListener?.invoke("toggle_mute")
+                    updateNotification()
+                }
                 return START_STICKY
             }
+
             ACTION_LEAVE_CALL -> {
                 actionListener?.invoke("leave_call")
-                stopSelfCleanly()
-                return START_NOT_STICKY
+                // Возвращаем фоновый сервис в режим «В сети», не обрывая Nostr-релеи
+                currentMode = MODE_ONLINE
+                currentMuted = false
+                currentStartedAtMs = 0L
+                currentTitle = "Andromeda • В сети"
+                currentSubtitle = formatOnlineSubtitle(currentConnectedRelays, currentTotalRelays)
+                val notification = buildNotification()
+                startForegroundSafely(notification, currentMode)
+                currentServiceMode = currentMode
+                stateListener?.invoke("state_changed", currentMode, "notification_leave_call")
+                return START_STICKY
             }
+
             ACTION_START_OR_UPDATE, null -> {
+                val wasRunning = isRunning
+                val prevMode = currentServiceMode
+
+                val incomingMode = intent?.getStringExtra(EXTRA_MODE)
+                if (incomingMode == MODE_IN_CALL || incomingMode == MODE_ONLINE) {
+                    currentMode = incomingMode
+                }
+
+                val incomingConnected = intent?.getIntExtra(EXTRA_CONNECTED_RELAYS, -1) ?: -1
+                if (incomingConnected >= 0) {
+                    currentConnectedRelays = incomingConnected
+                }
+                val incomingTotal = intent?.getIntExtra(EXTRA_TOTAL_RELAYS, -1) ?: -1
+                if (incomingTotal > 0) {
+                    currentTotalRelays = incomingTotal
+                }
+
                 val incomingTitle = intent?.getStringExtra(EXTRA_TITLE)
                 if (!incomingTitle.isNullOrBlank()) {
                     currentTitle = incomingTitle
+                } else {
+                    currentTitle = if (currentMode == MODE_IN_CALL) {
+                        "Andromeda • Идёт разговор"
+                    } else {
+                        "Andromeda • В сети"
+                    }
                 }
+
                 val incomingSubtitle = intent?.getStringExtra(EXTRA_SUBTITLE)
                 if (!incomingSubtitle.isNullOrBlank()) {
                     currentSubtitle = incomingSubtitle
+                } else if (currentMode == MODE_ONLINE) {
+                    currentSubtitle = formatOnlineSubtitle(currentConnectedRelays, currentTotalRelays)
                 }
+
                 currentMuted = intent?.getBooleanExtra(EXTRA_MUTED, currentMuted) ?: currentMuted
-                val incomingStartedAt = intent?.getLongExtra(EXTRA_STARTED_AT, 0L) ?: 0L
-                if (incomingStartedAt > 0L) {
-                    currentStartedAtMs = incomingStartedAt
-                } else if (currentStartedAtMs == 0L) {
-                    currentStartedAtMs = System.currentTimeMillis()
+
+                if (currentMode == MODE_IN_CALL) {
+                    val incomingStartedAt = intent?.getLongExtra(EXTRA_STARTED_AT, 0L) ?: 0L
+                    if (incomingStartedAt > 0L) {
+                        currentStartedAtMs = incomingStartedAt
+                    } else if (currentStartedAtMs == 0L) {
+                        currentStartedAtMs = System.currentTimeMillis()
+                    }
+                } else {
+                    currentStartedAtMs = 0L
                 }
 
                 acquireLocks()
                 val notification = buildNotification()
-                startForegroundSafely(notification)
-                isRunning = true
+                val promoted = startForegroundSafely(notification, currentMode)
+                if (promoted) {
+                    isRunning = true
+                    currentServiceMode = currentMode
+                    if (!wasRunning) {
+                        stateListener?.invoke(
+                            "started",
+                            currentMode,
+                            "relays=$currentConnectedRelays/$currentTotalRelays"
+                        )
+                    } else if (prevMode != currentMode) {
+                        stateListener?.invoke(
+                            "state_changed",
+                            currentMode,
+                            "from=$prevMode"
+                        )
+                    }
+                }
                 return START_STICKY
             }
         }
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ (API 35+): корректно освобождаем квоту dataSync FGS без системного краша
+        stateListener?.invoke("timeout", currentMode, "fgsType=$fgsType")
+        stopSelfCleanly()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Если пользователь явно смахнул приложение вне звонка — чисто останавливаем фоновую службу
+        if (currentMode != MODE_IN_CALL) {
+            stopSelfCleanly()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        val wasRunning = isRunning
         isRunning = false
+        currentServiceMode = "stopped"
         releaseLocks()
+        if (wasRunning) {
+            stateListener?.invoke("stopped", "stopped", null)
+        }
         super.onDestroy()
+    }
+
+    private fun formatOnlineSubtitle(connected: Int, total: Int): String {
+        val safeTotal = if (total > 0) total else 6
+        val safeConnected = connected.coerceIn(0, safeTotal)
+        return "Подключено релеев: $safeConnected/$safeTotal • Ожидание звонков и сообщений"
     }
 
     private fun stopSelfCleanly() {
         isRunning = false
+        currentServiceMode = "stopped"
         releaseLocks()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -167,76 +291,145 @@ class AndromedaCallService : Service() {
         stopSelf()
     }
 
-    private fun startForegroundSafely(notification: Notification) {
+    private fun startForegroundSafely(notification: Notification, mode: String): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val hasMic = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            val fgsType = if (hasMic) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            }
-            try {
-                startForeground(NOTIFICATION_ID, notification, fgsType)
-                return
-            } catch (_: Throwable) {
+            val candidates = buildApi34TypeCandidates(mode)
+            var lastError: String? = null
+            for (fgsType in candidates) {
                 try {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                    )
-                    return
-                } catch (_: Throwable) {
-                    // Fallback ниже
+                    startForeground(NOTIFICATION_ID, notification, fgsType)
+                    return true
+                } catch (err: Throwable) {
+                    lastError = err.message
                 }
             }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            stateListener?.invoke(
+                "error",
+                mode,
+                lastError ?: "startForeground(API 34+) failed for all types"
+            )
+            return false
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val primaryType = if (mode == MODE_IN_CALL) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
             try {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                )
-                return
+                startForeground(NOTIFICATION_ID, notification, primaryType)
+                return true
+            } catch (_: Throwable) {
+                // Fallback ниже
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val primaryType = if (mode == MODE_IN_CALL) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
+            try {
+                startForeground(NOTIFICATION_ID, notification, primaryType)
+                return true
             } catch (_: Throwable) {
                 // Fallback ниже
             }
         }
 
-        try {
+        return try {
             startForeground(NOTIFICATION_ID, notification)
-        } catch (_: Throwable) {
-            // Игнорируем
+            true
+        } catch (err: Throwable) {
+            stateListener?.invoke(
+                "error",
+                mode,
+                err.message ?: "startForeground failed"
+            )
+            false
         }
     }
 
-    private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(NotificationManager::class.java) ?: return
-            if (manager.getNotificationChannel(CHANNEL_ID) != null) return
-            val channel = NotificationChannel(
-                CHANNEL_ID,
+    private fun buildApi34TypeCandidates(mode: String): List<Int> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return emptyList()
+        }
+        return if (mode == MODE_IN_CALL) {
+            val hasMic = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasMic) {
+                listOf(
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                stateListener?.invoke("permission_missing", mode, "RECORD_AUDIO")
+                listOf(
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            }
+        } else {
+            listOf(
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+            )
+        }
+    }
+
+    private fun ensureNotificationChannels() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+
+        if (manager.getNotificationChannel(CHANNEL_ID_ONLINE) == null) {
+            val onlineChannel = NotificationChannel(
+                CHANNEL_ID_ONLINE,
+                "Фоновая связь Andromeda",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Удерживает подключение к релеям Nostr в свёрнутом режиме без звука"
+                setSound(null, null)
+                enableVibration(false)
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            manager.createNotificationChannel(onlineChannel)
+        }
+
+        if (manager.getNotificationChannel(CHANNEL_ID_CALL) == null) {
+            val callChannel = NotificationChannel(
+                CHANNEL_ID_CALL,
                 "Голосовые звонки Andromeda",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = "Постоянный статус активного звонка и быстрые кнопки управления"
+                setSound(null, null)
+                enableVibration(false)
                 setShowBadge(false)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
-            manager.createNotificationChannel(channel)
+            manager.createNotificationChannel(callChannel)
         }
     }
 
     private fun updateNotification() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        manager.notify(NOTIFICATION_ID, buildNotification())
+        try {
+            manager.notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: Throwable) {
+            // Игнорируем отсутствие разрешения POST_NOTIFICATIONS
+        }
     }
 
     private fun buildNotification(): Notification {
@@ -250,6 +443,26 @@ class AndromedaCallService : Service() {
 
         val contentPendingIntent = PendingIntent.getActivity(this, 100, openAppIntent, piFlags)
 
+        if (currentMode != MODE_IN_CALL) {
+            val subtitleText = currentSubtitle.ifBlank {
+                formatOnlineSubtitle(currentConnectedRelays, currentTotalRelays)
+            }
+            return NotificationCompat.Builder(this, CHANNEL_ID_ONLINE)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(currentTitle.ifBlank { "Andromeda • В сети" })
+                .setContentText(subtitleText)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(subtitleText))
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setShowWhen(false)
+                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setContentIntent(contentPendingIntent)
+                .build()
+        }
+
         val muteIntent = Intent(this, AndromedaCallService::class.java).apply {
             action = ACTION_TOGGLE_MUTE
         }
@@ -260,18 +473,18 @@ class AndromedaCallService : Service() {
         }
         val leavePendingIntent = PendingIntent.getService(this, 102, leaveIntent, piFlags)
 
-        val muteLabel = if (currentMuted) "Вкл. микрофон" else "Выкл. микрофон"
-        val subtitleText = if (currentMuted) {
-            "$currentSubtitle • Микрофон выкл."
+        val muteLabel = if (currentMuted) "Микрофон (Вкл)" else "Микрофон (Выкл)"
+        val bodyText = if (currentMuted) {
+            "Микрофон выключен"
         } else {
-            currentSubtitle
+            currentSubtitle.ifBlank { "Микрофон активен • Свёрнутый режим" }
         }
 
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID_CALL)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(currentTitle)
-            .setContentText(subtitleText)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(subtitleText))
+            .setContentTitle(currentTitle.ifBlank { "Andromeda • Идёт разговор" })
+            .setContentText(bodyText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
@@ -280,10 +493,10 @@ class AndromedaCallService : Service() {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(contentPendingIntent)
             .addAction(0, muteLabel, mutePendingIntent)
-            .addAction(0, "Отключиться", leavePendingIntent)
+            .addAction(0, "Завершить звонок", leavePendingIntent)
 
         if (currentStartedAtMs > 0L) {
-            builder.setWhen(currentStartedAtMs).setUsesChronometer(true)
+            builder.setWhen(currentStartedAtMs).setUsesChronometer(true).setShowWhen(true)
         }
 
         return builder.build()
@@ -295,14 +508,12 @@ class AndromedaCallService : Service() {
                 val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
                 wakeLock = pm?.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK,
-                    "Andromeda::VoiceCallWakeLock"
+                    "Andromeda::BackgroundWakeLock"
                 )?.apply {
                     setReferenceCounted(false)
                 }
             }
-            if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(4L * 60L * 60L * 1000L) // до 4 часов на сессию
-            }
+            wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
         } catch (_: Throwable) {
             // Игнорируем
         }
@@ -316,7 +527,7 @@ class AndromedaCallService : Service() {
                     @Suppress("DEPRECATION")
                     WifiManager.WIFI_MODE_FULL_HIGH_PERF
                 }
-                wifiLock = wm?.createWifiLock(mode, "Andromeda::VoiceCallWifiLock")?.apply {
+                wifiLock = wm?.createWifiLock(mode, "Andromeda::BackgroundWifiLock")?.apply {
                     setReferenceCounted(false)
                 }
             }

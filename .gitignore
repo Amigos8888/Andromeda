@@ -17,7 +17,6 @@ client/src-tauri/gen/
 .env
 .env.*
 .dev.vars
-.wrangler/
 
 # Системные и IDE файлы
 .DS_Store

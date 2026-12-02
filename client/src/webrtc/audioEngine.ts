@@ -1,4 +1,5 @@
 import { blackBox } from "../features/diagnostics/blackBox";
+import { isAndroidForegroundServiceActive } from "../features/mobile/androidBridge";
 import { isAndroidPlatform } from "../features/mobile/platform";
 import {
   createRnnoiseSuppressor,
@@ -44,18 +45,21 @@ type SpeakingListener = (speakingMap: Record<string, boolean>) => void;
 type MicLevelListener = (levelDb: number) => void;
 type MicRecoveryHandler = (reason: string) => void;
 
+export const VOICE_DSP_CONFIG = {
+  noiseGateHoldMs: 400, // Плавное удержание 400 мс — не обрезает начало/конец фраз
+  androidNoiseGateHoldMs: 550, // На Android держим гейт чуть дольше, чтобы не резать тихие окончания слов
+  noiseGateReleaseSec: 0.26, // Мягкий Release 260 мс без резкого хлопка
+  noiseGateHysteresisDb: 4, // Гистерезис 4 dB для стабильного удержания тихой речи
+  noiseGateFloorWithRnnoise: 0.08, // Мягкое ослабление (-22 dB) вместо глушения в ноль при активном RNNoise AI
+  androidNoiseGateFloorWithRnnoise: 0.14, // На Android ещё мягче, чтобы мобильный микрофон не рвал слоги
+  noiseGateFloorDirect: 0.04, // Ослабление (-28 dB) без RNNoise AI
+  androidJitterBufferMs: 75, // Плавный кольцевой буфер 75 мс против микропауз Android WebView
+} as const;
+
 const VAD_INTERVAL_MS = 50; // 20 Гц — быстрая плавная подсветка речи при околонулевой нагрузке CPU
 const REMOTE_VAD_RMS_THRESHOLD = 0.011; // Чувствительный порог RMS для тихих микрофонов
 const LOCAL_VAD_RMS_THRESHOLD = 0.008; // Мягкий порог для тихой локальной речи
 const REMOTE_VAD_HANG_MS = 280; // Задержка удержания 280 мс без мерцания между словами
-const NOISE_GATE_HOLD_MS = 400; // Плавное удержание 400 мс (350–450 мс) — не обрезает начало/конец фраз
-const ANDROID_NOISE_GATE_HOLD_MS = 550; // На Android держим гейт чуть дольше, чтобы не резать тихие окончания слов
-const NOISE_GATE_RELEASE_SEC = 0.26; // Мягкий Release 260 мс без резкого хлопка
-const NOISE_GATE_HYSTERESIS_DB = 4; // Гистерезис 4 dB для стабильного удержания тихой речи
-const NOISE_GATE_FLOOR_WITH_RNNOISE = 0.08; // Мягкое ослабление (-22 dB) вместо глушения в ноль при активном RNNoise AI
-const ANDROID_NOISE_GATE_FLOOR_WITH_RNNOISE = 0.14; // На Android ещё мягче, чтобы мобильный микрофон не рвал слоги
-const NOISE_GATE_FLOOR_DIRECT = 0.04; // Ослабление (-28 dB) без RNNoise AI
-const ANDROID_JITTER_BUFFER_MS = 75; // Плавный кольцевой буфер 75 мс против микропауз Android WebView
 const ANTISLEEP_CHECK_INTERVAL_MS = 1_000;
 const MIC_RECOVERY_COOLDOWN_MS = 2_000;
 const RTP_AUDIO_FRESH_MS = 350;
@@ -146,10 +150,13 @@ export class AudioEngine {
   };
 
   private readonly handleFocusResume = () => {
+    // На Android при активном Foreground Service сворачивание (document.hidden === true)
+    // не должно останавливать AudioContext или микрофон — наоборот, принудительно держим тракт активным.
     if (
       this.callWatchdogActive ||
       this.remoteVoices.size > 0 ||
-      this.remoteStreamAudios.size > 0
+      this.remoteStreamAudios.size > 0 ||
+      (isAndroidPlatform() && isAndroidForegroundServiceActive())
     ) {
       void this.resumeContextIfNeeded();
     }
@@ -642,7 +649,7 @@ export class AudioEngine {
       ctx,
       settings.noiseSuppression,
       (msg) => blackBox.logError("RNNOISE_WORKLET_ERROR", msg),
-      isAndroid ? ANDROID_JITTER_BUFFER_MS : 0
+      isAndroid ? VOICE_DSP_CONFIG.androidJitterBufferMs : 0
     );
 
     // Проверяем, не была ли вызвана остановка микрофона, пока грузился AudioWorklet
@@ -662,8 +669,10 @@ export class AudioEngine {
     // 4. Плавный Noise Gate (hold 400 мс, release 260 мс, мягкое ослабление вместо обрыва в ноль)
     const gateGain = ctx.createGain();
     const initialFloor = settings.noiseSuppression
-      ? NOISE_GATE_FLOOR_WITH_RNNOISE
-      : NOISE_GATE_FLOOR_DIRECT;
+      ? isAndroid
+        ? VOICE_DSP_CONFIG.androidNoiseGateFloorWithRnnoise
+        : VOICE_DSP_CONFIG.noiseGateFloorWithRnnoise
+      : VOICE_DSP_CONFIG.noiseGateFloorDirect;
     gateGain.gain.value = settings.noiseGateEnabled ? initialFloor : 1;
 
     // 5. Мягкий голосовой компрессор (threshold -24 dB, knee 24, ratio 2.5)
@@ -956,9 +965,6 @@ export class AudioEngine {
     try {
       await audioEl.play();
       chain.playbackBlocked = false;
-      console.info(
-        `[WebRTC][${peerId}] ontrack audio play ok (track=${nextTrackId.slice(0, 8)}, vol=${this.peerVolumes.get(key) ?? 100}%)`
-      );
     } catch (err) {
       chain.playbackBlocked = true;
       console.warn(
@@ -1305,16 +1311,16 @@ export class AudioEngine {
         Boolean(this.settings?.noiseGateEnabled) && !this.settings?.pttEnabled;
       const floorGain = this.settings?.noiseSuppression
         ? isAndroid
-          ? ANDROID_NOISE_GATE_FLOOR_WITH_RNNOISE
-          : NOISE_GATE_FLOOR_WITH_RNNOISE
-        : NOISE_GATE_FLOOR_DIRECT;
+          ? VOICE_DSP_CONFIG.androidNoiseGateFloorWithRnnoise
+          : VOICE_DSP_CONFIG.noiseGateFloorWithRnnoise
+        : VOICE_DSP_CONFIG.noiseGateFloorDirect;
       const holdMs = isAndroid
-        ? ANDROID_NOISE_GATE_HOLD_MS
-        : NOISE_GATE_HOLD_MS;
+        ? VOICE_DSP_CONFIG.androidNoiseGateHoldMs
+        : VOICE_DSP_CONFIG.noiseGateHoldMs;
 
       if (useGate && this.noiseGateGain) {
         const effectiveThreshold = this.gateOpen
-          ? gateThreshold - NOISE_GATE_HYSTERESIS_DB
+          ? gateThreshold - VOICE_DSP_CONFIG.noiseGateHysteresisDb
           : gateThreshold;
 
         if (db >= effectiveThreshold) {
@@ -1337,7 +1343,7 @@ export class AudioEngine {
           );
           this.noiseGateGain.gain.linearRampToValueAtTime(
             floorGain,
-            this.ctx.currentTime + NOISE_GATE_RELEASE_SEC
+            this.ctx.currentTime + VOICE_DSP_CONFIG.noiseGateReleaseSec
           );
         }
       }

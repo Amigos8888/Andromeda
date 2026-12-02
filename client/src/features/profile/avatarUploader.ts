@@ -1,6 +1,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { finalizeEvent } from "nostr-tools/pure";
 import { bytesToHex, hexToBytes } from "nostr-tools/utils";
+import { blobToDataUrl } from "../../utils/avatar";
 
 const UPLOAD_TIMEOUT_MS = 15_000;
 const DIRECT_URL_CACHE_TIMEOUT_MS = 10_000;
@@ -23,12 +24,6 @@ export interface AvatarUploadResult {
   isAnimated: boolean;
 }
 
-export interface DirectAvatarValidationResult {
-  url: string;
-  dataUrl: string | null;
-  mimeType: string | null;
-}
-
 function toBase64Utf8(text: string): string {
   const bytes = new TextEncoder().encode(text);
   let binary = "";
@@ -44,16 +39,6 @@ function getExtensionFromMime(mimeType: string): string {
   if (lower.includes("webp")) return "webp";
   if (lower.includes("png")) return "png";
   return "jpg";
-}
-
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result ?? ""));
-    reader.onerror = () =>
-      reject(new Error("Не удалось закодировать изображение для локального кэша"));
-    reader.readAsDataURL(blob);
-  });
 }
 
 async function computeBlobSha256Hex(blob: Blob): Promise<string> {
@@ -426,13 +411,13 @@ export async function uploadAvatarToMediaChain(
   }
 
   throw new Error(
-    "Все медиа-хостинги (Blossom / Nostr.build / Satellite) временно недоступны, а размер GIF больше 250 КБ. Выберите файл меньше 250 КБ или вставьте прямую ссылку https://...gif в поле ниже."
+    "Все медиа-хостинги (Blossom / Nostr.build / Satellite) временно недоступны, а размер GIF больше 250 КБ. Выберите файл меньше 250 КБ или попробуйте позже."
   );
 }
 
 /**
  * Пытается скачать байты изображения по https:// ссылке для мгновенного локального кэша
- * в app_config_dir() (при CORS-ограничении сервера безопасно возвращает null, не блокируя ссылку).
+ * в app_data_dir() (при CORS-ограничении сервера безопасно возвращает null, не блокируя ссылку).
  */
 export async function fetchImageForLocalCache(
   url: string
@@ -465,32 +450,4 @@ export async function fetchImageForLocalCache(
   } catch {
     return null;
   }
-}
-
-export async function validateAndCacheDirectAvatarUrl(
-  rawInput: string
-): Promise<DirectAvatarValidationResult> {
-  const trimmed = rawInput.trim();
-  if (!trimmed) {
-    throw new Error("Вставьте прямую ссылку https:// на GIF или фото");
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Error("Некорректный формат ссылки (ожидается https://...)");
-  }
-
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error("Ссылка должна начинаться с https://");
-  }
-
-  const normalizedUrl = parsed.toString();
-  const cached = await fetchImageForLocalCache(normalizedUrl);
-  return {
-    url: normalizedUrl,
-    dataUrl: cached?.dataUrl ?? null,
-    mimeType: cached?.mimeType ?? null,
-  };
 }

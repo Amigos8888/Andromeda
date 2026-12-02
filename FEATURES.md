@@ -1,174 +1,194 @@
-# ANDROMEDA — Живая карта функций и архитектуры проекта (`FEATURES.md`)
+# ANDROMEDA — Полный технический паспорт и живая карта функций (`FEATURES.md`)
 
 > **ОБЯЗАТЕЛЬНЫЙ ДОКУМЕНТ ДЛЯ КАЖДОЙ СЕССИИ РАЗРАБОТКИ.**
-> Перед планированием или написанием нового кода изучите этот каталог, чтобы не дублировать уже работающие возможности и не нарушить технические инварианты.
+> Перед планированием или написанием нового кода изучите этот паспорт, чтобы не дублировать работающие возможности и не нарушить технические инварианты.
 > Перед каждым релизом обновляйте этот документ в соответствии с реальным состоянием кодовой базы.
-> Актуальная версия: **`v1.3.0`** (Windows + Android).
+> **Актуальная версия:** `v1.3.1` (Windows x64 + Android ARM64 `aarch64`, репозиторий `Amigosnoir/sparta`, локальный путь `d:\sparta\`).
 
 ---
 
-## 1. Голосовые звонки WebRTC, RNNoise AI и аудиодвижок
+## 1. Технологический стек и ядро
 
-- **Что делает:**
-  - Полнодуплексные P2P голосовые комнаты до **6 участников** (`MAX_ROOM_PARTICIPANTS = 6`) с индивидуальной громкостью собеседников (`0%–200%`), мьютом, глушением (`Deafen`), детектором речи (зелёная подсветка говорящего в комнате и игровом оверлее) и тихим автореконнектом (`ICE Restart`) при моргании сети или смене Wi-Fi ↔ 4G/5G.
-  - Нейросетевое шумоподавление **RNNoise AI** (`@shiguredo/rnnoise-wasm` в локальном `AudioWorkletNode`, 480 сэмплов @ 48 кГц) внутри единого мягкого студийного тракта `High-Pass 80 Hz -> RNNoise AI -> Плавный Noise Gate -> Компрессор (-24 dB, knee 24, ratio 2.5)`.
-  - На **Android** используется нативная частота дискретизации трека (`track.getSettings().sampleRate` без принудительного `48 kHz`), `latencyHint: "playback"`, встроенный кольцевой джиттер-буфер (`75 мс`) внутри `AudioWorklet` для устранения микропауз/щелчков, отключение конфликтующего системного AGC (`autoGainControl: false`) и мягкий порог Noise Gate (`hold 550 мс`).
-  - Карточка самопроверки микрофона в настройках с единой акцентной зелёной кнопкой **«Записать 7 сек»**, живой шкалой уровня сигнала, прослушиванием из ОЗУ («Повторить» / «Записать заново») и чекбоксом «Слышать себя» с предупреждением о наушниках.
-- **Где реализовано:**
-  - `client/src/webrtc/meshManager.ts`, `client/src/webrtc/audioEngine.ts`, `client/src/webrtc/sdpUtils.ts`
-  - `client/src/features/voice/rnnoiseWorklet.ts`, `client/src/features/voice/noiseSuppressor.ts`, `client/src/features/voice/MicTestCard.tsx`
-  - `client/src/components/CallStage.tsx`, `client/src/components/ControlDock.tsx`, `client/src/components/IncomingCallModal.tsx`, `client/src/components/InviteModal.tsx`
-  - `client/src/utils/sounds.ts`
-- **Ключевые технические ограничения:**
-  - Браузерный WebRTC `noiseSuppression` **ВСЕГДА выключен** (`noiseSuppression: false` в `getUserMedia`), чтобы не дублировать RNNoise AI.
-  - Выделенный `voiceSender` (отдельный `sendrecv` transceiver #1 с `priority: "high"`, `networkPriority: "high"`, Opus `useinbandfec=1;usedtx=1`) строго изолирован от трансиверов демонстрации экрана.
-  - Сохранять `ensureLocalMicReady`, буферизацию `earlyIceCandidates`, Perfect Negotiation (`isPolite` + `rollback`), тихий keepalive-осциллятор (`20 Hz`, `0.00001`), 1-сек watchdog `AudioContext` и привязку удалённого VAD к `track.id` + `RTCRtpReceiver.getSynchronizationSources()`.
-  - `ControlDock` полностью удалён из DOM на экране ожидания (`activeRoomId === null`) и рендерится только внутри активного звонка/комнаты.
+### 1.1. Оболочка, рантайм и сборка
+| Слой | Технология | Фактическая версия в проекте | Назначение |
+| --- | --- | --- | --- |
+| Кроссплатформенный каркас | **Tauri v2** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) | `2.13.0` | Нативная обёртка Windows (WebView2) и Android (WebView), IPC-команды, события, сборка NSIS и APK |
+| Бэкенд / Нативное ядро | **Rust** (`edition = "2021"`, `rustc` / `cargo`) | `1.100.1` | Хранилище `AppData`, «Чёрный ящик» + ZIP, игровой оверлей, Win32 PTT, WGC-перечисление, системный трей, детектор игр, приоритет/ОЗУ |
+| Фронтенд UI | **React** (`react`, `react-dom`) | `18.3.1` | Интерфейс Windows и адаптивной мобильной оболочки Android |
+| Язык и сборщик | **TypeScript** / **Vite** (`@vitejs/plugin-react`) | `5.9.3` / `6.4.6` (`4.7.0`) | Строгая типизация, сборка бандла и ES-воркера `AudioWorklet` |
+| Стилизация | **Tailwind CSS** / **PostCSS** / **Autoprefixer** | `3.4.19` / `8.5.34` / `10.4.20` | Тёмная минималистичная тема, адаптив `< 768px`, `100dvh`, `safe-area` |
+| Состояние | **Zustand** | `5.1.0` | Единый реактивный стор (`client/src/store/useAppStore.ts`) |
+| Android-платформа | **Kotlin** / **AGP** / **Gradle** / **Android NDK** | Kotlin `2.2.10`, AGP `9.5.2`, Gradle `9.9.2`, NDK `27.2.12479018` | `minSdk 24` (Android 7.0+), `compileSdk 37`, `targetSdk 37`, ABI `arm64-v8a` (`aarch64-linux-android`) |
+| AndroidX-библиотеки | `webkit`, `appcompat`, `activity-ktx`, `material`, `lifecycle-process` | `1.14.0`, `1.7.1`, `1.10.1`, `1.12.0`, `2.10.0` | Нативный WebView, `AndromedaCallService`, `FileProvider`-установщик APK, жизненный цикл |
 
----
+### 1.2. Ключевые библиотеки фронтенда (`client/package.json`)
+- **`nostr-tools` `2.26.1`** — ключи `secp256k1`, подпись/проверка событий (`pure`), кодирование `nsec`/`npub` (`nip19`), E2E-шифрование **NIP-44 v2** (`nip44`).
+- **`@shiguredo/rnnoise-wasm` `2025.1.5`** — локальное нейросетевое шумоподавление RNNoise в `AudioWorklet` без внешних серверов.
+- **`jsqr` `1.4.0`** — кроссплатформенное декодирование QR-кодов с камеры (фолбэк рядом с нативным `BarcodeDetector`).
+- **`lucide-react` `0.475.0`** — векторные иконки интерфейса.
+- **`@tauri-apps/plugin-updater` `2.14.1`** и **`@tauri-apps/plugin-process` `2.4.0`** — проверка, криптопроверка (minisign), скачивание и перезапуск OTA-обновлений на Windows.
 
-## 2. Демонстрация экрана 60 FPS (CBR-Lock) и плеер стрима
-
-- **Что делает:**
-  - Захват монитора или окна Windows (WGC) в разрешении до нативного/2K/4K при 30/60 FPS с передачей системного звука и умной блокировкой неподдерживаемых разрешений.
-  - Железная фиксация битрейта **CBR-Lock** (`20–25 Мбит/с` для 1080p+/60 FPS, `12–15 Мбит/с` для 720p/30 FPS) через параметры sender + SDP `a=fmtp` + watchdog 1.5 сек.
-  - Повышение приоритета процесса на Windows (`HIGH_PRIORITY_CLASS` + отключение EcoQoS) во время активного стрима и откат после остановки.
-  - Плеер просмотра чужого стрима (Windows + Android) с телеметрией (разрешение, FPS, Mbps, кодек, бейдж `GPU`/`CPU`, `P2P`/`TURN`, RTT), отдельной громкостью стрима (`0–200%`), PiP и полноэкранным режимом (на Android — `100dvh`, `object-contain`, `safe-area`, автоматический разворот `sensorLandscape` и скрытие системных панелей).
-- **Где реализовано:**
-  - `client/src/webrtc/screenCapture.ts`, `client/src/webrtc/meshManager.ts`, `client/src/webrtc/sdpUtils.ts`
-  - `client/src/components/StreamConfigModal.tsx`, `client/src/components/StreamPlayer.tsx`
-  - `client/src-tauri/src/capture.rs`, `client/src-tauri/src/performance.rs`
-- **Ключевые технические ограничения:**
-  - Сохранять `scaleResolutionDownBy: 1.0`, `degradationPreference: "maintain-framerate"`, `resizeMode: "none"`, `contentHint = "motion"`, отдельные `sendonly` трансиверы `screenVideoSender` / `screenAudioSender` и GPU-флаги `additionalBrowserArgs` в `client/src-tauri/tauri.conf.json`.
-  - Трансляция экрана ПК скрыта на Android, но просмотр чужих стримов полностью доступен на Android.
+### 1.3. Ключевые крейты Rust (`client/src-tauri/Cargo.toml`)
+- **Кроссплатформенные (Windows + Android):** `tauri 2.13.0`, `serde 1.0.229` (`derive`), `serde_json 1.0.154`.
+- **Только десктоп (`cfg(not(target_os = "android"))`):** `tauri` (`tray-icon`, `image-png`), `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1`, `tauri-plugin-process 2.4.0`.
+- **Только Windows (`cfg(windows)`):** `windows-sys 0.59.0` (`Win32_Foundation`, `Win32_Graphics_Dwm`, `Win32_Graphics_Gdi`, `Win32_System_ProcessStatus`, `Win32_System_Threading`, `Win32_UI_WindowsAndMessaging`).
+- **Release-профиль оптимизации:** `panic = "abort"`, `codegen-units = 1`, `lto = true`, `opt-level = "s"`, `strip = true`.
+- **Безопасность Rust:** строгий запрет `.unwrap()` / `.expect()` во всём `client/src-tauri/src/` (проверяется `cargo clippy -- -W clippy::unwrap_used -W clippy::expect_used -D warnings`).
 
 ---
 
-## 3. P2P-чат, личные сообщения (DM) и передача файлов
+## 2. Сетевые протоколы и криптография
 
-- **Что делает:**
-  - Прямой текстовый чат и обмен файлами/скриншотами (`Ctrl+V`, drag-and-drop) внутри активного звонка и в личных сообщениях (DM) с друзьями поверх WebRTC DataChannel без серверов.
-  - Прогресс передачи файлов, просмотр изображений, счётчики непрочитанных сообщений, открытие карточки друга по клику на аватар/ник в шапке.
-- **Где реализовано:**
-  - `client/src/webrtc/dataChannel.ts`, `client/src/webrtc/meshManager.ts`
-  - `client/src/components/ChatPanel.tsx`, `client/src/features/mobile/MobileShell.tsx`
-- **Ключевые технические ограничения:**
-  - История каждого канала ограничена 300 сообщениями (`MAX_MESSAGES_PER_CHANNEL = 300`) с обязательным `URL.revokeObjectURL()` для предотвращения утечек памяти.
-  - Тексты переписок никогда не записываются в диагностические логи «чёрного ящика».
+### 2.1. Бессерверный сигналинг Nostr и шифрование NIP-44 v2
+- **Архитектура:** полностью бессерверная (legacy-бэкенд `server/` полностью удалён); все сигналы, профили, списки друзей и синхронизация устройств идут через **6 проверенных публичных релеев Nostr**:
+  1. `wss://nostr.mom`
+  2. `wss://nos.lol`
+  3. `wss://relay.angor.io`
+  4. `wss://relay.nostr.net`
+  5. `wss://nostr.bitcoiner.social`
+  6. `wss://offchain.pub`
+- **Идентификация и шифрование:** пара ключей `secp256k1` (`nsec1...` / 64-hex `pubkey`), конвертное шифрование **NIP-44 v2** (`nostr-tools/nip44`) с обязательной проверкой подписи `verifyEvent()`.
+- **Используемые виды событий Nostr (Event Kinds):**
+  - `kind: 0` — профиль пользователя (`name`, `display_name`, `picture` с GIF/WebP/PNG аватаром, `about` с сохранением кастомного био, `andromeda_id`, `andromeda_color`).
+  - `kind: 3` + `kind: 30000` (`["d", "andromeda-friends"]`) — синхронизируемый список друзей и резервная копия контактов при восстановлении аккаунта на новом устройстве.
+  - `kind: 24242` — эфемерный транспорт:
+    - WebRTC-сигналинг (`rtc_offer`, `rtc_answer`, `rtc_ice_batch`, приглашения/вызовы/отклонения, статус комнаты);
+    - онлайн-статусы (`presence`), текущая ПК-игра (`currentGame`) и `lastSeenAt`;
+    - синхронизация нескольких устройств на одном `npub` (`enc: "self_sync"`, фильтрация собственного эхо по `CURRENT_DEVICE_ID`, привязка Offer/Answer/ICE к `fromDeviceId` / `toDeviceId`);
+    - одноразовая QR-авторизация ПК с телефона (`["t", "andromeda-qr-auth"]`);
+    - Blossom-авторизация загрузки аватаров (`blossom.primal.net/upload`).
+  - `kind: 27235` — NIP-98 HTTP-авторизация для резервных медиа-серверов (`nostr.build/api/v2/nip96/upload`, `cdn.satellite.earth`).
+- **Мгновенный реконнект и keep-alive (`nostrSignaling.ts`):**
+  - При `window.online`, смене сети (`navigator.connection.change`) и возврате окна в `visible` (`visibilitychange`) отвалившиеся релеи переподключаются мгновенно без длинного backoff.
+  - Каждые `25 сек` выполняется keep-alive проверка (`sendKeepAliveToRelays`), чтобы мобильные сети и Android WebView не закрывали WebSocket-соединения.
+  - На Android при активном Foreground Service `visibilitychange` (`hidden`) **не разрывает** Nostr-релеи, а `online` восстанавливает их даже в свёрнутом состоянии.
+- **QR-авторизация ПК ↔ телефон (`qrAuthProtocol.ts`, `PcQrLoginModal.tsx`, `QrCameraScannerModal.tsx`, `NsecQrModal.tsx`):**
+  - **На Windows (экран входа):** генерируется одноразовая пара ключей `secp256k1` и QR-код `andromeda://auth?pk=<ephemeral_pk>` (автообновление каждые 60 сек) с подпиской на `kind: 24242` (`#p` + `#t: andromeda-qr-auth`).
+  - **На Android (настройки профиля):** кнопка «Подключить ПК (сканировать QR)» открывает камеру (`facingMode: "environment"`, без галереи), считывает `andromeda://auth?pk=...`, шифрует `nsec` стандартом NIP-44 для `<ephemeral_pk>` и публикует в Nostr — ПК входит автоматически.
+  - **На Android (экран входа):** кнопка «Войти по QR-коду» открывает камеру, считывает QR ключа `nsec1...`, валидирует его и сразу сохраняет аккаунт в `app_data_dir()`.
 
----
-
-## 4. Игровой оверлей поверх полноэкранных игр (только Windows)
-
-- **Что делает:**
-  - Полупрозрачное click-through окно поверх игр с живыми GIF/фото аватарками и зелёной подсветкой говорящих участников (2–6 человек), выбираемым углом экрана, отступами `X/Y`, режимом «все / только говорящие», прозрачностью `30%–100%`, **плавным ползунком масштаба `70%–150%` (шаг `5%`, по умолчанию `100%`, кнопка сброса `100%`)** с мгновенным превью капсулы в настройках и 5-секундным тестовым режимом.
-- **Где реализовано:**
-  - `client/src-tauri/src/overlay.rs`
-  - `client/src/components/GameOverlay.tsx` (маршрут `#/overlay`), `client/src/components/SettingsModal.tsx`, `client/src/store/useAppStore.ts`, `client/src/types/app.ts`
-- **Ключевые технические ограничения:**
-  - **КРИТИЧНО:** в `client/src-tauri/tauri.conf.json` в массиве `"windows"` должно быть **ТОЛЬКО одно статическое окно `"main"`**. Никогда не добавлять `"game-overlay"` в статический список (иначе WebView2 падает на Windows с `0x8007139F`).
-  - Окно `game-overlay` создаётся лениво в `overlay.rs` с копированием `additionalBrowserArgs` от `"main"`, Win32-флагами `WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, keepalive каждые 2 сек и динамическим расчётом высоты по числу участников и `scalePercent` + запас `+24px` снизу.
-  - На Android модуль изолирован через `#[cfg(not(target_os = "android"))]` с no-op заглушками и скрыт в UI.
-
----
-
-## 5. Глобальный Push-to-Talk поверх игр (только Windows)
-
-- **Что делает:**
-  - Нативный низкоуровневый Win32-хук клавиатуры и боковых кнопок мыши (`Mouse4`/`Mouse5`), работающий в полноэкранных DirectX/Vulkan играх, с захватом произвольной клавиши и настраиваемой задержкой отпускания (`0–400 мс`).
-- **Где реализовано:**
-  - `client/src-tauri/src/ptt.rs`, `client/src-tauri/src/state.rs`
-  - `client/src/components/SettingsModal.tsx`, `client/src/components/ControlDock.tsx`, `client/src/webrtc/audioEngine.ts`
-- **Ключевые технические ограничения:**
-  - Изолировано под `#[cfg(not(target_os = "android"))]` и скрыто на Android / экранах `< 768px`.
-
----
-
-## 6. Авторизация, ключи Nostr / NIP-44, QR-вход и синхронизация ПК ↔ телефон
-
-- **Что делает:**
-  - Бессерверный сигналинг и шифрование NIP-44 v2 (`secp256k1`) через 6 проверенных публичных релеев Nostr (`kind: 0` профиль, `kind: 3` + `kind: 30000` резерв контактов, `kind: 24242` эфемерный сигналинг, статусы и `self_sync` между ПК и телефоном на одном `npub`).
-  - **Мгновенный реконнект и keep-alive релеев:** при возврате окна/приложения в `visible` (`visibilitychange`) и появлении сети (`window.online`) отвалившиеся релеи переподключаются немедленно без длинного backoff; каждые 25 сек отправляется keep-alive проверка, чтобы Android WebView не рвал WebSocket-соединения.
-  - **Стартовый экран с 2 вкладками** (`OnboardingModal.tsx`): «Создать новый профиль» и «Войти по ключу» (ручной ввод/вставка `nsec` + кнопка **«Войти по QR-коду»**):
-    - **На Android:** «Войти по QR-коду» открывает **только сканер камеры** (`facingMode: "environment"`, без галереи; `BarcodeDetector` + `jsqr`), считывает QR-код ключа `nsec` и сразу сохраняет аккаунт в `app_data_dir()` и входит.
-    - **На Windows:** «Войти по QR-коду» генерирует одноразовый QR-код `andromeda://auth?pk=<ephemeral_pk>` (таймер обновления 60 сек) и ждёт зашифрованный ответ NIP-44 от телефона через Nostr-релеи.
-  - **Подключение ПК с авторизованного телефона:** в настройках профиля на Android (рядом с «Показать QR») кнопка **«Подключить ПК (сканировать QR)»** открывает камеру, считывает `andromeda://auth?pk=<ephemeral_pk>`, шифрует текущий `nsec` стандартом NIP-44 для `<ephemeral_pk>`, публикует событие в Nostr и показывает «Вход на ПК выполнен», после чего ПК автоматически входит в аккаунт.
-  - **Компактный статус сети:** карточка «Состояние сети» (индикатор, активные релеи, средний пинг, статус TURN), а подробные списки релеев и параметры TURN (вшитый Metered TURN + режим Starlink/CGNAT) скрыты под закрытым по умолчанию спойлером «Расширенные настройки сети».
-- **Где реализовано:**
-  - `client/src/services/nostrSignaling.ts`, `client/src/features/nostr/multiDeviceSync.ts`, `client/src/features/nostr/NetworkStatusSummary.tsx`, `client/src/features/nostr/qrAuthProtocol.ts`
-  - `client/src/components/OnboardingModal.tsx`, `client/src/features/profile/NsecQrModal.tsx`, `client/src/features/profile/QrCameraScannerModal.tsx`, `client/src/features/profile/PcQrLoginModal.tsx`, `client/src/features/profile/qrCodeEncoder.ts`
-  - `client/src/utils/identity.ts`, `client/src/components/LogoutConfirmModal.tsx`
-- **Ключевые технические ограничения:**
-  - В коде, логах и коммитах **строго запрещено** хранить приватные ключи `nsec1...`.
-  - Сканер QR работает **исключительно через камеру** (никакой загрузки фото из галереи).
-  - Вшитые реквизиты Metered TURN в `client/src/types/app.ts` запрещено удалять.
+### 2.2. WebRTC P2P Mesh, STUN/TURN, DataChannel и телеметрия `getStats()`
+- **Топология:** Full-Mesh P2P до **6 участников** в голосовой комнате (`MAX_ROOM_PARTICIPANTS = 6`) + отдельные прямые P2P-сессии (`scope: "dm"`) для личных сообщений вне звонка.
+- **NAT Traversal (STUN + вшитый Metered TURN):**
+  - Публичные STUN-серверы + вшитый резервный **Metered TURN** (`turn:standard.relay.metered.ca:80`, `80?transport=tcp`, `443`, `turns:...:443?transport=tcp`, включён по умолчанию в `client/src/types/app.ts`) + опция **Force TURN Relay** для Starlink / жёсткого CGNAT.
+- **Согласование и автореконнект (`meshManager.ts`):**
+  - Perfect Negotiation (`isPolite`, откат `rollback` при glare), буферизация ранних ICE-кандидатов (`earlyIceCandidates`) до создания `RTCPeerConnection` и батчинг ICE-кандидатов.
+  - **Тихий автореконнект (`ICE Restart`):** при `disconnected > 2.5с`, немедленно при `failed`, при `window.online` и смене `navigator.connection` (Wi-Fi ↔ 4G/5G) запускается `pc.restartIce()` + `offer({ iceRestart: true })` без выхода из комнаты (защита от шторма: не чаще `1` раза в `4с`, до `5` попыток с экспоненциальным backoff, автопроверка `AnalyserNode` и `<audio>.play()` после восстановления).
+- **WebRTC DataChannel (`dataChannel.ts`):**
+  - Упорядоченный надёжный канал (`sparta-call-data` / `sparta-dm-data`) для текстовых сообщений, скриншотов (`Ctrl+V`) и передачи файлов по чанкам (`FILE_CHUNK_SIZE = 16 КБ`, лимит `MAX_P2P_FILE_BYTES = 100 МБ`) с отображением прогресса.
+  - Лимит истории в памяти — `300` сообщений на канал (`MAX_MESSAGES_PER_CHANNEL = 300`) с обязательным `URL.revokeObjectURL()`.
+- **Перехват `RTCPeerConnection` и `getStats()` (`blackBox.ts`):**
+  - Глобальная обёртка над `window.RTCPeerConnection` регистрирует все соединения и собирает живые срезы `getStats()` (тип кандидата `P2P`/`TURN`, RTT, потери пакетов `packetLossPct`, разрешение/FPS/битрейт видео, `framesDropped`, `qualityLimitationReason`).
+  - Автоматически фиксирует аномалии `STREAM_DEGRADED` при падении FPS, скачке `framesDropped`, потерях > 5% или `qualityLimitationReason` = `"cpu"` / `"bandwidth"`.
 
 ---
 
-## 7. Профиль, живые GIF-аватарки, SAO-бейджи, игровая активность и вечное хранилище AppData
+## 3. Аудио- и видеодвижок
 
-- **Что делает:**
-  - Карточка друга (`FriendProfileModal.tsx`) с крупным аватаром/GIF, копируемым ID (`Ник#0000`), SAO-бейджем на отдельной строке, статусом, текущей ПК-игрой, био «О себе» и кнопками «Написать» / «Позвонить».
-  - Загрузка живых GIF / анимированных WebP (до 3 МБ без потери анимации) и статичных фото (обрезка до `256×256`) через цепочку Blossom/NIP-96 с локальным кэшированием в `app_data_dir()/avatars/` и синхронизацией `kind: 0`.
-  - 100% автоматический детектор запущенных ПК-игр на Windows (Steam, папки игр + PE-метаданные, DirectX/Vulkan/OpenGL, исключён `Wallpaper Engine`) с тумблером показа статуса друзьям.
-  - Гарантированное сохранение всех данных и ключей при обновлениях в постоянной системной папке `app.path().app_data_dir()` (`config.json`, резервный снимок `config.json.bak`, `avatars/`) с `#[serde(default)]`, `deep_merge_json`, защитой от перезаписи профиля до гидратации (`diskConfigHydrated` + `explicitLogout`), сбросом перед OTA-обновлением и атомарной записью `.tmp` + `sync_all()` + `MoveFileExW` / `fs::rename`.
-- **Где реализовано:**
-  - `client/src-tauri/src/storage.rs`, `client/src-tauri/src/game_activity.rs`
-  - `client/src/features/profile/avatarUploader.ts`, `localAvatarCache.ts`, `FriendProfileModal.tsx`, `GameActivityCard.tsx`, `CreatorBadge.tsx`, `saoBadges.ts`
-  - `client/src/utils/avatar.ts`, `client/src/store/useAppStore.ts`
-- **Ключевые технические ограничения:**
-  - Живые GIF и анимированные WebP запрещено пропускать через `<canvas>`.
-  - SAO-бейджи привязаны строго к публичным 64-hex ключам `pubkey`.
-  - В блоке аватара оставлены только «Загрузить аватар / GIF» и «Удалить аватар» (без поля прямой ссылки).
+### 3.1. Голосовой тракт, Opus, RNNoise AI WASM и Android-оптимизация
+- **Кодек и приоритет (`sdpUtils.ts`, `meshManager.ts`):**
+  - **Opus** `48 kHz`, `10 ms` ptime, выбираемый битрейт `64 / 96 / 128 kbps`, принудительные `useinbandfec=1; usedtx=1`.
+  - Выделенный `voiceSender` (отдельный `sendrecv` transceiver #1 с `priority: "high"`, `networkPriority: "high"`) полностью изолирован от трансиверов трансляции экрана.
+- **Нейросетевой DSP-конвейер (`audioEngine.ts`, `rnnoiseWorklet.ts`, `noiseSuppressor.ts`, `MicTestCard.tsx`):**
+  - Единая цепочка (общая для звонка и 7-секундной проверки микрофона):
+    `getUserMedia(noiseSuppression: false)` → `High-Pass 80 Hz` → **`RNNoise AI` (`@shiguredo/rnnoise-wasm`, `AudioWorkletNode`, кадры 480 сэмплов @ 48 кГц с нулевыми аллокациями в `process()` и линейным ресемплером для устройств не 48 кГц)** → `Плавный Noise Gate` (порог `-58 dB`, гистерезис `4 dB`, мягкий пол затухания `0.08` / `-22 dB`, release `260 мс`) → `Мягкий компрессор (-24 dB, knee 24, ratio 2.5)`.
+  - Браузерный WebRTC `noiseSuppression` **всегда отключён** на Windows и Android, чтобы не конфликтовать с RNNoise AI.
+  - **Специальная оптимизация для Android:** нативная частота дискретизации трека (`track.getSettings().sampleRate` без принудительных `48 kHz`), `AudioContext({ latencyHint: "playback" })`, встроенный в `AudioWorklet` кольцевой **джиттер-буфер `75 мс`** (гасит рывки и щелчки в мобильном WebView), отключение конфликтующего системного AGC (`autoGainControl: false`) и увеличенный `hold 550 мс` у Noise Gate.
+- **VAD, громкость и защита от пропадания звука:**
+  - Индивидуальная громкость каждого собеседника и звука чужого стрима **`0% – 200%`** (`GainNode` до `2.0`).
+  - Детектор речи (VAD) привязан к `track.id` (пересоздаётся при повторных `ontrack` / ICE Restart), использует `AnalyserNode(fftSize = 256)` с `vadSinkGain(0.00001)` + `RTCRtpReceiver.getSynchronizationSources()` `audioLevel`, порог `RMS >= 0.012`, удержание `250 мс`.
+  - В активном звонке работают тихий keepalive-осциллятор (`20 Hz`, `0.00001`), 1-сек watchdog `AudioContext.state`, автовосстановление трека микрофона (`track.onended` / `track.onmute` / `devicechange` → `voiceSender.replaceTrack`) без разрыва звонка и защита от паузы `AudioContext` при сворачивании на Android (пока работает Foreground Service).
+- **Push-to-Talk поверх игр (только Windows, `ptt.rs`):**
+  - Нативный низкоуровневый Win32-хук клавиатуры и боковых кнопок мыши (`Mouse4`/`Mouse5`) с захватом произвольной клавиши и задержкой отпускания `0–400 мс`.
 
----
-
-## 8. Универсальный «Чёрный ящик» телеметрии (`session-*.jsonl`) и экспорт для ИИ
-
-- **Что делает:**
-  - Автономная запись событий и аномалий сессии в JSONL (`app_log_dir()/diagnostics/` на Windows, `app_cache_dir()/diagnostics/` на Android, зеркало в `d:\sparta\diagnostics\` на машине разработчика; ротация до 5 файлов / 15 МБ).
-  - Вся телеметрия и перехватчики защищены строгими `try/catch` и ограниченными кольцевыми буферами в ОЗУ.
-  - **Самодостаточный контекст в каждой строке:** `v` (версия из `getVersion()`), `os` (`"windows"` | `"android"`), `hw` (краткая строка GPU/CPU/RAM), `appState` (`{ window: "fg"|"bg"|"tray", call: "idle"|"calling"|"in_call"|"streaming" }`), и при активном звонке/стриме — живой срез `rtc` (`iceState`, `candidateType`, `rttMs`, `packetLossPct`, `resolution`, `fps`, `bitrateKbps`, `framesDropped`, `qualityLimitationReason`).
-  - **Глобальные перехватчики:** обёртки над `RTCPeerConnection` и `navigator.mediaDevices.getDisplayMedia` (автофиксация разрешения/FPS захвата, `track.onended`, обрывов ICE и событий `STREAM_DEGRADED` при падении FPS, скачке `framesDropped`, потерях > 5% или `qualityLimitationReason` = `"cpu"`/`"bandwidth"`), глобальные `window.onerror` / `unhandledrejection` с коротким стеком, а также Rust `std::panic::set_hook` с записью паник бэкенда прямо в текущий `session-*.jsonl`.
-  - **Breadcrumbs (последние 12 действий):** клики UI, переключения вкладок, старт/стоп звонка и стрима, смена аудиоустройств, фон/трей, смена сети — прикладываются к каждой ошибке/аномалии.
-  - **Фильтры шума:** трекер `UI_LAG` (`requestAnimationFrame`) полностью ставится на паузу при `document.hidden === true` и сбрасывает таймер при возврате в foreground; одинаковые ошибки за 2 сек группируются в одну запись с полем `"count"`.
-  - **Выгрузка:** кнопка **«Выгрузить чёрный ящик (.zip)»** (на Windows — на Рабочий стол + Проводник, на Android — Share Sheet) и кнопка **«Скопировать лог для ИИ»** (копирует `HARDWARE_PROFILE` и последние 25 ошибок/аномалий текущей сессии с `breadcrumbs` и `rtc` в буфер обмена).
-- **Где реализовано:**
-  - `client/src/features/diagnostics/blackBox.ts`
-  - `client/src-tauri/src/diagnostics.rs`, `client/src-tauri/src/storage.rs`
-  - `client/src/components/SettingsModal.tsx`, `client/src/features/mobile/MobileProfileView.tsx`
-- **Ключевые технические ограничения:**
-  - Двойной скраббер секретов (TS + Rust) вырезает `nsec1...`, пароли, токены и тексты чата до записи на диск и до копирования в буфер обмена.
+### 3.2. Видеодвижок демонстрации экрана 60 FPS (CBR-Lock)
+- **Захват (`screenCapture.ts`, `capture.rs`, `StreamConfigModal.tsx`):**
+  - Захват монитора или окна Windows (WGC) в разрешениях **720p / 1080p / 2K / 4K / Нативное** при **30 или 60 FPS** с системным звуком и автоблокировкой разрешений выше физического DPI монитора.
+  - Жёсткая фиксация трека (`applyLockedTrackConstraints`: `width/height: { exact }`, `frameRate: { ideal, min }`, `resizeMode: "none"`, `contentHint = "motion"`, fallback на `ideal`), `scaleResolutionDownBy: 1.0`, `degradationPreference: "maintain-framerate"`.
+  - Перехват `getDisplayMedia` и `track.onended` гарантирует мгновенное завершение стрима при системном закрытии захвата и запись точных параметров в «Чёрный ящик».
+- **CBR-Lock и аппаратное ускорение (`sdpUtils.ts`, `meshManager.ts`, `performance.rs`, `tauri.conf.json`):**
+  - Параметры `RTCRtpSender` + SDP `a=fmtp` (`x-google-min/start/max-bitrate`) + `1.5-сек` watchdog удерживают **20–25 Мбит/с** для `1080p+/60 FPS` и **12–15 Мбит/с** для `720p` или `30 FPS`.
+  - Отдельные `sendonly` трансиверы (`screenVideoSender` / `screenAudioSender`) не влияют на голосовой канал.
+  - Выбор кодека/энкодера (`Auto GPU`, `GPU H.264`, `GPU AV1/VP9`, `CPU VP8`), WebView2 GPU-флаги (`additionalBrowserArgs`), повышение приоритета Windows до `HIGH_PRIORITY_CLASS` + отключение EcoQoS на время стрима.
+- **Плеер просмотра (`StreamPlayer.tsx`, Windows + Android):**
+  - Живая телеметрия (разрешение, FPS, Mbps, кодек + цветной бейдж `GPU`/`CPU`, `P2P`/`TURN`, RTT), громкость стрима `0–200%`, PiP, переключение `60/30 FPS` и «Плавность/Качество» на лету.
+  - На Android полноэкранный режим занимает `fixed inset-0 h-[100dvh] w-screen bg-black` (`object-contain`, `safe-area`, автоматический разворот `sensorLandscape` и скрытие системных панелей).
 
 ---
 
-## 9. Автообновления по воздуху (OTA Windows + Android) и окно обновлений
+## 4. Полный реестр пользовательских функций (Windows и Android)
 
-- **Что делает:**
-  - Фоновая проверка обновлений через 3 сек после запуска и каждые 15 минут + ручная кнопка «Проверить обновления».
-  - Единый манифест `latest.json` (строго UTF-8 без BOM) для Windows (`tauri-plugin-updater` с minisign-подписью) и Android (`androidUpdater.ts` + `AndromedaUpdater.kt` через `FileProvider` с резервом на GitHub API).
-  - Модальное окно «Доступно обновление Andromeda» (`UpdateModal.tsx`) с безопасным чтением UTF-8 и автоматической очисткой лишних символов разметки (`###`, `**`, `` ` ``) для аккуратного отображения списков «Что добавлено:» и «Что исправлено:».
-- **Где реализовано:**
-  - `client/src/services/updaterService.ts`, `client/src/components/UpdateModal.tsx`, `client/src/components/TitleBar.tsx`, `client/src/components/SettingsModal.tsx`
-  - `client/src/features/mobile/androidUpdater.ts`, `client/src/features/mobile/MobileProfileView.tsx`, `client/src/features/mobile/MobileShell.tsx`
-  - `client/src-tauri/android-native/AndromedaUpdater.kt`, `.github/workflows/release.yml`
-- **Ключевые технические ограничения:**
-  - Не менять `identifier` (`app.sparta.messenger`), `pubkey` и URL `https://github.com/Amigosnoir/sparta/releases/latest/download/latest.json` в `tauri.conf.json`.
-  - В `latest.json` каждая платформа в `platforms` обязана иметь строковое поле `signature` (требование десериализатора `tauri-plugin-updater` v2).
+### 4.1. Голосовые комнаты, входящие вызовы и приглашения (Windows + Android)
+- **Функционал:** звонки 1-на-1 и комнаты до 6 человек, рингтон с учётом DND и громкости UI (`0–100%`), таймер звонка, зелёная подсветка говорящего, мьют/Deafen, приглашение друзей в текущий звонок.
+- **Файлы:** `client/src/components/CallStage.tsx`, `ControlDock.tsx`, `IncomingCallModal.tsx`, `InviteModal.tsx`, `client/src/utils/sounds.ts`.
+- **Ограничения:** заголовок `«Andromeda готова к звонкам»` в `CallStage.tsx` неизменен; `ControlDock` полностью отсутствует в DOM вне активного звонка (`activeRoomId === null`).
+
+### 4.2. Фоновая работа Android в свёрнутом виде и уведомление в шторке (только Android — новое в `v1.3.1`)
+- **Функционал:**
+  - Нативный двухрежимный Foreground Service (`AndromedaCallService.kt`) с разрешениями `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `FOREGROUND_SERVICE_MICROPHONE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `POST_NOTIFICATIONS` (мягкий запрос при старте на Android 13+), `WAKE_LOCK` и `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`.
+  - Удержание `PowerManager.PARTIAL_WAKE_LOCK` + `WifiManager.WifiLock` и защита `MainActivity.onPause()` / `onStop()` (`activeWebView?.onResume(); activeWebView?.resumeTimers()`), чтобы при сворачивании и блокировке экрана не рвались 6 Nostr-релеев, WebRTC-звонок и микрофон.
+  - Тихое постоянное уведомление в шторке (`setOngoing(true)`), обновляемое в реальном времени через JS-мост:
+    - **Режим 1 — `online` (`DATA_SYNC`):** заголовок `Andromeda • В сети`, текст `Подключено релеев: N/6 • Ожидание звонков и сообщений`, клик разворачивает окно.
+    - **Режим 2 — `in_call` (`MICROPHONE | MEDIA_PLAYBACK`):** заголовок `Andromeda • Идёт разговор` (имена собеседников + живой таймер длительности), текст `Микрофон активен • Свёрнутый режим` / `Микрофон выключен`, интерактивные кнопки прямо в шторке без разворачивания приложения: **«Микрофон (Вкл/Выкл)»** и **«Завершить звонок»** (после выхода из звонка служба плавно возвращается в режим `online`).
+  - Карточка **«Фоновая работа на Android»** в настройках профиля Android (`MobileProfileView.tsx`): статус оптимизации батареи, кнопка **«Отключить экономию батареи»** (`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) и кнопка разрешения уведомлений в шторке при отказе.
+  - События `ANDROID_FG_SERVICE_STARTED`, `ANDROID_FG_STATE_CHANGED`, `ANDROID_FG_SERVICE_ERROR` автоматически пишутся в «Чёрный ящик».
+- **Файлы:** `client/src-tauri/android-native/AndroidManifest.xml`, `AndromedaCallService.kt`, `MainActivity.kt` (зеркалированы в `client/src-tauri/gen/android/app/src/main/`), `client/src/features/mobile/androidBridge.ts`, `MobileProfileView.tsx`, `client/src/store/useAppStore.ts`, `client/src/services/nostrSignaling.ts`, `client/src/webrtc/audioEngine.ts`.
+- **Ограничения:** все 5 нативных файлов Android обязаны синхронно обновляться в `client/src-tauri/android-native/` и `gen/android/app/src/main/`; на Android 15+ реализован `onTimeout(startId, fgsType)`.
+
+### 4.3. Друзья, статусы, профиль, живые GIF-аватарки, SAO-бейджи и игровая активность
+- **Функционал:**
+  - Список друзей (сортировка: в звонке → в сети → не беспокоить → не в сети), общий модуль статусов `presenceStatus.ts` (`В сети`, `Не беспокоить`, `Невидимый`).
+  - Карточка друга (`FriendProfileModal.tsx`): крупный GIF/фото аватар, копируемый тег `Ник#0000`, SAO-бейдж (`CreatorBadge.tsx` / `saoBadges.ts`) на отдельной строке, текущая ПК-игра, `lastSeenAt`, био «О себе», кнопки «Написать» и «Позвонить».
+  - Загрузка живых GIF / анимированных WebP (до 3 МБ без прогона через `<canvas>`) и фото (обрезка до `256×256`) через Blossom/NIP-96 (`blossom.primal.net` → `nostr.build` → `cdn.satellite.earth`) с локальным кэшем `app_data_dir()/avatars/`.
+  - Автоматический 3-уровневый детектор запущенных ПК-игр на Windows (`game_activity.rs`: Steam registry/VDF/ACF, PE-метаданные, DirectX/Vulkan/OpenGL, исключён `Wallpaper Engine`) с тумблером показа друзьям (`GameActivityCard.tsx`).
+- **Файлы:** `client/src/features/profile/*`, `client/src/utils/avatar.ts`, `client/src/components/Sidebar.tsx`, `client/src/components/UserAvatar.tsx`, `client/src-tauri/src/game_activity.rs`.
+
+### 4.4. P2P-чат и передача файлов (Windows + Android)
+- **Функционал:** чат комнаты и личные сообщения (DM) без серверов, `Ctrl+V` скриншоты, drag-and-drop файлов до 100 МБ, просмотр изображений, счётчики непрочитанных.
+- **Файлы:** `client/src/components/ChatPanel.tsx`, `client/src/webrtc/dataChannel.ts`, `client/src/features/mobile/MobileShell.tsx`.
+- **Ограничения:** тексты сообщений никогда не попадают в диагностические логи.
+
+### 4.5. Игровой оверлей поверх полноэкранных игр (только Windows)
+- **Функционал:** полупрозрачное click-through окно (`WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) с живыми GIF-аватарками и зелёной подсветкой говорящих (2–6 человек), 4 угла монитора, отступы `X/Y`, режим «все / только говорящие», прозрачность `30–100%`, плавный ползунок масштаба **`70%–150%`** (шаг `5%`, кнопка сброса `100%`, мини-превью) и 5-секундный тест.
+- **Файлы:** `client/src-tauri/src/overlay.rs`, `client/src/components/GameOverlay.tsx` (`#/overlay`), `SettingsModal.tsx`.
+- **Ограничения:** **КРИТИЧНО** — никогда не добавлять `"game-overlay"` в статический массив `"windows"` в `tauri.conf.json` (создаётся строго лениво в `overlay.rs`, иначе WebView2 падает с `0x8007139F`).
+
+### 4.6. Авторизация, настройки, вечное хранилище `AppData`, трей и мобильная оболочка
+- **Функционал:**
+  - Экран входа (`OnboardingModal.tsx`): 2 вкладки («Создать новый аккаунт», «Войти по ключу» с вставкой из буфера и кнопкой «Войти по QR-коду»), подтверждение выхода (`LogoutConfirmModal.tsx`).
+  - Единый фиксированный размер окна `SettingsModal.tsx` на всех 4 вкладках (`max-w-[840px] h-[640px] max-h-[88vh]` на ПК, `h-[90dvh]` на Android); компактная карточка «Состояние сети» (`NetworkStatusSummary.tsx`) + скрытый по умолчанию спойлер «Расширенные настройки сети».
+  - Атомарное хранилище `config.json` + `config.json.bak` + `avatars/` в `app_data_dir()` (`storage.rs`, `.tmp` + `sync_all()` + `MoveFileExW` / `fs::rename`, `#[serde(default)]`, `deep_merge_json`, `diskConfigHydrated` + `explicitLogout`).
+  - Адаптивная оболочка Android (`MobileShell.tsx`, `MobileTabBar.tsx`, `MobileProfileView.tsx`, `platform.ts`): 3 вкладки («Друзья», «Чаты / Звонок», «Профиль / Настройки»), `100dvh`, `adjustResize`, цели `>= 44px`, скрытие чисто десктопных функций.
+  - Системный трей Windows (`tray.rs`: ровно 4 пункта — «Открыть Andromeda», «Микрофон», «Наушники», «Выход`), `single-instance`, ручная оптимизация ОЗУ (`trim_working_set`).
+- **Файлы:** `client/src/components/SettingsModal.tsx`, `OnboardingModal.tsx`, `LogoutConfirmModal.tsx`, `TitleBar.tsx`, `client/src/features/mobile/*`, `client/src-tauri/src/storage.rs`, `tray.rs`, `performance.rs`, `lib.rs`.
+
+### 4.7. Автономный «Чёрный ящик» телеметрии и экспорт для ИИ (Windows + Android)
+- **Функционал:** запись событий/аномалий в `session-*.jsonl` (ротация 5 файлов / 15 МБ), 1-я строка `HARDWARE_PROFILE` (OS/CPU/RAM/GPU/экран/аудио), контекст `v`/`os`/`hw`/`appState`/`rtc` в каждой строке, последние 12 `breadcrumbs`, дедупликация шума (2 сек), пауза `UI_LAG` в фоне, Rust `panic::set_hook`, двойной скраббер секретов (TS + Rust). Кнопки **«Выгрузить чёрный ящик (.zip)»** (Рабочий стол + Проводник на ПК / Share Sheet на Android) и **«Скопировать лог для ИИ»** (`HARDWARE_PROFILE` + последние 25 ошибок/аномалий).
+- **Файлы:** `client/src/features/diagnostics/blackBox.ts`, `client/src-tauri/src/diagnostics.rs`.
+
+### 4.8. Автообновления по воздуху OTA (Windows + Android)
+- **Функционал:** фоновая проверка через 3 сек после старта и каждые 15 мин + ручная кнопка; единый UTF-8 без BOM манифест `latest.json` с `windows-x86_64` (minisign) и `android-aarch64` (`AndromedaUpdater.kt` + `FileProvider` + резерв GitHub API); `UpdateModal.tsx` и `MobileProfileView.tsx` используют общий `sanitizeReleaseNotes` (`updaterService.ts`).
+- **Файлы:** `client/src/services/updaterService.ts`, `client/src/components/UpdateModal.tsx`, `client/src/features/mobile/androidUpdater.ts`, `client/src-tauri/android-native/AndromedaUpdater.kt`, `.github/workflows/release.yml`.
+- **Ограничения:** не менять `identifier` (`app.sparta.messenger`), `pubkey` и URL `latest.json` в `tauri.conf.json`; каждая платформа в `latest.json` обязана иметь строковое поле `signature`.
 
 ---
 
-## 10. Мобильная оболочка, Android Foreground Service, трей и оптимизация ОЗУ
+## 5. Краткая сводка для ИИ-ассистента (AI Context Block)
 
-- **Что делает:**
-  - Адаптивная оболочка для `< 768px` / Android (`MobileShell.tsx`, `MobileTabBar.tsx`, `MobileProfileView.tsx`) с `100dvh`, `adjustResize`, сенсорными целями `>= 44px`, `safe-area` и нулевым горизонтальным скроллом.
-  - Нативный Android Foreground Service (`AndromedaCallService.kt`, `microphone|mediaPlayback|connectedDevice`, `PARTIAL_WAKE_LOCK`, `WifiLock`, постоянное уведомление с таймером и кнопками «Микрофон» / «Отключиться`) и защита `MainActivity.onPause()` от засыпания WebView/WebRTC/Nostr-релеев в фоне.
-  - Единый фиксированный размер окна `SettingsModal` на всех вкладках (`max-w-[840px] h-[640px] max-h-[88vh]` на ПК, `h-[90dvh]` на Android) с неподвижной шапкой и футером и прокручиваемым контентом внутри.
-  - Системный трей Windows (`tray.rs`: ровно 4 пункта — «Открыть Andromeda», «Микрофон», «Наушники», «Выход»), `single-instance` и ручная оптимизация ОЗУ (`trim_working_set` в `performance.rs`).
-- **Где реализовано:**
-  - `client/src/features/mobile/*`, `client/src-tauri/android-native/*`
-  - `client/src-tauri/src/tray.rs`, `client/src-tauri/src/performance.rs`, `client/src-tauri/src/lib.rs`
-  - `client/src/components/TitleBar.tsx`, `client/src/components/Sidebar.tsx`, `client/src/components/SettingsModal.tsx`
-- **Ключевые технические ограничения:**
-  - Все 5 нативных файлов Android зеркалируются в Git-отслеживаемой папке `client/src-tauri/android-native/` (так как `gen/` находится в `.gitignore`).
-  - Не возвращать удалённый пункт «Оптимизировать ОЗУ» в меню трея; кнопка настроек (шестерёнка) остаётся единственной в нижней панели `Sidebar.tsx`; заголовок «Andromeda готова к звонкам» в `CallStage.tsx` неизменен.
+> Скопируйте блок ниже целиком и вставьте в начало любого нового чата, чтобы ИИ мгновенно знал архитектуру, стек и правила Andromeda.
+
+```text
+ПРОЕКТ: Andromeda v1.3.1 (d:\sparta\, GitHub: Amigosnoir/sparta) — ультралёгкий кроссплатформенный (Windows x64 + Android ARM64) бессерверный P2P-мессенджер для голосовых звонков, 60 FPS демонстрации экрана и P2P-чата.
+СТЕК: Tauri 2.13.0 + Rust 1.100.1 (edition 2021, windows-sys 0.59, запрет .unwrap()/.expect()) + React 18.3.1 + TypeScript 5.9.3 + Vite 6.4.6 + Tailwind 3.4.19 + Zustand 5.1.0 + Android Kotlin 2.2.10 (minSdk 24, targetSdk 37, AGP 9.5.2, Gradle 9.9.2).
+СЕТЬ И КРИПТО: 100% бессерверный Nostr (nostr-tools 2.26.1, 6 релеев, NIP-44 v2, secp256k1, kind:0 профиль, kind:3/30000 контакты, kind:24242 сигналинг/статусы/self_sync ПК↔телефон/QR-авторизация, keep-alive 25с, мгновенный реконнект) + WebRTC Full-Mesh до 6 чел. (Perfect Negotiation, тихий ICE Restart, вшитый Metered TURN + Force TURN, DataChannel чат и файлы до 100 МБ).
+АУДИО И ВИДЕО: Opus 48kHz 64–128 kbps FEC/DTX; браузерный NS всегда ВЫКЛ — вместо него локальный RNNoise AI (@shiguredo/rnnoise-wasm 2025.1.5 в AudioWorkletNode) + DSP (High-Pass 80Hz, Noise Gate, Compressor); на Android нативный sampleRate + 75мс jitter-буфер; 0–200% громкость; Win32 Push-to-Talk; стрим экрана Windows WGC CBR-Lock (20–25 Мбит/с 1080p+/60FPS, HIGH_PRIORITY_CLASS, GPU/CPU бейджи, просмотр + sensorLandscape на Android).
+ANDROID ФОН (v1.3.1): Двухрежимный Foreground Service (AndromedaCallService.kt: online DATA_SYNC «Подключено релеев: N/6» и in_call MICROPHONE|MEDIA_PLAYBACK с таймером и кнопками «Микрофон» / «Завершить звонок»), PARTIAL_WAKE_LOCK + WifiLock, WebView keep-alive в MainActivity.onPause(), кнопка отключения экономии батареи и запрос POST_NOTIFICATIONS. Все 5 нативных Android-файлов зеркалируются в client/src-tauri/android-native/.
+КЛЮЧЕВЫЕ МОДУЛИ: client/src/store/useAppStore.ts, webrtc/{meshManager,audioEngine,screenCapture,sdpUtils,dataChannel}.ts, services/{nostrSignaling,tauriBridge,updaterService}.ts, features/{voice,profile,nostr,mobile,diagnostics}/, src-tauri/src/{lib,storage,overlay,tray,ptt,capture,performance,game_activity,diagnostics}.rs.
+ДИАГНОСТИКА И ХРАНЕНИЕ: Атомарный config.json + avatars/ в app_data_dir(); «Чёрный ящик» session-*.jsonl (HARDWARE_PROFILE, перехват RTCPeerConnection/getStats/getDisplayMedia, breadcrumbs, скраббер секретов, экспорт .zip + «Скопировать лог для ИИ»).
+ЖЁСТКИЕ ПРАВИЛА (AGENTS.md / .cursorrules):
+1) Сначала читать FEATURES.md и AGENTS.md; не ломать и не переставлять десктопный UI (>= 768px), заголовок «Andromeda готова к звонкам», единственную шестерёнку в Sidebar и 4 пункта трея.
+2) НИКОГДА не добавлять "game-overlay" в статический "windows" в tauri.conf.json (только ленивое создание в overlay.rs).
+3) НИКОГДА не удалять вшитые реквизиты Metered TURN в types/app.ts и не коммитить секреты/nsec.
+4) Сборка и кэши Rust/Android/Gradle строго на D:\DevCache\; проверка перед релизом: tsc, vite build, cargo clippy (0 warnings, без unwrap/expect), cargo check --target aarch64-linux-android.
+5) РЕЛИЗЫ GITHUB: строго 3 файла (Andromeda-vX.X.X-setup.exe, Andromeda-vX.X.X.apk, latest.json в UTF-8 без BOM), НЕ копировать .apk на Desktop; тело релиза на GitHub оформлять структурировано с эмодзи-заголовками (✨ Что нового, 🛠 Исправлено, ⚡ Улучшено, 📦 Состав релиза), а notes внутри latest.json — чистым простым русским текстом с • без raw Markdown и техжаргона.
+```

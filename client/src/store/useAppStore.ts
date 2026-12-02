@@ -3,7 +3,8 @@ import { create } from "zustand";
 import { blackBox } from "../features/diagnostics/blackBox";
 import {
   subscribeAndroidCallNotificationActions,
-  syncAndroidCallForegroundService,
+  subscribeAndroidForegroundServiceEvents,
+  syncAndroidForegroundService,
   type AndroidUpdateProgressPayload,
 } from "../features/mobile/androidBridge";
 import {
@@ -518,43 +519,70 @@ const initialOverlay: OverlaySettings = sanitizeOverlaySettings(
 const initialShowGameActivity: boolean =
   readStorage<boolean>(STORAGE_KEYS.showGameActivity, true) !== false;
 
-let unlistenCleanup: Array<() => void> = [];
 let presenceSweepTimer: number | null = null;
 let startupUpdateTimer: number | null = null;
 let updateCheckTimer: number | null = null;
 let overlayTestTimer: number | null = null;
 let lastOverlayVisible = false;
-let lastAndroidCallServiceSig = "";
+let lastAndroidFgServiceSig = "";
 
-function syncAndroidForegroundCallIfNeeded(state: AppStoreState): void {
+function syncAndroidForegroundServiceIfNeeded(state: AppStoreState): void {
   if (!isAndroidPlatform()) return;
-  if (!state.activeRoomId) {
-    if (lastAndroidCallServiceSig !== "off") {
-      lastAndroidCallServiceSig = "off";
-      syncAndroidCallForegroundService({ active: false });
+
+  if (!state.profile) {
+    if (lastAndroidFgServiceSig !== "off") {
+      lastAndroidFgServiceSig = "off";
+      syncAndroidForegroundService({ mode: "off" });
     }
     return;
   }
 
-  const others = state.participants
-    .filter((p) => !state.profile || !sameId(p.userId, state.profile.userId))
-    .map((p) => p.nickname)
-    .slice(0, 3);
-  const subtitle =
-    others.length > 0
-      ? `${others.join(", ")} · ${state.participants.length}/${MAX_ROOM_PARTICIPANTS}`
-      : `Ожидание собеседников · ${state.participants.length}/${MAX_ROOM_PARTICIPANTS}`;
-  const startedAt = state.callStartedAt ?? Date.now();
-  const sig = `${state.activeRoomId}|${state.muted ? 1 : 0}|${subtitle}|${startedAt}`;
-  if (sig === lastAndroidCallServiceSig) return;
-  lastAndroidCallServiceSig = sig;
+  const totalRelays = Math.max(1, state.relays.length || DEFAULT_NOSTR_RELAYS.length);
+  const connectedRelays = state.relays.filter((r) => r.status === "connected").length;
 
-  syncAndroidCallForegroundService({
-    active: true,
-    title: "Andromeda • В голосовом канале",
+  if (state.activeRoomId) {
+    const others = state.participants
+      .filter((p) => !state.profile || !sameId(p.userId, state.profile.userId))
+      .map((p) => p.nickname)
+      .slice(0, 3);
+    const title =
+      others.length > 0
+        ? `Andromeda • Идёт разговор (${others.join(", ")})`
+        : "Andromeda • Идёт разговор";
+    const subtitle = state.muted
+      ? "Микрофон выключен"
+      : "Микрофон активен • Свёрнутый режим";
+    const startedAt = state.callStartedAt ?? Date.now();
+    const sig = `in_call|${state.activeRoomId}|${state.muted ? 1 : 0}|${title}|${startedAt}|${connectedRelays}/${totalRelays}`;
+    if (sig === lastAndroidFgServiceSig) return;
+    lastAndroidFgServiceSig = sig;
+
+    syncAndroidForegroundService({
+      mode: "in_call",
+      title,
+      subtitle,
+      muted: state.muted,
+      startedAtMs: startedAt,
+      connectedRelays,
+      totalRelays,
+    });
+    return;
+  }
+
+  const subtitle =
+    connectedRelays > 0
+      ? `Подключено релеев: ${connectedRelays}/${totalRelays} • Ожидание звонков и сообщений`
+      : `Подключение к релеям: 0/${totalRelays} • Ожидание звонков и сообщений`;
+  const sig = `online|${connectedRelays}/${totalRelays}`;
+  if (sig === lastAndroidFgServiceSig) return;
+  lastAndroidFgServiceSig = sig;
+
+  syncAndroidForegroundService({
+    mode: "online",
+    title: "Andromeda • В сети",
     subtitle,
-    muted: state.muted,
-    startedAtMs: startedAt,
+    connectedRelays,
+    totalRelays,
   });
 }
 let configPersistTimer: number | null = null;
@@ -865,6 +893,7 @@ async function hydratePersistentAppConfigOnStart(
         resolvePublishedPresence(mergedSelfStatus, get().activeRoomId),
         { skipInitialProfilePublish: !restoredProfile.avatarUrl }
       );
+      syncAndroidForegroundServiceIfNeeded(get());
       void hydratePersistentAvatarOnStart(restoredProfile, get, set);
     }
 
@@ -1220,39 +1249,35 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       );
     }
 
-    const unsubVad = audioEngine.onSpeakingChange((speakingMap) => {
+    audioEngine.onSpeakingChange((speakingMap) => {
       set({ speakingPeers: speakingMap });
     });
 
-    const unsubHealth = nostrSignaling.onHealthChange((state, relays) => {
+    nostrSignaling.onHealthChange((state, relays) => {
       set({ connectionState: state, relays });
     });
 
-    const unsubSignal = nostrSignaling.onSignal((signal) => {
+    nostrSignaling.onSignal((signal) => {
       handleIncomingSignal(signal, get, set);
     });
 
-    const unsubStatus = nostrSignaling.onStatusBeacon((beacon) => {
+    nostrSignaling.onStatusBeacon((beacon) => {
       handleIncomingStatusBeacon(beacon, get, set);
     });
 
-    const unsubProfileMeta = nostrSignaling.onProfileMetadata((meta) => {
+    nostrSignaling.onProfileMetadata((meta) => {
       handleIncomingProfileMetadata(meta, get, set);
     });
 
-    const unsubSelfProfileRestore = nostrSignaling.onSelfProfileRestore(
-      (meta) => {
-        handleSelfProfileRestore(meta, get, set);
-      }
-    );
+    nostrSignaling.onSelfProfileRestore((meta) => {
+      handleSelfProfileRestore(meta, get, set);
+    });
 
-    const unsubSelfContactsRestore = nostrSignaling.onSelfContactsRestore(
-      (backup) => {
-        handleSelfContactsRestore(backup, get, set);
-      }
-    );
+    nostrSignaling.onSelfContactsRestore((backup) => {
+      handleSelfContactsRestore(backup, get, set);
+    });
 
-    const unsubSelfDeviceSync = nostrSignaling.onSelfDeviceSync((sync) => {
+    nostrSignaling.onSelfDeviceSync((sync) => {
       handleSelfDeviceSync(sync, get, set);
     });
 
@@ -1269,6 +1294,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         }
       }
       nostrSignaling.announceOfflineGracefully();
+      if (isAndroidPlatform()) {
+        lastAndroidFgServiceSig = "off";
+        syncAndroidForegroundService({ mode: "off" });
+      }
       void flushPersistentAppConfigNow(get());
     };
     window.addEventListener("beforeunload", onBeforeUnload);
@@ -1291,38 +1320,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     window.addEventListener("focus", onWindowFocus);
     document.addEventListener("visibilitychange", onVisibilityChange);
 
-    const unsubOverlayStore = useAppStore.subscribe((nextState) => {
+    useAppStore.subscribe((nextState) => {
       syncGameOverlayNow(nextState, false);
-      syncAndroidForegroundCallIfNeeded(nextState);
+      syncAndroidForegroundServiceIfNeeded(nextState);
       schedulePersistAppConfig(nextState, false);
     });
 
-    const unsubAndroidNotifActions = subscribeAndroidCallNotificationActions(
-      (action) => {
-        if (action === "toggle_mute") {
-          get().toggleMute();
-        } else if (action === "leave_call") {
-          get().leaveCall();
-        }
+    subscribeAndroidCallNotificationActions((action) => {
+      if (action === "toggle_mute") {
+        get().toggleMute();
+      } else if (action === "leave_call") {
+        get().leaveCall();
       }
-    );
+    });
 
-    unlistenCleanup = [
-      unsubVad,
-      unsubHealth,
-      unsubSignal,
-      unsubStatus,
-      unsubProfileMeta,
-      unsubSelfProfileRestore,
-      unsubSelfContactsRestore,
-      unsubSelfDeviceSync,
-      unsubOverlayStore,
-      unsubAndroidNotifActions,
-      () => window.removeEventListener("beforeunload", onBeforeUnload),
-      () => window.removeEventListener("blur", onWindowBlur),
-      () => window.removeEventListener("focus", onWindowFocus),
-      () => document.removeEventListener("visibilitychange", onVisibilityChange),
-    ];
+    subscribeAndroidForegroundServiceEvents();
 
     if (!isAndroid) {
       void isMainWindowForeground().then((isFg) => {
@@ -1331,11 +1343,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
       void onMainWindowVisibility(({ obscured }) => {
         set({ mainWindowObscured: obscured });
-      }).then((fn) => unlistenCleanup.push(fn));
+      });
 
       void onGameOverlayReady(() => {
         syncGameOverlayNow(get(), true);
-      }).then((fn) => unlistenCleanup.push(fn));
+      });
 
       void onPttState(({ active }) => {
         const st = get();
@@ -1345,7 +1357,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         if (st.activeRoomId) {
           soundFX.playPttClick(active);
         }
-      }).then((fn) => unlistenCleanup.push(fn));
+      });
 
       void onPttKeyCaptured(({ vkCode, label }) => {
         set({ capturingPttKey: false });
@@ -1354,7 +1366,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           pttKeyLabel: label,
         });
         get().pushToast(`Клавиша Push-to-Talk: ${label}`, "success");
-      }).then((fn) => unlistenCleanup.push(fn));
+      });
 
       void onTrayAction(({ action }) => {
         if (action === "toggle_mute") {
@@ -1362,7 +1374,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         } else if (action === "toggle_deafen") {
           get().toggleDeafen();
         }
-      }).then((fn) => unlistenCleanup.push(fn));
+      });
 
       void getCurrentGame().then((game) => {
         set({ selfCurrentGame: game });
@@ -1372,7 +1384,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       void onGameActivityChanged(({ game }) => {
         set({ selfCurrentGame: game });
         nostrSignaling.setCurrentGame(get().showGameActivity ? game : null);
-      }).then((fn) => unlistenCleanup.push(fn));
+      });
     }
 
     // Периодическая проверка устаревших онлайн-статусов (если друг резко потерял интернет)
@@ -1415,6 +1427,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         resolvePublishedPresence(selfStatus, activeRoomId),
         { skipInitialProfilePublish: !profile.avatarUrl }
       );
+      syncAndroidForegroundServiceIfNeeded(get());
       void hydratePersistentAvatarOnStart(profile, get, set);
     }
     void hydratePersistentAppConfigOnStart(get, set);
@@ -3559,44 +3572,6 @@ function configureMeshForProfile(
       },
     },
   });
-}
-
-export function disposeAppListeners(): void {
-  if (presenceSweepTimer !== null) {
-    window.clearInterval(presenceSweepTimer);
-    presenceSweepTimer = null;
-  }
-  if (startupUpdateTimer !== null) {
-    window.clearTimeout(startupUpdateTimer);
-    startupUpdateTimer = null;
-  }
-  if (updateCheckTimer !== null) {
-    window.clearInterval(updateCheckTimer);
-    updateCheckTimer = null;
-  }
-  if (overlayTestTimer !== null) {
-    window.clearInterval(overlayTestTimer);
-    overlayTestTimer = null;
-  }
-  if (lastOverlayVisible) {
-    lastOverlayVisible = false;
-    lastOverlayConfigKey = "";
-    lastOverlayPayloadSig = "";
-    void setGameOverlayVisible(false);
-  }
-  revokeMessagesBlobUrls(useAppStore.getState().messagesByChannel);
-  clearAllRingTimeouts();
-  clearIncomingExpireTimer();
-  soundFX.stopRingtone();
-  soundFX.stopDialtone();
-  for (const fn of unlistenCleanup) {
-    fn();
-  }
-  unlistenCleanup = [];
-  blackBox.dispose();
-  void setScreenSharePriority(false);
-  meshManager.destroy();
-  nostrSignaling.stop();
 }
 
 if (import.meta.env.DEV && typeof window !== "undefined") {

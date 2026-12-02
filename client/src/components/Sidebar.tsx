@@ -15,69 +15,16 @@ import {
   WifiOff,
 } from "lucide-react";
 import { CreatorBadge } from "../features/profile/CreatorBadge";
+import {
+  SELF_STATUS_OPTIONS,
+  statusDotClass,
+  statusLabel,
+  statusRank,
+} from "../features/profile/presenceStatus";
 import { useAppStore } from "../store/useAppStore";
-import type { FriendEntry, UserSelfStatus } from "../types/app";
+import type { UserSelfStatus } from "../types/app";
 import { USER_ID_REGEX } from "../types/signaling";
 import { UserAvatar } from "./UserAvatar";
-
-const SELF_STATUS_OPTIONS: Array<{
-  id: UserSelfStatus;
-  label: string;
-  desc: string;
-  dotClass: string;
-}> = [
-  {
-    id: "online",
-    label: "В сети",
-    desc: "Обычный режим со звуком",
-    dotClass: "bg-[#10b981]",
-  },
-  {
-    id: "dnd",
-    label: "Не беспокоить",
-    desc: "Тихий режим без звуков",
-    dotClass: "bg-red-500",
-  },
-  {
-    id: "invisible",
-    label: "Невидимый / Офлайн",
-    desc: "Для друзей вы «Не в сети»",
-    dotClass: "bg-zinc-500",
-  },
-];
-
-function statusRank(status: FriendEntry["status"]): number {
-  if (status === "in_call") return 0;
-  if (status === "online") return 1;
-  if (status === "dnd") return 2;
-  return 3;
-}
-
-function statusDotClass(status: FriendEntry["status"]): string {
-  switch (status) {
-    case "online":
-      return "bg-[#10b981]";
-    case "in_call":
-      return "bg-[#3b82f6]";
-    case "dnd":
-      return "bg-red-500";
-    default:
-      return "bg-zinc-600";
-  }
-}
-
-function statusLabel(status: FriendEntry["status"]): string {
-  switch (status) {
-    case "online":
-      return "В сети";
-    case "in_call":
-      return "В звонке";
-    case "dnd":
-      return "Не беспокоить";
-    default:
-      return "Не в сети";
-  }
-}
 
 export function Sidebar() {
   const profile = useAppStore((s) => s.profile);
