@@ -71,7 +71,7 @@ export function OnboardingModal() {
 
   return (
     <div className="safe-area-top safe-area-bottom flex flex-1 items-center justify-center overflow-y-auto bg-[#0d0f12] p-4 md:p-6">
-      <div className="w-full max-w-md rounded-2xl border border-white/[0.06] bg-[#14171c] p-7 shadow-2xl">
+      <div className="w-full max-w-md rounded-2xl border border-white/[0.06] bg-[#14171c] p-5 shadow-2xl sm:p-7">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#10b981] to-[#3b82f6] text-base font-bold text-white shadow-sm">
             Λ
@@ -94,7 +94,7 @@ export function OnboardingModal() {
               setMode("create");
               setLoginError(null);
             }}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium transition ${
+            className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium transition ${
               mode === "create"
                 ? "bg-[#3b82f6] text-white shadow"
                 : "text-zinc-400 hover:text-zinc-200"
@@ -109,7 +109,7 @@ export function OnboardingModal() {
               setMode("login");
               setLoginError(null);
             }}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium transition ${
+            className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium transition ${
               mode === "login"
                 ? "bg-[#3b82f6] text-white shadow"
                 : "text-zinc-400 hover:text-zinc-200"

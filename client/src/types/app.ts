@@ -205,11 +205,6 @@ export interface HardwareProfileInfo {
   appVersion: string;
 }
 
-export interface CustomGameBinding {
-  exeName: string;
-  displayName: string;
-}
-
 export interface GameOverlayPayload {
   settings: OverlaySettings;
   participants: OverlayParticipantItem[];
@@ -237,7 +232,7 @@ export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
   echoCancellation: true,
   autoGainControl: true,
   noiseGateEnabled: true,
-  noiseGateThresholdDb: -50,
+  noiseGateThresholdDb: -58,
   pttEnabled: false,
   pttVkCode: 0x56, // V
   pttKeyLabel: "V",

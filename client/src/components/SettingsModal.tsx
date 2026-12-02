@@ -667,7 +667,7 @@ export function SettingsModal() {
                     </div>
                     <input
                       type="range"
-                      min={-70}
+                      min={-75}
                       max={-20}
                       step={1}
                       value={audioSettings.noiseGateThresholdDb}

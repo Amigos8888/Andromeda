@@ -44,10 +44,14 @@ type MicLevelListener = (levelDb: number) => void;
 type MicRecoveryHandler = (reason: string) => void;
 
 const VAD_INTERVAL_MS = 50; // 20 Гц — быстрая плавная подсветка речи при околонулевой нагрузке CPU
-const REMOTE_VAD_RMS_THRESHOLD = 0.012; // Чувствительный порог RMS для тихих микрофонов
-const REMOTE_VAD_HANG_MS = 250; // Задержка удержания 250 мс без мерцания между словами
-const NOISE_GATE_HOLD_MS = 180; // Hold 180 мс
-const NOISE_GATE_RELEASE_SEC = 0.12; // Плавный Release 120 мс
+const REMOTE_VAD_RMS_THRESHOLD = 0.011; // Чувствительный порог RMS для тихих микрофонов
+const LOCAL_VAD_RMS_THRESHOLD = 0.008; // Мягкий порог для тихой локальной речи
+const REMOTE_VAD_HANG_MS = 280; // Задержка удержания 280 мс без мерцания между словами
+const NOISE_GATE_HOLD_MS = 400; // Плавное удержание 400 мс (350–450 мс) — не обрезает начало/конец фраз
+const NOISE_GATE_RELEASE_SEC = 0.26; // Мягкий Release 260 мс без резкого хлопка
+const NOISE_GATE_HYSTERESIS_DB = 4; // Гистерезис 4 dB для стабильного удержания тихой речи
+const NOISE_GATE_FLOOR_WITH_RNNOISE = 0.08; // Мягкое ослабление (-22 dB) вместо глушения в ноль при активном RNNoise AI
+const NOISE_GATE_FLOOR_DIRECT = 0.04; // Ослабление (-28 dB) без RNNoise AI
 const ANTISLEEP_CHECK_INTERVAL_MS = 1_000;
 const MIC_RECOVERY_COOLDOWN_MS = 2_000;
 const RTP_AUDIO_FRESH_MS = 350;
@@ -624,17 +628,20 @@ export class AudioEngine {
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.4;
 
-    // 4. Плавный Noise Gate (регулируемый порог в дБ, hold 180 мс, release 120 мс)
+    // 4. Плавный Noise Gate (hold 400 мс, release 260 мс, мягкое ослабление вместо обрыва в ноль)
     const gateGain = ctx.createGain();
-    gateGain.gain.value = settings.noiseGateEnabled ? 0 : 1;
+    const initialFloor = settings.noiseSuppression
+      ? NOISE_GATE_FLOOR_WITH_RNNOISE
+      : NOISE_GATE_FLOOR_DIRECT;
+    gateGain.gain.value = settings.noiseGateEnabled ? initialFloor : 1;
 
-    // 5. Мягкий голосовой компрессор (threshold -24 dB, ratio 3)
+    // 5. Мягкий голосовой компрессор (threshold -24 dB, knee 24, ratio 2.5)
     const compressor = ctx.createDynamicsCompressor();
     compressor.threshold.value = -24;
-    compressor.knee.value = 18;
-    compressor.ratio.value = 3;
-    compressor.attack.value = 0.004;
-    compressor.release.value = 0.14;
+    compressor.knee.value = 24;
+    compressor.ratio.value = 2.5;
+    compressor.attack.value = 0.005;
+    compressor.release.value = 0.16;
 
     // 6. Мягкий mute / PTT гейт без щелчков
     const muteGain = ctx.createGain();
@@ -1248,7 +1255,7 @@ export class AudioEngine {
   private tickVad(): void {
     const now = performance.now();
 
-    // 1. Локальный микрофон: Плавный Noise Gate (hold 180 мс, release 120 мс) + VAD
+    // 1. Локальный микрофон: Плавный Noise Gate (hold 400 мс, release 260 мс, мягкий floor) + VAD
     if (this.localAnalyser && this.ctx) {
       this.localAnalyser.getFloatTimeDomainData(this.localVadBuffer);
       const rms = computeRms(this.localVadBuffer);
@@ -1258,12 +1265,19 @@ export class AudioEngine {
         listener(db);
       }
 
-      const gateThreshold = this.settings?.noiseGateThresholdDb ?? -50;
+      const gateThreshold = this.settings?.noiseGateThresholdDb ?? -58;
       const useGate =
         Boolean(this.settings?.noiseGateEnabled) && !this.settings?.pttEnabled;
+      const floorGain = this.settings?.noiseSuppression
+        ? NOISE_GATE_FLOOR_WITH_RNNOISE
+        : NOISE_GATE_FLOOR_DIRECT;
 
       if (useGate && this.noiseGateGain) {
-        if (db >= gateThreshold) {
+        const effectiveThreshold = this.gateOpen
+          ? gateThreshold - NOISE_GATE_HYSTERESIS_DB
+          : gateThreshold;
+
+        if (db >= effectiveThreshold) {
           this.gateHoldUntil = now + NOISE_GATE_HOLD_MS;
           if (!this.gateOpen) {
             this.gateOpen = true;
@@ -1271,7 +1285,7 @@ export class AudioEngine {
             this.noiseGateGain.gain.setTargetAtTime(
               1,
               this.ctx.currentTime,
-              0.008
+              0.006
             );
           }
         } else if (this.gateOpen && now > this.gateHoldUntil) {
@@ -1282,7 +1296,7 @@ export class AudioEngine {
             this.ctx.currentTime
           );
           this.noiseGateGain.gain.linearRampToValueAtTime(
-            0,
+            floorGain,
             this.ctx.currentTime + NOISE_GATE_RELEASE_SEC
           );
         }
@@ -1290,7 +1304,7 @@ export class AudioEngine {
 
       if (this.isTransmitting()) {
         const localSpeechActive =
-          rms >= REMOTE_VAD_RMS_THRESHOLD || db >= gateThreshold + 2;
+          rms >= LOCAL_VAD_RMS_THRESHOLD || db >= gateThreshold + 1;
         if (localSpeechActive) {
           this.localLastVoiceAt = now;
           this.localSpeaking = true;

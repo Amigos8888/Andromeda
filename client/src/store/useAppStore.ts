@@ -1,6 +1,16 @@
 import type { Update } from "@tauri-apps/plugin-updater";
 import { create } from "zustand";
 import { blackBox } from "../features/diagnostics/blackBox";
+import {
+  subscribeAndroidCallNotificationActions,
+  syncAndroidCallForegroundService,
+  type AndroidUpdateProgressPayload,
+} from "../features/mobile/androidBridge";
+import {
+  checkAndroidReleaseUpdate,
+  downloadAndInstallAndroidApk,
+  type AndroidReleaseInfo,
+} from "../features/mobile/androidUpdater";
 import { isAndroidPlatform } from "../features/mobile/platform";
 import {
   multiDeviceCallGuard,
@@ -23,6 +33,7 @@ import {
   focusMainWindow,
   getCurrentGame,
   isMainWindowForeground,
+  loadPersistentAppConfig,
   loadPersistentAvatar,
   onGameActivityChanged,
   onGameOverlayReady,
@@ -30,12 +41,14 @@ import {
   onPttKeyCaptured,
   onPttState,
   onTrayAction,
+  savePersistentAppConfig,
   savePersistentAvatar,
   setGameOverlayVisible,
   setPttConfig,
   setScreenSharePriority,
   updateCallRuntimeState,
   type OverlayWindowConfig,
+  type PersistedAppConfigSnapshot,
 } from "../services/tauriBridge";
 import {
   FALLBACK_APP_VERSION,
@@ -260,12 +273,18 @@ interface AppStoreState {
   updateModalOpen: boolean;
   updateError: string | null;
 
+  androidUpdateRelease: AndroidReleaseInfo | null;
+  androidUpdateChecking: boolean;
+  androidUpdateProgress: AndroidUpdateProgressPayload | null;
+
   initialized: boolean;
   initializeApp: () => void;
 
   checkForUpdates: (silent?: boolean) => Promise<void>;
   installAvailableUpdate: () => Promise<void>;
   setUpdateModalOpen: (open: boolean) => void;
+  checkForAndroidUpdates: (silent?: boolean) => Promise<void>;
+  installAndroidUpdate: () => void;
 
   completeOnboarding: (nickname: string, avatarColor: string) => void;
   loginWithSecretKey: (rawKey: string) => Promise<void>;
@@ -493,6 +512,308 @@ let startupUpdateTimer: number | null = null;
 let updateCheckTimer: number | null = null;
 let overlayTestTimer: number | null = null;
 let lastOverlayVisible = false;
+let lastAndroidCallServiceSig = "";
+
+function syncAndroidForegroundCallIfNeeded(state: AppStoreState): void {
+  if (!isAndroidPlatform()) return;
+  if (!state.activeRoomId) {
+    if (lastAndroidCallServiceSig !== "off") {
+      lastAndroidCallServiceSig = "off";
+      syncAndroidCallForegroundService({ active: false });
+    }
+    return;
+  }
+
+  const others = state.participants
+    .filter((p) => !state.profile || !sameId(p.userId, state.profile.userId))
+    .map((p) => p.nickname)
+    .slice(0, 3);
+  const subtitle =
+    others.length > 0
+      ? `${others.join(", ")} · ${state.participants.length}/${MAX_ROOM_PARTICIPANTS}`
+      : `Ожидание собеседников · ${state.participants.length}/${MAX_ROOM_PARTICIPANTS}`;
+  const startedAt = state.callStartedAt ?? Date.now();
+  const sig = `${state.activeRoomId}|${state.muted ? 1 : 0}|${subtitle}|${startedAt}`;
+  if (sig === lastAndroidCallServiceSig) return;
+  lastAndroidCallServiceSig = sig;
+
+  syncAndroidCallForegroundService({
+    active: true,
+    title: "Andromeda • В голосовом канале",
+    subtitle,
+    muted: state.muted,
+    startedAtMs: startedAt,
+  });
+}
+let configPersistTimer: number | null = null;
+let lastPersistedConfigRefs: {
+  profile: UserProfile | null;
+  friends: FriendEntry[];
+  audioSettings: AudioSettings;
+  networkSettings: NetworkSettings;
+  streamConfig: StreamQualityConfig;
+  streamVolume: number;
+  peerVolumes: Record<string, number>;
+  selfStatus: UserSelfStatus;
+  overlaySettings: OverlaySettings;
+  showGameActivity: boolean;
+} | null = null;
+
+function buildPersistedConfigSnapshot(
+  state: AppStoreState
+): PersistedAppConfigSnapshot {
+  return {
+    profile: state.profile
+      ? (state.profile as unknown as Record<string, unknown>)
+      : null,
+    friends: state.friends.map((f) => ({
+      userId: f.userId,
+      nickname: f.nickname,
+      avatarColor: f.avatarColor,
+      avatarUrl: f.avatarUrl,
+      about: f.about,
+      nostrPubkey: f.nostrPubkey,
+      known: f.known,
+      lastSeenAt: f.lastSeenAt,
+      volume: f.volume,
+    })),
+    audioSettings: state.audioSettings as unknown as Record<string, unknown>,
+    networkSettings: state.networkSettings as unknown as Record<
+      string,
+      unknown
+    >,
+    streamConfig: state.streamConfig as unknown as Record<string, unknown>,
+    streamVolume: state.streamVolume,
+    peerVolumes: state.peerVolumes,
+    selfStatus: state.selfStatus,
+    overlaySettings: state.overlaySettings as unknown as Record<
+      string,
+      unknown
+    >,
+    showGameActivity: state.showGameActivity,
+  };
+}
+
+function schedulePersistAppConfig(
+  state: AppStoreState,
+  immediate = false
+): void {
+  const prev = lastPersistedConfigRefs;
+  if (
+    !immediate &&
+    prev &&
+    prev.profile === state.profile &&
+    prev.friends === state.friends &&
+    prev.audioSettings === state.audioSettings &&
+    prev.networkSettings === state.networkSettings &&
+    prev.streamConfig === state.streamConfig &&
+    prev.streamVolume === state.streamVolume &&
+    prev.peerVolumes === state.peerVolumes &&
+    prev.selfStatus === state.selfStatus &&
+    prev.overlaySettings === state.overlaySettings &&
+    prev.showGameActivity === state.showGameActivity
+  ) {
+    return;
+  }
+
+  lastPersistedConfigRefs = {
+    profile: state.profile,
+    friends: state.friends,
+    audioSettings: state.audioSettings,
+    networkSettings: state.networkSettings,
+    streamConfig: state.streamConfig,
+    streamVolume: state.streamVolume,
+    peerVolumes: state.peerVolumes,
+    selfStatus: state.selfStatus,
+    overlaySettings: state.overlaySettings,
+    showGameActivity: state.showGameActivity,
+  };
+
+  if (configPersistTimer !== null) {
+    window.clearTimeout(configPersistTimer);
+    configPersistTimer = null;
+  }
+
+  const flush = () => {
+    configPersistTimer = null;
+    void savePersistentAppConfig(buildPersistedConfigSnapshot(state));
+  };
+
+  if (immediate) {
+    flush();
+  } else {
+    configPersistTimer = window.setTimeout(flush, 300);
+  }
+}
+
+async function hydratePersistentAppConfigOnStart(
+  get: () => AppStoreState,
+  set: (
+    partial:
+      | Partial<AppStoreState>
+      | ((s: AppStoreState) => Partial<AppStoreState>)
+  ) => void
+): Promise<void> {
+  const diskCfg = await loadPersistentAppConfig();
+  const current = get();
+
+  if (!diskCfg) {
+    // Первая миграция (например, обновление Android 1.1.2 -> 1.2.2):
+    // сохраняем все текущие данные из WebView в постоянный app_data_dir()/config.json
+    schedulePersistAppConfig(current, true);
+    return;
+  }
+
+  // Восстанавливаем настройки (deep merge с дефолтами), если localStorage был очищен при обновлении
+  const hasLocalAudio = Boolean(localStorage.getItem(STORAGE_KEYS.audio));
+  const mergedAudio: AudioSettings = {
+    ...DEFAULT_AUDIO_SETTINGS,
+    ...((diskCfg.audioSettings ?? {}) as Partial<AudioSettings>),
+    ...(hasLocalAudio ? current.audioSettings : {}),
+  };
+
+  const hasLocalNetwork = Boolean(localStorage.getItem(STORAGE_KEYS.network));
+  const diskNet = (diskCfg.networkSettings ?? {}) as Partial<NetworkSettings>;
+  const mergedNetwork: NetworkSettings = {
+    ...DEFAULT_NETWORK_SETTINGS,
+    ...diskNet,
+    ...(hasLocalNetwork ? current.networkSettings : {}),
+    relays:
+      hasLocalNetwork && current.networkSettings.relays.length > 0
+        ? current.networkSettings.relays
+        : Array.isArray(diskNet.relays) && diskNet.relays.length > 0
+          ? diskNet.relays
+          : [...DEFAULT_NOSTR_RELAYS],
+  };
+
+  const hasLocalStream = Boolean(localStorage.getItem(STORAGE_KEYS.stream));
+  const mergedStream = sanitizeStreamConfig({
+    ...DEFAULT_STREAM_CONFIG,
+    ...((diskCfg.streamConfig ?? {}) as Partial<StreamQualityConfig>),
+    ...(hasLocalStream ? current.streamConfig : {}),
+  });
+
+  const hasLocalOverlay = Boolean(localStorage.getItem(STORAGE_KEYS.overlay));
+  const mergedOverlay = sanitizeOverlaySettings({
+    ...((diskCfg.overlaySettings ?? {}) as Partial<OverlaySettings>),
+    ...(hasLocalOverlay ? current.overlaySettings : {}),
+  });
+
+  const mergedPeerVolumes: Record<string, number> = {
+    ...(diskCfg.peerVolumes ?? {}),
+    ...current.peerVolumes,
+  };
+
+  const mergedStreamVolume =
+    localStorage.getItem(STORAGE_KEYS.streamVolume) !== null
+      ? current.streamVolume
+      : typeof diskCfg.streamVolume === "number"
+        ? diskCfg.streamVolume
+        : current.streamVolume;
+
+  const mergedSelfStatus: UserSelfStatus =
+    localStorage.getItem(STORAGE_KEYS.selfStatus) !== null
+      ? current.selfStatus
+      : diskCfg.selfStatus === "dnd" || diskCfg.selfStatus === "invisible"
+        ? diskCfg.selfStatus
+        : current.selfStatus;
+
+  const mergedShowGame =
+    localStorage.getItem(STORAGE_KEYS.showGameActivity) !== null
+      ? current.showGameActivity
+      : typeof diskCfg.showGameActivity === "boolean"
+        ? diskCfg.showGameActivity
+        : current.showGameActivity;
+
+  // Профиль: если localStorage пустой (например, после очистки кэша WebView), восстанавливаем из app_data_dir()
+  let restoredProfile: UserProfile | null = current.profile;
+  let profileRestoredFromDisk = false;
+  if (!restoredProfile && diskCfg.profile && typeof diskCfg.profile === "object") {
+    const candidate = ensureProfileKeys(
+      diskCfg.profile as Partial<UserProfile>
+    );
+    if (candidate) {
+      restoredProfile = candidate;
+      profileRestoredFromDisk = true;
+      writeStorage(STORAGE_KEYS.profile, candidate);
+    }
+  }
+
+  // Друзья: объединяем список из localStorage и app_data_dir() без дубликатов
+  const mergedFriends: FriendEntry[] = [...current.friends];
+  if (Array.isArray(diskCfg.friends)) {
+    for (const raw of diskCfg.friends) {
+      const uid = typeof raw.userId === "string" ? raw.userId.trim() : "";
+      if (!uid) continue;
+      if (mergedFriends.some((f) => sameId(f.userId, uid))) continue;
+      mergedFriends.push({
+        userId: uid,
+        nickname:
+          typeof raw.nickname === "string" && raw.nickname.trim()
+            ? raw.nickname
+            : uid.split("#")[0] || uid,
+        avatarColor:
+          typeof raw.avatarColor === "string" ? raw.avatarColor : "#3b82f6",
+        avatarUrl: typeof raw.avatarUrl === "string" ? raw.avatarUrl : undefined,
+        about: typeof raw.about === "string" ? raw.about : undefined,
+        nostrPubkey:
+          typeof raw.nostrPubkey === "string" ? raw.nostrPubkey : undefined,
+        status: "offline",
+        roomId: null,
+        known: Boolean(raw.known),
+        lastSeenAt: typeof raw.lastSeenAt === "number" ? raw.lastSeenAt : null,
+        volume: typeof raw.volume === "number" ? raw.volume : 100,
+      });
+    }
+  }
+
+  writeStorage(STORAGE_KEYS.audio, mergedAudio);
+  writeStorage(STORAGE_KEYS.network, mergedNetwork);
+  writeStorage(STORAGE_KEYS.stream, mergedStream);
+  writeStorage(STORAGE_KEYS.overlay, mergedOverlay);
+  writeStorage(STORAGE_KEYS.peerVolumes, mergedPeerVolumes);
+  writeStorage(STORAGE_KEYS.streamVolume, mergedStreamVolume);
+  writeStorage(STORAGE_KEYS.selfStatus, mergedSelfStatus);
+  writeStorage(STORAGE_KEYS.showGameActivity, mergedShowGame);
+  if (mergedFriends.length > 0) {
+    writeStorage(STORAGE_KEYS.friends, mergedFriends);
+  }
+
+  set({
+    profile: restoredProfile,
+    friends: mergedFriends,
+    audioSettings: mergedAudio,
+    networkSettings: mergedNetwork,
+    streamConfig: mergedStream,
+    streamVolume: mergedStreamVolume,
+    peerVolumes: mergedPeerVolumes,
+    selfStatus: mergedSelfStatus,
+    overlaySettings: mergedOverlay,
+    showGameActivity: mergedShowGame,
+  });
+
+  audioEngine.hydratePeerVolumes(mergedPeerVolumes);
+  audioEngine.setStreamVolume(mergedStreamVolume);
+  audioEngine.updateSettings(mergedAudio);
+  soundFX.setUiSoundSettings(
+    mergedAudio.uiSoundsVolume,
+    mergedAudio.uiSoundsMuted
+  );
+
+  if (profileRestoredFromDisk && restoredProfile) {
+    configureMeshForProfile(restoredProfile, get, set);
+    nostrSignaling.start(
+      restoredProfile,
+      mergedNetwork.relays,
+      mergedFriends,
+      resolvePublishedPresence(mergedSelfStatus, get().activeRoomId),
+      { skipInitialProfilePublish: !restoredProfile.avatarUrl }
+    );
+    void hydratePersistentAvatarOnStart(restoredProfile, get, set);
+  }
+
+  schedulePersistAppConfig(get(), true);
+}
 let lastOverlayConfigKey = "";
 let lastOverlayPayloadSig = "";
 let notifiedUpdateVersion: string | null = null;
@@ -759,6 +1080,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   updateModalOpen: false,
   updateError: null,
 
+  androidUpdateRelease: null,
+  androidUpdateChecking: false,
+  androidUpdateProgress: null,
+
   initialized: false,
 
   initializeApp: () => {
@@ -785,6 +1110,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       updateCheckTimer = window.setInterval(() => {
         void get().checkForUpdates(true);
       }, UPDATE_CHECK_INTERVAL_MS);
+    } else {
+      if (startupUpdateTimer !== null) {
+        window.clearTimeout(startupUpdateTimer);
+      }
+      startupUpdateTimer = window.setTimeout(() => {
+        startupUpdateTimer = null;
+        void get().checkForAndroidUpdates(true);
+      }, STARTUP_UPDATE_CHECK_DELAY_MS);
     }
 
     audioEngine.hydratePeerVolumes(get().peerVolumes);
@@ -873,7 +1206,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     const unsubOverlayStore = useAppStore.subscribe((nextState) => {
       syncGameOverlayNow(nextState, false);
+      syncAndroidForegroundCallIfNeeded(nextState);
+      schedulePersistAppConfig(nextState, false);
     });
+
+    const unsubAndroidNotifActions = subscribeAndroidCallNotificationActions(
+      (action) => {
+        if (action === "toggle_mute") {
+          get().toggleMute();
+        } else if (action === "leave_call") {
+          get().leaveCall();
+        }
+      }
+    );
 
     unlistenCleanup = [
       unsubVad,
@@ -885,6 +1230,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       unsubSelfContactsRestore,
       unsubSelfDeviceSync,
       unsubOverlayStore,
+      unsubAndroidNotifActions,
       () => window.removeEventListener("beforeunload", onBeforeUnload),
       () => window.removeEventListener("blur", onWindowBlur),
       () => window.removeEventListener("focus", onWindowFocus),
@@ -970,7 +1316,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }
     }, 10_000);
 
-    // Автоматический запуск бессерверной сети Nostr и восстановление вечной аватарки с диска
+    // Автоматический запуск бессерверной сети Nostr и восстановление вечной аватарки и конфига из app_data_dir()
     const { profile, networkSettings, friends, selfStatus, activeRoomId } =
       get();
     if (profile) {
@@ -984,6 +1330,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       );
       void hydratePersistentAvatarOnStart(profile, get, set);
     }
+    void hydratePersistentAppConfigOnStart(get, set);
   },
 
   completeOnboarding: (nickname, avatarColor) => {
@@ -1110,6 +1457,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       overlayTestSecondsLeft: 0,
     });
 
+    schedulePersistAppConfig(get(), true);
     get().pushToast("Вы вышли из профиля Andromeda", "info");
   },
 
@@ -1955,6 +2303,70 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set((prev) => ({
       toasts: prev.toasts.filter((t) => t.id !== id),
     }));
+  },
+
+  checkForAndroidUpdates: async (silent = false) => {
+    if (get().androidUpdateChecking) return;
+    set({ androidUpdateChecking: true });
+    try {
+      const currentVersion = await getCurrentAppVersion();
+      const release = await checkAndroidReleaseUpdate(currentVersion);
+      if (release) {
+        const prevVer = get().androidUpdateRelease?.version;
+        set({
+          androidUpdateRelease: release,
+          androidUpdateChecking: false,
+        });
+        if (!silent || prevVer !== release.version) {
+          get().pushToast(
+            `Доступно обновление Andromeda v${release.version}`,
+            "info"
+          );
+        }
+      } else {
+        set({
+          androidUpdateRelease: null,
+          androidUpdateChecking: false,
+        });
+        if (!silent) {
+          get().pushToast(
+            `Установлена последняя версия v${currentVersion}`,
+            "success"
+          );
+        }
+      }
+    } catch (err) {
+      set({ androidUpdateChecking: false });
+      if (!silent) {
+        get().pushToast(
+          err instanceof Error
+            ? `Ошибка проверки обновлений: ${err.message}`
+            : "Не удалось проверить обновления",
+          "error"
+        );
+      }
+    }
+  },
+
+  installAndroidUpdate: () => {
+    const release = get().androidUpdateRelease;
+    if (!release) return;
+    set({
+      androidUpdateProgress: {
+        phase: "downloading",
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: release.apkSizeBytes,
+      },
+    });
+    downloadAndInstallAndroidApk(release, (progress) => {
+      set({ androidUpdateProgress: progress });
+      if (progress.phase === "error" && progress.error) {
+        get().pushToast(progress.error, "error");
+      } else if (progress.phase === "permission_required" && progress.error) {
+        get().pushToast(progress.error, "info");
+      }
+    });
   },
 
   checkForUpdates: async (silent = false) => {

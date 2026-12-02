@@ -1,4 +1,3 @@
-import { isAndroidPlatform } from "../mobile/platform";
 import {
   appendDiagnosticEvent,
   getHardwareProfile,
@@ -206,10 +205,8 @@ class BlackBoxDiagnostics {
         window.removeEventListener("unhandledrejection", onUnhandledRejection)
     );
 
-    if (!isAndroidPlatform()) {
-      void this.emitHardwareProfile(appVersion);
-      this.startUiLagMonitor();
-    }
+    void this.emitHardwareProfile(appVersion);
+    this.startUiLagMonitor();
   }
 
   public setTelemetryCollector(
@@ -219,7 +216,6 @@ class BlackBoxDiagnostics {
   }
 
   public startCallTelemetry(): void {
-    if (isAndroidPlatform()) return;
     if (this.telemetryTimer !== null) return;
     this.telemetryTimer = window.setInterval(() => {
       void this.collectAndWriteTelemetry();
@@ -252,7 +248,7 @@ class BlackBoxDiagnostics {
       }
     }
 
-    if (isTauriRuntime() && !isAndroidPlatform()) {
+    if (isTauriRuntime()) {
       void appendDiagnosticEvent(entry);
     }
   }

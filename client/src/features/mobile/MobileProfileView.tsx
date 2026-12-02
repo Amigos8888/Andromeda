@@ -3,8 +3,10 @@ import {
   Bell,
   Check,
   Copy,
+  Download,
   Eye,
   EyeOff,
+  FileArchive,
   Globe,
   KeyRound,
   Loader2,
@@ -21,6 +23,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { UserAvatar } from "../../components/UserAvatar";
+import { exportBlackBoxZip } from "../../services/tauriBridge";
 import { useAppStore } from "../../store/useAppStore";
 import {
   DEFAULT_NETWORK_SETTINGS,
@@ -31,12 +34,13 @@ import {
   processAvatarFile,
   uploadAvatarWithFallback,
 } from "../../utils/avatar";
-import { AVATAR_PALETTE, encodeNsec } from "../../utils/identity";
+import { AVATAR_PALETTE, encodeNsec, formatBytes } from "../../utils/identity";
 import { soundFX } from "../../utils/sounds";
 import { audioEngine } from "../../webrtc/audioEngine";
 import { CreatorBadge } from "../profile/CreatorBadge";
 import { DirectAvatarUrlInput } from "../profile/DirectAvatarUrlInput";
 import { MicTestCard } from "../voice/MicTestCard";
+import { shareAndroidDiagnosticFile } from "./androidBridge";
 
 type MobileProfileSection = "profile" | "audio" | "network";
 
@@ -84,6 +88,9 @@ export function MobileProfileView({
   const audioSettings = useAppStore((s) => s.audioSettings);
   const networkSettings = useAppStore((s) => s.networkSettings);
   const relays = useAppStore((s) => s.relays);
+  const androidUpdateRelease = useAppStore((s) => s.androidUpdateRelease);
+  const androidUpdateChecking = useAppStore((s) => s.androidUpdateChecking);
+  const androidUpdateProgress = useAppStore((s) => s.androidUpdateProgress);
 
   const setSelfStatus = useAppStore((s) => s.setSelfStatus);
   const updateProfile = useAppStore((s) => s.updateProfile);
@@ -91,9 +98,12 @@ export function MobileProfileView({
   const updateAudioSettings = useAppStore((s) => s.updateAudioSettings);
   const updateNetworkSettings = useAppStore((s) => s.updateNetworkSettings);
   const setLogoutConfirmOpen = useAppStore((s) => s.setLogoutConfirmOpen);
+  const checkForAndroidUpdates = useAppStore((s) => s.checkForAndroidUpdates);
+  const installAndroidUpdate = useAppStore((s) => s.installAndroidUpdate);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [section, setSection] = useState<MobileProfileSection>(initialSection);
+  const [exportingBlackBox, setExportingBlackBox] = useState(false);
   const [nickname, setNickname] = useState(profile?.nickname ?? "");
   const [aboutText, setAboutText] = useState(profile?.about ?? "");
   const [avatarColor, setAvatarColor] = useState(
@@ -579,6 +589,158 @@ export function MobileProfileView({
                 Выйти из профиля
               </button>
             </div>
+
+            {/* Обновление приложения по воздуху (Android OTA APK) */}
+            <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                  <Download className="h-4 w-4 text-[#10b981]" />
+                  Обновление приложения
+                </div>
+                <span className="rounded-md border border-white/[0.08] bg-[#0d0f12] px-2 py-0.5 font-mono text-[10px] text-zinc-400">
+                  v{appVersion}
+                </span>
+              </div>
+
+              {androidUpdateRelease ? (
+                <div className="space-y-2.5">
+                  <div className="rounded-xl border border-[#10b981]/35 bg-[#10b981]/10 px-3 py-2 text-xs text-emerald-200">
+                    Доступна новая версия{" "}
+                    <span className="font-mono font-semibold">
+                      v{androidUpdateRelease.version}
+                    </span>
+                    {androidUpdateRelease.apkSizeBytes > 0 && (
+                      <span className="ml-1.5 text-[11px] text-emerald-300/80">
+                        ({formatBytes(androidUpdateRelease.apkSizeBytes)})
+                      </span>
+                    )}
+                  </div>
+
+                  {androidUpdateProgress &&
+                    (androidUpdateProgress.phase === "downloading" ||
+                      androidUpdateProgress.phase === "installing") && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] text-zinc-300">
+                          <span>
+                            {androidUpdateProgress.phase === "installing"
+                              ? "Открытие установщика Android..."
+                              : "Загрузка обновления APK..."}
+                          </span>
+                          <span className="font-mono">
+                            {androidUpdateProgress.percent}%
+                          </span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                          <div
+                            className="h-full bg-[#10b981] transition-all duration-150"
+                            style={{ width: `${androidUpdateProgress.percent}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                  {androidUpdateProgress?.error && (
+                    <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-200">
+                      {androidUpdateProgress.error}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={androidUpdateProgress?.phase === "downloading"}
+                    onClick={installAndroidUpdate}
+                    className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#10b981] text-xs font-semibold text-[#051811] transition active:bg-emerald-400 disabled:opacity-55"
+                  >
+                    {androidUpdateProgress?.phase === "downloading" ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Загрузка {androidUpdateProgress.percent}%
+                      </>
+                    ) : (
+                      <>
+                        <Download className="h-4 w-4" />
+                        Установить Andromeda v{androidUpdateRelease.version}
+                      </>
+                    )}
+                  </button>
+                </div>
+              ) : (
+                <p className="text-[11px] text-zinc-500">
+                  Проверка релизов GitHub запускается автоматически при старте.
+                  Все настройки и ключи сохраняются при обновлении.
+                </p>
+              )}
+
+              <button
+                type="button"
+                disabled={androidUpdateChecking}
+                onClick={() => void checkForAndroidUpdates(false)}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/[0.08] bg-[#0d0f12] text-xs font-medium text-zinc-200 active:bg-white/[0.06] disabled:opacity-50"
+              >
+                {androidUpdateChecking ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Проверка обновлений...
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="h-4 w-4 text-[#3b82f6]" />
+                    Проверить обновления
+                  </>
+                )}
+              </button>
+            </div>
+
+            {/* Автономная диагностика «Чёрный ящик» на Android */}
+            <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
+              <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                <FileArchive className="h-4 w-4 text-[#3b82f6]" />
+                Диагностика («Чёрный ящик»)
+              </div>
+              <p className="text-[11px] leading-relaxed text-zinc-500">
+                Сохраняет логи звонков, WebRTC ICE и железа в ZIP без приватных
+                ключей и переписки для быстрой отправки.
+              </p>
+              <button
+                type="button"
+                disabled={exportingBlackBox}
+                onClick={() => {
+                  setExportingBlackBox(true);
+                  void exportBlackBoxZip("android")
+                    .then((zipPath) => {
+                      const shared = shareAndroidDiagnosticFile(zipPath);
+                      pushToast(
+                        shared
+                          ? "Архив чёрного ящика готов к отправке"
+                          : `Чёрный ящик сохранён: ${zipPath}`,
+                        "success"
+                      );
+                    })
+                    .catch((err) => {
+                      pushToast(
+                        err instanceof Error
+                          ? err.message
+                          : "Не удалось собрать чёрный ящик",
+                        "error"
+                      );
+                    })
+                    .finally(() => setExportingBlackBox(false));
+                }}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#3b82f6]/35 bg-[#3b82f6]/15 text-xs font-semibold text-blue-200 active:bg-[#3b82f6]/25 disabled:opacity-50"
+              >
+                {exportingBlackBox ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Сборка архива...
+                  </>
+                ) : (
+                  <>
+                    <FileArchive className="h-4 w-4" />
+                    Выгрузить чёрный ящик (.zip)
+                  </>
+                )}
+              </button>
+            </div>
           </>
         )}
 
@@ -780,7 +942,7 @@ export function MobileProfileView({
                   </div>
                   <input
                     type="range"
-                    min={-70}
+                    min={-75}
                     max={-20}
                     step={1}
                     value={audioSettings.noiseGateThresholdDb}

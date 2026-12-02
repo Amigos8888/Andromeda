@@ -1,7 +1,4 @@
 use serde::Serialize;
-use tauri::AppHandle;
-
-#[cfg(not(target_os = "android"))]
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -9,8 +6,7 @@ use std::{
     sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
-#[cfg(not(target_os = "android"))]
-use tauri::Manager;
+use tauri::{AppHandle, Manager};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,26 +20,20 @@ pub struct HardwareProfileInfo {
     pub app_version: String,
 }
 
-#[cfg(not(target_os = "android"))]
 const MAX_SESSION_FILES: usize = 5;
-#[cfg(not(target_os = "android"))]
 const MAX_TOTAL_DIAGNOSTICS_BYTES: u64 = 15 * 1024 * 1024;
-#[cfg(not(target_os = "android"))]
+#[cfg(windows)]
 const DEV_DIAGNOSTICS_DIR: &str = r"d:\sparta\diagnostics";
-#[cfg(not(target_os = "android"))]
+#[cfg(windows)]
 const DEV_REPO_MARKER: &str = r"d:\sparta\AGENTS.md";
 
-#[cfg(not(target_os = "android"))]
 static SESSION_FILENAME: OnceLock<String> = OnceLock::new();
-#[cfg(not(target_os = "android"))]
 static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-#[cfg(not(target_os = "android"))]
 fn write_mutex() -> &'static Mutex<()> {
     WRITE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-#[cfg(not(target_os = "android"))]
 fn unix_seconds_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -52,7 +42,6 @@ fn unix_seconds_now() -> u64 {
 }
 
 /// Преобразует UNIX-время (UTC) в компактную строку YYYYMMDD-HHMMSS без внешних крейтов.
-#[cfg(not(target_os = "android"))]
 fn format_utc_stamp(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let secs_of_day = unix_secs % 86_400;
@@ -75,7 +64,6 @@ fn format_utc_stamp(unix_secs: u64) -> String {
     format!("{year:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
 }
 
-#[cfg(not(target_os = "android"))]
 fn session_file_name() -> &'static str {
     SESSION_FILENAME.get_or_init(|| {
         let stamp = format_utc_stamp(unix_seconds_now());
@@ -261,12 +249,12 @@ pub fn get_hardware_profile() -> HardwareProfileInfo {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 fn resolve_primary_diagnostics_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let base = app
         .path()
         .app_log_dir()
         .ok()
+        .or_else(|| app.path().app_data_dir().ok())
         .or_else(|| app.path().app_config_dir().ok())
         .or_else(|| {
             std::env::var_os("LOCALAPPDATA")
@@ -278,7 +266,7 @@ fn resolve_primary_diagnostics_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(windows)]
 fn resolve_dev_mirror_dir() -> Option<PathBuf> {
     let dir = PathBuf::from(DEV_DIAGNOSTICS_DIR);
     if dir.exists() {
@@ -290,7 +278,11 @@ fn resolve_dev_mirror_dir() -> Option<PathBuf> {
     None
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(windows))]
+fn resolve_dev_mirror_dir() -> Option<PathBuf> {
+    None
+}
+
 fn scrub_sensitive_nsec(input: &str) -> String {
     if !input.contains("nsec1") && !input.contains("NSEC1") {
         return input.to_string();
@@ -320,7 +312,6 @@ fn scrub_sensitive_nsec(input: &str) -> String {
     out
 }
 
-#[cfg(not(target_os = "android"))]
 fn prune_diagnostics_dir(dir: &Path, keep_file_name: &str) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -366,7 +357,6 @@ fn prune_diagnostics_dir(dir: &Path, keep_file_name: &str) {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 fn append_line_to_dir(dir: &Path, file_name: &str, line: &str) -> Result<(), String> {
     let path = dir.join(file_name);
     let mut file = OpenOptions::new()
@@ -379,7 +369,6 @@ fn append_line_to_dir(dir: &Path, file_name: &str, line: &str) -> Result<(), Str
     Ok(())
 }
 
-#[cfg(not(target_os = "android"))]
 pub fn append_diagnostic_event(app: &AppHandle, entry: serde_json::Value) -> Result<(), String> {
     let raw_line =
         serde_json::to_string(&entry).map_err(|e| format!("Failed to serialize log entry: {e}"))?;
@@ -402,16 +391,10 @@ pub fn append_diagnostic_event(app: &AppHandle, entry: serde_json::Value) -> Res
     Ok(())
 }
 
-#[cfg(target_os = "android")]
-pub fn append_diagnostic_event(_app: &AppHandle, _entry: serde_json::Value) -> Result<(), String> {
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Минимальный стандартный ZIP-архиватор (PKZIP Store + CRC-32, без внешних крейтов)
 // ---------------------------------------------------------------------------
 
-#[cfg(not(target_os = "android"))]
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in data {
@@ -424,7 +407,6 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-#[cfg(not(target_os = "android"))]
 fn build_standard_zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut archive: Vec<u8> = Vec::new();
     let mut central_dir: Vec<u8> = Vec::new();
@@ -489,7 +471,6 @@ fn build_standard_zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     archive
 }
 
-#[cfg(not(target_os = "android"))]
 fn sanitize_zip_label(raw: Option<String>) -> String {
     let fallback = std::env::consts::OS.to_string();
     let Some(s) = raw else {
@@ -507,18 +488,33 @@ fn sanitize_zip_label(raw: Option<String>) -> String {
     }
 }
 
-#[cfg(not(target_os = "android"))]
-fn resolve_desktop_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .desktop_dir()
-        .ok()
-        .or_else(|| {
-            std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Desktop"))
-        })
-        .ok_or_else(|| "Не удалось определить папку Рабочего стола".to_string())
+fn resolve_export_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    #[cfg(target_os = "android")]
+    {
+        let dir = app
+            .path()
+            .app_cache_dir()
+            .ok()
+            .or_else(|| app.path().app_data_dir().ok())
+            .ok_or_else(|| "Не удалось определить папку кэша Android".to_string())?
+            .join("diagnostics");
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Не удалось создать папку экспорта Android: {e}"))?;
+        Ok(dir)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        app.path()
+            .desktop_dir()
+            .ok()
+            .or_else(|| {
+                std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Desktop"))
+            })
+            .ok_or_else(|| "Не удалось определить папку Рабочего стола".to_string())
+    }
 }
 
-#[cfg(not(target_os = "android"))]
 fn collect_jsonl_from_dir(dir: &Path, entries: &mut Vec<(String, Vec<u8>)>) {
     if let Ok(read_dir) = fs::read_dir(dir) {
         for item in read_dir.flatten() {
@@ -539,7 +535,6 @@ fn collect_jsonl_from_dir(dir: &Path, entries: &mut Vec<(String, Vec<u8>)>) {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 pub fn export_black_box_zip(app: &AppHandle, label: Option<String>) -> Result<String, String> {
     let primary_dir = resolve_primary_diagnostics_dir(app)?;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -572,14 +567,14 @@ pub fn export_black_box_zip(app: &AppHandle, label: Option<String>) -> Result<St
     }
 
     let zip_bytes = build_standard_zip(&entries);
-    let desktop_dir = resolve_desktop_dir(app)?;
-    fs::create_dir_all(&desktop_dir)
-        .map_err(|e| format!("Не удалось открыть Рабочий стол: {e}"))?;
+    let export_dir = resolve_export_dir(app)?;
+    fs::create_dir_all(&export_dir)
+        .map_err(|e| format!("Не удалось открыть папку экспорта: {e}"))?;
 
     let safe_label = sanitize_zip_label(label);
     let stamp = format_utc_stamp(unix_seconds_now());
     let zip_name = format!("Andromeda-BlackBox-{safe_label}-{stamp}.zip");
-    let zip_path = desktop_dir.join(&zip_name);
+    let zip_path = export_dir.join(&zip_name);
 
     fs::write(&zip_path, &zip_bytes)
         .map_err(|e| format!("Не удалось записать архив чёрного ящика: {e}"))?;
@@ -598,9 +593,4 @@ pub fn export_black_box_zip(app: &AppHandle, label: Option<String>) -> Result<St
     }
 
     Ok(zip_path.display().to_string())
-}
-
-#[cfg(target_os = "android")]
-pub fn export_black_box_zip(_app: &AppHandle, _label: Option<String>) -> Result<String, String> {
-    Err("Экспорт чёрного ящика поддерживается только на Windows".to_string())
 }

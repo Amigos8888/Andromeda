@@ -2,7 +2,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   CaptureSourcesResponse,
-  CustomGameBinding,
   GameOverlayPayload,
   HardwareProfileInfo,
   OverlayCorner,
@@ -39,6 +38,21 @@ export interface PersistentAvatarRecord {
   dataUrl?: string | null;
   mimeType?: string | null;
   updatedAt: number;
+}
+
+export interface PersistedAppConfigSnapshot {
+  schemaVersion?: number;
+  updatedAt?: number;
+  profile?: Record<string, unknown> | null;
+  friends?: Array<Record<string, unknown>>;
+  audioSettings?: Record<string, unknown>;
+  networkSettings?: Record<string, unknown>;
+  streamConfig?: Record<string, unknown>;
+  streamVolume?: number | null;
+  peerVolumes?: Record<string, number>;
+  selfStatus?: string | null;
+  overlaySettings?: Record<string, unknown>;
+  showGameActivity?: boolean | null;
 }
 
 export interface PttConfigResponse {
@@ -217,6 +231,29 @@ export async function clearPersistentAvatar(pubkey?: string): Promise<void> {
   }
 }
 
+export async function loadPersistentAppConfig(): Promise<PersistedAppConfigSnapshot | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<PersistedAppConfigSnapshot | null>(
+      "load_persistent_app_config"
+    );
+  } catch (err) {
+    console.warn("[Storage] loadPersistentAppConfig failed:", err);
+    return null;
+  }
+}
+
+export async function savePersistentAppConfig(
+  config: PersistedAppConfigSnapshot
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("save_persistent_app_config", { config });
+  } catch (err) {
+    console.warn("[Storage] savePersistentAppConfig failed:", err);
+  }
+}
+
 export async function isMainWindowForeground(): Promise<boolean> {
   if (!isTauriRuntime()) return !document.hidden && document.hasFocus();
   return invoke<boolean>("is_main_window_foreground");
@@ -283,36 +320,6 @@ export async function onGameActivityChanged(
   );
 }
 
-export async function getCustomGameBindings(): Promise<CustomGameBinding[]> {
-  if (!isTauriRuntime()) return [];
-  try {
-    return await invoke<CustomGameBinding[]>("get_custom_game_bindings");
-  } catch (err) {
-    console.warn("[GameActivity] getCustomGameBindings failed:", err);
-    return [];
-  }
-}
-
-export async function saveCustomGameBinding(
-  exeName: string,
-  displayName: string
-): Promise<CustomGameBinding[]> {
-  if (!isTauriRuntime()) return [];
-  return invoke<CustomGameBinding[]>("save_custom_game_binding", {
-    exeName,
-    displayName,
-  });
-}
-
-export async function removeCustomGameBinding(
-  exeName: string
-): Promise<CustomGameBinding[]> {
-  if (!isTauriRuntime()) return [];
-  return invoke<CustomGameBinding[]>("remove_custom_game_binding", {
-    exeName,
-  });
-}
-
 export async function getHardwareProfile(): Promise<HardwareProfileInfo | null> {
   if (!isTauriRuntime()) return null;
   try {
@@ -336,7 +343,7 @@ export async function appendDiagnosticEvent(
 
 export async function exportBlackBoxZip(label?: string): Promise<string> {
   if (!isTauriRuntime()) {
-    throw new Error("Экспорт чёрного ящика доступен только в десктоп-версии");
+    throw new Error("Экспорт чёрного ящика доступен только в приложении Andromeda");
   }
   return invoke<string>("export_black_box_zip", {
     label: label ?? null,

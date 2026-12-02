@@ -15,13 +15,12 @@ mod tray;
 
 use capture::CaptureSourcesResponse;
 use diagnostics::HardwareProfileInfo;
-use game_activity::CustomGameBinding;
 use overlay::OverlayWindowConfig;
 use performance::ProcessMemoryInfo;
 use serde::Serialize;
 use state::AppRuntimeState;
 use std::sync::{atomic::Ordering, Arc};
-use storage::{PersistentAvatarRecord, PersistentAvatarSavePayload};
+use storage::{PersistedAppConfig, PersistentAvatarRecord, PersistentAvatarSavePayload};
 use tauri::{AppHandle, State};
 
 #[cfg(not(target_os = "android"))]
@@ -174,30 +173,18 @@ fn clear_persistent_avatar(app: AppHandle, pubkey: Option<String>) -> Result<(),
 }
 
 #[tauri::command]
+fn load_persistent_app_config(app: AppHandle) -> Result<Option<PersistedAppConfig>, String> {
+    storage::load_persistent_app_config(&app)
+}
+
+#[tauri::command]
+fn save_persistent_app_config(app: AppHandle, config: serde_json::Value) -> Result<(), String> {
+    storage::save_persistent_app_config(&app, config)
+}
+
+#[tauri::command]
 fn get_current_game() -> Option<String> {
     game_activity::get_current_game()
-}
-
-#[tauri::command]
-fn get_custom_game_bindings(app: AppHandle) -> Vec<CustomGameBinding> {
-    game_activity::get_custom_game_bindings(&app)
-}
-
-#[tauri::command]
-fn save_custom_game_binding(
-    app: AppHandle,
-    exe_name: String,
-    display_name: String,
-) -> Result<Vec<CustomGameBinding>, String> {
-    game_activity::save_custom_game_binding(&app, exe_name, display_name)
-}
-
-#[tauri::command]
-fn remove_custom_game_binding(
-    app: AppHandle,
-    exe_name: String,
-) -> Result<Vec<CustomGameBinding>, String> {
-    game_activity::remove_custom_game_binding(&app, exe_name)
 }
 
 #[tauri::command]
@@ -316,10 +303,9 @@ pub fn run() {
             save_persistent_avatar,
             load_persistent_avatar,
             clear_persistent_avatar,
+            load_persistent_app_config,
+            save_persistent_app_config,
             get_current_game,
-            get_custom_game_bindings,
-            save_custom_game_binding,
-            remove_custom_game_binding,
             get_hardware_profile,
             append_diagnostic_event,
             export_black_box_zip,

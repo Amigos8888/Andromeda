@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -9,9 +9,14 @@ use std::{
 use tauri::{AppHandle, Manager};
 
 static CRASH_LOG_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static CONFIG_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn crash_dir_cell() -> &'static Mutex<Option<PathBuf>> {
     CRASH_LOG_DIR.get_or_init(|| Mutex::new(None))
+}
+
+fn config_io_mutex() -> &'static Mutex<()> {
+    CONFIG_IO_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn fallback_appdata_dir() -> Option<PathBuf> {
@@ -22,15 +27,102 @@ fn fallback_appdata_dir() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join("AppData").join("Roaming").join("Andromeda"))
 }
 
+/// Основная постоянная директория данных приложения (`app_data_dir()`):
+/// - Windows: `%APPDATA%\app.sparta.messenger` (вне папки установки и кэша WebView2)
+/// - Android: `/data/user/0/app.sparta.messenger/files` (сохраняется при обновлении APK поверх)
 pub fn resolve_persistent_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
-        .app_config_dir()
+        .app_data_dir()
         .ok()
+        .or_else(|| app.path().app_config_dir().ok())
         .or_else(fallback_appdata_dir)
-        .ok_or_else(|| "Unable to resolve app_config_dir".to_string())?;
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
+        .ok_or_else(|| "Unable to resolve app_data_dir".to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create app_data_dir: {e}"))?;
     Ok(dir)
+}
+
+/// Устаревшая директория `app_config_dir()` (для бесшовной миграции со старых версий <= v1.2.1).
+fn resolve_legacy_config_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_config_dir().ok()
+}
+
+/// Атомарная запись файла через временный `.tmp` с `sync_all()` и безопасной заменой цели.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create parent directory: {e}"))?;
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data");
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp"));
+
+    {
+        let mut tmp_file = File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create temp file {}: {e}", tmp_path.display()))?;
+        tmp_file
+            .write_all(bytes)
+            .map_err(|e| format!("Failed to write temp file {}: {e}", tmp_path.display()))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("Failed to sync temp file {}: {e}", tmp_path.display()))?;
+    }
+
+    replace_file_atomically(&tmp_path, path)
+}
+
+#[cfg(windows)]
+fn replace_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    let mut src_w: Vec<u16> = src.as_os_str().to_string_lossy().encode_utf16().collect();
+    src_w.push(0);
+    let mut dst_w: Vec<u16> = dst.as_os_str().to_string_lossy().encode_utf16().collect();
+    dst_w.push(0);
+
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        ) != 0
+    };
+    if ok {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_file(src);
+        Err(format!(
+            "Failed to atomically replace {} with {}: {err}",
+            dst.display(),
+            src.display()
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::rename(src, dst).map_err(|e| {
+        let _ = fs::remove_file(src);
+        format!(
+            "Failed to atomically rename {} to {}: {e}",
+            src.display(),
+            dst.display()
+        )
+    })
 }
 
 pub fn append_crash_log(message: &str) {
@@ -87,6 +179,140 @@ pub fn update_crash_logger_dir(app: &AppHandle) {
             *guard = Some(dir);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Постоянный конфиг аккаунта, ключей, друзей и всех настроек в app_data_dir()
+// с безопасным deep merge, #[serde(default)] и атомарной записью через .tmp
+// ---------------------------------------------------------------------------
+
+const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PersistedAppConfig {
+    pub schema_version: u32,
+    pub updated_at: u64,
+    pub profile: Option<serde_json::Value>,
+    pub friends: Vec<serde_json::Value>,
+    pub audio_settings: serde_json::Value,
+    pub network_settings: serde_json::Value,
+    pub stream_config: serde_json::Value,
+    pub stream_volume: Option<u32>,
+    pub peer_volumes: serde_json::Value,
+    pub self_status: Option<String>,
+    pub overlay_settings: serde_json::Value,
+    pub show_game_activity: Option<bool>,
+}
+
+impl Default for PersistedAppConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
+            updated_at: 0,
+            profile: None,
+            friends: Vec::new(),
+            audio_settings: serde_json::json!({}),
+            network_settings: serde_json::json!({}),
+            stream_config: serde_json::json!({}),
+            stream_volume: None,
+            peer_volumes: serde_json::json!({}),
+            self_status: None,
+            overlay_settings: serde_json::json!({}),
+            show_game_activity: None,
+        }
+    }
+}
+
+/// Рекурсивное безопасное слияние JSON-объектов (deep merge):
+/// сохраняет все существующие поля, не затирая новые и пользовательские ключи.
+fn deep_merge_json(target: &mut serde_json::Value, patch: serde_json::Value) {
+    match (target, patch) {
+        (serde_json::Value::Object(t_map), serde_json::Value::Object(p_map)) => {
+            for (k, v) in p_map {
+                if let Some(existing) = t_map.get_mut(&k) {
+                    if existing.is_object() && v.is_object() {
+                        deep_merge_json(existing, v);
+                    } else {
+                        *existing = v;
+                    }
+                } else {
+                    t_map.insert(k, v);
+                }
+            }
+        }
+        (slot, next) => {
+            *slot = next;
+        }
+    }
+}
+
+fn read_config_from_path(path: &Path) -> Option<PersistedAppConfig> {
+    if !path.exists() {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<PersistedAppConfig>(&raw).ok()
+}
+
+pub fn load_persistent_app_config(
+    app: &AppHandle,
+) -> Result<Option<PersistedAppConfig>, String> {
+    let _guard = config_io_mutex()
+        .lock()
+        .map_err(|_| "Config lock poisoned".to_string())?;
+
+    let primary_dir = resolve_persistent_dir(app)?;
+    let primary_path = primary_dir.join("config.json");
+    if let Some(cfg) = read_config_from_path(&primary_path) {
+        return Ok(Some(cfg));
+    }
+
+    // Безопасная миграция с legacy app_config_dir(), если файл был создан старой версией
+    if let Some(legacy_dir) = resolve_legacy_config_dir(app) {
+        if legacy_dir != primary_dir {
+            let legacy_path = legacy_dir.join("config.json");
+            if let Some(mut cfg) = read_config_from_path(&legacy_path) {
+                cfg.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
+                if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
+                    let _ = atomic_write_bytes(&primary_path, &bytes);
+                }
+                return Ok(Some(cfg));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+pub fn save_persistent_app_config(
+    app: &AppHandle,
+    incoming: serde_json::Value,
+) -> Result<(), String> {
+    let _guard = config_io_mutex()
+        .lock()
+        .map_err(|_| "Config lock poisoned".to_string())?;
+
+    let primary_dir = resolve_persistent_dir(app)?;
+    let config_path = primary_dir.join("config.json");
+
+    let existing = read_config_from_path(&config_path).unwrap_or_default();
+    let mut merged_val = serde_json::to_value(existing)
+        .map_err(|e| format!("Failed to serialize base config: {e}"))?;
+
+    deep_merge_json(&mut merged_val, incoming);
+
+    let mut final_cfg: PersistedAppConfig =
+        serde_json::from_value(merged_val).unwrap_or_default();
+    final_cfg.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
+    final_cfg.updated_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default();
+
+    let bytes = serde_json::to_vec_pretty(&final_cfg)
+        .map_err(|e| format!("Failed to encode config.json: {e}"))?;
+    atomic_write_bytes(&config_path, &bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -210,8 +436,8 @@ pub struct PersistentAvatarSavePayload {
     pub mime_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 struct StoredAvatarMeta {
     pubkey: String,
     hosted_url: Option<String>,
@@ -260,8 +486,7 @@ pub fn save_persistent_avatar(
                 let ext = ext_for_mime(&mime);
                 let file_name = format!("avatar_{slug}.{ext}");
                 let file_path = avatars_dir.join(&file_name);
-                fs::write(&file_path, &bytes)
-                    .map_err(|e| format!("Failed to write avatar file: {e}"))?;
+                atomic_write_bytes(&file_path, &bytes)?;
                 saved_file_name = Some(file_name);
                 resolved_mime = Some(mime);
             } else {
@@ -284,10 +509,9 @@ pub fn save_persistent_avatar(
     };
 
     let meta_path = base_dir.join("avatar_meta.json");
-    let serialized = serde_json::to_string_pretty(&meta)
+    let serialized = serde_json::to_vec_pretty(&meta)
         .map_err(|e| format!("Failed to serialize avatar metadata: {e}"))?;
-    fs::write(&meta_path, serialized)
-        .map_err(|e| format!("Failed to write avatar metadata: {e}"))?;
+    atomic_write_bytes(&meta_path, &serialized)?;
 
     Ok(PersistentAvatarRecord {
         pubkey: meta.pubkey,
@@ -298,26 +522,21 @@ pub fn save_persistent_avatar(
     })
 }
 
-pub fn load_persistent_avatar(
-    app: &AppHandle,
-    expected_pubkey: Option<String>,
-) -> Result<Option<PersistentAvatarRecord>, String> {
-    let base_dir = resolve_persistent_dir(app)?;
+fn load_avatar_from_dir(
+    base_dir: &Path,
+    expected_pubkey: Option<&str>,
+) -> Option<PersistentAvatarRecord> {
     let meta_path = base_dir.join("avatar_meta.json");
     if !meta_path.exists() {
-        return Ok(None);
+        return None;
     }
 
-    let raw = fs::read_to_string(&meta_path)
-        .map_err(|e| format!("Failed to read avatar metadata: {e}"))?;
-    let meta: StoredAvatarMeta = match serde_json::from_str(&raw) {
-        Ok(m) => m,
-        Err(_) => return Ok(None),
-    };
+    let raw = fs::read_to_string(&meta_path).ok()?;
+    let meta: StoredAvatarMeta = serde_json::from_str(&raw).ok()?;
 
-    if let Some(ref pk) = expected_pubkey {
+    if let Some(pk) = expected_pubkey {
         if !pk.is_empty() && !meta.pubkey.eq_ignore_ascii_case(pk) {
-            return Ok(None);
+            return None;
         }
     }
 
@@ -338,23 +557,40 @@ pub fn load_persistent_avatar(
     }
 
     if meta.hosted_url.is_none() && data_url.is_none() {
-        return Ok(None);
+        return None;
     }
 
-    Ok(Some(PersistentAvatarRecord {
+    Some(PersistentAvatarRecord {
         pubkey: meta.pubkey,
         hosted_url: meta.hosted_url,
         data_url,
         mime_type: meta.mime_type,
         updated_at: meta.updated_at,
-    }))
+    })
 }
 
-pub fn clear_persistent_avatar(
+pub fn load_persistent_avatar(
     app: &AppHandle,
     expected_pubkey: Option<String>,
-) -> Result<(), String> {
+) -> Result<Option<PersistentAvatarRecord>, String> {
     let base_dir = resolve_persistent_dir(app)?;
+    if let Some(rec) = load_avatar_from_dir(&base_dir, expected_pubkey.as_deref()) {
+        return Ok(Some(rec));
+    }
+
+    // Безопасная обратная совместимость со старыми версиями (<= v1.2.1), хранившими аватар в app_config_dir()
+    if let Some(legacy_dir) = resolve_legacy_config_dir(app) {
+        if legacy_dir != base_dir {
+            if let Some(rec) = load_avatar_from_dir(&legacy_dir, expected_pubkey.as_deref()) {
+                return Ok(Some(rec));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn clear_avatar_in_dir(base_dir: &Path, expected_pubkey: Option<&str>) {
     let meta_path = base_dir.join("avatar_meta.json");
     let avatars_dir = base_dir.join("avatars");
 
@@ -372,7 +608,21 @@ pub fn clear_persistent_avatar(
 
     if let Some(pk) = expected_pubkey {
         if !pk.is_empty() {
-            remove_old_avatar_files(&avatars_dir, &sanitize_pubkey_slug(&pk));
+            remove_old_avatar_files(&avatars_dir, &sanitize_pubkey_slug(pk));
+        }
+    }
+}
+
+pub fn clear_persistent_avatar(
+    app: &AppHandle,
+    expected_pubkey: Option<String>,
+) -> Result<(), String> {
+    let base_dir = resolve_persistent_dir(app)?;
+    clear_avatar_in_dir(&base_dir, expected_pubkey.as_deref());
+
+    if let Some(legacy_dir) = resolve_legacy_config_dir(app) {
+        if legacy_dir != base_dir {
+            clear_avatar_in_dir(&legacy_dir, expected_pubkey.as_deref());
         }
     }
 

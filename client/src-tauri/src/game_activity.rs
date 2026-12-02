@@ -1,22 +1,9 @@
-use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
-
 #[cfg(not(target_os = "android"))]
-use std::{
-    fs,
-    path::PathBuf,
-    sync::{Mutex, OnceLock},
-};
+use serde::Serialize;
 #[cfg(not(target_os = "android"))]
-use tauri::{Emitter, Manager};
-
-/// Пользовательская привязка `.exe` -> отображаемое название игры (сохраняется в app_config_dir).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CustomGameBinding {
-    pub exe_name: String,
-    pub display_name: String,
-}
+use std::sync::{Mutex, OnceLock};
+#[cfg(not(target_os = "android"))]
+use tauri::{AppHandle, Emitter};
 
 #[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Serialize)]
@@ -27,8 +14,6 @@ struct GameActivityPayload {
 
 #[cfg(not(target_os = "android"))]
 static CURRENT_GAME: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-#[cfg(not(target_os = "android"))]
-static CUSTOM_BINDINGS: OnceLock<Mutex<Vec<CustomGameBinding>>> = OnceLock::new();
 #[cfg(all(windows, not(target_os = "android")))]
 static STICKY_FOREGROUND_GAME: OnceLock<Mutex<Option<(u32, String, String)>>> = OnceLock::new();
 
@@ -37,68 +22,9 @@ fn current_game_cell() -> &'static Mutex<Option<String>> {
     CURRENT_GAME.get_or_init(|| Mutex::new(None))
 }
 
-#[cfg(not(target_os = "android"))]
-fn custom_bindings_cell() -> &'static Mutex<Vec<CustomGameBinding>> {
-    CUSTOM_BINDINGS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
 #[cfg(all(windows, not(target_os = "android")))]
 fn sticky_foreground_cell() -> &'static Mutex<Option<(u32, String, String)>> {
     STICKY_FOREGROUND_GAME.get_or_init(|| Mutex::new(None))
-}
-
-#[cfg(not(target_os = "android"))]
-fn custom_bindings_path(app: &AppHandle) -> Option<PathBuf> {
-    let dir = app.path().app_config_dir().ok()?;
-    Some(dir.join("custom_games.json"))
-}
-
-#[cfg(not(target_os = "android"))]
-fn normalize_exe_name(raw: &str) -> String {
-    let base = raw.trim().rsplit(['\\', '/']).next().unwrap_or(raw).trim();
-    base.to_ascii_lowercase()
-}
-
-#[cfg(not(target_os = "android"))]
-fn load_bindings_from_disk(app: &AppHandle) -> Vec<CustomGameBinding> {
-    let Some(path) = custom_bindings_path(app) else {
-        return Vec::new();
-    };
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<CustomGameBinding>>(&raw).unwrap_or_default()
-}
-
-#[cfg(not(target_os = "android"))]
-fn persist_bindings_to_disk(
-    app: &AppHandle,
-    bindings: &[CustomGameBinding],
-) -> Result<(), String> {
-    let path = custom_bindings_path(app)
-        .ok_or_else(|| "Не удалось определить директорию конфигурации".to_string())?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку конфига: {e}"))?;
-    }
-    let json = serde_json::to_string_pretty(bindings)
-        .map_err(|e| format!("Ошибка сериализации списка игр: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("Ошибка сохранения custom_games.json: {e}"))
-}
-
-#[cfg(not(target_os = "android"))]
-fn hydrate_bindings(app: &AppHandle) {
-    let loaded = load_bindings_from_disk(app);
-    if let Ok(mut guard) = custom_bindings_cell().lock() {
-        *guard = loaded;
-    }
-}
-
-#[cfg(not(target_os = "android"))]
-fn snapshot_custom_bindings() -> Vec<CustomGameBinding> {
-    custom_bindings_cell()
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default()
 }
 
 /// Возвращает название текущей запущенной игры на Windows (на Android всегда None).
@@ -115,97 +41,9 @@ pub fn get_current_game() -> Option<String> {
     None
 }
 
-/// Возвращает сохранённые ручные привязки `.exe` -> название игры.
-#[cfg(not(target_os = "android"))]
-pub fn get_custom_game_bindings(app: &AppHandle) -> Vec<CustomGameBinding> {
-    let current = snapshot_custom_bindings();
-    if !current.is_empty() {
-        return current;
-    }
-    hydrate_bindings(app);
-    snapshot_custom_bindings()
-}
-
-#[cfg(target_os = "android")]
-pub fn get_custom_game_bindings(_app: &AppHandle) -> Vec<CustomGameBinding> {
-    Vec::new()
-}
-
-/// Сохраняет или обновляет ручную привязку `.exe` -> название игры и сразу пересчитывает активность.
-#[cfg(not(target_os = "android"))]
-pub fn save_custom_game_binding(
-    app: &AppHandle,
-    exe_name: String,
-    display_name: String,
-) -> Result<Vec<CustomGameBinding>, String> {
-    let normalized_exe = normalize_exe_name(&exe_name);
-    let cleaned_name = display_name.trim().chars().take(64).collect::<String>();
-    if normalized_exe.is_empty() {
-        return Err("Укажите имя исполняемого файла (.exe)".to_string());
-    }
-    if cleaned_name.is_empty() {
-        return Err("Укажите отображаемое название игры".to_string());
-    }
-
-    let mut list = get_custom_game_bindings(app);
-    if let Some(existing) = list.iter_mut().find(|item| item.exe_name == normalized_exe) {
-        existing.display_name = cleaned_name;
-    } else {
-        list.push(CustomGameBinding {
-            exe_name: normalized_exe,
-            display_name: cleaned_name,
-        });
-    }
-    list.sort_by_key(|a| a.display_name.to_lowercase());
-
-    persist_bindings_to_disk(app, &list)?;
-    if let Ok(mut guard) = custom_bindings_cell().lock() {
-        *guard = list.clone();
-    }
-
-    refresh_and_emit_now(app);
-    Ok(list)
-}
-
-#[cfg(target_os = "android")]
-pub fn save_custom_game_binding(
-    _app: &AppHandle,
-    _exe_name: String,
-    _display_name: String,
-) -> Result<Vec<CustomGameBinding>, String> {
-    Ok(Vec::new())
-}
-
-/// Удаляет ручную привязку `.exe` и сразу пересчитывает активность.
-#[cfg(not(target_os = "android"))]
-pub fn remove_custom_game_binding(
-    app: &AppHandle,
-    exe_name: String,
-) -> Result<Vec<CustomGameBinding>, String> {
-    let normalized_exe = normalize_exe_name(&exe_name);
-    let mut list = get_custom_game_bindings(app);
-    list.retain(|item| item.exe_name != normalized_exe);
-
-    persist_bindings_to_disk(app, &list)?;
-    if let Ok(mut guard) = custom_bindings_cell().lock() {
-        *guard = list.clone();
-    }
-
-    refresh_and_emit_now(app);
-    Ok(list)
-}
-
-#[cfg(target_os = "android")]
-pub fn remove_custom_game_binding(
-    _app: &AppHandle,
-    _exe_name: String,
-) -> Result<Vec<CustomGameBinding>, String> {
-    Ok(Vec::new())
-}
-
 #[cfg(all(windows, not(target_os = "android")))]
 fn refresh_and_emit_now(app: &AppHandle) {
-    let detected = win_detector::detect_running_game(&snapshot_custom_bindings());
+    let detected = win_detector::detect_running_game();
     let changed = if let Ok(mut guard) = current_game_cell().lock() {
         if *guard != detected {
             *guard = detected.clone();
@@ -217,18 +55,16 @@ fn refresh_and_emit_now(app: &AppHandle) {
         false
     };
     if changed {
-        let _ = app.emit("game-activity-changed", GameActivityPayload { game: detected });
+        let _ = app.emit(
+            "game-activity-changed",
+            GameActivityPayload { game: detected },
+        );
     }
 }
-
-#[cfg(all(not(windows), not(target_os = "android")))]
-fn refresh_and_emit_now(_app: &AppHandle) {}
 
 /// Запускает лёгкий фоновый мониторинг любых запущенных игр раз в 10 секунд (только Windows).
 #[cfg(all(windows, not(target_os = "android")))]
 pub fn start_game_activity_monitor(app_handle: AppHandle) {
-    hydrate_bindings(&app_handle);
-
     let spawn_res = std::thread::Builder::new()
         .name("andromeda-game-activity".into())
         .spawn(move || loop {
@@ -246,7 +82,7 @@ pub fn start_game_activity_monitor(_app_handle: AppHandle) {}
 
 #[cfg(all(windows, not(target_os = "android")))]
 mod win_detector {
-    use super::{sticky_foreground_cell, CustomGameBinding};
+    use super::sticky_foreground_cell;
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::fs;
@@ -338,7 +174,7 @@ mod win_detector {
 
     /// Белый список неигровых программ (строго исключаем из автодетекта).
     const NON_GAME_EXES: &[&str] = &[
-        // Система и оболочка Windows
+        // Система, оболочка Windows и живые обои (Wallpaper Engine)
         "explorer.exe",
         "searchhost.exe",
         "searchapp.exe",
@@ -365,6 +201,11 @@ mod win_detector {
         "screenclippinghost.exe",
         "textinputhost.exe",
         "widgets.exe",
+        "wallpaper32.exe",
+        "wallpaper64.exe",
+        "webwallpaper32.exe",
+        "ui32.exe",
+        "lively.exe",
         // Браузеры
         "chrome.exe",
         "msedge.exe",
@@ -491,6 +332,15 @@ mod win_detector {
         "lesta_gc.exe",
     ];
 
+    /// Steam AppID приложений-утилит (не игр), которые исключаем при чтении RunningAppID.
+    const STEAM_NON_GAME_APP_IDS: &[u32] = &[
+        431_960, // Wallpaper Engine
+        250_820, // SteamVR
+        993_090, // Lossless Scaling
+        1_025_060, // Soundpad / утилиты
+        629_520, // Soundpad
+    ];
+
     /// Подстроки служебных утилит, лаунчеров, античитов и краш-репортеров внутри игровых папок.
     const HELPER_EXE_SUBSTRINGS: &[&str] = &[
         "easyanticheat",
@@ -538,6 +388,7 @@ mod win_detector {
         "cefsharp",
         "qtwebengineprocess",
         "createdump",
+        "wallpaper",
     ];
 
     const GENERIC_METADATA_NAMES: &[&str] = &[
@@ -563,6 +414,7 @@ mod win_detector {
         "window",
         "unrealwindow",
         "main",
+        "wallpaper engine",
     ];
 
     #[derive(Debug, Clone)]
@@ -657,6 +509,7 @@ mod win_detector {
             || path_lower.contains("\\redist\\")
             || path_lower.contains("\\easyanticheat\\")
             || path_lower.contains("\\battleye\\")
+            || path_lower.contains("\\wallpaper_engine\\")
         {
             return true;
         }
@@ -671,15 +524,14 @@ mod win_detector {
         if GENERIC_METADATA_NAMES.contains(&lower.as_str()) {
             return true;
         }
-        lower.ends_with(".exe") || lower.contains("win64-shipping") || lower.contains("win32-shipping")
+        lower.ends_with(".exe")
+            || lower.contains("win64-shipping")
+            || lower.contains("win32-shipping")
     }
 
     /// Очищает заголовок окна / имя игры от технических хвостов (`- DirectX 12`, `[64-bit]`, `™`, `®`).
     fn clean_game_title(raw: &str) -> Option<String> {
-        let mut s = raw
-            .replace(['™', '®', '©'], "")
-            .trim()
-            .to_string();
+        let mut s = raw.replace(['™', '®', '©'], "").trim().to_string();
 
         const SUFFIXES: &[&str] = &[
             " - directx 12",
@@ -725,14 +577,15 @@ mod win_detector {
             }
         }
 
-        // Убираем хвостовой ` - Build 12345` или ` v1.2.3`
         if let Some(idx) = s.to_ascii_lowercase().rfind(" - build ") {
             if idx >= 3 {
                 s = s[..idx].trim().to_string();
             }
         }
 
-        let trimmed = s.trim_matches(|c: char| c.is_whitespace() || c == '-' || c == '|').trim();
+        let trimmed = s
+            .trim_matches(|c: char| c.is_whitespace() || c == '-' || c == '|')
+            .trim();
         if trimmed.len() < 2 || is_generic_name(trimmed) {
             return None;
         }
@@ -781,7 +634,6 @@ mod win_detector {
                 codepages.push((pair[0], pair[1]));
             }
         }
-        // Резервные таблицы (en-US Unicode, en-US ANSI, ru-RU Unicode, neutral Unicode)
         codepages.push((0x0409, 0x04B0));
         codepages.push((0x0409, 0x04E4));
         codepages.push((0x0419, 0x04B0));
@@ -851,7 +703,6 @@ mod win_detector {
         clean_game_title(&titled)
     }
 
-    /// Парсит значение VDF/ACF-ключа вида `"name"   "Counter-Strike 2"`.
     fn extract_vdf_values(content: &str, target_key_lower: &str) -> Vec<String> {
         let mut out = Vec::new();
         for line in content.lines() {
@@ -895,7 +746,7 @@ mod win_detector {
     /// Уровень 1: Интеграция со Steam (`HKCU\Software\Valve\Steam\RunningAppID` + `libraryfolders.vdf` + `appmanifest_<id>.acf`).
     fn detect_steam_running_game(foreground_title: Option<&str>) -> Option<String> {
         let app_id = read_hkcu_dword("Software\\Valve\\Steam", "RunningAppID")?;
-        if app_id == 0 {
+        if app_id == 0 || STEAM_NON_GAME_APP_IDS.contains(&app_id) {
             return None;
         }
 
@@ -924,14 +775,13 @@ mod win_detector {
                         return Some(clean);
                     }
                     let trimmed = game_name.trim();
-                    if !trimmed.is_empty() {
+                    if !trimmed.is_empty() && !is_generic_name(trimmed) {
                         return Some(trimmed.chars().take(64).collect());
                     }
                 }
             }
         }
 
-        // Резерв для сторонних игр в Steam или отсутствующего манифеста — заголовок активного окна
         if let Some(fg) = foreground_title {
             if let Some(clean) = clean_game_title(fg) {
                 return Some(clean);
@@ -941,7 +791,6 @@ mod win_detector {
         None
     }
 
-    /// Собирает карту `pid -> заголовок видимого окна` для всех видимых окон Windows.
     fn collect_visible_window_titles() -> HashMap<u32, String> {
         unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let map = &mut *(lparam as *mut HashMap<u32, String>);
@@ -1037,7 +886,6 @@ mod win_detector {
         result
     }
 
-    /// Извлекает имя корневой папки игры после маркера игровой директории (например `\steamapps\common\Elden Ring\...`).
     fn extract_game_folder_name(full_path: &str, path_lower: &str) -> Option<String> {
         for marker in GAME_DIR_MARKERS {
             if let Some(pos) = path_lower.find(marker) {
@@ -1047,7 +895,6 @@ mod win_detector {
                 }
                 let rest = &full_path[start..];
                 let folder = rest.split(['\\', '/']).next().unwrap_or("").trim();
-                // Если это не папка, а сам .exe прямо в корне \Games\game.exe
                 if folder.to_ascii_lowercase().ends_with(".exe") {
                     return clean_exe_stem(&folder.to_ascii_lowercase());
                 }
@@ -1059,7 +906,6 @@ mod win_detector {
         None
     }
 
-    /// Проверяет, принадлежит ли окно Java игре Minecraft (исключая фоновые Java-утилиты вроде DuckDNS).
     fn detect_minecraft_java(
         processes: &[RunningProcess],
         visible_windows: &HashMap<u32, String>,
@@ -1101,7 +947,6 @@ mod win_detector {
                 continue;
             }
 
-            // Приоритет: 3 = активное окно, 2 = имеет видимое окно, 1 = фоновый игровой процесс
             let priority = if proc.pid == foreground_pid {
                 3u8
             } else if visible_windows.contains_key(&proc.pid) {
@@ -1116,7 +961,6 @@ mod win_detector {
                 .get(&proc.pid)
                 .and_then(|t| clean_game_title(t));
 
-            // Предпочитаем официальные PE метаданные (ProductName / FileDescription), затем имя папки игры, затем окно
             let resolved = meta_name
                 .or(folder_name)
                 .or(window_name)
@@ -1139,7 +983,6 @@ mod win_detector {
         best_candidate.map(|(_, name)| name)
     }
 
-    /// Проверяет, занимает ли окно весь монитор без стандартной рамки (exclusive или borderless fullscreen).
     fn is_window_fullscreen(hwnd: HWND) -> bool {
         let mut rect: RECT = unsafe { std::mem::zeroed() };
         if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
@@ -1175,12 +1018,9 @@ mod win_detector {
         let has_thickframe = (style & WS_THICKFRAME) != 0;
         let is_popup = (style & WS_POPUP) != 0;
 
-        // Исключаем обычные развёрнутые окна Windows с заголовком и рамкой
         is_popup || !has_caption || !has_thickframe
     }
 
-    /// Проверяет, загружены ли в процесс графические DLL DirectX / Vulkan / OpenGL
-    /// (исключая браузерные/UI-фреймворки CEF/WebView2/Qt/WPF, чтобы избежать ложных срабатываний).
     fn process_has_game_graphics_modules(pid: u32) -> bool {
         let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
         if handle.is_null() {
@@ -1290,8 +1130,7 @@ mod win_detector {
         }
     }
 
-    /// Уровень 3: Полноэкранный детектор и проверка графических API (DX11/DX12/Vulkan/OpenGL)
-    /// для инди-игр и репаков в любых нестандартных папках.
+    /// Уровень 3: Полноэкранный детектор и проверка графических API (DX11/DX12/Vulkan/OpenGL).
     fn detect_foreground_graphics_or_fullscreen_game(
         fg_hwnd: HWND,
         fg_pid: u32,
@@ -1313,7 +1152,6 @@ mod win_detector {
             return None;
         }
 
-        // Проверяем размер окна (исключаем мелкие виджеты и всплывающие панели)
         let mut rect: RECT = unsafe { std::mem::zeroed() };
         if unsafe { GetWindowRect(fg_hwnd, &mut rect) } == 0 {
             return None;
@@ -1330,7 +1168,6 @@ mod win_detector {
             return None;
         }
 
-        // Для Java-процессов требуем явный заголовок Minecraft (исключаем любые фоновые Java-программы)
         if proc.exe_lower == "javaw.exe" || proc.exe_lower == "java.exe" {
             let title = read_window_title(fg_hwnd)?;
             let lower = title.to_ascii_lowercase();
@@ -1361,7 +1198,7 @@ mod win_detector {
         Some((fg_pid, proc.exe_lower.clone(), resolved_name))
     }
 
-    pub fn detect_running_game(custom_bindings: &[CustomGameBinding]) -> Option<String> {
+    pub fn detect_running_game() -> Option<String> {
         let processes = enumerate_running_processes();
         let visible_windows = collect_visible_window_titles();
 
@@ -1387,40 +1224,7 @@ mod win_detector {
             None
         };
 
-        // Уровень 0: Ручная привязка / переименование пользователя (высший приоритет)
-        if !custom_bindings.is_empty() {
-            // Сначала проверяем активное окно, затем процессы с окном, затем любые запущенные процессы
-            let mut best_manual: Option<(u8, String)> = None;
-            for proc in &processes {
-                if let Some(binding) = custom_bindings
-                    .iter()
-                    .find(|b| b.exe_name == proc.exe_lower)
-                {
-                    let prio = if proc.pid == fg_pid {
-                        3u8
-                    } else if visible_windows.contains_key(&proc.pid) {
-                        2u8
-                    } else {
-                        1u8
-                    };
-                    let take = match &best_manual {
-                        None => true,
-                        Some((best_p, _)) => prio > *best_p,
-                    };
-                    if take {
-                        best_manual = Some((prio, binding.display_name.clone()));
-                        if prio == 3 {
-                            break;
-                        }
-                    }
-                }
-            }
-            if let Some((_, name)) = best_manual {
-                return Some(name);
-            }
-        }
-
-        // Уровень 1: Интеграция со Steam (RunningAppID -> appmanifest_<AppID>.acf)
+        // Уровень 1: Интеграция со Steam (RunningAppID -> appmanifest_<AppID>.acf, исключая Wallpaper Engine и утилиты)
         if let Some(steam_game) = detect_steam_running_game(fg_title.as_deref()) {
             return Some(steam_game);
         }
@@ -1445,8 +1249,7 @@ mod win_detector {
             return Some(title);
         }
 
-        // Если пользователь свернул (Alt+Tab) ранее распознанную инди-игру/репак,
-        // сохраняем статус пока этот процесс всё ещё запущен.
+        // Сохраняем статус при Alt+Tab, пока распознанный игровой процесс запущен
         if let Ok(mut sticky) = sticky_foreground_cell().lock() {
             if let Some((saved_pid, saved_exe, saved_title)) = sticky.as_ref() {
                 let still_alive = processes
