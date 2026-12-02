@@ -8,6 +8,7 @@ interface MobileTabBarProps {
   unreadTotal: number;
   inActiveCall: boolean;
   onlineFriendsCount: number;
+  hasUpdate?: boolean;
 }
 
 /**
@@ -20,6 +21,7 @@ export function MobileTabBar({
   unreadTotal,
   inActiveCall,
   onlineFriendsCount,
+  hasUpdate = false,
 }: MobileTabBarProps) {
   const tabs: Array<{
     id: MobileTabId;
@@ -27,6 +29,7 @@ export function MobileTabBar({
     icon: typeof Users;
     badge?: number;
     pulseGreen?: boolean;
+    updateDot?: boolean;
     subtleCount?: number;
   }> = [
     {
@@ -46,6 +49,7 @@ export function MobileTabBar({
       id: "profile",
       label: "Профиль / Настройки",
       icon: UserCog,
+      updateDot: hasUpdate,
     },
   ];
 
@@ -81,6 +85,12 @@ export function MobileTabBar({
                 />
                 {tab.pulseGreen && (
                   <span className="absolute -right-1.5 -top-1 h-2.5 w-2.5 animate-pulse rounded-full bg-[#10b981] ring-2 ring-[#101318]" />
+                )}
+                {tab.updateDot && (
+                  <span className="pointer-events-none absolute -right-1.5 -top-1 flex h-2.5 w-2.5">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#10b981] opacity-75" />
+                    <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#10b981] ring-2 ring-[#101318]" />
+                  </span>
                 )}
                 {tab.badge !== undefined && (
                   <span className="absolute -right-3 -top-1.5 flex min-w-[18px] items-center justify-center rounded-full bg-[#3b82f6] px-1 text-[10px] font-bold text-white">

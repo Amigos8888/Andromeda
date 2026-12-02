@@ -223,31 +223,12 @@ export function MobileShell() {
         </button>
       )}
 
-      {/* Плашка доступного OTA-обновления Android */}
-      {!activeRoomId && androidUpdateRelease && activeTab !== "profile" && (
-        <button
-          type="button"
-          onClick={() => {
-            setProfileInitialSection("profile");
-            setActiveTab("profile");
-          }}
-          className="safe-area-top flex min-h-[44px] w-full shrink-0 items-center justify-between border-b border-[#10b981]/30 bg-[#10b981]/15 px-4 py-2 text-xs font-semibold text-emerald-200"
-        >
-          <span className="truncate">
-            Доступно обновление Andromeda v{androidUpdateRelease.version}
-          </span>
-          <span className="ml-2 shrink-0 rounded-lg bg-[#10b981] px-2.5 py-1 text-[11px] font-bold text-[#051811]">
-            Обновить →
-          </span>
-        </button>
-      )}
-
       {/* Вкладка 1: ДРУЗЬЯ */}
       {activeTab === "friends" && (
         <div className="flex min-h-0 flex-1 flex-col">
           <header
             className={`${
-              activeRoomId || androidUpdateRelease ? "" : "safe-area-top"
+              activeRoomId ? "" : "safe-area-top"
             } shrink-0 border-b border-white/[0.06] bg-[#14171c]`}
           >
             <div className="flex h-14 items-center justify-between px-4">
@@ -477,7 +458,7 @@ export function MobileShell() {
         <div className="flex min-h-0 flex-1 flex-col">
           <header
             className={`${
-              activeRoomId || androidUpdateRelease ? "" : "safe-area-top"
+              activeRoomId ? "" : "safe-area-top"
             } shrink-0 border-b border-white/[0.06] bg-[#14171c] px-4 py-3.5`}
           >
             <h1 className="text-sm font-semibold text-zinc-100">
@@ -652,6 +633,7 @@ export function MobileShell() {
         unreadTotal={unreadTotal}
         inActiveCall={Boolean(activeRoomId)}
         onlineFriendsCount={onlineFriends.length}
+        hasUpdate={Boolean(androidUpdateRelease)}
       />
     </div>
   );

@@ -17,6 +17,10 @@ import {
   multiDeviceCallGuard,
   type SelfDeviceSyncPayload,
 } from "../features/nostr/multiDeviceSync";
+import {
+  clampOverlayOpacity,
+  clampOverlayScalePercent,
+} from "../features/overlay/overlayMetrics";
 import { fetchImageForLocalCache } from "../features/profile/avatarUploader";
 import {
   clearLocalAvatarCache,
@@ -272,7 +276,6 @@ interface AppStoreState {
   updateProgress: number;
   updateDownloadedBytes: number;
   updateTotalBytes: number;
-  updateModalOpen: boolean;
   updateError: string | null;
 
   androidUpdateRelease: AndroidReleaseInfo | null;
@@ -285,7 +288,6 @@ interface AppStoreState {
 
   checkForUpdates: (silent?: boolean) => Promise<void>;
   installAvailableUpdate: () => Promise<void>;
-  setUpdateModalOpen: (open: boolean) => void;
   checkForAndroidUpdates: (silent?: boolean) => Promise<void>;
   installAndroidUpdate: () => void;
 
@@ -485,18 +487,14 @@ function sanitizeOverlaySettings(
     typeof raw.offsetY === "number" && Number.isFinite(raw.offsetY)
       ? Math.max(8, Math.min(64, Math.round(raw.offsetY)))
       : DEFAULT_OVERLAY_SETTINGS.offsetY;
-  const opacity =
-    typeof raw.opacity === "number" && Number.isFinite(raw.opacity)
-      ? Math.max(30, Math.min(100, Math.round(raw.opacity)))
-      : DEFAULT_OVERLAY_SETTINGS.opacity;
+  const opacity = clampOverlayOpacity(
+    raw.opacity,
+    DEFAULT_OVERLAY_SETTINGS.opacity
+  );
   const fallbackScalePct = raw.scale === "compact" ? 85 : 100;
-  const rawScalePct =
-    typeof raw.scalePercent === "number" && Number.isFinite(raw.scalePercent)
-      ? raw.scalePercent
-      : fallbackScalePct;
-  const scalePercent = Math.max(
-    70,
-    Math.min(150, Math.round(rawScalePct / 5) * 5)
+  const scalePercent = clampOverlayScalePercent(
+    raw.scalePercent,
+    fallbackScalePct
   );
   return {
     enabled:
@@ -907,7 +905,6 @@ async function hydratePersistentAppConfigOnStart(
 }
 let lastOverlayConfigKey = "";
 let lastOverlayPayloadSig = "";
-let notifiedUpdateVersion: string | null = null;
 let lastSelfProfileEventTs = 0;
 const ringTimeouts = new Map<string, number>();
 let incomingExpireTimer: number | null = null;
@@ -1169,7 +1166,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   updateProgress: 0,
   updateDownloadedBytes: 0,
   updateTotalBytes: 0,
-  updateModalOpen: false,
   updateError: null,
 
   androidUpdateRelease: null,
@@ -2417,12 +2413,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const currentVersion = await getCurrentAppVersion();
       const release = await checkAndroidReleaseUpdate(currentVersion);
       if (release) {
-        const prevVer = get().androidUpdateRelease?.version;
         set({
           androidUpdateRelease: release,
           androidUpdateChecking: false,
         });
-        if (!silent || prevVer !== release.version) {
+        if (!silent) {
           get().pushToast(
             `Доступно обновление Andromeda v${release.version}`,
             "info"
@@ -2508,14 +2503,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           updateError: null,
         });
         if (!silent) {
-          notifiedUpdateVersion = update.version;
           get().pushToast(`Найдена новая версия v${update.version}`, "success");
-        } else if (notifiedUpdateVersion !== update.version) {
-          notifiedUpdateVersion = update.version;
-          get().pushToast(
-            `Доступно обновление Andromeda v${update.version}`,
-            "success"
-          );
         }
       } else {
         set({
@@ -2523,7 +2511,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           availableUpdate: null,
           updateVersion: null,
           updateNotes: null,
-          updateModalOpen: false,
           updateError: null,
         });
         if (!silent) {
@@ -2592,10 +2579,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
       get().pushToast("Ошибка загрузки обновления", "error");
     }
-  },
-
-  setUpdateModalOpen: (open) => {
-    set({ updateModalOpen: open });
   },
 }));
 

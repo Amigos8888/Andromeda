@@ -39,6 +39,14 @@ import {
   parsePcAuthQrUri,
   sendSecretKeyToPcViaNostr,
 } from "../features/nostr/qrAuthProtocol";
+import {
+  computeOverlayCapsuleMetrics,
+  computeOverlayResolutionFactor,
+  OVERLAY_OPACITY_MAX,
+  OVERLAY_OPACITY_MIN,
+  OVERLAY_SCALE_MAX,
+  OVERLAY_SCALE_MIN,
+} from "../features/overlay/overlayMetrics";
 import { CreatorBadge } from "../features/profile/CreatorBadge";
 import { GameActivityCard } from "../features/profile/GameActivityCard";
 import { NsecQrModal } from "../features/profile/NsecQrModal";
@@ -51,6 +59,7 @@ import {
   optimizeMemory,
   startPttKeyCapture,
 } from "../services/tauriBridge";
+import { sanitizeReleaseNotes } from "../services/updaterService";
 import { useAppStore } from "../store/useAppStore";
 import {
   DEFAULT_NETWORK_SETTINGS,
@@ -64,7 +73,7 @@ import {
   processAvatarFile,
   uploadAvatarWithFallback,
 } from "../utils/avatar";
-import { AVATAR_PALETTE, encodeNsec } from "../utils/identity";
+import { AVATAR_PALETTE, encodeNsec, formatBytes } from "../utils/identity";
 import { soundFX } from "../utils/sounds";
 import { audioEngine } from "../webrtc/audioEngine";
 import { STREAM_ENCODER_OPTIONS } from "../webrtc/screenCapture";
@@ -122,10 +131,13 @@ export function SettingsModal() {
   const availableUpdate = useAppStore((s) => s.availableUpdate);
   const updateStatus = useAppStore((s) => s.updateStatus);
   const updateVersion = useAppStore((s) => s.updateVersion);
+  const updateNotes = useAppStore((s) => s.updateNotes);
   const updateProgress = useAppStore((s) => s.updateProgress);
+  const updateDownloadedBytes = useAppStore((s) => s.updateDownloadedBytes);
+  const updateTotalBytes = useAppStore((s) => s.updateTotalBytes);
   const updateError = useAppStore((s) => s.updateError);
   const checkForUpdates = useAppStore((s) => s.checkForUpdates);
-  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
+  const installAvailableUpdate = useAppStore((s) => s.installAvailableUpdate);
 
   const [tab, setTab] = useState<SettingsTab>("audio");
   const isAndroid = isAndroidPlatform();
@@ -1007,12 +1019,12 @@ export function SettingsModal() {
                 </div>
 
                 <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <div className="mb-2 flex items-center justify-between gap-2 text-xs">
-                      <span className="font-medium text-zinc-300">
+                  <div className="min-w-0">
+                    <div className="mb-2 flex h-7 items-center justify-between gap-2 text-xs">
+                      <span className="truncate font-medium text-zinc-300">
                         Размер виджета
                       </span>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex shrink-0 items-center gap-1.5">
                         <span className="font-mono font-semibold text-[#10b981]">
                           {overlaySettings.scalePercent}%
                         </span>
@@ -1026,7 +1038,7 @@ export function SettingsModal() {
                           }
                           disabled={overlaySettings.scalePercent === 100}
                           title="Сбросить масштаб на 100%"
-                          className="rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 transition hover:bg-white/[0.1] disabled:cursor-default disabled:opacity-40"
+                          className="rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] leading-none text-zinc-300 transition hover:bg-white/[0.1] disabled:cursor-default disabled:opacity-40"
                         >
                           100%
                         </button>
@@ -1034,9 +1046,9 @@ export function SettingsModal() {
                     </div>
                     <input
                       type="range"
-                      min={70}
-                      max={150}
-                      step={5}
+                      min={OVERLAY_SCALE_MIN}
+                      max={OVERLAY_SCALE_MAX}
+                      step={1}
                       value={overlaySettings.scalePercent}
                       onChange={(e) => {
                         const pct = Number(e.target.value);
@@ -1045,94 +1057,127 @@ export function SettingsModal() {
                           scale: pct < 90 ? "compact" : "normal",
                         });
                       }}
-                      className="sparta-range mt-1.5 w-full"
+                      className="sparta-range block w-full"
                     />
-                    <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
-                      <span>70%</span>
-                      <span>100%</span>
-                      <span>150%</span>
+                    <div className="relative mt-1 h-3.5 font-mono text-[10px] text-zinc-500">
+                      <span className="absolute left-0 top-0">80%</span>
+                      <span className="absolute left-[40%] top-0 -translate-x-1/2">
+                        100%
+                      </span>
+                      <span className="absolute right-0 top-0">130%</span>
                     </div>
                   </div>
 
-                  <div>
-                    <div className="mb-2 flex items-center justify-between text-xs">
-                      <span className="font-medium text-zinc-300">
+                  <div className="min-w-0">
+                    <div className="mb-2 flex h-7 items-center justify-between gap-2 text-xs">
+                      <span className="truncate font-medium text-zinc-300">
                         Прозрачность фона
                       </span>
-                      <span className="font-mono font-semibold text-zinc-200">
+                      <span className="shrink-0 font-mono font-semibold text-zinc-200">
                         {overlaySettings.opacity}%
                       </span>
                     </div>
                     <input
                       type="range"
-                      min={30}
-                      max={100}
-                      step={5}
+                      min={OVERLAY_OPACITY_MIN}
+                      max={OVERLAY_OPACITY_MAX}
+                      step={1}
                       value={overlaySettings.opacity}
                       onChange={(e) =>
                         updateOverlaySettings({
                           opacity: Number(e.target.value),
                         })
                       }
-                      className="sparta-range mt-1.5 w-full"
+                      className="sparta-range block w-full"
                     />
+                    <div className="mt-1 flex h-3.5 items-center justify-between font-mono text-[10px] text-zinc-500">
+                      <span>0%</span>
+                      <span>50%</span>
+                      <span>100%</span>
+                    </div>
                   </div>
                 </div>
 
-                {/* Мини-превью капсулы с живой аватаркой и точным масштабом */}
+                {/* Мини-превью капсулы с живой аватаркой, реальной прозрачностью и честным HiDPI-рендером */}
                 {profile &&
                   (() => {
-                    const previewFactor =
-                      Math.max(
-                        70,
-                        Math.min(150, overlaySettings.scalePercent)
-                      ) / 100;
-                    const previewAvatarPx = Math.round(32 * previewFactor);
-                    const previewFontPx = Math.max(
-                      10,
-                      Math.round(13 * previewFactor)
+                    const m = computeOverlayCapsuleMetrics(
+                      overlaySettings.scalePercent,
+                      overlaySettings.opacity,
+                      { applyResolutionFactor: false }
                     );
-                    const previewPadY = Math.max(3, Math.round(6 * previewFactor));
-                    const previewPadL = Math.max(5, Math.round(8 * previewFactor));
-                    const previewPadR = Math.max(9, Math.round(14 * previewFactor));
-                    const previewGap = Math.max(5, Math.round(10 * previewFactor));
+                    const monitorResFactor = computeOverlayResolutionFactor();
+                    const screenH =
+                      typeof window !== "undefined" && window.screen?.height > 0
+                        ? Math.round(window.screen.height)
+                        : 1080;
+                    const borderColor = `rgba(16, 185, 129, ${
+                      m.bgAlpha > 0.05 ? 0.85 : 0.72
+                    })`;
                     return (
-                      <div className="flex min-h-[72px] items-center justify-between gap-3 overflow-hidden rounded-xl border border-white/[0.06] bg-gradient-to-r from-[#182236] via-[#131a29] to-[#111622] px-3.5 py-2.5">
-                        <span className="shrink-0 text-[11px] text-zinc-400">
-                          Превью капсулы ({overlaySettings.scalePercent}%):
-                        </span>
+                      <div
+                        className="relative flex min-h-[82px] items-center justify-between gap-3 overflow-hidden rounded-xl border border-white/[0.08] px-3.5 py-2.5"
+                        style={{
+                          backgroundImage:
+                            "radial-gradient(circle at 75% 50%, rgba(59, 130, 246, 0.34), transparent 55%), radial-gradient(circle at 25% 50%, rgba(16, 185, 129, 0.22), transparent 55%), repeating-conic-gradient(#1f2937 0% 25%, #131a26 0% 50%)",
+                          backgroundSize: "100% 100%, 100% 100%, 16px 16px",
+                        }}
+                      >
+                        <div className="min-w-0 shrink-0">
+                          <div className="text-[11px] font-medium text-zinc-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
+                            Превью капсулы ({m.userScalePercent}%)
+                          </div>
+                          <div className="mt-0.5 font-mono text-[10px] text-zinc-300/80 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
+                            Фон {overlaySettings.opacity}% · экран {screenH}p (×
+                            {monitorResFactor.toFixed(2)})
+                          </div>
+                        </div>
                         <div
-                          className="flex items-center rounded-full border border-[#10b981]/80 shadow-[0_0_14px_rgba(16,185,129,0.28)] backdrop-blur-md"
+                          className="flex shrink-0 items-center rounded-full border-solid"
                           style={{
-                            gap: `${previewGap}px`,
-                            paddingTop: `${previewPadY}px`,
-                            paddingBottom: `${previewPadY}px`,
-                            paddingLeft: `${previewPadL}px`,
-                            paddingRight: `${previewPadR}px`,
-                            backgroundColor: `rgba(11, 24, 22, ${
-                              overlaySettings.opacity / 100
-                            })`,
+                            gap: `${m.gapPx}px`,
+                            paddingTop: `${m.padY}px`,
+                            paddingBottom: `${m.padY}px`,
+                            paddingLeft: `${m.padLeft}px`,
+                            paddingRight: `${m.padRight}px`,
+                            borderWidth: `${m.borderPx}px`,
+                            borderColor,
+                            backgroundColor: `rgba(11, 24, 22, ${m.bgAlpha})`,
+                            backdropFilter:
+                              m.backdropBlurPx > 0
+                                ? `blur(${m.backdropBlurPx}px)`
+                                : "none",
+                            boxShadow: `0 0 14px rgba(16, 185, 129, ${(
+                              0.2 +
+                              0.22 * m.bgAlpha
+                            ).toFixed(3)})`,
+                            WebkitFontSmoothing: "antialiased",
+                            textRendering: "optimizeLegibility",
                           }}
                         >
                           <div
-                            className="shrink-0 rounded-full ring-2 ring-[#10b981]"
+                            className="shrink-0 rounded-full"
                             style={{
-                              width: `${previewAvatarPx}px`,
-                              height: `${previewAvatarPx}px`,
+                              width: `${m.avatarPx}px`,
+                              height: `${m.avatarPx}px`,
+                              boxShadow: `0 0 0 ${m.ringPx}px #10b981`,
                             }}
                           >
                             <UserAvatar
                               nickname={profile.nickname}
                               avatarColor={profile.avatarColor}
                               avatarUrl={profile.avatarUrl}
+                              hiDpi
                               className="h-full w-full text-xs"
                             />
                           </div>
                           <span
-                            className="truncate font-semibold text-emerald-50"
+                            className="max-w-[160px] truncate font-semibold text-emerald-50"
                             style={{
-                              fontSize: `${previewFontPx}px`,
-                              lineHeight: 1.2,
+                              fontSize: `${m.fontPx}px`,
+                              lineHeight: 1.25,
+                              textShadow:
+                                "0 1px 3px rgba(0, 0, 0, 0.95), 0 0 6px rgba(0, 0, 0, 0.65)",
                             }}
                           >
                             {profile.nickname}
@@ -1850,107 +1895,133 @@ export function SettingsModal() {
           </div>
         </div>
 
-        {/* Нижняя панель версии и автообновления (OTA, только на ПК) */}
+        {/* Единый блок «Обновление приложения» строго внутри настроек (только на ПК) */}
         {!isAndroid && (
-        <div className="shrink-0 border-t border-white/[0.06] bg-[#0d0f12]/80 px-5 py-3">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white/[0.04] text-zinc-300">
-                {updateStatus === "checking" ||
-                updateStatus === "downloading" ||
-                updateStatus === "installing" ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3b82f6]" />
-                ) : updateStatus === "available" ? (
-                  <ArrowDownToLine className="h-3.5 w-3.5 text-[#10b981]" />
-                ) : (
-                  <RefreshCw className="h-3.5 w-3.5 text-zinc-400" />
-                )}
-              </div>
-              <div className="min-w-0">
-                <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
-                  <span>Andromeda</span>
-                  <span className="font-mono text-[11px] text-zinc-400">
-                    v{appVersion}
-                  </span>
+          <div className="shrink-0 border-t border-white/[0.06] bg-[#0d0f12]/90 px-5 py-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white/[0.04] text-zinc-300">
+                  {updateStatus === "checking" ||
+                  updateStatus === "downloading" ||
+                  updateStatus === "installing" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3b82f6]" />
+                  ) : availableUpdate && updateVersion ? (
+                    <ArrowDownToLine className="h-3.5 w-3.5 text-[#10b981]" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5 text-zinc-400" />
+                  )}
                 </div>
-                <div
-                  title={updateError ?? undefined}
-                  className={`truncate text-[11px] ${
-                    updateStatus === "available" ||
-                    updateStatus === "up_to_date"
-                      ? "text-[#10b981]"
-                      : updateStatus === "error"
-                        ? "text-amber-400"
-                        : "text-zinc-500"
-                  }`}
-                >
-                  {updateStatus === "checking"
-                    ? "Проверка обновлений..."
-                    : updateStatus === "up_to_date"
-                      ? "Установлена последняя версия"
-                      : availableUpdate && updateVersion && updateStatus === "available"
-                        ? `Доступна новая версия v${updateVersion}`
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-zinc-200">
+                    <span>Обновление приложения</span>
+                    <span className="font-mono text-[11px] font-normal text-zinc-400">
+                      v{appVersion}
+                    </span>
+                    {availableUpdate && updateVersion && (
+                      <span className="rounded-md border border-[#10b981]/35 bg-[#10b981]/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                        Доступна v{updateVersion}
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    title={updateError ?? undefined}
+                    className={`truncate text-[11px] ${
+                      availableUpdate && updateVersion
+                        ? "text-[#10b981]"
+                        : updateStatus === "up_to_date"
+                          ? "text-[#10b981]"
+                          : updateStatus === "error"
+                            ? "text-amber-400"
+                            : "text-zinc-500"
+                    }`}
+                  >
+                    {updateStatus === "checking"
+                      ? "Проверка обновлений..."
+                      : updateStatus === "up_to_date"
+                        ? "Установлена последняя версия"
                         : updateStatus === "downloading"
-                          ? `Загрузка обновления... ${updateProgress}%`
+                          ? updateTotalBytes > 0
+                            ? `Загрузка обновления... ${updateProgress}% (${formatBytes(updateDownloadedBytes)} / ${formatBytes(updateTotalBytes)})`
+                            : `Загрузка обновления... ${updateProgress}%`
                           : updateStatus === "installing"
-                            ? "Установка обновления и перезапуск..."
+                            ? "Установка обновления и перезапуск Andromeda..."
                             : updateStatus === "error" && updateError
                               ? updateError
-                              : "Фоновая проверка при запуске и каждые 15 минут"}
+                              : availableUpdate && updateVersion
+                                ? `Готово к установке: Andromeda v${updateVersion}`
+                                : "Тихая фоновая проверка при запуске и каждые 15 минут"}
+                  </div>
                 </div>
               </div>
+
+              {availableUpdate &&
+              updateVersion &&
+              updateStatus !== "downloading" &&
+              updateStatus !== "installing" ? (
+                <button
+                  type="button"
+                  onClick={() => void installAvailableUpdate()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#10b981] px-3.5 py-2 text-xs font-semibold text-[#06150f] shadow-[0_0_12px_rgba(16,185,129,0.3)] transition hover:bg-emerald-400"
+                >
+                  <ArrowDownToLine className="h-3.5 w-3.5" />
+                  Обновить до v{updateVersion}
+                </button>
+              ) : updateStatus === "downloading" ||
+                updateStatus === "installing" ? (
+                <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-2 font-mono text-xs text-zinc-300">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3b82f6]" />
+                  {updateStatus === "installing"
+                    ? "Установка..."
+                    : `${updateProgress}%`}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={updateStatus === "checking"}
+                  onClick={() => void checkForUpdates(false)}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${
+                      updateStatus === "checking" ? "animate-spin" : ""
+                    }`}
+                  />
+                  Проверить обновления
+                </button>
+              )}
             </div>
 
-            {availableUpdate &&
-            updateVersion &&
-            updateStatus !== "downloading" &&
-            updateStatus !== "installing" ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setOpen(false);
-                  setUpdateModalOpen(true);
-                }}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#10b981] px-3.5 py-2 text-xs font-semibold text-[#06150f] shadow-[0_0_12px_rgba(16,185,129,0.3)] transition hover:bg-emerald-400"
-              >
-                <ArrowDownToLine className="h-3.5 w-3.5" />
-                Обновить v{updateVersion}
-              </button>
-            ) : updateStatus === "downloading" ||
-              updateStatus === "installing" ? (
-              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-2 font-mono text-xs text-zinc-300">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3b82f6]" />
-                {updateStatus === "installing"
-                  ? "Установка..."
-                  : `${updateProgress}%`}
-              </span>
-            ) : (
-              <button
-                type="button"
-                disabled={updateStatus === "checking"}
-                onClick={() => void checkForUpdates(false)}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${
-                    updateStatus === "checking" ? "animate-spin" : ""
-                  }`}
+            {availableUpdate && updateVersion && (
+              <div className="mt-2.5 max-h-24 space-y-1 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#14171c] px-3 py-2 text-[11px] leading-relaxed text-zinc-300">
+                {sanitizeReleaseNotes(updateNotes).map((line, idx) => {
+                  const isSectionHeading =
+                    line.endsWith(":") && !line.startsWith("•");
+                  return (
+                    <p
+                      key={idx}
+                      className={
+                        isSectionHeading
+                          ? `${idx > 0 ? "pt-1" : ""} font-semibold text-zinc-100`
+                          : "text-zinc-300"
+                      }
+                    >
+                      {line}
+                    </p>
+                  );
+                })}
+              </div>
+            )}
+
+            {(updateStatus === "downloading" ||
+              updateStatus === "installing") && (
+              <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-[#3b82f6] to-[#10b981] transition-all duration-150"
+                  style={{ width: `${Math.max(4, updateProgress)}%` }}
                 />
-                Проверить обновления
-              </button>
+              </div>
             )}
           </div>
-
-          {(updateStatus === "downloading" ||
-            updateStatus === "installing") && (
-            <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
-              <div
-                className="h-full rounded-full bg-gradient-to-r from-[#3b82f6] to-[#10b981] transition-all duration-150"
-                style={{ width: `${Math.max(4, updateProgress)}%` }}
-              />
-            </div>
-          )}
-        </div>
         )}
       </div>
     </div>

@@ -3,7 +3,7 @@
 > **ОБЯЗАТЕЛЬНЫЙ ДОКУМЕНТ ДЛЯ КАЖДОЙ СЕССИИ РАЗРАБОТКИ.**
 > Перед планированием или написанием нового кода изучите этот паспорт, чтобы не дублировать работающие возможности и не нарушить технические инварианты.
 > Перед каждым релизом обновляйте этот документ в соответствии с реальным состоянием кодовой базы.
-> **Актуальная версия:** `v1.3.1` (Windows x64 + Android ARM64 `aarch64`, репозиторий `Amigosnoir/sparta`, локальный путь `d:\sparta\`).
+> **Актуальная версия:** `v1.3.2` (Windows x64 + Android ARM64 `aarch64`, репозиторий `Amigosnoir/sparta`, локальный путь `d:\sparta\`).
 
 ---
 
@@ -148,10 +148,10 @@
 - **Файлы:** `client/src/components/ChatPanel.tsx`, `client/src/webrtc/dataChannel.ts`, `client/src/features/mobile/MobileShell.tsx`.
 - **Ограничения:** тексты сообщений никогда не попадают в диагностические логи.
 
-### 4.5. Игровой оверлей поверх полноэкранных игр (только Windows)
-- **Функционал:** полупрозрачное click-through окно (`WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) с живыми GIF-аватарками и зелёной подсветкой говорящих (2–6 человек), 4 угла монитора, отступы `X/Y`, режим «все / только говорящие», прозрачность `30–100%`, плавный ползунок масштаба **`70%–150%`** (шаг `5%`, кнопка сброса `100%`, мини-превью) и 5-секундный тест.
-- **Файлы:** `client/src-tauri/src/overlay.rs`, `client/src/components/GameOverlay.tsx` (`#/overlay`), `SettingsModal.tsx`.
-- **Ограничения:** **КРИТИЧНО** — никогда не добавлять `"game-overlay"` в статический массив `"windows"` в `tauri.conf.json` (создаётся строго лениво в `overlay.rs`, иначе WebView2 падает с `0x8007139F`).
+### 4.5. Игровой оверлей поверх полноэкранных игр (только Windows — улучшено в `v1.3.2`)
+- **Функционал:** полупрозрачное click-through окно (`WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) с живыми GIF-аватарками и зелёной подсветкой говорящих (2–6 человек), 4 угла монитора, отступы `X/Y`, режим «все / только говорящие», **рабочий ползунок прозрачности фона `0%–100%`** (прямой альфа-канал `rgba(..., alpha)` в превью и в реальном окне `game-overlay` без потери чёткости текста/аватарки), **адаптивный размер под разрешение активного монитора** (`resolutionFactor = clamp(screenHeight / 1080, 0.85, 1.75)`) + **плавный ползунок масштаба `80%–130%`** (центр `100%`, шаг `1%`, выровнен по одной линии и ширине с прозрачностью), **HiDPI-чёткость без `transform: scale`** (нативные динамические `px` / CSS-переменные, `-webkit-font-smoothing: antialiased`, `text-rendering: optimizeLegibility`, аватарки `>= 128×128`) и 5-секундный тест.
+- **Файлы:** `client/src-tauri/src/overlay.rs`, `client/src/features/overlay/overlayMetrics.ts`, `client/src/components/GameOverlay.tsx` (`#/overlay`), `client/src/components/SettingsModal.tsx`, `client/src/components/UserAvatar.tsx`.
+- **Ограничения:** **КРИТИЧНО** — никогда не добавлять `"game-overlay"` в статический массив `"windows"` в `tauri.conf.json` (создаётся строго лениво в `overlay.rs`, иначе WebView2 падает с `0x8007139F`); физический размер окна в `overlay.rs` рассчитывается с учётом `resolution_factor` и `scale_factor` активного монитора без обрезки краёв.
 
 ### 4.6. Авторизация, настройки, вечное хранилище `AppData`, трей и мобильная оболочка
 - **Функционал:**
@@ -166,10 +166,10 @@
 - **Функционал:** запись событий/аномалий в `session-*.jsonl` (ротация 5 файлов / 15 МБ), 1-я строка `HARDWARE_PROFILE` (OS/CPU/RAM/GPU/экран/аудио), контекст `v`/`os`/`hw`/`appState`/`rtc` в каждой строке, последние 12 `breadcrumbs`, дедупликация шума (2 сек), пауза `UI_LAG` в фоне, Rust `panic::set_hook`, двойной скраббер секретов (TS + Rust). Кнопки **«Выгрузить чёрный ящик (.zip)»** (Рабочий стол + Проводник на ПК / Share Sheet на Android) и **«Скопировать лог для ИИ»** (`HARDWARE_PROFILE` + последние 25 ошибок/аномалий).
 - **Файлы:** `client/src/features/diagnostics/blackBox.ts`, `client/src-tauri/src/diagnostics.rs`.
 
-### 4.8. Автообновления по воздуху OTA (Windows + Android)
-- **Функционал:** фоновая проверка через 3 сек после старта и каждые 15 мин + ручная кнопка; единый UTF-8 без BOM манифест `latest.json` с `windows-x86_64` (minisign) и `android-aarch64` (`AndromedaUpdater.kt` + `FileProvider` + резерв GitHub API); `UpdateModal.tsx` и `MobileProfileView.tsx` используют общий `sanitizeReleaseNotes` (`updaterService.ts`).
-- **Файлы:** `client/src/services/updaterService.ts`, `client/src/components/UpdateModal.tsx`, `client/src/features/mobile/androidUpdater.ts`, `client/src-tauri/android-native/AndromedaUpdater.kt`, `.github/workflows/release.yml`.
-- **Ограничения:** не менять `identifier` (`app.sparta.messenger`), `pubkey` и URL `latest.json` в `tauri.conf.json`; каждая платформа в `latest.json` обязана иметь строковое поле `signature`.
+### 4.8. Автообновления по воздуху OTA строго внутри настроек (Windows + Android — обновлено в `v1.3.2`)
+- **Функционал:** тихая фоновая проверка через 3 сек после старта и каждые 15 мин без внешних кнопок, верхних баннеров и всплывающих окон. При выходе новой версии загорается акцентный бейдж-индикатор на шестерёнке в `Sidebar.tsx` (Windows) и на вкладке «Профиль / Настройки» в `MobileTabBar.tsx` (Android). Установка выполняется в один клик кнопкой **«Обновить до vX.X.X»** исключительно внутри блока **«Обновление приложения»** в настройках (`SettingsModal.tsx` на ПК и `MobileProfileView.tsx` на Android) с чистым списком изменений (`sanitizeReleaseNotes` в `updaterService.ts`) и прогресс-баром; единый UTF-8 без BOM манифест `latest.json` (`windows-x86_64` с minisign + `android-aarch64` через `AndromedaUpdater.kt` / `FileProvider` с резервом на GitHub API).
+- **Файлы:** `client/src/services/updaterService.ts`, `client/src/components/SettingsModal.tsx`, `client/src/components/Sidebar.tsx`, `client/src/features/mobile/androidUpdater.ts`, `client/src/features/mobile/MobileTabBar.tsx`, `client/src/features/mobile/MobileProfileView.tsx`, `client/src-tauri/android-native/AndromedaUpdater.kt`, `.github/workflows/release.yml`.
+- **Ограничения:** не менять `identifier` (`app.sparta.messenger`), `pubkey` и URL `latest.json` в `tauri.conf.json`; каждая платформа в `latest.json` обязана иметь строковое поле `signature`; не возвращать кнопки/баннеры/модалки обновления вне настроек.
 
 ---
 
@@ -178,12 +178,13 @@
 > Скопируйте блок ниже целиком и вставьте в начало любого нового чата, чтобы ИИ мгновенно знал архитектуру, стек и правила Andromeda.
 
 ```text
-ПРОЕКТ: Andromeda v1.3.1 (d:\sparta\, GitHub: Amigosnoir/sparta) — ультралёгкий кроссплатформенный (Windows x64 + Android ARM64) бессерверный P2P-мессенджер для голосовых звонков, 60 FPS демонстрации экрана и P2P-чата.
+ПРОЕКТ: Andromeda v1.3.2 (d:\sparta\, GitHub: Amigosnoir/sparta) — ультралёгкий кроссплатформенный (Windows x64 + Android ARM64) бессерверный P2P-мессенджер для голосовых звонков, 60 FPS демонстрации экрана и P2P-чата.
 СТЕК: Tauri 2.13.0 + Rust 1.100.1 (edition 2021, windows-sys 0.59, запрет .unwrap()/.expect()) + React 18.3.1 + TypeScript 5.9.3 + Vite 6.4.6 + Tailwind 3.4.19 + Zustand 5.1.0 + Android Kotlin 2.2.10 (minSdk 24, targetSdk 37, AGP 9.5.2, Gradle 9.9.2).
 СЕТЬ И КРИПТО: 100% бессерверный Nostr (nostr-tools 2.26.1, 6 релеев, NIP-44 v2, secp256k1, kind:0 профиль, kind:3/30000 контакты, kind:24242 сигналинг/статусы/self_sync ПК↔телефон/QR-авторизация, keep-alive 25с, мгновенный реконнект) + WebRTC Full-Mesh до 6 чел. (Perfect Negotiation, тихий ICE Restart, вшитый Metered TURN + Force TURN, DataChannel чат и файлы до 100 МБ).
 АУДИО И ВИДЕО: Opus 48kHz 64–128 kbps FEC/DTX; браузерный NS всегда ВЫКЛ — вместо него локальный RNNoise AI (@shiguredo/rnnoise-wasm 2025.1.5 в AudioWorkletNode) + DSP (High-Pass 80Hz, Noise Gate, Compressor); на Android нативный sampleRate + 75мс jitter-буфер; 0–200% громкость; Win32 Push-to-Talk; стрим экрана Windows WGC CBR-Lock (20–25 Мбит/с 1080p+/60FPS, HIGH_PRIORITY_CLASS, GPU/CPU бейджи, просмотр + sensorLandscape на Android).
 ANDROID ФОН (v1.3.1): Двухрежимный Foreground Service (AndromedaCallService.kt: online DATA_SYNC «Подключено релеев: N/6» и in_call MICROPHONE|MEDIA_PLAYBACK с таймером и кнопками «Микрофон» / «Завершить звонок»), PARTIAL_WAKE_LOCK + WifiLock, WebView keep-alive в MainActivity.onPause(), кнопка отключения экономии батареи и запрос POST_NOTIFICATIONS. Все 5 нативных Android-файлов зеркалируются в client/src-tauri/android-native/.
-КЛЮЧЕВЫЕ МОДУЛИ: client/src/store/useAppStore.ts, webrtc/{meshManager,audioEngine,screenCapture,sdpUtils,dataChannel}.ts, services/{nostrSignaling,tauriBridge,updaterService}.ts, features/{voice,profile,nostr,mobile,diagnostics}/, src-tauri/src/{lib,storage,overlay,tray,ptt,capture,performance,game_activity,diagnostics}.rs.
+КЛЮЧЕВЫЕ МОДУЛИ: client/src/store/useAppStore.ts, webrtc/{meshManager,audioEngine,screenCapture,sdpUtils,dataChannel}.ts, services/{nostrSignaling,tauriBridge,updaterService}.ts, features/{voice,overlay,profile,nostr,mobile,diagnostics}/, src-tauri/src/{lib,storage,overlay,tray,ptt,capture,performance,game_activity,diagnostics}.rs.
+ОБНОВЛЕНИЯ И ОВЕРЛЕЙ (v1.3.2): Обновления строго внутри блока «Обновление приложения» в настройках (ПК SettingsModal + Android MobileProfileView, кнопка «Обновить до vX.X.X», без баннеров/модалок), при выходе новой версии горит бейдж у шестерёнки (Sidebar) и на вкладке «Профиль / Настройки» (MobileTabBar). Оверлей HiDPI без transform:scale (overlayMetrics.ts + overlay.rs), адаптивный под разрешение экрана (clamp(h/1080, 0.85, 1.75)), ползунки 80%–130% (шаг 1%) и реальная прозрачность 0%–100%.
 ДИАГНОСТИКА И ХРАНЕНИЕ: Атомарный config.json + avatars/ в app_data_dir(); «Чёрный ящик» session-*.jsonl (HARDWARE_PROFILE, перехват RTCPeerConnection/getStats/getDisplayMedia, breadcrumbs, скраббер секретов, экспорт .zip + «Скопировать лог для ИИ»).
 ЖЁСТКИЕ ПРАВИЛА (AGENTS.md / .cursorrules):
 1) Сначала читать FEATURES.md и AGENTS.md; не ломать и не переставлять десктопный UI (>= 768px), заголовок «Andromeda готова к звонкам», единственную шестерёнку в Sidebar и 4 пункта трея.

@@ -769,7 +769,10 @@ export function MobileProfileView({
 
                   <button
                     type="button"
-                    disabled={androidUpdateProgress?.phase === "downloading"}
+                    disabled={
+                      androidUpdateProgress?.phase === "downloading" ||
+                      androidUpdateProgress?.phase === "installing"
+                    }
                     onClick={installAndroidUpdate}
                     className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#10b981] text-xs font-semibold text-[#051811] transition active:bg-emerald-400 disabled:opacity-55"
                   >
@@ -778,10 +781,15 @@ export function MobileProfileView({
                         <Loader2 className="h-4 w-4 animate-spin" />
                         Загрузка {androidUpdateProgress.percent}%
                       </>
+                    ) : androidUpdateProgress?.phase === "installing" ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Открытие установщика...
+                      </>
                     ) : (
                       <>
                         <Download className="h-4 w-4" />
-                        Установить Andromeda v{androidUpdateRelease.version}
+                        Обновить до v{androidUpdateRelease.version}
                       </>
                     )}
                   </button>

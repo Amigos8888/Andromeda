@@ -180,8 +180,8 @@ export interface OverlaySettings {
   offsetY: number; // 8..64 px
   displayMode: OverlayDisplayMode;
   scale: OverlayScale;
-  scalePercent: number; // 70..150 (%), шаг 5, по умолчанию 100
-  opacity: number; // 30..100 (%)
+  scalePercent: number; // 80..130 (%), шаг 1, центр 100
+  opacity: number; // 0..100 (%)
 }
 
 export interface OverlayParticipantItem {

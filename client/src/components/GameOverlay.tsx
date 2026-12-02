@@ -1,8 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { HeadphoneOff, MicOff } from "lucide-react";
+import { computeOverlayCapsuleMetrics } from "../features/overlay/overlayMetrics";
 import {
   emitGameOverlayReady,
+  onGameOverlayMonitorMetrics,
   onGameOverlayState,
+  type OverlayMonitorMetrics,
 } from "../services/tauriBridge";
 import {
   DEFAULT_OVERLAY_SETTINGS,
@@ -16,30 +19,43 @@ export function GameOverlay() {
     participants: [],
     isTestMode: false,
   });
+  const [monitorMetrics, setMonitorMetrics] =
+    useState<OverlayMonitorMetrics | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.add("overlay-mode");
     document.body.style.background = "transparent";
 
     let disposed = false;
-    let unlisten: (() => void) | null = null;
+    let unlistenState: (() => void) | null = null;
+    let unlistenMonitor: (() => void) | null = null;
 
-    void onGameOverlayState((nextPayload) => {
-      if (!disposed) {
-        setPayload(nextPayload);
-      }
-    }).then((fn) => {
+    void Promise.all([
+      onGameOverlayState((nextPayload) => {
+        if (!disposed) {
+          setPayload(nextPayload);
+        }
+      }),
+      onGameOverlayMonitorMetrics((nextMetrics) => {
+        if (!disposed) {
+          setMonitorMetrics(nextMetrics);
+        }
+      }),
+    ]).then(([fnState, fnMonitor]) => {
       if (disposed) {
-        fn();
+        fnState();
+        fnMonitor();
       } else {
-        unlisten = fn;
+        unlistenState = fnState;
+        unlistenMonitor = fnMonitor;
         void emitGameOverlayReady();
       }
     });
 
     return () => {
       disposed = true;
-      unlisten?.();
+      unlistenState?.();
+      unlistenMonitor?.();
     };
   }, []);
 
@@ -49,32 +65,36 @@ export function GameOverlay() {
       ? participants.filter((p) => p.isSpeaking && !p.muted && !p.deafened)
       : participants;
 
-  const rawScalePct =
-    typeof settings.scalePercent === "number" && Number.isFinite(settings.scalePercent)
+  const fallbackScalePct = settings.scale === "compact" ? 85 : 100;
+  const requestedScalePct =
+    typeof settings.scalePercent === "number" &&
+    Number.isFinite(settings.scalePercent)
       ? settings.scalePercent
-      : settings.scale === "compact"
-        ? 85
-        : 100;
-  const scaleFactor = Math.max(70, Math.min(150, rawScalePct)) / 100;
+      : fallbackScalePct;
 
-  const avatarPx = Math.round(36 * scaleFactor);
-  const fontPx = Math.max(10, Math.round(13 * scaleFactor));
-  const gapPx = Math.max(5, Math.round(10 * scaleFactor));
-  const stackGapPx = Math.max(4, Math.round(8 * scaleFactor));
-  const padY = Math.max(3, Math.round(6 * scaleFactor));
-  const padLeft = Math.max(5, Math.round(8 * scaleFactor));
-  const padRight = Math.max(9, Math.round(14 * scaleFactor));
-  const maxWidthPx = Math.round(304 * scaleFactor);
-  const badgePx = Math.max(16, Math.round(20 * scaleFactor));
-  const badgeIconPx = Math.max(10, Math.round(12 * scaleFactor));
+  const m = computeOverlayCapsuleMetrics(requestedScalePct, settings.opacity, {
+    screenHeight: monitorMetrics?.screenHeight,
+    resolutionFactorOverride: monitorMetrics?.resolutionFactor,
+  });
 
   const isRight =
     settings.corner === "top-right" || settings.corner === "bottom-right";
   const isBottom =
     settings.corner === "bottom-left" || settings.corner === "bottom-right";
 
-  const clampedOpacity = Math.max(30, Math.min(100, settings.opacity));
-  const bgAlpha = Math.round((clampedOpacity / 100) * 100) / 100;
+  const rootVars = {
+    transition: "none",
+    WebkitFontSmoothing: "antialiased",
+    textRendering: "optimizeLegibility",
+    "--ov-avatar": `${m.avatarPx}px`,
+    "--ov-font": `${m.fontPx}px`,
+    "--ov-gap": `${m.gapPx}px`,
+    "--ov-pad-y": `${m.padY}px`,
+    "--ov-pad-l": `${m.padLeft}px`,
+    "--ov-pad-r": `${m.padRight}px`,
+    "--ov-border": `${m.borderPx}px`,
+    "--ov-max-w": `${m.maxWidthPx}px`,
+  } as CSSProperties;
 
   if (visibleParticipants.length === 0) {
     return (
@@ -87,21 +107,23 @@ export function GameOverlay() {
 
   return (
     <div
-      style={{ transition: "none" }}
+      style={rootVars}
       className={`pointer-events-none flex h-screen w-screen select-none flex-col overflow-visible bg-transparent px-2 pt-2 pb-6 ${
         isBottom ? "justify-end" : "justify-start"
       } ${isRight ? "items-end" : "items-start"}`}
     >
       <div
-        style={{ transition: "none", gap: `${stackGapPx}px` }}
+        style={{ transition: "none", gap: `${m.stackGapPx}px` }}
         className={`flex flex-col ${isRight ? "items-end" : "items-start"}`}
       >
         {isTestMode && (
           <div
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#3b82f6]/45 px-2.5 py-0.5 font-semibold tracking-wide text-blue-200 shadow-lg backdrop-blur-md"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#3b82f6]/45 px-2.5 py-0.5 font-semibold tracking-wide text-blue-200 shadow-lg"
             style={{
-              fontSize: `${Math.max(9, Math.round(10 * scaleFactor))}px`,
-              backgroundColor: `rgba(15, 23, 42, ${Math.max(0.7, bgAlpha)})`,
+              fontSize: `${m.testBannerFontPx}px`,
+              backgroundColor: `rgba(15, 23, 42, ${Math.max(0.55, m.bgAlpha)})`,
+              backdropFilter:
+                m.backdropBlurPx > 0 ? `blur(${m.backdropBlurPx}px)` : "none",
             }}
           >
             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#10b981]" />
@@ -111,47 +133,70 @@ export function GameOverlay() {
 
         {visibleParticipants.map((p) => {
           const isSpeaking = p.isSpeaking && !p.muted && !p.deafened;
+          const borderColor = isSpeaking
+            ? `rgba(16, 185, 129, ${m.bgAlpha > 0.05 ? 0.88 : 0.72})`
+            : `rgba(255, 255, 255, ${(0.14 * m.bgAlpha).toFixed(3)})`;
+          const pillShadow = isSpeaking
+            ? `0 0 ${Math.round(16 * m.effectiveScale)}px rgba(16, 185, 129, ${(
+                0.22 +
+                0.2 * m.bgAlpha
+              ).toFixed(3)})`
+            : m.bgAlpha > 0.05
+              ? `0 4px 14px rgba(0, 0, 0, ${(0.42 * m.bgAlpha).toFixed(3)})`
+              : "none";
+
           return (
             <div
               key={p.userId}
-              className={`flex shrink-0 items-center rounded-full backdrop-blur-md transition-colors duration-150 ${
-                isSpeaking
-                  ? "border border-[#10b981]/85 shadow-[0_0_16px_rgba(16,185,129,0.34)]"
-                  : "border border-white/[0.12] shadow-[0_4px_14px_rgba(0,0,0,0.42)]"
-              }`}
+              className="flex shrink-0 items-center rounded-full border-solid transition-colors duration-150"
               style={{
-                maxWidth: `${maxWidthPx}px`,
-                gap: `${gapPx}px`,
-                paddingTop: `${padY}px`,
-                paddingBottom: `${padY}px`,
-                paddingLeft: `${padLeft}px`,
-                paddingRight: `${padRight}px`,
+                maxWidth: "var(--ov-max-w)",
+                gap: "var(--ov-gap)",
+                paddingTop: "var(--ov-pad-y)",
+                paddingBottom: "var(--ov-pad-y)",
+                paddingLeft: "var(--ov-pad-l)",
+                paddingRight: "var(--ov-pad-r)",
+                borderWidth: "var(--ov-border)",
+                borderColor,
+                boxShadow: pillShadow,
                 backgroundColor: isSpeaking
-                  ? `rgba(11, 24, 22, ${Math.min(0.96, bgAlpha + 0.08)})`
-                  : `rgba(14, 17, 23, ${bgAlpha})`,
+                  ? `rgba(11, 24, 22, ${m.bgAlpha})`
+                  : `rgba(14, 17, 23, ${m.bgAlpha})`,
+                backdropFilter:
+                  m.backdropBlurPx > 0 ? `blur(${m.backdropBlurPx}px)` : "none",
               }}
             >
               <div
-                className={`shrink-0 rounded-full transition-shadow duration-150 ${
-                  isSpeaking
-                    ? "ring-2 ring-[#10b981] shadow-[0_0_12px_rgba(16,185,129,0.75)]"
-                    : "ring-1 ring-white/[0.14]"
-                }`}
-                style={{ width: `${avatarPx}px`, height: `${avatarPx}px` }}
+                className="shrink-0 rounded-full transition-shadow duration-150"
+                style={{
+                  width: "var(--ov-avatar)",
+                  height: "var(--ov-avatar)",
+                  boxShadow: isSpeaking
+                    ? `0 0 0 ${m.ringPx}px #10b981, 0 0 ${Math.round(
+                        12 * m.effectiveScale
+                      )}px rgba(16, 185, 129, 0.78)`
+                    : `0 0 0 1px rgba(255, 255, 255, 0.18)`,
+                }}
               >
                 <UserAvatar
                   nickname={p.nickname}
                   avatarColor={p.avatarColor}
                   avatarUrl={p.avatarUrl}
+                  hiDpi
                   className="h-full w-full text-xs"
                 />
               </div>
 
               <span
-                className={`min-w-0 truncate font-semibold drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)] ${
+                className={`min-w-0 truncate font-semibold ${
                   isSpeaking ? "text-emerald-50" : "text-zinc-100"
                 }`}
-                style={{ fontSize: `${fontPx}px`, lineHeight: 1.25 }}
+                style={{
+                  fontSize: "var(--ov-font)",
+                  lineHeight: 1.25,
+                  textShadow:
+                    "0 1px 3px rgba(0, 0, 0, 0.95), 0 0 6px rgba(0, 0, 0, 0.65)",
+                }}
               >
                 {p.nickname}
               </span>
@@ -160,26 +205,32 @@ export function GameOverlay() {
                 <div className="ml-0.5 flex shrink-0 items-center gap-1">
                   {p.muted && (
                     <span
-                      className="flex items-center justify-center rounded-full bg-red-500/20 text-red-400"
-                      style={{ width: `${badgePx}px`, height: `${badgePx}px` }}
+                      className="flex items-center justify-center rounded-full bg-red-500/25 text-red-400"
+                      style={{
+                        width: `${m.badgePx}px`,
+                        height: `${m.badgePx}px`,
+                      }}
                     >
                       <MicOff
                         style={{
-                          width: `${badgeIconPx}px`,
-                          height: `${badgeIconPx}px`,
+                          width: `${m.badgeIconPx}px`,
+                          height: `${m.badgeIconPx}px`,
                         }}
                       />
                     </span>
                   )}
                   {p.deafened && (
                     <span
-                      className="flex items-center justify-center rounded-full bg-red-500/20 text-red-400"
-                      style={{ width: `${badgePx}px`, height: `${badgePx}px` }}
+                      className="flex items-center justify-center rounded-full bg-red-500/25 text-red-400"
+                      style={{
+                        width: `${m.badgePx}px`,
+                        height: `${m.badgePx}px`,
+                      }}
                     >
                       <HeadphoneOff
                         style={{
-                          width: `${badgeIconPx}px`,
-                          height: `${badgeIconPx}px`,
+                          width: `${m.badgeIconPx}px`,
+                          height: `${m.badgeIconPx}px`,
                         }}
                       />
                     </span>

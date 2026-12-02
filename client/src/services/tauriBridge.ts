@@ -18,6 +18,13 @@ export interface OverlayWindowConfig {
   hasTestBanner?: boolean;
 }
 
+export interface OverlayMonitorMetrics {
+  screenHeight: number;
+  physicalHeight: number;
+  scaleFactor: number;
+  resolutionFactor: number;
+}
+
 export interface GameActivityEvent {
   game: string | null;
 }
@@ -275,6 +282,15 @@ export async function onGameOverlayState(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<GameOverlayPayload>("game-overlay-state", (event) =>
+    handler(event.payload)
+  );
+}
+
+export async function onGameOverlayMonitorMetrics(
+  handler: (payload: OverlayMonitorMetrics) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<OverlayMonitorMetrics>("game-overlay-monitor-metrics", (event) =>
     handler(event.payload)
   );
 }

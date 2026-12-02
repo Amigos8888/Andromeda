@@ -1,4 +1,6 @@
 use serde::Deserialize;
+#[cfg(not(target_os = "android"))]
+use serde::Serialize;
 use tauri::AppHandle;
 
 #[cfg(not(target_os = "android"))]
@@ -8,8 +10,8 @@ use std::{
 };
 #[cfg(not(target_os = "android"))]
 use tauri::{
-    Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder,
 };
 
 #[cfg(not(target_os = "android"))]
@@ -40,11 +42,57 @@ pub struct OverlayWindowConfig {
 }
 
 #[cfg(not(target_os = "android"))]
-fn compute_logical_dimensions(cfg: Option<&OverlayWindowConfig>) -> (f64, f64) {
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OverlayMonitorMetrics {
+    screen_height: f64,
+    physical_height: u32,
+    scale_factor: f64,
+    resolution_factor: f64,
+}
+
+#[cfg(not(target_os = "android"))]
+fn resolve_active_monitor(app: &AppHandle, overlay: Option<&WebviewWindow>) -> Option<Monitor> {
+    if let Some(main_win) = app.get_webview_window("main") {
+        if let Ok(Some(mon)) = main_win.current_monitor() {
+            return Some(mon);
+        }
+    }
+    if let Some(ov) = overlay {
+        if let Ok(Some(mon)) = ov.primary_monitor() {
+            return Some(mon);
+        }
+        if let Ok(Some(mon)) = ov.current_monitor() {
+            return Some(mon);
+        }
+    }
+    app.primary_monitor().ok().flatten()
+}
+
+#[cfg(not(target_os = "android"))]
+fn compute_monitor_metrics(monitor: &Monitor) -> OverlayMonitorMetrics {
+    let scale_factor = monitor.scale_factor().max(1.0);
+    let physical_height = monitor.size().height;
+    let screen_height = (physical_height as f64) / scale_factor;
+    let resolution_factor = (screen_height / 1080.0).clamp(0.85, 1.75);
+    OverlayMonitorMetrics {
+        screen_height,
+        physical_height,
+        scale_factor,
+        resolution_factor,
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn compute_logical_dimensions(
+    cfg: Option<&OverlayWindowConfig>,
+    resolution_factor: f64,
+    max_logical_h: f64,
+) -> (f64, f64) {
     let scale_pct = cfg
         .map(|c| {
             if c.scale_percent > 0 {
-                c.scale_percent.clamp(70, 150)
+                c.scale_percent.clamp(80, 130)
             } else if c.compact {
                 85
             } else {
@@ -52,18 +100,21 @@ fn compute_logical_dimensions(cfg: Option<&OverlayWindowConfig>) -> (f64, f64) {
             }
         })
         .unwrap_or(100);
-    let factor = scale_pct as f64 / 100.0;
+    let clamped_res = resolution_factor.clamp(0.85, 1.75);
+    let factor = clamped_res * (scale_pct as f64 / 100.0);
     let rows = cfg.map(|c| c.participant_count).unwrap_or(2).clamp(1, 6) as f64;
     let test_banner_h = if cfg.map(|c| c.has_test_banner).unwrap_or(false) {
-        (32.0 * factor).round()
+        (34.0 * factor).ceil()
     } else {
         0.0
     };
-    let logical_w = (328.0 * factor).round().clamp(230.0, 520.0);
-    // Точная высота плашек с учётом масштаба + запас +24px снизу под тени и отступы
-    let row_pitch = (58.0 * factor).ceil();
-    let base_padding = 28.0 + 24.0;
-    let logical_h = (rows * row_pitch + test_banner_h + base_padding).clamp(112.0, 780.0);
+    // Запас ширины (352 * factor) гарантирует, что капсула maxWidth=312*factor + тени не обрежутся
+    let logical_w = (352.0 * factor).ceil().clamp(240.0, 880.0);
+    // Точная высота плашек с учётом масштаба + запас снизу под свечение и отступы
+    let row_pitch = (60.0 * factor).ceil();
+    let base_padding = (32.0 + 28.0 * factor.max(1.0)).ceil();
+    let upper_h = max_logical_h.max(160.0);
+    let logical_h = (rows * row_pitch + test_banner_h + base_padding).clamp(112.0, upper_h);
     (logical_w, logical_h)
 }
 
@@ -161,36 +212,37 @@ fn stop_overlay_topmost_keepalive() {
 }
 
 #[cfg(not(target_os = "android"))]
-fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) {
+fn apply_overlay_config(app: &AppHandle, overlay: &WebviewWindow, cfg: &OverlayWindowConfig) {
     enforce_click_through_flags(overlay);
 
-    let (logical_w, logical_h) = compute_logical_dimensions(Some(cfg));
-
-    // Используем полные экранные координаты монитора (monitor.position() / monitor.size()),
+    // Используем полные экранные координаты активного монитора (monitor.position() / monitor.size()),
     // а не work_area, чтобы скрытие панели задач в полноэкранной игре не сдвигало оверлей
-    let monitor = overlay
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| overlay.current_monitor().ok().flatten());
+    let monitor = resolve_active_monitor(app, Some(overlay));
 
     let Some(monitor) = monitor else {
+        let (logical_w, logical_h) = compute_logical_dimensions(Some(cfg), 1.0, 960.0);
         let _ = overlay.set_size(Size::Logical(tauri::LogicalSize::new(logical_w, logical_h)));
         return;
     };
 
-    let scale = monitor.scale_factor().max(1.0);
+    let metrics = compute_monitor_metrics(&monitor);
+    let scale = metrics.scale_factor;
     let mon_pos = monitor.position();
     let mon_size = monitor.size();
 
-    let phys_w = (logical_w * scale).round().max(140.0) as u32;
-    let phys_h = (logical_h * scale).round().max(112.0) as u32;
+    let offset_y_logical = cfg.offset_y.clamp(8, 128) as f64;
+    let max_logical_h = (metrics.screen_height - offset_y_logical - 16.0).max(160.0);
+    let (logical_w, logical_h) =
+        compute_logical_dimensions(Some(cfg), metrics.resolution_factor, max_logical_h);
+
+    let phys_w = (logical_w * scale).ceil().max(160.0) as u32;
+    let phys_h = (logical_h * scale).ceil().max(112.0) as u32;
     if let Err(err) = overlay.set_size(Size::Physical(PhysicalSize::new(phys_w, phys_h))) {
         crate::storage::append_crash_log(&format!("Overlay set_size warning: {err}"));
     }
 
     let margin_x = (cfg.offset_x.clamp(8, 128) as f64 * scale).round() as i32;
-    let margin_y = (cfg.offset_y.clamp(8, 128) as f64 * scale).round() as i32;
+    let margin_y = (offset_y_logical * scale).round() as i32;
 
     let mon_w = mon_size.width as i32;
     let mon_h = mon_size.height as i32;
@@ -216,6 +268,8 @@ fn apply_overlay_config(overlay: &WebviewWindow, cfg: &OverlayWindowConfig) {
     if let Err(err) = overlay.set_position(Position::Physical(PhysicalPosition::new(x, y))) {
         crate::storage::append_crash_log(&format!("Overlay set_position warning: {err}"));
     }
+
+    let _ = app.emit_to(OVERLAY_LABEL, "game-overlay-monitor-metrics", metrics);
 }
 
 /**
@@ -233,7 +287,10 @@ fn ensure_overlay_window(
         return Ok(existing);
     }
 
-    let (logical_w, logical_h) = compute_logical_dimensions(cfg);
+    let initial_res_factor = resolve_active_monitor(app, None)
+        .map(|m| compute_monitor_metrics(&m).resolution_factor)
+        .unwrap_or(1.0);
+    let (logical_w, logical_h) = compute_logical_dimensions(cfg, initial_res_factor, 960.0);
 
     let mut builder = WebviewWindowBuilder::new(
         app,
@@ -274,7 +331,7 @@ fn ensure_overlay_window(
 #[cfg(not(target_os = "android"))]
 pub fn configure_overlay(app: &AppHandle, cfg: &OverlayWindowConfig) -> Result<(), String> {
     if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
-        apply_overlay_config(&overlay, cfg);
+        apply_overlay_config(app, &overlay, cfg);
     }
     Ok(())
 }
@@ -293,7 +350,7 @@ pub fn set_overlay_visible(
     if visible {
         let overlay = ensure_overlay_window(app, cfg.as_ref())?;
         if let Some(ref config) = cfg {
-            apply_overlay_config(&overlay, config);
+            apply_overlay_config(app, &overlay, config);
         } else {
             enforce_click_through_flags(&overlay);
         }

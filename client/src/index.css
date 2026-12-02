@@ -22,13 +22,16 @@
   }
 }
 
-/* Полностью прозрачный фон для click-through окна игрового оверлея (#/overlay) */
+/* Полностью прозрачный фон и HiDPI-чёткость шрифтов для окна игрового оверлея (#/overlay) */
 html.overlay-mode,
 html.overlay-mode body,
 html.overlay-mode #root {
   background: transparent !important;
   background-color: transparent !important;
   overflow: hidden !important;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  font-kerning: normal;
 }
 
 /* Тонкий минималистичный скроллбар */

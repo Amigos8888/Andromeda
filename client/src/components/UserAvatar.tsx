@@ -8,6 +8,7 @@ interface UserAvatarProps {
   avatarColor: string;
   avatarUrl?: string;
   className?: string;
+  hiDpi?: boolean;
 }
 
 export function UserAvatar({
@@ -15,6 +16,7 @@ export function UserAvatar({
   avatarColor,
   avatarUrl,
   className = "h-8 w-8 text-xs",
+  hiDpi = false,
 }: UserAvatarProps) {
   const resolvedSrc = useResolvedAvatarSrc(avatarUrl);
   const [failed, setFailed] = useState(false);
@@ -34,11 +36,14 @@ export function UserAvatar({
         <img
           src={resolvedSrc}
           alt={nickname}
+          width={hiDpi ? 128 : undefined}
+          height={hiDpi ? 128 : undefined}
           loading="eager"
-          decoding="auto"
+          decoding={hiDpi ? "sync" : "auto"}
           draggable={false}
           onError={() => setFailed(true)}
           className="h-full w-full object-cover"
+          style={hiDpi ? { imageRendering: "auto" } : undefined}
         />
       ) : (
         getInitials(nickname)

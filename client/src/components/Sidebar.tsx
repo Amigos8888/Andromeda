@@ -38,6 +38,8 @@ export function Sidebar() {
   const unreadByChannel = useAppStore((s) => s.unreadByChannel);
   const activeChatChannel = useAppStore((s) => s.activeChatChannel);
   const chatOpen = useAppStore((s) => s.chatOpen);
+  const availableUpdate = useAppStore((s) => s.availableUpdate);
+  const updateVersion = useAppStore((s) => s.updateVersion);
 
   const addFriend = useAppStore((s) => s.addFriend);
   const removeFriend = useAppStore((s) => s.removeFriend);
@@ -209,7 +211,7 @@ export function Sidebar() {
               type="text"
               value={friendIdInput}
               onChange={(e) => setFriendIdInput(e.target.value)}
-              placeholder="Rustem#7392"
+              placeholder="Никнейм#0000"
               autoFocus
               className="w-full min-w-0 rounded-lg border border-white/[0.08] bg-[#0d0f12] px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6]"
             />
@@ -466,10 +468,20 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
-              title="Настройки"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100"
+              title={
+                availableUpdate && updateVersion
+                  ? `Настройки · Доступно обновление v${updateVersion}`
+                  : "Настройки"
+              }
+              className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100"
             >
               <Settings className="h-4 w-4" />
+              {availableUpdate && updateVersion && (
+                <span className="pointer-events-none absolute right-1 top-1 flex h-2.5 w-2.5">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#10b981] opacity-75" />
+                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#10b981] ring-2 ring-[#101318]" />
+                </span>
+              )}
             </button>
           </div>
         </div>

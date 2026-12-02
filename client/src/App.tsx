@@ -10,10 +10,8 @@ import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { StreamConfigModal } from "./components/StreamConfigModal";
 import { TitleBar } from "./components/TitleBar";
-import { UpdateModal } from "./components/UpdateModal";
 import { MobileShell } from "./features/mobile/MobileShell";
 import {
-  isAndroidPlatform,
   useHideDesktopOnlyFeatures,
   useIsMobileViewport,
 } from "./features/mobile/platform";
@@ -37,7 +35,6 @@ export function App() {
   const pushToast = useAppStore((s) => s.pushToast);
   const isMobileViewport = useIsMobileViewport();
   const hideDesktopOnly = useHideDesktopOnlyFeatures();
-  const isAndroid = isAndroidPlatform();
 
   const inspectedFriend = profileModalFriendId
     ? friends.find(
@@ -53,7 +50,7 @@ export function App() {
 
   return (
     <div className="flex h-screen supports-[height:100dvh]:h-[100dvh] w-screen flex-col overflow-hidden bg-[#0d0f12] text-zinc-100">
-      {/* Верхняя кастомная шапка окна с кнопкой обновления и _ □ × (только на ПК >= 768px) */}
+      {/* Верхняя кастомная шапка окна с _ □ × (только на ПК >= 768px) */}
       {!isMobileViewport && <TitleBar />}
 
       {!profile ? (
@@ -138,9 +135,6 @@ export function App() {
           )}
         </div>
       )}
-
-      {/* Модальное окно обновления (только на ПК, открывается по клику на зелёную кнопку) */}
-      {!isAndroid && <UpdateModal />}
     </div>
   );
 }
