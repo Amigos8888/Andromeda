@@ -19,6 +19,7 @@ export interface ScreenSenderTuneOptions {
   protectResolutionFloor?: boolean;
   isRelay?: boolean;
   maxScaleDown?: number;
+  referenceDimensions?: { width: number; height: number } | null;
 }
 
 export interface CapturedScreenResult {
@@ -133,66 +134,120 @@ export function isResolutionSupported(
   }
 }
 
+export type ResolvedStreamPresetTier = "720p" | "1080p" | "2k" | "4k";
+
+export function resolveStreamPresetTier(
+  resolution: StreamResolution,
+  referenceDimensions?: { width: number; height: number } | null
+): ResolvedStreamPresetTier {
+  if (resolution !== "native") {
+    return resolution;
+  }
+  const ref =
+    referenceDimensions &&
+    referenceDimensions.width >= 320 &&
+    referenceDimensions.height >= 240
+      ? referenceDimensions
+      : getPhysicalScreenResolution();
+  if (ref.height >= 2160 || ref.width >= 3840) {
+    return "4k";
+  }
+  if (ref.height >= 1440 || ref.width >= 2560) {
+    return "2k";
+  }
+  if (ref.height >= 1080 || ref.width >= 1920) {
+    return "1080p";
+  }
+  return "720p";
+}
+
 /**
- * Сбалансированный коридор битрейта по разрешению и FPS с плавным стартом (ramp-up):
- * - Предотвращает 10-секундный провал FPS в начале (start >= 2.2..6.0 Mbps вместо 300 kbps),
- * - Исключает перегрузку BWE на старте (без жёсткого вливания 22 Mbps на 0-й секунде в TURN/интернет).
+ * Жёсткая сетка битрейтов по пресетам разрешения и FPS:
+ * - 720p @ 60 FPS: maxBitrate = 8 Mbps, start/min >= 4 Mbps (30 FPS -> 4 Mbps)
+ * - 1080p / 1920x1200 @ 60 FPS: maxBitrate = 15 Mbps, start/min >= 8 Mbps (30 FPS -> 8 Mbps)
+ * - 2K (1440p) @ 60 FPS: maxBitrate = 20 Mbps, start/min >= 10 Mbps (30 FPS -> 10 Mbps)
+ * - 4K (2160p) @ 60 FPS: maxBitrate = 25 Mbps, start/min >= 12 Mbps (30 FPS -> 14 Mbps)
  */
 export function getDynamicStreamBitrates(
   resolution: StreamResolution,
-  fps: StreamFps = 60
+  fps: StreamFps = 60,
+  referenceDimensions?: { width: number; height: number } | null
 ): DynamicStreamBitrates {
-  if (resolution === "720p") {
+  const tier = resolveStreamPresetTier(resolution, referenceDimensions);
+  if (tier === "720p") {
     return fps === 30
       ? {
-          minBitrate: 1_200_000,
-          startBitrate: 2_200_000,
-          maxBitrate: 6_000_000,
+          minBitrate: 2_000_000,
+          startBitrate: 3_000_000,
+          maxBitrate: 4_000_000,
         }
       : {
-          minBitrate: 1_800_000,
-          startBitrate: 3_200_000,
-          maxBitrate: 10_000_000,
+          minBitrate: 4_000_000,
+          startBitrate: 4_000_000,
+          maxBitrate: 8_000_000,
         };
   }
-  if (resolution === "2k" || resolution === "4k") {
+  if (tier === "2k") {
     return fps === 30
       ? {
-          minBitrate: 2_500_000,
-          startBitrate: 4_500_000,
+          minBitrate: 5_000_000,
+          startBitrate: 6_000_000,
+          maxBitrate: 10_000_000,
+        }
+      : {
+          minBitrate: 10_000_000,
+          startBitrate: 10_000_000,
+          maxBitrate: 20_000_000,
+        };
+  }
+  if (tier === "4k") {
+    return fps === 30
+      ? {
+          minBitrate: 7_000_000,
+          startBitrate: 8_000_000,
           maxBitrate: 14_000_000,
         }
       : {
-          minBitrate: 3_500_000,
-          startBitrate: 6_000_000,
-          maxBitrate: 24_000_000,
+          minBitrate: 12_000_000,
+          startBitrate: 12_000_000,
+          maxBitrate: 25_000_000,
         };
   }
-  // 1080p / Native
+  // 1080p / 1920x1200 / Native FHD
   return fps === 30
     ? {
-        minBitrate: 1_800_000,
-        startBitrate: 3_200_000,
-        maxBitrate: 10_000_000,
+        minBitrate: 4_000_000,
+        startBitrate: 5_000_000,
+        maxBitrate: 8_000_000,
       }
     : {
-        minBitrate: 2_500_000,
-        startBitrate: 4_500_000,
-        maxBitrate: 16_000_000,
+        minBitrate: 8_000_000,
+        startBitrate: 8_000_000,
+        maxBitrate: 15_000_000,
       };
 }
 
+/**
+ * Всегда используем `contentHint = "motion"` для демонстрации экрана, чтобы Chromium WebRTC
+ * не переводил H.264/GPU энкодер в конференц-режим `is_screencast` с внутренним потолком 2.5 Мбит/с.
+ */
 export function resolveScreenContentHint(
-  config: StreamQualityConfig
-): "detail" | "motion" {
-  return config.priority === "clarity" ? "detail" : "motion";
+  _config: StreamQualityConfig
+): "motion" {
+  void _config;
+  return "motion";
 }
 
 export function getTargetBitrateMbps(
   resolution: StreamResolution,
-  fps: StreamFps = 60
+  fps: StreamFps = 60,
+  referenceDimensions?: { width: number; height: number } | null
 ): number {
-  const { maxBitrate } = getDynamicStreamBitrates(resolution, fps);
+  const { maxBitrate } = getDynamicStreamBitrates(
+    resolution,
+    fps,
+    referenceDimensions
+  );
   return Math.round((maxBitrate / 1_000_000) * 10) / 10;
 }
 
@@ -210,7 +265,7 @@ export function getResolutionOptions(
       label: "Нативное",
       sub: `Родное (${screenSize.width}×${screenSize.height})`,
       supported: true,
-      defaultBitrateMbps: getTargetBitrateMbps("native", fps),
+      defaultBitrateMbps: getTargetBitrateMbps("native", fps, screenSize),
     },
     {
       id: "1080p",
@@ -302,14 +357,14 @@ export function sanitizeStreamConfig(
 
   const fps: StreamFps = raw.fps === 30 ? 30 : 60;
   const priority = raw.priority === "clarity" ? "clarity" : "smoothness";
-  const cbr = getDynamicStreamBitrates(res, fps);
+  const cbr = getDynamicStreamBitrates(res, fps, screenSize);
   const minAllowedMbps = Math.round((cbr.minBitrate / 1_000_000) * 10) / 10;
-  const defaultMbps = getTargetBitrateMbps(res, fps);
+  const defaultMbps = getTargetBitrateMbps(res, fps, screenSize);
   const bitrateMbps =
     typeof raw.bitrateMbps === "number" && Number.isFinite(raw.bitrateMbps)
       ? Math.max(
           minAllowedMbps,
-          Math.min(35, Math.round(raw.bitrateMbps * 10) / 10)
+          Math.min(defaultMbps, Math.round(raw.bitrateMbps * 10) / 10)
         )
       : defaultMbps;
 
@@ -630,41 +685,40 @@ export async function applyLiveScreenTrackConstraints(
   return applyLockedTrackConstraints(videoTrack, config);
 }
 
-function computeEffectiveScreenSenderTargets(
+export function computeEffectiveScreenSenderTargets(
   config: StreamQualityConfig,
   options: ScreenSenderTuneOptions = {}
 ): {
   minBitrate: number;
+  startBitrate: number;
   maxBitrate: number;
   maxFramerate: number;
   scaleResolutionDownBy: number;
   degradationPreference: RTCDegradationPreference;
 } {
-  const cbr = getDynamicStreamBitrates(config.resolution, config.fps);
-  const sliderBps = Math.round(config.bitrateMbps * 1_000_000);
-  const modeCeiling =
-    config.fps === 30
-      ? Math.min(15_000_000, Math.max(cbr.maxBitrate, sliderBps))
-      : Math.min(35_000_000, Math.max(cbr.maxBitrate, sliderBps));
-
-  // При TURN relay аккуратно ограничиваем пик, чтобы не провоцировать 7% packet loss и RTT > 1000ms
-  const relayCap = config.fps === 30 ? 5_500_000 : 8_500_000;
-  const fullTargetMax = options.isRelay
-    ? Math.min(modeCeiling, relayCap)
-    : modeCeiling;
-
-  // Плавный ramp-up на старте стрима (0..2с: ~45%, 2..4с: ~75%, 4с+: 100%)
-  const rampStage = options.rampStage ?? 2;
-  const rampFactor = rampStage === 0 ? 0.45 : rampStage === 1 ? 0.75 : 1.0;
-  const rampedMax = Math.max(
-    cbr.startBitrate,
-    Math.round(fullTargetMax * rampFactor)
+  const preset = getDynamicStreamBitrates(
+    config.resolution,
+    config.fps,
+    options.referenceDimensions
   );
-  const resolvedMaxBitrate = Math.min(fullTargetMax, rampedMax);
-  const resolvedMinBitrate = Math.min(
-    cbr.minBitrate,
-    Math.max(800_000, Math.round(resolvedMaxBitrate * 0.45))
-  );
+
+  let resolvedMaxBitrate = preset.maxBitrate;
+  let resolvedMinBitrate = preset.minBitrate;
+  let resolvedStartBitrate = preset.startBitrate;
+
+  if (options.isRelay) {
+    // При TURN relay ограничиваем пик, чтобы не провоцировать потерю пакетов и рост RTT
+    const relayCap = config.fps === 30 ? 6_000_000 : 10_000_000;
+    resolvedMaxBitrate = Math.min(preset.maxBitrate, relayCap);
+    resolvedMinBitrate = Math.min(
+      preset.minBitrate,
+      Math.max(1_500_000, Math.round(resolvedMaxBitrate * 0.5))
+    );
+    resolvedStartBitrate = Math.min(
+      resolvedMaxBitrate,
+      Math.max(resolvedMinBitrate, Math.round(resolvedMaxBitrate * 0.65))
+    );
+  }
 
   const requestedScale = options.maxScaleDown ?? 1.0;
   const scaleResolutionDownBy = Math.max(
@@ -672,22 +726,12 @@ function computeEffectiveScreenSenderTargets(
     Math.min(MAX_SCALE_RESOLUTION_DOWN_BY, requestedScale)
   );
 
-  // Защита от деградации картинки в мыло 320x200 / 480x270:
-  // - В режиме "clarity" или при срабатывании нижнего порога разрешения (protectResolutionFloor)
-  //   жёстко удерживаем разрешение ("maintain-resolution").
-  // - В режиме "smoothness" используем "maintain-framerate" (или "balanced" при relay),
-  //   пока разрешение выше 50% от исходного.
-  let degradationPreference: RTCDegradationPreference;
-  if (config.priority === "clarity" || options.protectResolutionFloor) {
-    degradationPreference = "maintain-resolution";
-  } else if (options.isRelay) {
-    degradationPreference = "balanced";
-  } else {
-    degradationPreference = "maintain-framerate";
-  }
+  // Для всех режимов демонстрации экрана жёстко удерживаем приоритет плавности (60/30 FPS)
+  const degradationPreference: RTCDegradationPreference = "maintain-framerate";
 
   return {
     minBitrate: resolvedMinBitrate,
+    startBitrate: resolvedStartBitrate,
     maxBitrate: resolvedMaxBitrate,
     maxFramerate: config.fps,
     scaleResolutionDownBy,

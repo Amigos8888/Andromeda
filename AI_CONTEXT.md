@@ -9,8 +9,8 @@
 | Параметр | Текущее значение |
 | --- | --- |
 | **Проект / Репозиторий** | **Andromeda** (`Amigos8888/Andromeda`, корень `d:\sparta\`) — бессерверный кроссплатформенный P2P-мессенджер (голос, стрим экрана 60 FPS, чат/файлы) |
-| **Актуальная версия** | **`1.4.5`** (`versionCode = 1004005`), `appId` / `identifier`: **`app.sparta.messenger`** |
-| **Целевые платформы** | **Windows x64** (`WebView2`, NSIS `Andromeda-v1.4.5-setup.exe`) · **Android ARM64** (`aarch64-linux-android`, `arm64-v8a`, `Andromeda-v1.4.5.apk`) |
+| **Актуальная версия** | **`1.4.6`** (`versionCode = 1004006`), `appId` / `identifier`: **`app.sparta.messenger`** |
+| **Целевые платформы** | **Windows x64** (`WebView2`, NSIS `Andromeda-v1.4.6-setup.exe`) · **Android ARM64** (`aarch64-linux-android`, `arm64-v8a`, `Andromeda-v1.4.6.apk`) |
 | **Каркас и Rust-ядро** | Tauri v2 **`2.13.0`** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) · Rust **`1.100.1`** (`edition = 2021`, `serde 1.0.229`, `serde_json 1.0.154`, `windows-sys 0.59.0`) |
 | **Плагины Tauri (Desktop)** | `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1`, `tauri-plugin-process 2.4.0` (строго под `#[cfg(not(target_os = "android"))]`) |
 | **Фронтенд UI / Стейт** | React **`18.3.1`**, TypeScript **`5.9.3`**, Vite **`6.4.6`**, Tailwind CSS **`3.4.19`**, Zustand **`5.1.0`**, `lucide-react 0.475.0` |
@@ -61,7 +61,7 @@ d:\sparta\
     │   │                                  voiceAudioSlice,callWebRtcSlice,screenStreamSlice,chatHistorySlice,settingsUiSlice}.ts
     │   ├── webrtc/{meshManager,audioEngine,screenCapture,sdpUtils,dataChannel}.ts
     │   ├── services/{nostrSignaling,tauriBridge,updaterService,clipboardService}.ts
-    │   ├── utils/{avatar,identity,sounds,chatLinks,desktopClipboard,appGuards}.ts
+    │   ├── utils/{avatar,identity,sounds,chatLinks,desktopClipboard,appGuards,backgroundTimer}.ts
     │   ├── components/{TitleBar,Sidebar,CallStage,ControlDock,ChatPanel,DesktopInputContextMenu,StreamPlayer,
     │   │               StreamConfigModal,SettingsModal,OnboardingModal,LogoutConfirmModal,IncomingCallModal,
     │   │               InviteModal,GameOverlay,UserAvatar,ErrorBoundary}.tsx
@@ -92,19 +92,19 @@ d:\sparta\
 
 | Слой / Модуль | Ответственность |
 | --- | --- |
-| `webrtc/meshManager.ts` | Full-Mesh `RTCPeerConnection` (комнаты + DM `peerId::remoteDeviceId`), Perfect Negotiation, `ICE Restart` (`2.8с` debounce, `iceRestartGeneration`), DM 9с TURN-фолбэк |
+| `webrtc/meshManager.ts` | Full-Mesh `RTCPeerConnection` (комнаты + DM `peerId::remoteDeviceId`), Perfect Negotiation, разделённый `ICE Restart` между `dm`/`call` (sticky `online`, сброс попыток и пересоздание `RTCPeerConnection` при восстановлении сети/релеев, Web Worker watchdog), DM 9с TURN-фолбэк |
 | `webrtc/audioEngine.ts` | DSP-тракт (`HPF 80Hz -> RNNoise Worklet -> Noise Gate -> Comp`), Android 75мс джиттер-буфер, VAD (`track.id` + `getSynchronizationSources`), keepalive 20 Гц + watchdog 1с |
-| `webrtc/screenCapture.ts` + `sdpUtils.ts` | `getDisplayMedia` без `min`/жёстких аудио-ограничений, плавный ramp-up битрейта (`45%/75%/100%`), `scaleResolutionDownBy <= 2.0`, `protectResolutionFloor`, SDP Opus + все видеокодеки |
+| `webrtc/screenCapture.ts` + `sdpUtils.ts` | Жёсткая сетка битрейтов по пресетам (`720p@60`: 8/4 Mbps, `1080p@60`: 15/8 Mbps, `2K@60`: 20/10 Mbps; `30 FPS`: 4/8/10 Mbps), `degradationPreference: "maintain-framerate"`, `contentHint: "motion"`, live-переключение `setParameters` + SDP `x-google-*-bitrate` с сохранением всех PT (включая RTX для RED) |
 | `webrtc/dataChannel.ts` | `P2PDataChannelSession`: JSON-пакеты управления и бинарные чанки 16 КБ с backpressure (HWM 1 МБ / LWM 256 КБ), лимит 256 МБ |
-| `services/nostrSignaling.ts` | Пул 6 WSS-релеев, кэш `conversationKey` NIP-44, keep-alive 20с / zombie 50с, мгновенный `presence_ping`/`pong`, канал обновлений `andromeda-app-update` (`app:update_available`), пакетная расшифровка истории (6/тик), 4с ретрансляция `call_invite` |
-| `services/tauriBridge.ts` + `updaterService.ts` + `clipboardService.ts` | Типизированные обёртки 35 Tauri IPC-команд/событий с репортом отказов в `blackBox`; анти-кэш OTA (`Cache-Control: no-cache, no-store`, `Pragma: no-cache`, `?t=...`, `check_update_nocache`), двухшаговый `download -> leaveCall -> install`; единый кроссплатформенный сервис буфера обмена (`clipboardService.ts`: Win32 -> Web Clipboard -> `execCommand`, логирует `CLIPBOARD_ERROR` при техническом отказе, не при пустом буфере) |
+| `services/nostrSignaling.ts` | Пул 6 WSS-релеев, кэш `conversationKey` NIP-44, Web Worker keep-alive 20с / двухфазный ping-зонд 12с / zombie 65с (защита от троттлинга в трее), мгновенный `presence_ping`/`pong`, канал обновлений `andromeda-app-update`, пакетная расшифровка истории (6/тик), 4с ретрансляция `call_invite` |
+| `services/tauriBridge.ts` + `updaterService.ts` + `clipboardService.ts` | Типизированные обёртки 35 Tauri IPC-команд/событий с репортом отказов в `blackBox`; анти-кэш OTA (`Cache-Control: no-cache, no-store`, `Pragma: no-cache`, `?t=...`, `check_update_nocache`), двухшаговый `download -> leaveCall -> install`; полностью неблокирующий буфер обмена (`clipboardService.ts`: async Win32 `spawn_blocking`, `textOnly` fast-path, `base64ToBlobAsync`, yield-кадр закрытия меню без `UI_LAG`) |
 | `features/voice/*` | `rnnoiseWorklet.ts` + `noiseSuppressor.ts` (WASM 480 сэмплов @ 48 кГц, 0 аллокаций), `MicTestCard.tsx` (7с запись в ОЗУ), `IncomingCallWindow.tsx` (`#/incoming-call`) |
 | `features/video/*` + `settings/*` + `overlay/*` + `updater/*` | `systemAudioBridge.ts` (WASAPI PCM -> AudioWorklet), `VideoScreenSettingsTab.tsx`, `settingsNavigation.ts`, `AboutAppTab.tsx` (динамическая сборка + единственная карточка обновлений), `overlayMetrics.ts` (HiDPI без `transform: scale`), глобальный `WhatsNewModal.tsx` |
 | `features/profile/*` | `avatarUploader.ts` (Blossom/NIP-96), `localAvatarCache.ts`, `presenceStatus.ts`, `saoBadges.ts` + `CreatorBadge.tsx`, `FriendProfileModal.tsx`, `GameActivityCard.tsx`, QR (`NsecQrModal`, `PcQrLoginModal`, `QrCameraScannerModal`, `qrCodeEncoder`) |
 | `features/nostr/*` | `historySync.ts` (`kind: 4444` + миграция на диск), `multiDeviceSync.ts` (`CURRENT_DEVICE_ID`, `self_sync`), `NetworkStatusSummary.tsx`, `qrAuthProtocol.ts` |
 | `features/mobile/*` | `platform.ts` (`< 768px` / Android), `MobileShell.tsx`, `MobileTabBar.tsx`, `MobileProfileView.tsx`, `androidBridge.ts`, `androidUpdater.ts` (прямой `.apk` + нативный загрузчик с прогрессом) |
 | `features/diagnostics/blackBox.ts` | `BlackBoxDiagnostics`: перехват `RTCPeerConnection`/`getStats`/`getDisplayMedia`, `UI_LAG`, `CLIPBOARD_ERROR`, `UI_ACTION_ERROR`, `PRESENCE_MISMATCH`, breadcrumbs, `HARDWARE_PROFILE` + `androidDevice`, скраббинг, `buildAiDiagnosticLog()` |
-| `utils/*` | `avatar.ts` (GIF/WebP <= 3 МБ без `<canvas>`, статика `256×256`), `identity.ts` (`nsec`/`npub`), `sounds.ts` (0 dBFS + `DynamicsCompressor` / Android native), `chatLinks.ts`, `desktopClipboard.ts`, `appGuards.ts` |
+| `utils/*` | `avatar.ts` (GIF/WebP <= 3 МБ без `<canvas>`, статика `256×256`), `identity.ts` (`nsec`/`npub`), `sounds.ts` (0 dBFS + `DynamicsCompressor` / Android native), `chatLinks.ts`, `desktopClipboard.ts`, `appGuards.ts`, `backgroundTimer.ts` (Web Worker интервалы против троттлинга в трее) |
 
 ### 2.5. UI-компоненты и замороженная геометрия (`client/src/components/`, 16 файлов)
 
@@ -129,7 +129,7 @@ d:\sparta\
 | `lib.rs` / `main.rs` | Win + Android | Инициализация Tauri v2, 35 IPC-команд, плагины Desktop, события окна/сворачивания в трей, `open_external_url` (`ShellExecuteW`) |
 | `storage.rs` | Win + Android | Атомарная запись (`.tmp` + `sync_all` + `MoveFileExW`/`rename`): `config.json` + `.bak`, `history_<prefix>.json` + `.bak`, `avatars/`, версионированный `crash.log` + panic-hook |
 | `diagnostics.rs` | Win + Android | JSONL «Чёрный ящик» (ротация `session-*` 5/15 МБ, изоляция по `last_logged_version.txt` и фильтрация по текущей версии при экспорте), паспорт железа WinAPI, скраббер `nsec`, асинхронный ZIP (`spawn_blocking`), унификация с `filesDir/diagnostics/` на Android |
-| `clipboard.rs` | Windows (no-op Android) | Нативное чтение Win32-буфера (`PNG`, `CF_DIB`/`CF_DIBV5` → BMP, `CF_UNICODETEXT`/`CF_TEXT`) с кодами `GetLastError` и UTF-16 запись (`write_desktop_clipboard_text`, 8 ретраев `OpenClipboard`) |
+| `clipboard.rs` | Windows (no-op Android) | Асинхронный (`spawn_blocking`) Win32-буфер (`text_only` быстрый путь, `PNG`, `CF_DIB`/`CF_DIBV5` → BMP, `CF_UNICODETEXT`/`CF_TEXT`) с кодами `GetLastError` и UTF-16 запись (`write_desktop_clipboard_text`, 8 ретраев `OpenClipboard`) |
 | `overlay.rs` | Windows (no-op Android) | Ленивое создание `game-overlay` (`WebviewWindowBuilder`), Win32 `TOPMOST\|TRANSPARENT\|TOOLWINDOW\|NOACTIVATE`, keepalive 2с, HiDPI-высота |
 | `incoming_call.rs` | Windows (no-op Android) | Ленивое плавающее окно `#/incoming-call` поверх всех окон при свёрнутом/неактивном главном окне |
 | `notifications.rs` | Windows (no-op Android) | Системные Win32 Toast (`Shell_NotifyIconW` / `NIF_INFO`) + переход в DM по `NIN_BALLOONUSERCLICK` (`notification-open-chat`) |
@@ -137,7 +137,7 @@ d:\sparta\
 | `tray.rs` | Windows (no-op Android) | Системный трей ровно на 4 пункта («Открыть Andromeda», «Микрофон», «Наушники», «Выход»), восстановление главного окна |
 | `ptt.rs` | Windows (no-op Android) | Глобальный Win32-хук клавиатуры и `Mouse4`/`Mouse5` (`ptt-state`, `ptt-key-captured`) |
 | `capture.rs` | Windows (no-op Android) | Перечисление мониторов и окон Windows (WGC/Win32) для `StreamConfigModal` |
-| `performance.rs` | Windows (no-op Android) | `HIGH_PRIORITY_CLASS` + отключение EcoQoS при стриме, `ABOVE_NORMAL` в звонке, `trim_working_set` |
+| `performance.rs` | Windows (no-op Android) | `HIGH_PRIORITY_CLASS` + 1мс таймер `timeBeginPeriod(1)` + `SetThreadExecutionState` + отключение EcoQoS и `IGNORE_TIMER_RESOLUTION` для `sparta.exe` и дочернего дерева `msedgewebview2.exe`, `ABOVE_NORMAL` в звонке, `trim_working_set` |
 | `game_activity.rs` | Windows (no-op Android) | 3-уровневый детектор игр раз в 10с (Steam VDF/ACF, PE-метаданные, DX/Vulkan/OpenGL; исключён Wallpaper Engine) -> `game-activity-changed` |
 | `updater_watch.rs` | Win + Android (stub) | Рантайм-сводка `get_build_runtime_info` (Tauri/Rust/WebView2/ОС/архитектура), анти-кэш `check_update_nocache` (`?t=...`, `Cache-Control`, `Pragma`) и 25с фоновый наблюдатель -> `app:update_available` |
 | `state.rs` | Win + Android | Потокобезопасные атомики рантайма (`in_call`, `streaming`, `muted`, `deafened`, PTT) |
@@ -176,7 +176,7 @@ d:\sparta\
 - `FriendEntry`: `{ userId, nickname, avatarColor, avatarUrl?, about?, currentGame?, nostrPubkey?, status ("offline"|"online"|"in_call"|"dnd"), roomId, known, lastSeenAt, volume (0..200) }`
 - `AudioSettings`: `{ inputDeviceId, outputDeviceId, opusBitrateKbps (64|96|128), noiseSuppression, echoCancellation, autoGainControl, noiseGateEnabled, noiseGateThresholdDb (-58), pttEnabled, pttVkCode, pttKeyLabel, pttReleaseDelayMs, uiSoundsVolume (100), uiSoundsMuted }`
 - `NetworkSettings`: `{ relays[6], turnEnabled (true), turnUrls, turnUsername, turnCredential, forceRelay }`
-- `StreamQualityConfig`: `{ resolution ("native"|"1080p"|"2k"|"4k"|"720p"), fps (30|60), bitrateMbps (3..35, default 25), priority ("smoothness"|"clarity"), encoder ("auto"|"gpu_h264"|"gpu_av1_vp9"|"cpu_vp8"), includeAudio }`
+- `StreamQualityConfig`: `{ resolution ("native"|"1080p"|"2k"|"4k"|"720p"), fps (30|60), bitrateMbps (2..25, default 15), priority ("smoothness"|"clarity"), encoder ("auto"|"gpu_h264"|"gpu_av1_vp9"|"cpu_vp8"), includeAudio }`
 - `OverlaySettings`: `{ enabled, corner, offsetX (8..64), offsetY (8..64), displayMode ("all"|"speaking"), scale, scalePercent (80..130), opacity (0..100) }`
 - `ChatMessage`: `{ id, channelKey ("call"|friendUserId), senderId, senderName, senderColor, senderAvatarUrl?, text, timestamp, attachment?: { fileId, name, mimeType, size, url?, progress, status }, callLog?: { direction, outcome, durationSec } }`
 - `AndroidDeviceDiagnosticsSnapshot`: `{ manufacturer, brand, model, device, abi, androidVersion, sdkInt, appVersion, appVersionCode, permissions: { recordAudio, postNotifications, notificationsEnabled, fullScreenIntent, ignoringBatteryOptimizations, powerSaveMode, backgroundRestricted } }`
@@ -186,7 +186,7 @@ d:\sparta\
 ## 4. Сетевые протоколы, WebRTC и нативные мосты
 
 ### 4.1. Nostr Event Kinds и 6 публичных релеев
-**Релеи (`DEFAULT_NOSTR_RELAYS`):** `wss://nostr.mom`, `wss://nos.lol`, `wss://relay.angor.io`, `wss://relay.nostr.net`, `wss://nostr.bitcoiner.social`, `wss://offchain.pub` (keep-alive 20с, zombie timeout 50с, мгновенный реконнект и переподписка при `online`/`visibilitychange`).
+**Релеи (`DEFAULT_NOSTR_RELAYS`):** `wss://nostr.mom`, `wss://nos.lol`, `wss://relay.angor.io`, `wss://relay.nostr.net`, `wss://nostr.bitcoiner.social`, `wss://offchain.pub` (Web Worker keep-alive 20с, двухфазный ping-зонд 12с / zombie timeout 65с с защитой от фонового троттлинга в трее, мгновенный реконнект и переподписка при `online`/`visibilitychange`).
 
 | Kind | Шифрование / Теги | Назначение |
 | --- | --- | --- |
@@ -210,8 +210,8 @@ d:\sparta\
 - **Топология:** Full-Mesh до **6 участников** (`MAX_ROOM_PARTICIPANTS = 6`) + параллельные DM-соединения по ключу `peerId::remoteDeviceId` (`CURRENT_DEVICE_ID`), 9с DM-таймаут -> автопереключение на TURN `relay_fallback` -> кнопка «Переподключить».
 - **STUN (`meshManager.ts`):** `stun:stun.relay.metered.ca:80`, `stun:stun.l.google.com:19302`, `stun:stun1.l.google.com:19302`, `stun:stun.cloudflare.com:3478`.
 - **TURN (`types/app.ts`, вшито по умолчанию, НЕ удалять):** Metered TURN (`turnEnabled: true`, `standard.relay.metered.ca:80`, `80?transport=tcp`, `443`, `turns:...:443?transport=tcp`) + **Force TURN Relay** для 4G/5G/Starlink/CGNAT.
-- **Согласование и автореконнект:** Perfect Negotiation (`isPolite` + `rollback`), `earlyIceCandidates`, `ICE Restart` (`2.8с` debounce на `disconnected`, немедленно на `failed`, cooldown `4с`, до 5 попыток, монотонный `iceRestartGeneration`).
-- **Медиа-трансиверы:** выделенный `voiceSender` (Opus 48 кГц, 10ms, `64/96/128 kbps`, `useinbandfec=1;usedtx=1`, `priority: high`) + изолированные `sendonly` `screenVideoSender` / `screenAudioSender` (плавный ramp-up `45%/75%/100%`, `scaleResolutionDownBy <= 2.0`, `protectResolutionFloor`, SDP `x-google-*-bitrate` на все видеокодеки).
+- **Согласование и автореконнект:** Perfect Negotiation (`isPolite` + `rollback`), `earlyIceCandidates`, разделённый `ICE Restart` между `dm` и `call` (устранение гонки `have-local-offer` и пустых `dm`-рестартов в офлайне, sticky `online` recovery, сброс попыток и пересоздание `RTCPeerConnection` при восстановлении сети/релеев).
+- **Медиа-трансиверы:** выделенный `voiceSender` (Opus 48 кГц, 10ms, `64/96/128 kbps`, `useinbandfec=1;usedtx=1`, `priority: high`) + изолированные `sendonly` `screenVideoSender` / `screenAudioSender` (жёсткая сетка битрейтов `720p@60: 8/4`, `1080p@60: 15/8`, `2K@60: 20/10 Mbps`, `30 FPS: 4/8/10 Mbps`, `maintain-framerate`, `contentHint: "motion"`, SDP `x-google-*-bitrate` + `b=AS`/`b=TIAS` с сохранением всех PT/RTX).
 - **WebRTC DataChannel (`dataChannel.ts`, `sparta-call-data` / `sparta-dm-data`):**
   - Управляющие пакеты — **JSON**: `chat_text`, `file_meta` (`fileId`, `name`, `mimeType`, `size`, `totalChunks`), `file_done`, `stream_meta`.
   - Бинарные фреймы файлов — **ArrayBuffer**: `[36B ASCII UUID fileId][4B uint32 BE chunkIndex][<= 16 384B payload]`. Чанк **16 КБ**, лимит **256 МБ**, backpressure HWM `1 МБ` / LWM `256 КБ`, сборка в `Blob` -> `URL.createObjectURL()`.
@@ -265,7 +265,7 @@ d:\sparta\
 | Подсистема | Реализованный функционал |
 | --- | --- |
 | **Голос и DSP** | Комнаты до 6 чел., Opus 48 кГц (64/96/128 kbps FEC+DTX), локальный **RNNoise AI** (`AudioWorklet`, браузерный NS всегда OFF) + DSP (HPF 80 Hz -> RNNoise -> мягкий Noise Gate `-58 dB` -> компрессор), тест микрофона с 7с записью в ОЗУ (`MicTestCard`), Android джиттер-буфер 75мс (`latencyHint: playback`), VAD (`track.id` + `getSynchronizationSources`), громкость `0–200%`, keepalive 20 Гц + watchdog 1с, Win32 PTT поверх игр, нативные аудиопотоки `AndromedaSoundPlayer.kt` |
-| **Видеострим (60 FPS)** | Захват экрана/окна Windows WGC (`Нативное`/720p/1080p/2K/4K, 30/60 FPS, блокировка по DPI, CBR-Lock `15–35 Мбит/с`, `Auto GPU`/`H.264`/`AV1/VP9`/`VP8`), плавный ramp-up, защита нижнего порога разрешения, WASAPI Shared Loopback fallback системного звука, `HIGH_PRIORITY_CLASS` + без EcoQoS, плеер с живой телеметрией (`GPU`/`CPU`, `P2P`/`TURN`, RTT), PiP, полноэкранный режим (`sensorLandscape` на Android) |
+| **Видеострим (60 FPS)** | Захват экрана/окна Windows WGC (`Нативное`/720p/1080p/2K/4K, 30/60 FPS, блокировка по DPI, жёсткая сетка битрейтов `720p@60: 8/4`, `1080p@60: 15/8`, `2K@60: 20/10 Mbps`, `maintain-framerate`, `contentHint: "motion"`, live-переключение `setParameters` + SDP, `Auto GPU`/`H.264`/`AV1/VP9`/`VP8`), WASAPI Shared Loopback fallback системного звука, `HIGH_PRIORITY_CLASS` + 1мс таймер + анти-EcoQoS на `sparta.exe` и `msedgewebview2.exe`, плеер с живой телеметрией (`GPU`/`CPU`, `P2P`/`TURN`, RTT), PiP, полноэкранный режим (`sensorLandscape` на Android) |
 | **P2P-чат и файлы** | Чат звонка + DM без серверов, Optimistic UI с 0-й мс, прогрев DM DataChannel, гибридная доставка (DataChannel / NIP-44 Nostr с дедупликацией по `msgId`), скриншоты `Ctrl+V`, файлы до 256 МБ, оконный рендер (16→50, +50 вверх), кликабельные URL (`ShellExecuteW`/`ACTION_VIEW`), выделение текста, portal-меню поля ввода на ПК строго из 3 пунктов («Вставить», «Копировать», «Вырезать») + portal-меню копирования сообщений через `clipboardService.ts`, защита от `F5`/`Ctrl+R` в prod, сохранение на Android через `MediaStore`, дисковая + `kind: 4444` кросс-девайсная история |
 | **Вызовы и уведомления** | `call_invite` (4с ретрансляция / 30с TTL) + `self_sync` ПК↔телефон; Windows: ленивое окно `#/incoming-call` поверх всех окон + Win32 Toast (`NIF_INFO`); Android: постоянный FGS (`online`/`in_call`), автономный `NostrBackgroundWatcher` + `Nip44Decryptor` при закрытом UI, `IMPORTANCE_HIGH` + lock-screen `IncomingCallActivity` (холодный автоприём) и пуши сообщений с переходом в DM |
 | **Игровой оверлей (Win)** | Click-through `game-overlay` (2–6 чел., 4 угла, отступы `8–64px`, режим «все/говорящие», масштаб `80–130%` с автоадаптацией под высоту монитора без `transform: scale`, реальная прозрачность `0–100%`, живые HiDPI GIF-аватарки, 5с тест) |
@@ -296,12 +296,12 @@ d:\sparta\
 - **Запрещённые правки:** никогда не добавлять `game-overlay` или `incoming-call` в статический `"windows"` в `tauri.conf.json`; не менять `identifier` (`app.sparta.messenger`), `pubkey` и URL `latest.json`; не удалять вшитые реквизиты Metered TURN в `types/app.ts`; никогда не хранить/не логировать `nsec`, `conversationKey`, пароли или текст переписок.
 - **Безопасность Rust и изоляция Android:** строгий запрет `.unwrap()` и `.expect()` во всём `client/src-tauri/src/`; десктопные модули/зависимости изолируются `#[cfg(not(target_os = "android"))]`; все **11** файлов `client/src-tauri/android-native/` обязаны быть синхронизированы **1:1** с `client/src-tauri/gen/android/app/src/main/`.
 - **Синхронизация версий и паспорта:** перед релизом единая версия обновляется в `client/package.json`, `client/package-lock.json`, `client/src-tauri/tauri.conf.json`, `client/src-tauri/Cargo.toml`, `client/src-tauri/gen/android/app/tauri.properties` (`versionName`/`versionCode`), `client/src/services/updaterService.ts`, `client/src/features/diagnostics/blackBox.ts`, `.github/workflows/release.yml`, `AGENTS.md`, `.cursorrules`, `FEATURES.md`, `AI_CONTEXT.md` (300–400 строк).
-- **Обязательные проверки перед коммитом/релизом (0 ошибок, 0 предупреждений):**
+- **Обязательные проверки перед коммитом/релизом — Total QA & Stress Gate (0 ошибок, 0 предупреждений, без `test.skip` и ослабления проверок):**
   1. `npm.cmd run build` (`tsc --noEmit && vite build`) в `client/`
-  2. `cargo clippy --offline --all-targets -- -W clippy::unwrap_used -W clippy::expect_used -D warnings` в `client/src-tauri/`
-  3. `cargo check --offline --target aarch64-linux-android` в `client/src-tauri/`
+  2. `node client/tests/e2e-stress.mjs` (ПК + мобильный экран `390×844`, 6 пресетов 720p/1080p/2K 30/60 FPS, `maintain-framerate`, `H.264`, реальные `getStats()` FPS/Mbps, реконнект сети, Chaos/Monkey, 0 аномалий BlackBox)
+  3. `cargo clippy --offline --all-targets -- -W clippy::unwrap_used -W clippy::expect_used -D warnings` и `cargo check --offline --target aarch64-linux-android` в `client/src-tauri/`
   4. `.\gradlew.bat :app:compileUniversalDebugKotlin :app:compileArm64ReleaseKotlin --offline` в `client/src-tauri/gen/android/`
-  5. 100% SHA-256 идентичность 11 файлов `android-native/` ↔ `gen/android/app/src/main/` и `AGENTS.md` ↔ `.cursorrules`.
+  5. 100% SHA-256 идентичность 11 файлов `android-native/` ↔ `gen/android/app/src/main/` и `AGENTS.md` ↔ `.cursorrules`, плюс финальный контрольный стресс-тест на обновлённой релизной сборке.
 - **Автопубликация и регламент GitHub Releases / Release Notes:** после успешного прохождения всех обязательных проверок сборки (TypeScript, Cargo/Clippy, Android Kotlin и синхронизации документов) без дополнительного подтверждения сразу выполнять `git commit`, тег `vX.Y.Z` и `git push` с тегами в `Amigos8888/Andromeda`; строго **3 файла** (`Andromeda-vX.X.X-setup.exe`, `Andromeda-vX.X.X.apk`, `latest.json` UTF-8 без BOM, `isDraft: false`, не копировать `.apk` на Desktop); описания релизов — **только живой русский язык для пользователей** (`✨ Что нового`, `⚡ Улучшено`, `🛠 Исправлено`) со **СТРОГИМ ЗАПРЕТОМ** на обратные кавычки `` ` ``, код, имена файлов, API, протоколы, хеши и технический жаргон.
 
 ---
@@ -338,6 +338,6 @@ cd d:\sparta\client\src-tauri\gen\android
 #    и 100% идентичности AGENTS.md <-> .cursorrules
 
 # 6. Пост-проверка опубликованного GitHub Release (строго 3 ассета, isDraft: false)
-gh release view v1.4.5 --json isDraft,assets
+gh release view v1.4.6 --json isDraft,assets
 ```
 

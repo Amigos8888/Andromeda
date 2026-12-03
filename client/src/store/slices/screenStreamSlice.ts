@@ -30,8 +30,18 @@ export const createScreenStreamSlice: AppSliceCreator<ScreenStreamSlice> = (
   streamConfigOpen: false,
 
   setStreamConfig: (patch) => {
-    const next = sanitizeStreamConfig({ ...get().streamConfig, ...patch });
+    const prev = get().streamConfig;
+    const merged = sanitizeStreamConfig({ ...prev, ...patch });
+    const next: StreamQualityConfig =
+      (patch.fps !== undefined || patch.resolution !== undefined) &&
+      patch.bitrateMbps === undefined
+        ? {
+            ...merged,
+            bitrateMbps: getTargetBitrateMbps(merged.resolution, merged.fps),
+          }
+        : merged;
     writeStorage(STORAGE_KEYS.stream, next);
+    meshManager.setStreamQualityConfig(next);
     set({ streamConfig: next });
   },
 
@@ -47,13 +57,12 @@ export const createScreenStreamSlice: AppSliceCreator<ScreenStreamSlice> = (
           }
         : merged;
     writeStorage(STORAGE_KEYS.stream, next);
+    meshManager.setStreamQualityConfig(next);
     set({ streamConfig: next });
     if (get().localScreenStream) {
       await meshManager.updateActiveScreenShareConfig(next);
       get().pushToast(
-        `Стрим обновлён на лету: ${next.fps} FPS · ${next.bitrateMbps} Мбит/с · ${
-          next.priority === "clarity" ? "Качество" : "Плавность"
-        }`,
+        `Стрим обновлён на лету: ${getResolutionLabel(next.resolution)} · ${next.fps} FPS · ${next.bitrateMbps} Мбит/с`,
         "info"
       );
     }

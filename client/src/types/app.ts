@@ -277,7 +277,7 @@ export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
 export const DEFAULT_STREAM_CONFIG: StreamQualityConfig = {
   resolution: "native",
   fps: 60,
-  bitrateMbps: 25,
+  bitrateMbps: 15,
   priority: "smoothness",
   encoder: "auto",
   includeAudio: true,

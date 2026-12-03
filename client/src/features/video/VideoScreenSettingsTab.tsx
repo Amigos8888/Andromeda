@@ -252,10 +252,13 @@ export function VideoScreenSettingsTab({
   const resolutionOptions = getResolutionOptions(screenSize, streamConfig.fps);
   const dynamicBitrates = getDynamicStreamBitrates(
     streamConfig.resolution,
-    streamConfig.fps
+    streamConfig.fps,
+    screenSize
   );
   const minBitrateMbps =
     Math.round((dynamicBitrates.minBitrate / 1_000_000) * 10) / 10;
+  const maxBitrateMbps =
+    Math.round((dynamicBitrates.maxBitrate / 1_000_000) * 10) / 10;
   const selectedEncoderMeta =
     STREAM_ENCODER_OPTIONS.find((opt) => opt.id === streamConfig.encoder) ??
     STREAM_ENCODER_OPTIONS[0];
@@ -413,27 +416,30 @@ export function VideoScreenSettingsTab({
               <div className="mb-1.5 flex items-center justify-between text-xs">
                 <span className="flex items-center gap-1.5 font-medium text-zinc-300">
                   <Sliders className="h-3.5 w-3.5 text-[#3b82f6]" />
-                  Целевой битрейт CBR-Lock (от {minBitrateMbps} Мбит/с)
+                  Целевой битрейт пресета ({minBitrateMbps}–{maxBitrateMbps} Мбит/с)
                 </span>
                 <span className="font-mono font-semibold text-[#3b82f6]">
-                  {streamConfig.bitrateMbps} Мбит/с
+                  {maxBitrateMbps} Мбит/с
                 </span>
               </div>
               <input
                 type="range"
                 min={minBitrateMbps}
-                max={35}
+                max={maxBitrateMbps}
                 step={0.5}
-                value={Math.max(minBitrateMbps, streamConfig.bitrateMbps)}
+                value={Math.max(
+                  minBitrateMbps,
+                  Math.min(maxBitrateMbps, streamConfig.bitrateMbps)
+                )}
                 onChange={(e) =>
                   applyStreamPatch({ bitrateMbps: Number(e.target.value) })
                 }
                 className="sparta-range w-full"
               />
               <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
-                <span>15 Mbps (720p/30)</span>
-                <span>25 Mbps (1080p/60)</span>
-                <span>35 Mbps (Макс)</span>
+                <span>8 Mbps (720p/60)</span>
+                <span>15 Mbps (1080p/60)</span>
+                <span>20 Mbps (2K/60)</span>
               </div>
             </div>
 

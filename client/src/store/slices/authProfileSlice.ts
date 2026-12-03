@@ -443,6 +443,7 @@ async function hydratePersistentAppConfigOnStart(
     audioEngine.hydratePeerVolumes(mergedPeerVolumes);
     audioEngine.setStreamVolume(mergedStreamVolume);
     audioEngine.updateSettings(mergedAudio);
+    meshManager.setStreamQualityConfig(mergedStream);
     soundFX.setOutputDevice(mergedAudio.outputDeviceId);
     soundFX.setUiSoundSettings(
       mergedAudio.uiSoundsVolume,
@@ -556,6 +557,12 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
             }
           }
         }
+        if (
+          get().activeRoomId &&
+          (prevState !== "connected" || meshManager.hasDisconnectedCallPeers())
+        ) {
+          meshManager.handleSignalingRelaysRecovered();
+        }
       }
     });
 
@@ -623,7 +630,11 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       markPresenceResumeGrace(15_000);
       nostrSignaling.reconnectDisconnectedRelaysImmediately();
     };
+    const onWindowOffline = () => {
+      meshManager.closeIdleOfflineDmPeers();
+    };
     window.addEventListener("online", onWindowOnline);
+    window.addEventListener("offline", onWindowOffline);
 
     const onWindowBlur = () => {
       set({ mainWindowObscured: true });

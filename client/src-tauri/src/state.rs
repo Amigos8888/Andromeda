@@ -51,6 +51,11 @@ impl AppRuntimeState {
     pub fn is_in_call(&self) -> bool {
         self.in_call.load(Ordering::Relaxed)
     }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn is_streaming(&self) -> bool {
+        self.streaming.load(Ordering::Relaxed)
+    }
 }
 
 impl Default for AppRuntimeState {

@@ -7,6 +7,8 @@ export interface SdpTuningOptions {
   videoStartBitrateMbps?: number;
   preferHardwareVideoCodecs: boolean;
   videoEncoderPreference?: StreamEncoderPreference;
+  /** Если true (мы зритель, принимающий чужой стрим), не занижаем потолок приёма ниже 25 Мбит/с */
+  keepHighReceiveCeiling?: boolean;
 }
 
 interface CodecInfo {
@@ -161,7 +163,8 @@ function tuneVideoSection(
   preferHardwareCodecs: boolean,
   encoder: StreamEncoderPreference = "auto",
   minBitrateMbps?: number,
-  startBitrateMbps?: number
+  startBitrateMbps?: number,
+  keepHighReceiveCeiling = false
 ): string {
   const lines = section.split("\r\n");
   const mLine = lines[0];
@@ -247,6 +250,17 @@ function tuneVideoSection(
     }
     for (const aux of auxiliaryPts) {
       rebuilt.push(aux);
+      const auxRtx = rtxByPrimaryPt.get(aux);
+      if (auxRtx) {
+        rebuilt.push(auxRtx);
+      }
+    }
+    // Гарантируем 100% сохранность всех исходных payload types (включая RTX для RED/FEC),
+    // иначе Chromium отклонит setLocalDescription с «Failed to parse codecs correctly».
+    for (const pt of originalPayloadTypes) {
+      if (!rebuilt.includes(pt)) {
+        rebuilt.push(pt);
+      }
     }
 
     if (rebuilt.length > 0) {
@@ -255,19 +269,23 @@ function tuneVideoSection(
     }
   }
 
-  // Корректный коридор битрейта по выбранному режиму (30 FPS vs 60 FPS) с адекватным стартом,
-  // чтобы кодер не стартовал с 300 kbps (10-сек провал FPS) и не перегружал канал 22 Mbps всплеском
-  const maxKbps = Math.max(
-    4_000,
+  // Если мы зритель (keepHighReceiveCeiling), не ограничиваем отправителя своим локальным пресетом
+  // (например, если зритель выбрал 720p, а друг стримит 2K@60 20 Mbps).
+  // Для отправителя (offer + remote answer) жёстко фиксируем точную сетку выбранного пресета.
+  const requestedMaxKbps = Math.max(
+    2_000,
     Math.min(35_000, Math.round(maxBitrateMbps * 1_000))
   );
+  const maxKbps = keepHighReceiveCeiling
+    ? Math.max(25_000, requestedMaxKbps)
+    : requestedMaxKbps;
   const minKbps = Math.min(
     maxKbps,
-    Math.max(1_000, Math.round((minBitrateMbps ?? 2.0) * 1_000))
+    Math.max(1_000, Math.round((minBitrateMbps ?? 4.0) * 1_000))
   );
   const startKbps = Math.min(
     maxKbps,
-    Math.max(minKbps, Math.round((startBitrateMbps ?? 4.0) * 1_000))
+    Math.max(minKbps, Math.round((startBitrateMbps ?? minKbps / 1_000) * 1_000))
   );
 
   const updatedLines = [...lines];
@@ -364,7 +382,8 @@ export function tuneSdpForSparta(sdp: string, options: SdpTuningOptions): string
         options.preferHardwareVideoCodecs,
         options.videoEncoderPreference ?? "auto",
         options.videoMinBitrateMbps,
-        options.videoStartBitrateMbps
+        options.videoStartBitrateMbps,
+        Boolean(options.keepHighReceiveCeiling)
       );
     }
     return section;

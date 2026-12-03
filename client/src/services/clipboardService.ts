@@ -29,13 +29,36 @@ function isDesktopTauri(): boolean {
   return isTauriRuntime() && !isAndroidPlatform();
 }
 
-function base64ToUint8Array(base64: string): Uint8Array {
-  const binary = window.atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
+async function base64ToBlobAsync(base64: string, mimeType: string): Promise<Blob> {
+  // Основной путь: нативное внепоточное декодирование браузера/WebView2 без блокировки main thread
+  if (typeof fetch === "function") {
+    try {
+      const response = await fetch(`data:${mimeType};base64,${base64}`);
+      const blob = await response.blob();
+      if (blob.size > 0 || base64.length === 0) {
+        return blob;
+      }
+    } catch {
+      // Переходим на чанковое неблокирующее декодирование
+    }
   }
-  return bytes;
+
+  // Резервный путь: декодируем кусками по 192 КБ (кратно 4) с отдачей кадра UI между чанками
+  const CHUNK_LEN = 196_608;
+  const parts: ArrayBuffer[] = [];
+  for (let offset = 0; offset < base64.length; offset += CHUNK_LEN) {
+    const slice = base64.slice(offset, offset + CHUNK_LEN);
+    const binary = window.atob(slice);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    parts.push(bytes.buffer);
+    if (offset + CHUNK_LEN < base64.length) {
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+    }
+  }
+  return new Blob(parts, { type: mimeType });
 }
 
 function extensionForImageMime(mimeType: string): string {
@@ -258,7 +281,8 @@ export async function readClipboardText(
 
   if (isDesktopTauri()) {
     try {
-      const nativeData = await readDesktopClipboard();
+      // Строго текстовое чтение: пропускаем многомегабайтные скриншоты CF_DIB/PNG в буфере
+      const nativeData = await readDesktopClipboard({ textOnly: true });
       if (nativeData) {
         if (nativeData.text && nativeData.text.length > 0) {
           return { kind: "text", text: nativeData.text };
@@ -320,10 +344,10 @@ export async function readClipboardForChatPaste(
         if (nativeData.kind === "image" && nativeData.imageBase64) {
           try {
             const mime = nativeData.mimeType || "image/png";
-            const bytes = base64ToUint8Array(nativeData.imageBase64);
-            const rawBlob = new Blob([bytes.buffer as ArrayBuffer], {
-              type: mime,
-            });
+            const rawBlob = await base64ToBlobAsync(
+              nativeData.imageBase64,
+              mime
+            );
             if (mime === "image/bmp") {
               const pngFile = await convertBmpBlobToPngFile(rawBlob);
               return { kind: "image", file: pngFile };

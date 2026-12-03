@@ -49,6 +49,14 @@ function resolveEditableField(rawTarget: EventTarget | null): EditableField | nu
   return null;
 }
 
+const MAX_INPUT_PASTE_CHARS = 32_768;
+
+function yieldUiFrameForClipboard(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    window.setTimeout(resolve, 0);
+  });
+}
+
 function setControlledFieldValue(field: EditableField, nextValue: string): void {
   const proto =
     field instanceof HTMLTextAreaElement
@@ -196,12 +204,20 @@ export function DesktopInputContextMenu() {
     if (!snapshot.canPaste || !snapshot.target.isConnected) return;
 
     try {
+      // Отдаём 1 кадр закрытию контекстного меню, затем читаем буфер полностью асинхронно без фриза UI
+      await yieldUiFrameForClipboard();
+      if (!snapshot.target.isConnected) return;
       const res = await readClipboardText("desktop_input_menu_paste");
       if (res.kind === "text" && res.text.length > 0) {
+        if (!snapshot.target.isConnected) return;
         const currentVal = snapshot.target.value ?? "";
+        const rawText =
+          res.text.length > MAX_INPUT_PASTE_CHARS
+            ? res.text.slice(0, MAX_INPUT_PASTE_CHARS)
+            : res.text;
         const inserted = snapshot.isTextarea
-          ? res.text
-          : res.text.replace(/\r?\n/g, " ").trim();
+          ? rawText
+          : rawText.replace(/\r?\n/g, " ").trim();
         const start = Math.max(0, Math.min(snapshot.selStart, currentVal.length));
         const end = Math.max(start, Math.min(snapshot.selEnd, currentVal.length));
         let nextVal = `${currentVal.slice(0, start)}${inserted}${currentVal.slice(end)}`;
@@ -242,13 +258,16 @@ export function DesktopInputContextMenu() {
     try {
       const currentVal = snapshot.target.value ?? "";
       const selected = currentVal.slice(snapshot.selStart, snapshot.selEnd);
+      await yieldUiFrameForClipboard();
       if (selected) {
         const res = await writeClipboardText(selected, "desktop_input_menu_copy");
         if (!res.ok) {
           pushToast("Не удалось скопировать текст", "error");
         }
       }
-      snapshot.target.focus();
+      if (snapshot.target.isConnected) {
+        snapshot.target.focus();
+      }
     } catch (err) {
       blackBox.logUiActionError("desktop_input_menu_copy", err);
       pushToast("Не удалось скопировать текст", "error");
@@ -267,13 +286,17 @@ export function DesktopInputContextMenu() {
       const selected = currentVal.slice(start, end);
       if (!selected) return;
 
+      await yieldUiFrameForClipboard();
       const res = await writeClipboardText(selected, "desktop_input_menu_cut");
       if (!res.ok) {
         pushToast("Не удалось вырезать текст в буфер обмена", "error");
-        snapshot.target.focus();
+        if (snapshot.target.isConnected) {
+          snapshot.target.focus();
+        }
         return;
       }
 
+      if (!snapshot.target.isConnected) return;
       const nextVal = `${currentVal.slice(0, start)}${currentVal.slice(end)}`;
       setControlledFieldValue(snapshot.target, nextVal);
       window.requestAnimationFrame(() => {

@@ -38,6 +38,10 @@ import type {
   StatusBeaconPayload,
 } from "../types/signaling";
 import { isValidAvatarUrl } from "../utils/avatar";
+import {
+  startBackgroundInterval,
+  type BackgroundTicker,
+} from "../utils/backgroundTimer";
 
 const SPARTA_EVENT_KIND = 24242; // NIP-01 Ephemeral Event (не хранится в БД релеев, мгновенный fan-out)
 const PROFILE_EVENT_KIND = 0; // NIP-01 Replaceable Metadata Event (picture / name)
@@ -56,7 +60,8 @@ const PING_SUB_ID = "sparta-ping";
 
 const PRESENCE_BEACON_INTERVAL_MS = 18_000;
 const RELAY_KEEPALIVE_INTERVAL_MS = 20_000;
-const RELAY_ZOMBIE_TIMEOUT_MS = 50_000;
+const RELAY_ZOMBIE_TIMEOUT_MS = 65_000;
+const RELAY_PING_PROBE_TIMEOUT_MS = 12_000;
 const RESUME_PROBE_COOLDOWN_MS = 4_000;
 const HISTORY_INITIAL_LOOKBACK_SEC = 30 * 24 * 60 * 60;
 const ICE_BATCH_DELAY_MS = 140;
@@ -98,6 +103,7 @@ interface ManagedRelaySocket {
   connectedAt: number;
   lastActivityAt: number;
   lastPingSentAt: number;
+  pendingPingSince: number;
 }
 
 interface IceBatchBucket {
@@ -165,8 +171,9 @@ export class NostrSignalingTransport {
   private historyDecryptTimer: number | null = null;
   private iceBatches = new Map<string, IceBatchBucket>();
   private startupTimers = new Set<number>();
-  private beaconTimer: number | null = null;
-  private keepAliveTimer: number | null = null;
+  private beaconTicker: BackgroundTicker | null = null;
+  private keepAliveTicker: BackgroundTicker | null = null;
+  private lastKeepAliveTickAt = 0;
   private resumeHooksBound = false;
   private running = false;
   private lastResumeProbeAt = 0;
@@ -390,6 +397,7 @@ export class NostrSignalingTransport {
         connectedAt: 0,
         lastActivityAt: 0,
         lastPingSentAt: 0,
+        pendingPingSince: 0,
       };
       this.relays.set(url, managed);
       this.connectRelay(managed);
@@ -430,21 +438,40 @@ export class NostrSignalingTransport {
   }
 
   private startKeepAliveLoop(): void {
-    if (this.keepAliveTimer !== null) {
-      window.clearInterval(this.keepAliveTimer);
+    if (this.keepAliveTicker !== null) {
+      this.keepAliveTicker.stop();
+      this.keepAliveTicker = null;
     }
-    this.keepAliveTimer = window.setInterval(() => {
+    this.lastKeepAliveTickAt = Date.now();
+    // Web Worker интервал защищает keep-alive WebSocket-релеев от жёсткого фонового троттлинга WebView2 в трее
+    this.keepAliveTicker = startBackgroundInterval(() => {
       if (!this.running) return;
       const now = Date.now();
+      const tickGap =
+        this.lastKeepAliveTickAt > 0
+          ? now - this.lastKeepAliveTickAt
+          : RELAY_KEEPALIVE_INTERVAL_MS;
+      this.lastKeepAliveTickAt = now;
+
+      if (this.isBrowserOffline()) {
+        return;
+      }
+
+      // Если ОС/браузер всё-таки заморозили поток (например, сон ПК / системный троттлинг > 35 сек),
+      // НИКОГДА не обрываем все 6 релеев мгновенно по старой метке lastActivityAt — сначала шлём
+      // свежий ping-зонд и даём сокетам честные 12 сек на ответ.
+      const timerWasThrottled = tickGap > RELAY_KEEPALIVE_INTERVAL_MS * 1.75;
+
       for (const managed of this.relays.values()) {
         if (managed.status === "connected" && managed.ws) {
           if (managed.ws.readyState !== WebSocket.OPEN) {
             this.forceReconnectRelay(managed);
             continue;
           }
-          // Если релей не отвечает более 65 сек после последнего ping — считаем сокет «зомби» и переподключаем
           if (
-            managed.lastPingSentAt > 0 &&
+            !timerWasThrottled &&
+            managed.pendingPingSince > 0 &&
+            now - managed.pendingPingSince > RELAY_PING_PROBE_TIMEOUT_MS &&
             managed.lastActivityAt > 0 &&
             now - managed.lastActivityAt > RELAY_ZOMBIE_TIMEOUT_MS
           ) {
@@ -453,6 +480,9 @@ export class NostrSignalingTransport {
           }
           try {
             managed.lastPingSentAt = now;
+            if (timerWasThrottled || managed.pendingPingSince === 0) {
+              managed.pendingPingSince = now;
+            }
             managed.ws.send(
               JSON.stringify([
                 "REQ",
@@ -500,7 +530,7 @@ export class NostrSignalingTransport {
   }
 
   public reconnectDisconnectedRelaysImmediately(): void {
-    if (!this.running) return;
+    if (!this.running || this.isBrowserOffline()) return;
     let reconnectedAny = false;
     let openRelaysCount = 0;
     for (const managed of this.relays.values()) {
@@ -517,7 +547,11 @@ export class NostrSignalingTransport {
         openRelaysCount += 1;
         // Быстрая проверка «живости» и принудительное восстановление подписок после сна/сети
         try {
-          managed.lastPingSentAt = Date.now();
+          const pingNow = Date.now();
+          managed.lastPingSentAt = pingNow;
+          if (managed.pendingPingSince === 0) {
+            managed.pendingPingSince = pingNow;
+          }
           ws.send(
             JSON.stringify([
               "REQ",
@@ -1140,14 +1174,15 @@ export class NostrSignalingTransport {
   public stop(): void {
     this.running = false;
     this.unbindResumeListeners();
-    if (this.keepAliveTimer !== null) {
-      window.clearInterval(this.keepAliveTimer);
-      this.keepAliveTimer = null;
+    if (this.keepAliveTicker !== null) {
+      this.keepAliveTicker.stop();
+      this.keepAliveTicker = null;
     }
-    if (this.beaconTimer !== null) {
-      window.clearInterval(this.beaconTimer);
-      this.beaconTimer = null;
+    if (this.beaconTicker !== null) {
+      this.beaconTicker.stop();
+      this.beaconTicker = null;
     }
+    this.lastKeepAliveTickAt = 0;
     for (const timer of this.startupTimers) {
       window.clearTimeout(timer);
     }
@@ -1247,6 +1282,7 @@ export class NostrSignalingTransport {
       managed.connectedAt = Date.now();
       managed.lastActivityAt = managed.connectedAt;
       managed.lastPingSentAt = 0;
+      managed.pendingPingSince = 0;
 
       this.subscribeOwnInbox(ws);
       this.subscribeFriendStatuses(ws);
@@ -1287,6 +1323,7 @@ export class NostrSignalingTransport {
       if (!this.running || managed.ws !== ws) return;
       if (typeof event.data !== "string") return;
       managed.lastActivityAt = Date.now();
+      managed.pendingPingSince = 0;
       this.handleRelayMessage(event.data, managed);
     };
 
@@ -1328,10 +1365,14 @@ export class NostrSignalingTransport {
     if (this.isBrowserOffline()) {
       return;
     }
-    const delay = Math.min(
-      1_500 * Math.pow(1.7, managed.reconnectAttempts),
-      20_000
-    );
+    const baseDelay =
+      managed.reconnectAttempts === 0
+        ? 350 + Math.random() * 500
+        : Math.min(
+            1_500 * Math.pow(1.7, managed.reconnectAttempts),
+            20_000
+          ) +
+          Math.random() * 600;
     managed.reconnectAttempts += 1;
 
     managed.reconnectTimer = window.setTimeout(() => {
@@ -1339,7 +1380,7 @@ export class NostrSignalingTransport {
       if (this.running && !this.isBrowserOffline()) {
         this.connectRelay(managed);
       }
-    }, Math.round(delay + Math.random() * 600));
+    }, Math.round(baseDelay));
   }
 
   private subscribeOwnInbox(ws: WebSocket): void {
@@ -2042,10 +2083,11 @@ export class NostrSignalingTransport {
   }
 
   private startStatusBeaconLoop(): void {
-    if (this.beaconTimer !== null) {
-      window.clearInterval(this.beaconTimer);
+    if (this.beaconTicker !== null) {
+      this.beaconTicker.stop();
+      this.beaconTicker = null;
     }
-    this.beaconTimer = window.setInterval(() => {
+    this.beaconTicker = startBackgroundInterval(() => {
       if (!this.running || this.getConnectedCount() === 0) return;
       // В режиме «Невидимый» не шлём периодические онлайн-маяки
       if (this.selfStatus === "offline") return;

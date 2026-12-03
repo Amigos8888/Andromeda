@@ -275,18 +275,30 @@ fn stop_system_audio_loopback() -> bool {
 }
 
 #[tauri::command]
-fn check_desktop_clipboard() -> clipboard::ClipboardAvailability {
-    clipboard::check_clipboard_availability()
+async fn check_desktop_clipboard() -> clipboard::ClipboardAvailability {
+    tauri::async_runtime::spawn_blocking(clipboard::check_clipboard_availability)
+        .await
+        .unwrap_or(clipboard::ClipboardAvailability {
+            has_text: false,
+            has_image: false,
+        })
 }
 
 #[tauri::command]
-fn read_desktop_clipboard() -> Result<clipboard::DesktopClipboardContent, String> {
-    clipboard::read_desktop_clipboard()
+async fn read_desktop_clipboard(
+    text_only: Option<bool>,
+) -> Result<clipboard::DesktopClipboardContent, String> {
+    let only_text = text_only.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || clipboard::read_desktop_clipboard(only_text))
+        .await
+        .map_err(|err| format!("Ошибка фонового чтения буфера обмена: {err}"))?
 }
 
 #[tauri::command]
-fn write_desktop_clipboard_text(text: String) -> Result<(), String> {
-    clipboard::write_desktop_clipboard_text(&text)
+async fn write_desktop_clipboard_text(text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || clipboard::write_desktop_clipboard_text(&text))
+        .await
+        .map_err(|err| format!("Ошибка фоновой записи в буфер обмена: {err}"))?
 }
 
 #[tauri::command]
@@ -372,6 +384,10 @@ pub fn run() {
                 ptt::start_ptt_listener(app.handle().clone(), Arc::clone(&hook_state));
                 game_activity::start_game_activity_monitor(app.handle().clone());
                 updater_watch::start_update_watcher(app.handle().clone());
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    performance::disable_webview_background_throttling();
+                });
                 Ok(())
             })
             .on_window_event(move |window, event| {
@@ -390,8 +406,17 @@ pub fn run() {
                             "main-window-visibility",
                             MainWindowVisibilityPayload { obscured: true },
                         );
-                        if !close_state.is_in_call() {
+                        let is_streaming = close_state.is_streaming();
+                        let is_in_call = close_state.is_in_call();
+                        if is_streaming || is_in_call {
+                            std::thread::spawn(move || {
+                                performance::apply_runtime_priority(is_in_call, is_streaming);
+                            });
+                        } else {
                             performance::trim_working_set();
+                            std::thread::spawn(|| {
+                                performance::disable_webview_background_throttling();
+                            });
                         }
                     }
                     WindowEvent::Focused(focused) => {
@@ -403,6 +428,11 @@ pub fn run() {
                             "main-window-visibility",
                             MainWindowVisibilityPayload { obscured },
                         );
+                        if obscured && close_state.is_streaming() {
+                            std::thread::spawn(|| {
+                                performance::apply_runtime_priority(true, true);
+                            });
+                        }
                     }
                     WindowEvent::Resized(_) => {
                         if window.is_minimized().unwrap_or(false) {
@@ -411,10 +441,16 @@ pub fn run() {
                                 "main-window-visibility",
                                 MainWindowVisibilityPayload { obscured: true },
                             );
+                            if close_state.is_streaming() {
+                                std::thread::spawn(|| {
+                                    performance::apply_runtime_priority(true, true);
+                                });
+                            }
                         }
                     }
                     WindowEvent::Destroyed => {
                         let _ = system_audio::stop_system_audio_loopback();
+                        performance::apply_runtime_priority(false, false);
                         overlay::close_overlay_window(window.app_handle());
                         incoming_call::close_incoming_call_window(window.app_handle());
                     }

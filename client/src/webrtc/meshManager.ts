@@ -6,6 +6,7 @@ import { stopNativeSystemAudioTrack } from "../features/video/systemAudioBridge"
 import { nostrSignaling } from "../services/nostrSignaling";
 import {
   DEFAULT_NETWORK_SETTINGS,
+  DEFAULT_STREAM_CONFIG,
   type AudioSettings,
   type ChatMessage,
   type NetworkSettings,
@@ -19,6 +20,10 @@ import type {
   RTCSessionDescriptionPayload,
   SignalScope,
 } from "../types/signaling";
+import {
+  startBackgroundInterval,
+  type BackgroundTicker,
+} from "../utils/backgroundTimer";
 import { audioEngine } from "./audioEngine";
 import { P2PDataChannelSession } from "./dataChannel";
 import {
@@ -30,8 +35,8 @@ import {
   captureScreenStream,
   collectPeerLinkMetrics,
   collectStreamTelemetry,
+  computeEffectiveScreenSenderTargets,
   enforceScreenLockIfDrifted,
-  getDynamicStreamBitrates,
   resolveLockedTargetDimensions,
   type CapturedScreenResult,
   type PeerCandidateType,
@@ -54,8 +59,11 @@ const ICE_RESTART_FAILED_DELAY_MS = 0;
 const ICE_RESTART_DISCONNECTED_DELAY_MS = 2_800;
 const ICE_RESTART_MIN_COOLDOWN_MS = 4_000;
 const MAX_ICE_RESTART_ATTEMPTS = 5;
+const MAX_CALL_RECREATE_ATTEMPTS = 3;
 const NETWORK_CHANGE_SETTLE_MS = 650;
+const RELAY_RECOVERY_DEBOUNCE_MS = 350;
 const POLITE_INITIAL_OFFER_FALLBACK_MS = 1_100;
+const POLITE_RECOVERY_OFFER_FALLBACK_MS = 450;
 const POLITE_DM_OFFER_FALLBACK_MS = 1_500;
 const DM_CONNECT_TIMEOUT_MS = 9_000;
 
@@ -149,6 +157,8 @@ interface ManagedPeer {
   iceRestartGeneration: number;
   iceRestartAttempts: number;
   lastIceRestartAt: number;
+  lastOfferSentAt: number;
+  callRecreateCount: number;
   iceRestartStartedAt: number | null;
   initialOfferFallbackTimer: number | null;
   dmConnectTimeoutTimer: number | null;
@@ -188,12 +198,16 @@ export class WebRtcMeshManager {
 
   private localScreenStream: MediaStream | null = null;
   private localScreenConfig: StreamQualityConfig | null = null;
+  private preferredStreamConfig: StreamQualityConfig = { ...DEFAULT_STREAM_CONFIG };
   private lockedScreenDimensions: { width: number; height: number } | null = null;
   private screenShareStartedAt = 0;
-  private screenWatchdogTimer: number | null = null;
+  private screenWatchdogTicker: BackgroundTicker | null = null;
   private micRecoveryInFlight = false;
   private statsTimer: number | null = null;
   private networkChangeSettleTimer: number | null = null;
+  private relayRecoveryTimer: number | null = null;
+  private pendingOnlineRecovery = false;
+  private lastKnownConnectionType = "";
   private networkCleanupHooks: Array<() => void> = [];
 
   public configure(params: {
@@ -203,6 +217,7 @@ export class WebRtcMeshManager {
     nostrPubkey: string;
     audioSettings: AudioSettings;
     networkSettings: NetworkSettings;
+    streamConfig?: StreamQualityConfig;
     callbacks: MeshManagerCallbacks;
   }): void {
     this.localUserId = params.userId;
@@ -211,7 +226,88 @@ export class WebRtcMeshManager {
     this.localNostrPubkey = params.nostrPubkey;
     this.audioSettings = params.audioSettings;
     this.networkSettings = params.networkSettings;
+    if (params.streamConfig) {
+      this.preferredStreamConfig = { ...params.streamConfig };
+    }
     this.callbacks = params.callbacks;
+  }
+
+  public setStreamQualityConfig(config: StreamQualityConfig): void {
+    this.preferredStreamConfig = { ...config };
+  }
+
+  private resolveEffectiveScreenTargets(isRelay = false) {
+    const cfg = this.localScreenConfig ?? this.preferredStreamConfig;
+    return computeEffectiveScreenSenderTargets(cfg, {
+      isRelay,
+      referenceDimensions: this.lockedScreenDimensions,
+    });
+  }
+
+  private isNetworkReadyForSignaling(): boolean {
+    const online =
+      typeof navigator === "undefined" || navigator.onLine !== false;
+    return online && nostrSignaling.getConnectedCount() > 0;
+  }
+
+  private isCallSignalingOrRecoveringForPeer(peerId: string): boolean {
+    if (!this.activeRoomId) return false;
+    const callPeer = this.callPeers.get(peerKey(peerId));
+    if (!callPeer || callPeer.pc.signalingState === "closed") return false;
+    const ice = callPeer.pc.iceConnectionState;
+    const conn = callPeer.pc.connectionState;
+    const healthy =
+      (ice === "connected" || ice === "completed") &&
+      conn !== "disconnected" &&
+      conn !== "failed" &&
+      conn !== "closed";
+    return (
+      !healthy ||
+      callPeer.makingOffer ||
+      callPeer.pc.signalingState !== "stable" ||
+      callPeer.iceRestartTimer !== null ||
+      callPeer.iceDisconnectedDebounceTimer !== null ||
+      Date.now() - callPeer.lastOfferSentAt < 2_500
+    );
+  }
+
+  public hasDisconnectedCallPeers(): boolean {
+    if (!this.activeRoomId) return false;
+    for (const peer of this.callPeers.values()) {
+      if (peer.pc.signalingState === "closed") continue;
+      const ice = peer.pc.iceConnectionState;
+      const conn = peer.pc.connectionState;
+      const healthy =
+        (ice === "connected" || ice === "completed") &&
+        conn !== "disconnected" &&
+        conn !== "failed" &&
+        conn !== "closed";
+      if (!healthy) return true;
+    }
+    return false;
+  }
+
+  public closeIdleOfflineDmPeers(): void {
+    if (this.activeRoomId) return;
+    for (const [mapKey, dm] of Array.from(this.dmPeers.entries())) {
+      const ice = dm.pc.iceConnectionState;
+      const conn = dm.pc.connectionState;
+      if (
+        ice === "disconnected" ||
+        ice === "failed" ||
+        conn === "disconnected" ||
+        conn === "failed" ||
+        !dm.dataSession?.isOpen()
+      ) {
+        const peerId = dm.peerId;
+        this.teardownPeer(dm);
+        this.dmPeers.delete(mapKey);
+        if (!this.isDmConnected(peerId)) {
+          this.callbacks?.onDmReadyChange(peerId, false);
+          this.callbacks?.onDmStateChange?.(peerId, "idle");
+        }
+      }
+    }
   }
 
   public updateSettings(
@@ -565,7 +661,8 @@ export class WebRtcMeshManager {
 
     const { stream, audioFallback } = await captureScreenStream(config);
     this.localScreenStream = stream;
-    this.localScreenConfig = config;
+    this.localScreenConfig = { ...config };
+    this.preferredStreamConfig = { ...config };
     this.screenShareStartedAt = Date.now();
 
     const videoTrack = stream.getVideoTracks()[0];
@@ -660,7 +757,8 @@ export class WebRtcMeshManager {
 
   private startScreenWatchdog(): void {
     this.stopScreenWatchdog();
-    this.screenWatchdogTimer = window.setInterval(() => {
+    // Web Worker интервал не троттлится WebView2/Chromium при сворачивании главного окна в трей
+    this.screenWatchdogTicker = startBackgroundInterval(() => {
       const stream = this.localScreenStream;
       const cfg = this.localScreenConfig;
       if (!stream || !cfg) {
@@ -679,6 +777,7 @@ export class WebRtcMeshManager {
             {
               rampStage,
               isRelay: peer.lastKnownCandidateType === "relay",
+              referenceDimensions: this.lockedScreenDimensions,
               protectResolutionFloor: peer.screenResolutionFloorProtected,
             }
           );
@@ -688,9 +787,9 @@ export class WebRtcMeshManager {
   }
 
   private stopScreenWatchdog(): void {
-    if (this.screenWatchdogTimer !== null) {
-      window.clearInterval(this.screenWatchdogTimer);
-      this.screenWatchdogTimer = null;
+    if (this.screenWatchdogTicker !== null) {
+      this.screenWatchdogTicker.stop();
+      this.screenWatchdogTicker = null;
     }
   }
 
@@ -699,14 +798,25 @@ export class WebRtcMeshManager {
   }
 
   /**
-   * Применяет смену пресета («Качество»/«Плавность») или частоты (60/30 FPS) на лету
-   * через track.applyConstraints() и sender.setParameters() без пересоздания RTCPeerConnection.
+   * Применяет смену пресета разрешения/FPS/битрейта/кодека на лету:
+   * немедленно обновляет track.applyConstraints(), RTCRtpSender.setParameters()
+   * и пересогласовывает SDP (x-google-min/start/max-bitrate, b=AS) без пересоздания RTCPeerConnection.
    */
   public async updateActiveScreenShareConfig(
     config: StreamQualityConfig
   ): Promise<void> {
-    this.localScreenConfig = config;
+    const prev = this.localScreenConfig;
+    this.localScreenConfig = { ...config };
+    this.preferredStreamConfig = { ...config };
     if (!this.localScreenStream) return;
+
+    const needsSdpUpdate =
+      !prev ||
+      prev.resolution !== config.resolution ||
+      prev.fps !== config.fps ||
+      prev.bitrateMbps !== config.bitrateMbps ||
+      prev.encoder !== config.encoder;
+    const encoderChanged = !prev || prev.encoder !== config.encoder;
 
     const locked = await applyLiveScreenTrackConstraints(
       this.localScreenStream,
@@ -718,15 +828,26 @@ export class WebRtcMeshManager {
 
     for (const peer of this.callPeers.values()) {
       if (peer.screenVideoSender && peer.pc.signalingState !== "closed") {
+        if (encoderChanged) {
+          applyVideoCodecPreferences(
+            peer.pc,
+            peer.screenVideoSender,
+            config.encoder
+          );
+        }
         await applyScreenVideoSenderParameters(peer.screenVideoSender, config, {
           rampStage: this.getCurrentScreenRampStage(),
           isRelay: peer.lastKnownCandidateType === "relay",
+          referenceDimensions: this.lockedScreenDimensions,
           protectResolutionFloor: peer.screenResolutionFloorProtected,
         }).catch((err) => {
           blackBox.logUiActionError("webrtc_apply_screen_params", err, {
             peerId: peer.peerId,
           });
         });
+        if (needsSdpUpdate) {
+          void this.enqueueSignaling(peer, () => this.negotiateOffer(peer));
+        }
       }
     }
   }
@@ -1496,7 +1617,8 @@ export class WebRtcMeshManager {
     peerId: string,
     peerName: string,
     roomId?: string,
-    remoteDeviceId?: string
+    remoteDeviceId?: string,
+    fastRecovery = false
   ): ManagedPeer {
     const iceConfig = this.buildIceConfiguration(false);
     const pc = new RTCPeerConnection(iceConfig);
@@ -1542,6 +1664,8 @@ export class WebRtcMeshManager {
       iceRestartGeneration: 0,
       iceRestartAttempts: 0,
       lastIceRestartAt: 0,
+      lastOfferSentAt: 0,
+      callRecreateCount: 0,
       iceRestartStartedAt: null,
       initialOfferFallbackTimer: null,
       dmConnectTimeoutTimer: null,
@@ -1635,7 +1759,9 @@ export class WebRtcMeshManager {
     } else {
       const fallbackDelay =
         scope === "call"
-          ? POLITE_INITIAL_OFFER_FALLBACK_MS
+          ? fastRecovery
+            ? POLITE_RECOVERY_OFFER_FALLBACK_MS
+            : POLITE_INITIAL_OFFER_FALLBACK_MS
           : POLITE_DM_OFFER_FALLBACK_MS;
       managed.initialOfferFallbackTimer = window.setTimeout(() => {
         managed.initialOfferFallbackTimer = null;
@@ -1673,6 +1799,20 @@ export class WebRtcMeshManager {
       peer.dmConnectTimeoutTimer = null;
       if (peer.pc.signalingState === "closed") return;
       if (peer.dataSession?.isOpen() || this.isDmConnected(peer.peerId)) return;
+      if (!this.isNetworkReadyForSignaling()) {
+        this.teardownPeer(peer);
+        if (peer.dmMapKey) {
+          this.dmPeers.delete(peer.dmMapKey);
+        }
+        this.callbacks?.onDmReadyChange(peer.peerId, false);
+        this.callbacks?.onDmStateChange?.(peer.peerId, "idle");
+        return;
+      }
+      if (this.isCallSignalingOrRecoveringForPeer(peer.peerId)) {
+        // Не мешаем активному восстановлению звонка с этим же пиром — проверим DM позже
+        this.armDmConnectTimeout(peer);
+        return;
+      }
 
       if (!peer.dmRelayFallbackTried) {
         peer.dmRelayFallbackTried = true;
@@ -1841,6 +1981,7 @@ export class WebRtcMeshManager {
           await applyScreenVideoSenderParameters(peer.screenVideoSender, config, {
             rampStage: this.getCurrentScreenRampStage(),
             isRelay: peer.lastKnownCandidateType === "relay",
+            referenceDimensions: this.lockedScreenDimensions,
             protectResolutionFloor: peer.screenResolutionFloorProtected,
           });
         } catch {
@@ -1899,6 +2040,26 @@ export class WebRtcMeshManager {
       peer.initialOfferFallbackTimer = null;
     }
 
+    // Не создаём локальный Offer, пока браузер офлайн или нет подключённых Nostr-релеев:
+    // иначе RTCPeerConnection застрянет в have-local-offer с недоставленным Offer.
+    if (!this.isNetworkReadyForSignaling()) {
+      if (peer.scope === "call") {
+        peer.needsRenegotiation = true;
+        if (iceRestart) {
+          peer.pendingIceRestart = true;
+        }
+      }
+      return;
+    }
+
+    // Исключаем одновременный Offer по DM во время активного согласования/восстановления звонка с тем же peerId
+    if (
+      peer.scope === "dm" &&
+      this.isCallSignalingOrRecoveringForPeer(peer.peerId)
+    ) {
+      return;
+    }
+
     // Если сейчас уже идёт SDP-обмен — ставим в очередь, а не теряем renegotiation.
     // Особый случай при ICE Restart: если предыдущий локальный Offer потерялся в момент обрыва сети
     // (signalingState === "have-local-offer"), безопасно откатываем его, чтобы не заблокировать реконнект.
@@ -1947,21 +2108,19 @@ export class WebRtcMeshManager {
       const offer = await peer.pc.createOffer(
         iceRestart ? { iceRestart: true } : undefined
       );
-      const cbr = getDynamicStreamBitrates(
-        this.localScreenConfig?.resolution ?? "native",
-        this.localScreenConfig?.fps ?? 60
+      const targets = this.resolveEffectiveScreenTargets(
+        peer.lastKnownCandidateType === "relay"
       );
+      const activeCfg = this.localScreenConfig ?? this.preferredStreamConfig;
       const tunedSdp = offer.sdp
         ? tuneSdpForSparta(offer.sdp, {
             opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
-            videoMinBitrateMbps: cbr.minBitrate / 1_000_000,
-            videoStartBitrateMbps: cbr.startBitrate / 1_000_000,
-            videoMaxBitrateMbps: Math.max(
-              cbr.maxBitrate / 1_000_000,
-              this.localScreenConfig?.bitrateMbps ?? cbr.maxBitrate / 1_000_000
-            ),
+            videoMinBitrateMbps: targets.minBitrate / 1_000_000,
+            videoStartBitrateMbps: targets.startBitrate / 1_000_000,
+            videoMaxBitrateMbps: targets.maxBitrate / 1_000_000,
             preferHardwareVideoCodecs: true,
-            videoEncoderPreference: this.localScreenConfig?.encoder ?? "auto",
+            videoEncoderPreference: activeCfg.encoder,
+            keepHighReceiveCeiling: !this.localScreenStream,
           })
         : "";
 
@@ -1972,11 +2131,14 @@ export class WebRtcMeshManager {
           `[WebRTC][${peer.peerId}] Fallback на оригинальный SDP offer:`,
           sdpErr
         );
+        blackBox.logUiActionError("webrtc_set_local_offer_sdp", sdpErr, {
+          peerId: peer.peerId,
+        });
         await peer.pc.setLocalDescription(offer);
       }
 
       if (peer.pc.localDescription?.sdp) {
-        nostrSignaling.sendDirect(
+        const sent = nostrSignaling.sendDirect(
           peer.peerId,
           {
             type: "rtc_offer",
@@ -1990,6 +2152,26 @@ export class WebRtcMeshManager {
           undefined,
           peer.remoteDeviceId
         );
+        if (sent) {
+          peer.lastOfferSentAt = Date.now();
+        } else {
+          // Ни один релей не принял Offer — откатываем localDescription, чтобы не остаться в have-local-offer
+          if (
+            (peer.pc.signalingState as RTCSignalingState) === "have-local-offer"
+          ) {
+            try {
+              await peer.pc.setLocalDescription({ type: "rollback" });
+            } catch {
+              // Откат не удался — исправим при восстановлении релеев
+            }
+          }
+          if (peer.scope === "call") {
+            peer.needsRenegotiation = true;
+            if (iceRestart) {
+              peer.pendingIceRestart = true;
+            }
+          }
+        }
       }
     } catch (err) {
       console.warn(
@@ -1998,7 +2180,11 @@ export class WebRtcMeshManager {
       );
     } finally {
       peer.makingOffer = false;
-      if (peer.needsRenegotiation && peer.pc.signalingState === "stable") {
+      if (
+        peer.needsRenegotiation &&
+        peer.pc.signalingState === "stable" &&
+        this.isNetworkReadyForSignaling()
+      ) {
         const nextRestart = peer.pendingIceRestart;
         peer.needsRenegotiation = false;
         peer.pendingIceRestart = false;
@@ -2046,19 +2232,21 @@ export class WebRtcMeshManager {
 
       peer.isSettingRemoteDescription = true;
 
-      const cbrRemote = getDynamicStreamBitrates(
-        this.localScreenConfig?.resolution ?? "native",
-        this.localScreenConfig?.fps ?? 60
+      const targets = this.resolveEffectiveScreenTargets(
+        peer.lastKnownCandidateType === "relay"
       );
+      const activeCfg = this.localScreenConfig ?? this.preferredStreamConfig;
+      const isRemoteAnswerForLocalSender =
+        description.type === "answer" && Boolean(this.localScreenStream);
+
       const tunedRemoteSdp = tuneSdpForSparta(description.sdp, {
         opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
-        videoMinBitrateMbps: cbrRemote.minBitrate / 1_000_000,
-        videoStartBitrateMbps: cbrRemote.startBitrate / 1_000_000,
-        videoMaxBitrateMbps: Math.max(
-          cbrRemote.maxBitrate / 1_000_000,
-          this.localScreenConfig?.bitrateMbps ?? cbrRemote.maxBitrate / 1_000_000
-        ),
+        videoMinBitrateMbps: targets.minBitrate / 1_000_000,
+        videoStartBitrateMbps: targets.startBitrate / 1_000_000,
+        videoMaxBitrateMbps: targets.maxBitrate / 1_000_000,
         preferHardwareVideoCodecs: true,
+        videoEncoderPreference: activeCfg.encoder,
+        keepHighReceiveCeiling: !isRemoteAnswerForLocalSender,
       });
 
       try {
@@ -2071,6 +2259,10 @@ export class WebRtcMeshManager {
           `[WebRTC][${peer.peerId}] Fallback на оригинальный удаленный SDP:`,
           remoteErr
         );
+        blackBox.logUiActionError("webrtc_set_remote_sdp", remoteErr, {
+          peerId: peer.peerId,
+          type: description.type,
+        });
         await peer.pc.setRemoteDescription({
           type: description.type,
           sdp: description.sdp,
@@ -2101,20 +2293,15 @@ export class WebRtcMeshManager {
         this.ensureLocalAudioTrackAttached(peer);
 
         const answer = await peer.pc.createAnswer();
-        const cbrAns = getDynamicStreamBitrates(
-          this.localScreenConfig?.resolution ?? "native",
-          this.localScreenConfig?.fps ?? 60
-        );
         const tunedAnswer = answer.sdp
           ? tuneSdpForSparta(answer.sdp, {
               opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
-              videoMinBitrateMbps: cbrAns.minBitrate / 1_000_000,
-              videoStartBitrateMbps: cbrAns.startBitrate / 1_000_000,
-              videoMaxBitrateMbps: Math.max(
-                cbrAns.maxBitrate / 1_000_000,
-                this.localScreenConfig?.bitrateMbps ?? cbrAns.maxBitrate / 1_000_000
-              ),
+              videoMinBitrateMbps: targets.minBitrate / 1_000_000,
+              videoStartBitrateMbps: targets.startBitrate / 1_000_000,
+              videoMaxBitrateMbps: targets.maxBitrate / 1_000_000,
               preferHardwareVideoCodecs: true,
+              videoEncoderPreference: activeCfg.encoder,
+              keepHighReceiveCeiling: !this.localScreenStream,
             })
           : "";
 
@@ -2128,6 +2315,9 @@ export class WebRtcMeshManager {
             `[WebRTC][${peer.peerId}] Fallback на оригинальный SDP answer:`,
             ansErr
           );
+          blackBox.logUiActionError("webrtc_set_local_answer_sdp", ansErr, {
+            peerId: peer.peerId,
+          });
           await peer.pc.setLocalDescription(answer);
         }
 
@@ -2163,13 +2353,18 @@ export class WebRtcMeshManager {
           {
             rampStage: this.getCurrentScreenRampStage(),
             isRelay: peer.lastKnownCandidateType === "relay",
+            referenceDimensions: this.lockedScreenDimensions,
             protectResolutionFloor: peer.screenResolutionFloorProtected,
           }
         );
       }
 
       // Если во время обмена SDP накопилось новое согласование (например, старт стрима) — запускаем
-      if (peer.needsRenegotiation && peer.pc.signalingState === "stable") {
+      if (
+        peer.needsRenegotiation &&
+        peer.pc.signalingState === "stable" &&
+        this.isNetworkReadyForSignaling()
+      ) {
         const nextRestart = peer.pendingIceRestart;
         peer.needsRenegotiation = false;
         peer.pendingIceRestart = false;
@@ -2268,25 +2463,226 @@ export class WebRtcMeshManager {
     }
   }
 
+  public handleSignalingRelaysRecovered(): void {
+    if (!this.activeRoomId || !this.hasDisconnectedCallPeers()) return;
+    if (this.relayRecoveryTimer !== null) {
+      window.clearTimeout(this.relayRecoveryTimer);
+    }
+    this.relayRecoveryTimer = window.setTimeout(() => {
+      this.relayRecoveryTimer = null;
+      if (!this.activeRoomId) return;
+      this.recoverActiveCallPeers("relays_recovered");
+    }, RELAY_RECOVERY_DEBOUNCE_MS);
+  }
+
+  private recreateCallPeerConnection(peer: ManagedPeer, reason: string): void {
+    if (
+      peer.scope !== "call" ||
+      !this.activeRoomId ||
+      peer.roomId !== this.activeRoomId
+    ) {
+      return;
+    }
+
+    const { peerId, peerName, roomId, remoteDeviceId } = peer;
+    const nextRecreateCount = peer.callRecreateCount + 1;
+    const prevIceState = peer.pc.iceConnectionState;
+    const prevSignalingState = peer.pc.signalingState;
+
+    if (nextRecreateCount > MAX_CALL_RECREATE_ATTEMPTS) {
+      blackBox.logEvent(
+        "WEBRTC_ICE_RESTART_EXHAUSTED",
+        {
+          peerId,
+          scope: "call",
+          attempts: peer.iceRestartAttempts,
+          recreateAttempts: peer.callRecreateCount,
+          iceState: prevIceState,
+          connectionState: peer.pc.connectionState,
+          reason,
+        },
+        true
+      );
+      this.callbacks?.onPeerMetaChange(peerId, {
+        state: "failed",
+        rttMs: 0,
+        transportType: "unknown",
+      });
+      return;
+    }
+
+    blackBox.logEvent(
+      "WEBRTC_CALL_PEER_RECREATED",
+      {
+        peerId,
+        reason,
+        recreateAttempt: nextRecreateCount,
+        maxRecreateAttempts: MAX_CALL_RECREATE_ATTEMPTS,
+        prevIceState,
+        prevSignalingState,
+      },
+      true
+    );
+
+    this.callbacks?.onPeerMetaChange(peerId, {
+      state: "reconnecting",
+      rttMs: 0,
+      transportType: "unknown",
+    });
+
+    const key = peerKey(peerId);
+    this.teardownPeer(peer);
+    if (this.callPeers.get(key) === peer) {
+      this.callPeers.delete(key);
+    }
+
+    const fresh = this.createPeerConnection(
+      "call",
+      peerId,
+      peerName,
+      roomId,
+      remoteDeviceId,
+      true
+    );
+    fresh.callRecreateCount = nextRecreateCount;
+    fresh.iceRestartStartedAt = Date.now();
+  }
+
+  private recoverActiveCallPeers(
+    trigger: "online" | "connection_change" | "relays_recovered"
+  ): void {
+    if (!this.activeRoomId || this.callPeers.size === 0) return;
+
+    // Если сеть ещё не поднялась или ни один Nostr-релей ещё не подключён — ждём события
+    // relays_recovered (не тратя попытки впустую и не уводя pc в have-local-offer).
+    if (!this.isNetworkReadyForSignaling()) {
+      if (trigger === "online" && this.relayRecoveryTimer === null) {
+        this.relayRecoveryTimer = window.setTimeout(() => {
+          this.relayRecoveryTimer = null;
+          if (this.activeRoomId && this.isNetworkReadyForSignaling()) {
+            this.recoverActiveCallPeers("relays_recovered");
+          }
+        }, 1_200);
+      }
+      return;
+    }
+
+    const conn = getNetworkConnection();
+    const connType = conn?.type ?? "unknown";
+    const isFreshNetworkRestore =
+      trigger === "online" || trigger === "relays_recovered";
+
+    for (const peer of Array.from(this.callPeers.values())) {
+      if (peer.pc.signalingState === "closed") continue;
+
+      const wasExhausted = peer.iceRestartAttempts >= MAX_ICE_RESTART_ATTEMPTS;
+      if (isFreshNetworkRestore) {
+        peer.iceRestartAttempts = 0;
+        peer.callRecreateCount = 0;
+      }
+
+      const ice = peer.pc.iceConnectionState;
+      const connState = peer.pc.connectionState;
+      const sigState = peer.pc.signalingState;
+      const isHealthy =
+        (ice === "connected" || ice === "completed") &&
+        connState !== "disconnected" &&
+        connState !== "failed" &&
+        connState !== "closed" &&
+        sigState === "stable";
+
+      // Игнорируем шумные колебания effectiveType (3g <-> 4g), когда тип интерфейса неизвестен, а звонок стабилен
+      if (
+        trigger === "connection_change" &&
+        isHealthy &&
+        (connType === "unknown" || connType === this.lastKnownConnectionType)
+      ) {
+        continue;
+      }
+      if (isHealthy && !trigger.startsWith("connection")) {
+        continue;
+      }
+
+      const stuckLocalOffer =
+        sigState === "have-local-offer" &&
+        !peer.makingOffer &&
+        Date.now() - peer.lastOfferSentAt > 4_000;
+
+      if (
+        isFreshNetworkRestore &&
+        (wasExhausted ||
+          ice === "failed" ||
+          connState === "failed" ||
+          stuckLocalOffer)
+      ) {
+        this.recreateCallPeerConnection(
+          peer,
+          `${trigger}_${wasExhausted ? "exhausted" : ice}_${sigState}`
+        );
+        continue;
+      }
+
+      const needsRestart =
+        !isHealthy ||
+        (trigger === "connection_change" &&
+          connType !== "unknown" &&
+          connType !== this.lastKnownConnectionType);
+
+      if (needsRestart) {
+        this.scheduleIceRestart(
+          peer,
+          0,
+          trigger,
+          true,
+          isFreshNetworkRestore
+        );
+      }
+    }
+  }
+
   private installNetworkRecoveryListeners(): void {
     this.removeNetworkRecoveryListeners();
     if (typeof window === "undefined") return;
 
+    this.lastKnownConnectionType = getNetworkConnection()?.type ?? "";
+
     const handleNetworkShift = (trigger: "online" | "connection_change") => {
       if (!this.activeRoomId || this.callPeers.size === 0) return;
 
+      const isOnline =
+        typeof navigator === "undefined" || navigator.onLine !== false;
+      if (trigger === "connection_change" && !isOnline) {
+        return;
+      }
+
+      // Sticky-флаг: если сработало online, последовавшее через 8 мс событие connection_change
+      // НИКОГДА не должно затирать причину online и блокировать сброс счётчика попыток.
+      if (trigger === "online") {
+        this.pendingOnlineRecovery = true;
+      }
+
       const conn = getNetworkConnection();
+      const nextConnType = conn?.type ?? "unknown";
       blackBox.logEvent(
         "WEBRTC_NETWORK_CHANGE",
         {
           trigger,
-          onLine: typeof navigator !== "undefined" ? navigator.onLine : true,
-          connectionType: conn?.type ?? "unknown",
+          onLine: isOnline,
+          connectionType: nextConnType,
           effectiveType: conn?.effectiveType ?? "unknown",
           peersCount: this.callPeers.size,
         },
         false
       );
+
+      if (
+        trigger === "connection_change" &&
+        !this.pendingOnlineRecovery &&
+        nextConnType === "unknown" &&
+        !this.hasDisconnectedCallPeers()
+      ) {
+        return;
+      }
 
       if (this.networkChangeSettleTimer !== null) {
         window.clearTimeout(this.networkChangeSettleTimer);
@@ -2294,31 +2690,12 @@ export class WebRtcMeshManager {
 
       this.networkChangeSettleTimer = window.setTimeout(() => {
         this.networkChangeSettleTimer = null;
+        const effectiveTrigger: "online" | "connection_change" =
+          this.pendingOnlineRecovery ? "online" : "connection_change";
+        this.pendingOnlineRecovery = false;
         if (!this.activeRoomId) return;
-
-        for (const peer of this.callPeers.values()) {
-          if (peer.pc.signalingState === "closed") continue;
-
-          // При возврате интернета сбрасываем лимит исчерпанных попыток, чтобы дать свежие 5 попыток
-          if (trigger === "online" && peer.iceRestartAttempts >= MAX_ICE_RESTART_ATTEMPTS) {
-            peer.iceRestartAttempts = 0;
-          }
-
-          const ice = peer.pc.iceConnectionState;
-          const connState = peer.pc.connectionState;
-          const needsRestart =
-            ice === "disconnected" ||
-            ice === "failed" ||
-            ice === "checking" ||
-            connState === "disconnected" ||
-            connState === "failed" ||
-            connState === "connecting" ||
-            trigger === "connection_change";
-
-          if (needsRestart) {
-            this.scheduleIceRestart(peer, 0, trigger, true);
-          }
-        }
+        this.recoverActiveCallPeers(effectiveTrigger);
+        this.lastKnownConnectionType = getNetworkConnection()?.type ?? "";
       }, NETWORK_CHANGE_SETTLE_MS);
     };
 
@@ -2326,6 +2703,17 @@ export class WebRtcMeshManager {
     window.addEventListener("online", onOnline);
     this.networkCleanupHooks.push(() =>
       window.removeEventListener("online", onOnline)
+    );
+
+    const onOffline = () => {
+      for (const dm of this.dmPeers.values()) {
+        this.clearIceRestartTimers(dm);
+      }
+      this.closeIdleOfflineDmPeers();
+    };
+    window.addEventListener("offline", onOffline);
+    this.networkCleanupHooks.push(() =>
+      window.removeEventListener("offline", onOffline)
     );
 
     const netConn = getNetworkConnection();
@@ -2343,6 +2731,11 @@ export class WebRtcMeshManager {
       window.clearTimeout(this.networkChangeSettleTimer);
       this.networkChangeSettleTimer = null;
     }
+    if (this.relayRecoveryTimer !== null) {
+      window.clearTimeout(this.relayRecoveryTimer);
+      this.relayRecoveryTimer = null;
+    }
+    this.pendingOnlineRecovery = false;
     for (const fn of this.networkCleanupHooks) {
       fn();
     }
@@ -2388,11 +2781,49 @@ export class WebRtcMeshManager {
     peer: ManagedPeer,
     requestedDelayMs: number,
     reason: string,
-    forceReschedule = false
+    forceReschedule = false,
+    bypassCooldown = false
   ): void {
     if (peer.pc.signalingState === "closed") return;
     if (peer.scope === "call" && !this.activeRoomId) return;
-    if (peer.iceRestartAttempts >= MAX_ICE_RESTART_ATTEMPTS) return;
+
+    // Разделение DM и Call:
+    // 1) При офлайне или без релеев DM-канал не крутит пустые ICE-рестарты.
+    // 2) Если к этому же peerId идёт согласование/восстановление звонка, DM уступает дорогу без гонки.
+    if (peer.scope === "dm") {
+      if (!this.isNetworkReadyForSignaling()) {
+        this.clearIceRestartTimers(peer);
+        if (!this.activeRoomId) {
+          this.closeIdleOfflineDmPeers();
+        }
+        return;
+      }
+      if (this.isCallSignalingOrRecoveringForPeer(peer.peerId)) {
+        this.clearIceRestartTimers(peer);
+        peer.iceRestartTimer = window.setTimeout(() => {
+          peer.iceRestartTimer = null;
+          if (peer.pc.signalingState === "closed") return;
+          if (
+            peer.pc.iceConnectionState !== "connected" &&
+            peer.pc.iceConnectionState !== "completed"
+          ) {
+            this.scheduleIceRestart(peer, 0, "dm_deferred_after_call", false);
+          }
+        }, 5_000);
+        return;
+      }
+    }
+
+    if (peer.iceRestartAttempts >= MAX_ICE_RESTART_ATTEMPTS) {
+      if (
+        peer.scope === "call" &&
+        this.isNetworkReadyForSignaling() &&
+        peer.callRecreateCount < MAX_CALL_RECREATE_ATTEMPTS
+      ) {
+        this.recreateCallPeerConnection(peer, `attempts_exhausted_${reason}`);
+      }
+      return;
+    }
 
     const currentIce = peer.pc.iceConnectionState;
     if (
@@ -2411,12 +2842,12 @@ export class WebRtcMeshManager {
 
     const generation = ++peer.iceRestartGeneration;
 
-    // Защита от шторма реконнектов: не чаще одного ICE restart раз в 4 секунды на одного пира
+    // Защита от шторма реконнектов: не чаще одного ICE restart раз в 4 секунды на одного пира,
+    // но при свежем возврате интернета/релеев (bypassCooldown) запускаем мгновенно.
     const elapsedSinceLast = Date.now() - peer.lastIceRestartAt;
-    const cooldownRemaining = Math.max(
-      0,
-      ICE_RESTART_MIN_COOLDOWN_MS - elapsedSinceLast
-    );
+    const cooldownRemaining = bypassCooldown
+      ? 0
+      : Math.max(0, ICE_RESTART_MIN_COOLDOWN_MS - elapsedSinceLast);
     const effectiveDelay = Math.max(requestedDelayMs, cooldownRemaining);
 
     peer.iceRestartTimer = window.setTimeout(() => {
@@ -2434,7 +2865,35 @@ export class WebRtcMeshManager {
       if (isIceConnected && reason !== "connection_change") {
         this.clearIceRestartTimers(peer);
         peer.iceRestartAttempts = 0;
+        peer.callRecreateCount = 0;
         peer.iceRestartStartedAt = null;
+        return;
+      }
+
+      // Не сжигаем попытки ICE-рестарта, пока нет сети или подключённых Nostr-релеев
+      if (!this.isNetworkReadyForSignaling()) {
+        if (peer.scope === "dm") {
+          this.clearIceRestartTimers(peer);
+          if (!this.activeRoomId) {
+            this.closeIdleOfflineDmPeers();
+          }
+          return;
+        }
+        this.callbacks?.onPeerMetaChange(peer.peerId, {
+          state: "reconnecting",
+          rttMs: 0,
+          transportType: "unknown",
+        });
+        // Мягкий повтор проверки на случай, если сеть вернулась без события window.online
+        this.scheduleIceRestart(peer, ICE_RESTART_MIN_COOLDOWN_MS, "waiting_network", false);
+        return;
+      }
+
+      if (
+        peer.scope === "dm" &&
+        this.isCallSignalingOrRecoveringForPeer(peer.peerId)
+      ) {
+        this.scheduleIceRestart(peer, 5_000, "dm_deferred_after_call", false);
         return;
       }
 
@@ -2445,6 +2904,7 @@ export class WebRtcMeshManager {
             (iceState === "disconnected" ||
               iceState === "failed" ||
               iceState === "checking" ||
+              iceState === "new" ||
               connState === "disconnected" ||
               connState === "failed" ||
               connState === "connecting");
@@ -2452,23 +2912,20 @@ export class WebRtcMeshManager {
       if (!allowRestart) return;
 
       if (peer.iceRestartAttempts >= MAX_ICE_RESTART_ATTEMPTS) {
-        blackBox.logEvent(
-          "WEBRTC_ICE_RESTART_EXHAUSTED",
-          {
-            peerId: peer.peerId,
-            scope: peer.scope,
-            attempts: peer.iceRestartAttempts,
-            iceState,
-            connectionState: connState,
-          },
-          true
-        );
         if (peer.scope === "call") {
-          this.callbacks?.onPeerMetaChange(peer.peerId, {
-            state: "failed",
-            rttMs: 0,
-            transportType: "unknown",
-          });
+          this.recreateCallPeerConnection(peer, `max_attempts_${reason}`);
+        } else {
+          // Тихо закрываем повисший DM-пир вместо спама WEBRTC_ICE_RESTART_EXHAUSTED
+          const targetId = peer.peerId;
+          const mapKey = peer.dmMapKey;
+          this.teardownPeer(peer);
+          if (mapKey) {
+            this.dmPeers.delete(mapKey);
+          }
+          if (!this.isDmConnected(targetId)) {
+            this.callbacks?.onDmReadyChange(targetId, false);
+            this.callbacks?.onDmStateChange?.(targetId, "idle");
+          }
         }
         return;
       }
@@ -2507,8 +2964,8 @@ export class WebRtcMeshManager {
         const nextDelay = computeIceRestartBackoffMs(peer.iceRestartAttempts);
         this.scheduleIceRestart(peer, nextDelay, "exponential_retry", false);
       } else {
-        // Финальная проверка исхода 5-й попытки с привязкой к generation, чтобы старый таймер
-        // НИКОГДА не выстрелил после WEBRTC_ICE_RESTART_RECOVERED
+        // Финальная проверка исхода 5-й попытки: при активном звонке и рабочей сети
+        // эскалируем к полному пересозданию RTCPeerConnection вместо вечного зависания.
         const finalCheckDelay = computeIceRestartBackoffMs(
           MAX_ICE_RESTART_ATTEMPTS
         );
@@ -2522,27 +2979,33 @@ export class WebRtcMeshManager {
           const finalConn = peer.pc.connectionState;
           if (finalIce === "connected" || finalIce === "completed") {
             peer.iceRestartAttempts = 0;
+            peer.callRecreateCount = 0;
             peer.iceRestartStartedAt = null;
             return;
           }
           if (finalConn !== "connected") {
-            blackBox.logEvent(
-              "WEBRTC_ICE_RESTART_EXHAUSTED",
-              {
-                peerId: peer.peerId,
-                scope: peer.scope,
-                attempts: peer.iceRestartAttempts,
-                iceState: finalIce,
-                connectionState: finalConn,
-              },
-              true
-            );
             if (peer.scope === "call") {
-              this.callbacks?.onPeerMetaChange(peer.peerId, {
-                state: "failed",
-                rttMs: 0,
-                transportType: "unknown",
-              });
+              if (this.isNetworkReadyForSignaling()) {
+                this.recreateCallPeerConnection(peer, "ice_restart_escalated");
+              } else {
+                // Ждём возврата сети/релеев — recoverActiveCallPeers сбросит попытки и поднимет звонок
+                this.callbacks?.onPeerMetaChange(peer.peerId, {
+                  state: "reconnecting",
+                  rttMs: 0,
+                  transportType: "unknown",
+                });
+              }
+            } else {
+              const targetId = peer.peerId;
+              const mapKey = peer.dmMapKey;
+              this.teardownPeer(peer);
+              if (mapKey) {
+                this.dmPeers.delete(mapKey);
+              }
+              if (!this.isDmConnected(targetId)) {
+                this.callbacks?.onDmReadyChange(targetId, false);
+                this.callbacks?.onDmStateChange?.(targetId, "idle");
+              }
             }
           }
         }, finalCheckDelay);
@@ -2569,7 +3032,9 @@ export class WebRtcMeshManager {
       this.clearIceRestartTimers(peer);
 
       const wasRecovering =
-        peer.iceRestartStartedAt !== null || peer.iceRestartAttempts > 0;
+        peer.iceRestartStartedAt !== null ||
+        peer.iceRestartAttempts > 0 ||
+        peer.callRecreateCount > 0;
       const attemptsUsed = peer.iceRestartAttempts;
       const durationMs =
         peer.iceRestartStartedAt !== null
@@ -2577,6 +3042,7 @@ export class WebRtcMeshManager {
           : 0;
 
       peer.iceRestartAttempts = 0;
+      peer.callRecreateCount = 0;
       peer.iceRestartStartedAt = null;
 
       if (wasRecovering) {
@@ -2606,6 +3072,16 @@ export class WebRtcMeshManager {
         window.clearTimeout(peer.iceDisconnectedDebounceTimer);
         peer.iceDisconnectedDebounceTimer = null;
       }
+
+      // Для idle DM в офлайне не спамим ошибками — тихо сбрасываем, при открытии чата создастся заново
+      if (peer.scope === "dm" && !this.isNetworkReadyForSignaling()) {
+        this.clearIceRestartTimers(peer);
+        if (!this.activeRoomId) {
+          this.closeIdleOfflineDmPeers();
+        }
+        return;
+      }
+
       blackBox.logEvent(
         "WEBRTC_ICE_FAILED",
         {
@@ -2619,10 +3095,7 @@ export class WebRtcMeshManager {
       );
       if (peer.scope === "call") {
         this.callbacks?.onPeerMetaChange(peer.peerId, {
-          state:
-            peer.iceRestartAttempts >= MAX_ICE_RESTART_ATTEMPTS
-              ? "failed"
-              : "reconnecting",
+          state: "reconnecting",
           rttMs: 0,
           transportType: "unknown",
         });
@@ -2638,6 +3111,14 @@ export class WebRtcMeshManager {
     }
 
     if (iceState === "disconnected" || connState === "disconnected") {
+      if (peer.scope === "dm" && !this.isNetworkReadyForSignaling()) {
+        this.clearIceRestartTimers(peer);
+        if (!this.activeRoomId) {
+          this.closeIdleOfflineDmPeers();
+        }
+        return;
+      }
+
       // Debounce 2.8 сек на кратковременный disconnected: WebRTC часто восстанавливает маршрут
       // самостоятельно без создания нового offer/answer и без всплесков RTT
       if (
@@ -2664,6 +3145,13 @@ export class WebRtcMeshManager {
           curConn !== "disconnected" &&
           curConn !== "failed"
         ) {
+          return;
+        }
+
+        if (peer.scope === "dm" && !this.isNetworkReadyForSignaling()) {
+          if (!this.activeRoomId) {
+            this.closeIdleOfflineDmPeers();
+          }
           return;
         }
 

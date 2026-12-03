@@ -89,10 +89,13 @@ export function StreamConfigModal() {
   const resolutionOptions = getResolutionOptions(screenSize, config.fps);
   const dynamicBitrates = getDynamicStreamBitrates(
     config.resolution,
-    config.fps
+    config.fps,
+    screenSize
   );
   const minBitrateMbps =
     Math.round((dynamicBitrates.minBitrate / 1_000_000) * 10) / 10;
+  const maxBitrateMbps =
+    Math.round((dynamicBitrates.maxBitrate / 1_000_000) * 10) / 10;
   const selectedEncoderMeta =
     STREAM_ENCODER_OPTIONS.find((opt) => opt.id === config.encoder) ??
     STREAM_ENCODER_OPTIONS[0];
@@ -328,27 +331,30 @@ export function StreamConfigModal() {
           <div>
             <div className="mb-2 flex items-center justify-between text-xs">
               <span className="font-medium text-zinc-300">
-                Фиксатор битрейта CBR-Lock (min {minBitrateMbps} Мбит/с)
+                Битрейт пресета ({minBitrateMbps}–{maxBitrateMbps} Мбит/с)
               </span>
               <span className="font-mono font-semibold text-[#3b82f6]">
-                {config.bitrateMbps} Мбит/с
+                {maxBitrateMbps} Мбит/с
               </span>
             </div>
             <input
               type="range"
               min={minBitrateMbps}
-              max={35}
+              max={maxBitrateMbps}
               step={0.5}
-              value={Math.max(minBitrateMbps, config.bitrateMbps)}
+              value={Math.max(
+                minBitrateMbps,
+                Math.min(maxBitrateMbps, config.bitrateMbps)
+              )}
               onChange={(e) =>
                 setConfig({ ...config, bitrateMbps: Number(e.target.value) })
               }
               className="sparta-range w-full"
             />
             <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
-              <span>15 Mbps (720p / 30 FPS)</span>
-              <span>25 Mbps (1080p / Native 60 FPS)</span>
-              <span>35 Mbps (Макс)</span>
+              <span>8 Mbps (720p/60)</span>
+              <span>15 Mbps (1080p/60)</span>
+              <span>20 Mbps (2K/60)</span>
             </div>
           </div>
 

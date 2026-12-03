@@ -923,6 +923,7 @@ export function configureMeshForProfile(
     nostrPubkey: profile.nostrPubkey,
     audioSettings: get().audioSettings,
     networkSettings: get().networkSettings,
+    streamConfig: get().streamConfig,
     callbacks: {
       onPeerMetaChange: (peerId, meta) => {
         const key = normKey(peerId);

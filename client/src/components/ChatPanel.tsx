@@ -488,13 +488,19 @@ const ChatComposerForm = memo(function ChatComposerForm({
     if (!snapshot || !snapshot.canPaste) return;
 
     try {
+      // Отдаём 1 кадр закрытию меню перед асинхронным чтением буфера обмена, исключая UI_LAG фриз
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       const payload = await readClipboardForChatPaste("chat_input_paste");
       if (payload.kind === "image") {
         onSendFile(payload.file);
         return;
       }
       if (payload.kind === "text" && payload.text.length > 0) {
-        const normalized = payload.text.replace(/\r?\n/g, " ");
+        const capped =
+          payload.text.length > 16_384
+            ? payload.text.slice(0, 16_384)
+            : payload.text;
+        const normalized = capped.replace(/\r?\n/g, " ");
         const start = Math.max(0, Math.min(snapshot.selStart, draft.length));
         const end = Math.max(start, Math.min(snapshot.selEnd, draft.length));
         const nextDraft = `${draft.slice(0, start)}${normalized}${draft.slice(end)}`;
@@ -526,6 +532,7 @@ const ChatComposerForm = memo(function ChatComposerForm({
     if (!snapshot || !snapshot.hasSelection) return;
     try {
       const selected = draft.slice(snapshot.selStart, snapshot.selEnd);
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       if (selected) {
         const res = await writeClipboardText(selected, "chat_input_copy");
         if (!res.ok) {
@@ -548,6 +555,7 @@ const ChatComposerForm = memo(function ChatComposerForm({
       const end = Math.max(start, Math.min(snapshot.selEnd, draft.length));
       const selected = draft.slice(start, end);
       if (!selected) return;
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       const res = await writeClipboardText(selected, "chat_input_cut");
       if (!res.ok) {
         onNotify("Не удалось вырезать текст в буфер обмена", "error");

@@ -267,7 +267,7 @@ mod win_clipboard {
         }
     }
 
-    pub fn read_desktop_clipboard() -> Result<DesktopClipboardContent, String> {
+    pub fn read_desktop_clipboard(text_only: bool) -> Result<DesktopClipboardContent, String> {
         let _guard = open_clipboard_with_retry()?;
         let mut last_read_error: Option<String> = None;
 
@@ -280,6 +280,24 @@ mod win_clipboard {
                 None
             }
         };
+
+        // Для текстовых полей (DesktopInputContextMenu, вход по nsec, добавление друзей)
+        // никогда не читаем и не кодируем в base64 многомегабайтные скриншоты CF_DIB / PNG.
+        if text_only {
+            if let Some(text) = text_opt {
+                return Ok(DesktopClipboardContent {
+                    kind: "text".to_string(),
+                    text: Some(text),
+                    image_base64: None,
+                    mime_type: None,
+                    file_name: None,
+                });
+            }
+            if let Some(err) = last_read_error {
+                return Err(err);
+            }
+            return Ok(DesktopClipboardContent::empty());
+        }
 
         // 1. Оригинальный PNG (браузеры, Discord, Telegram, графические редакторы)
         let png_fmt = png_clipboard_format();
@@ -413,14 +431,15 @@ pub fn check_clipboard_availability() -> ClipboardAvailability {
     }
 }
 
-pub fn read_desktop_clipboard() -> Result<DesktopClipboardContent, String> {
+pub fn read_desktop_clipboard(text_only: bool) -> Result<DesktopClipboardContent, String> {
     #[cfg(all(windows, not(target_os = "android")))]
     {
-        win_clipboard::read_desktop_clipboard()
+        win_clipboard::read_desktop_clipboard(text_only)
     }
 
     #[cfg(not(all(windows, not(target_os = "android"))))]
     {
+        let _ = text_only;
         Ok(DesktopClipboardContent::empty())
     }
 }

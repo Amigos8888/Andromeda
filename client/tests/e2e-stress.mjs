@@ -471,10 +471,11 @@ const report = {
   checks: [],
   findings: [],
   webrtcStats: {},
+  presetGridStats: {},
   monkeyStats: {},
-  consoleErrors: { A: [], B: [] },
-  pageErrors: { A: [], B: [] },
-  unhandledRejections: { A: [], B: [] },
+  consoleErrors: { A: [], B: [], M: [] },
+  pageErrors: { A: [], B: [], M: [] },
+  unhandledRejections: { A: [], B: [], M: [] },
   blackBoxLogs: { A: [], B: [] },
   screenshots: [],
 };
@@ -495,9 +496,20 @@ async function takeShot(page, filename) {
   report.screenshots.push(filename);
 }
 
-async function setupClientPage(browser, label, appUrl, relayUrls) {
+async function setupClientPage(
+  browser,
+  label,
+  appUrl,
+  relayUrls,
+  options = {}
+) {
+  const viewport = options.viewport || { width: 1366, height: 820 };
+  const screen = options.screen || { width: 2560, height: 1440 };
   const context = await browser.newContext({
-    viewport: { width: 1366, height: 820 },
+    viewport,
+    screen,
+    hasTouch: Boolean(options.hasTouch),
+    isMobile: Boolean(options.isMobile),
     permissions: ["clipboard-read", "clipboard-write", "microphone", "camera"],
   });
 
@@ -599,6 +611,117 @@ async function setupClientPage(browser, label, appUrl, relayUrls) {
         document.dispatchEvent(new Event("visibilitychange"));
         window.dispatchEvent(new Event(hidden ? "blur" : "focus"));
       };
+
+      // Realistic 60 FPS 1920x1080 game-motion display capture source for E2E stress verification
+      // (Chromium's default fake device is hardcoded to a flat green 20 FPS pacman, which cannot
+      // stress-test 60 FPS H.264 GPU encoding or multi-Mbps bitrate presets).
+      if (navigator.mediaDevices) {
+        navigator.mediaDevices.getDisplayMedia = async (constraints) => {
+          const canvas = document.createElement("canvas");
+          canvas.width = 1920;
+          canvas.height = 1080;
+          const ctx = canvas.getContext("2d");
+
+          // Pre-render a sharp textured tile (moderate game-like detail, ~6-12 Mbps at 1080p@60)
+          const tile = document.createElement("canvas");
+          tile.width = 256;
+          tile.height = 256;
+          const tctx = tile.getContext("2d");
+          if (tctx) {
+            const grad = tctx.createLinearGradient(0, 0, 256, 256);
+            grad.addColorStop(0, "#101828");
+            grad.addColorStop(0.5, "#1e3a5f");
+            grad.addColorStop(1, "#0f2942");
+            tctx.fillStyle = grad;
+            tctx.fillRect(0, 0, 256, 256);
+            tctx.strokeStyle = "rgba(96, 165, 250, 0.35)";
+            tctx.lineWidth = 2;
+            for (let g = 0; g < 256; g += 32) {
+              tctx.beginPath();
+              tctx.moveTo(g, 0);
+              tctx.lineTo(g, 256);
+              tctx.moveTo(0, g);
+              tctx.lineTo(256, g);
+              tctx.stroke();
+            }
+            for (let b = 0; b < 12; b += 1) {
+              tctx.fillStyle = `hsla(${(b * 31) % 360}, 70%, 55%, 0.45)`;
+              tctx.fillRect((b * 47) % 210, (b * 73) % 210, 38, 28);
+            }
+          }
+          const pattern = ctx ? ctx.createPattern(tile, "repeat") : null;
+
+          let frame = 0;
+          const drawFrame = () => {
+            if (!ctx) return;
+            frame += 1;
+            ctx.save();
+            ctx.translate((frame * 9) % 256, (frame * 5) % 256);
+            ctx.fillStyle = pattern || "#111827";
+            ctx.fillRect(-256, -256, 1920 + 512, 1080 + 512);
+            ctx.restore();
+
+            for (let k = 0; k < 6; k += 1) {
+              const bx = ((frame * (7 + k * 2) + k * 290) % 1680);
+              const by = ((frame * (4 + k) + k * 150) % 860);
+              ctx.fillStyle = `hsl(${(frame * 3 + k * 55) % 360}, 80%, 52%)`;
+              ctx.fillRect(bx, by, 210, 140);
+              ctx.strokeStyle = "#ffffff";
+              ctx.lineWidth = 3;
+              ctx.strokeRect(bx, by, 210, 140);
+            }
+            ctx.fillStyle = "rgba(0,0,0,0.65)";
+            ctx.fillRect(36, 36, 460, 72);
+            ctx.fillStyle = "#34d399";
+            ctx.font = "bold 36px monospace";
+            ctx.fillText(`ANDROMEDA 60FPS #${frame}`, 54, 84);
+          };
+
+          drawFrame();
+          const stream = canvas.captureStream(60);
+          const videoTrack = stream.getVideoTracks()[0];
+
+          // Use Web Worker 16ms ticker so 60 FPS drawing never throttles even in hidden/tray mode
+          const workerCode = "const id=setInterval(()=>postMessage(0),16);onmessage=()=>clearInterval(id);";
+          const blobUrl = URL.createObjectURL(new Blob([workerCode], { type: "application/javascript" }));
+          const worker = new Worker(blobUrl);
+          URL.revokeObjectURL(blobUrl);
+          worker.onmessage = () => drawFrame();
+
+          if (videoTrack) {
+            const origStop = videoTrack.stop.bind(videoTrack);
+            videoTrack.stop = () => {
+              try { worker.postMessage("stop"); worker.terminate(); } catch {}
+              origStop();
+            };
+          }
+
+          if (constraints && constraints.audio) {
+            try {
+              const ac = new AudioContext({ sampleRate: 48000 });
+              const osc = ac.createOscillator();
+              const gain = ac.createGain();
+              osc.frequency.value = 440;
+              gain.gain.value = 0.0005;
+              const dest = ac.createMediaStreamDestination();
+              osc.connect(gain);
+              gain.connect(dest);
+              osc.start();
+              const audioTrack = dest.stream.getAudioTracks()[0];
+              if (audioTrack) {
+                const origAStop = audioTrack.stop.bind(audioTrack);
+                audioTrack.stop = () => {
+                  try { osc.stop(); ac.close(); } catch {}
+                  origAStop();
+                };
+                stream.addTrack(audioTrack);
+              }
+            } catch {}
+          }
+
+          return stream;
+        };
+      }
 
       // Isolated virtual clipboard shim fallback when browser clipboard permission differs
       window.__E2E_CLIPBOARD_WRITES__ = [];
@@ -729,6 +852,80 @@ async function inspectCustomInputContextMenu(page, locator, expectedToExist = tr
     buttons: ctxInfo.menuButtons,
     expectedToExist,
   };
+}
+
+async function inspectActiveVideoSenderAndSdp(page) {
+  return await page.evaluate(() => {
+    const pcs = (window.__E2E_PCS__ || []).filter(
+      (pc) => pc.connectionState !== "closed" && pc.signalingState !== "closed"
+    );
+    for (const pc of pcs) {
+      const videoSender = pc
+        .getSenders()
+        .find((s) => s.track && s.track.kind === "video");
+      if (!videoSender) continue;
+
+      const params = videoSender.getParameters();
+      const enc = (params.encodings && params.encodings[0]) || {};
+      const sdp = pc.localDescription?.sdp || "";
+      const videoSection = sdp
+        .replace(/\r\n/g, "\n")
+        .split(/\n(?=m=)/)
+        .find((sec) => sec.startsWith("m=video "));
+
+      let bAs = null;
+      let bTias = null;
+      let xGoogleMin = null;
+      let xGoogleStart = null;
+      let xGoogleMax = null;
+      let firstCodec = "";
+
+      if (videoSection) {
+        const lines = videoSection.split("\n");
+        const mParts = (lines[0] || "").trim().split(/\s+/);
+        const firstPt = mParts[3] || "";
+        const rtpmap = lines.find((l) => l.startsWith(`a=rtpmap:${firstPt} `));
+        if (rtpmap) {
+          const m = /^a=rtpmap:\d+\s+([^/\s]+)/i.exec(rtpmap);
+          if (m) firstCodec = m[1].toUpperCase();
+        }
+        const bLine = lines.find((l) => l.startsWith("b=AS:"));
+        if (bLine) bAs = Number(bLine.slice(5).trim());
+        const tiasLine = lines.find((l) => l.startsWith("b=TIAS:"));
+        if (tiasLine) bTias = Number(tiasLine.slice(7).trim());
+        const fmtpLine =
+          lines.find(
+            (l) =>
+              l.startsWith(`a=fmtp:${firstPt} `) &&
+              l.includes("x-google-max-bitrate=")
+          ) || lines.find((l) => l.includes("x-google-max-bitrate="));
+        if (fmtpLine) {
+          const minM = /x-google-min-bitrate=(\d+)/.exec(fmtpLine);
+          const startM = /x-google-start-bitrate=(\d+)/.exec(fmtpLine);
+          const maxM = /x-google-max-bitrate=(\d+)/.exec(fmtpLine);
+          if (minM) xGoogleMin = Number(minM[1]);
+          if (startM) xGoogleStart = Number(startM[1]);
+          if (maxM) xGoogleMax = Number(maxM[1]);
+        }
+      }
+
+      return {
+        degradationPreference: params.degradationPreference || "",
+        maxBitrate: enc.maxBitrate || 0,
+        minBitrate: enc.minBitrate || 0,
+        maxFramerate: enc.maxFramerate || 0,
+        contentHint: videoSender.track?.contentHint || "",
+        signalingState: pc.signalingState,
+        bAs,
+        bTias,
+        xGoogleMin,
+        xGoogleStart,
+        xGoogleMax,
+        firstCodec,
+      };
+    }
+    return null;
+  });
 }
 
 async function collectRtcStats(page) {
@@ -898,7 +1095,7 @@ async function main() {
     headless: false,
     args: [
       "--use-fake-ui-for-media-stream",
-      "--use-fake-device-for-media-stream",
+      "--use-fake-device-for-media-stream=fps=60",
       "--auto-select-desktop-capture-source=Entire screen",
       "--enable-usermedia-screen-capturing",
       "--autoplay-policy=no-user-gesture-required",
@@ -914,6 +1111,7 @@ async function main() {
 
   let clientA = null;
   let clientB = null;
+  let clientM = null;
 
   try {
     clientA = await setupClientPage(browser, "A", staticServer.url, relayUrls);
@@ -1117,15 +1315,25 @@ async function main() {
     console.log("\n=== STAGE 1b: Presence Sync & 90-120s Offline Protection ===");
 
     // 1) Minimize / hide Client B window
+    const hiddenStartTs = Date.now();
     await pageB.evaluate(() => window.__E2E_SET_HIDDEN__(true));
     await sleep(3000);
     const aSeesBOnlineWhileHidden = await pageA
       .locator('aside:has-text("Друзья — 1/1")')
       .isVisible();
+    const trayFalseDrops = await pageB.evaluate((sinceTs) => {
+      return (window.__E2E_BLACKBOX_STREAM__ || []).filter(
+        (e) =>
+          e.type === "NOSTR_RELAY_DISCONNECTED" &&
+          e.browserOffline === false &&
+          new Date(e.t).getTime() >= sinceTs
+      );
+    }, hiddenStartTs);
     recordCheck(
       "1b",
-      "Friend remains 'В сети' when minimized/backgrounded",
-      aSeesBOnlineWhileHidden
+      "Friend remains 'В сети' when minimized/backgrounded with zero false Nostr disconnects",
+      aSeesBOnlineWhileHidden && trayFalseDrops.length === 0,
+      `online=${aSeesBOnlineWhileHidden}, falseTrayDrops=${trayFalseDrops.length}`
     );
 
     // 2) Simulate network drop & reconnect WHILE Client B is minimized/in tray!
@@ -1266,17 +1474,36 @@ async function main() {
       )}`
     );
 
-    // Paste via custom menu, select all via keyboard, test Copy and Cut via custom menu!
+    // Paste via custom menu (measuring main-thread rAF frame time to ensure zero UI_LAG freeze!)
+    await pageA.evaluate(() => {
+      window.__E2E_PASTE_MAX_RAF__ = 0;
+      window.__E2E_PASTE_RAF_ON__ = true;
+      let prev = performance.now();
+      const tick = (now) => {
+        if (!window.__E2E_PASTE_RAF_ON__) return;
+        const delta = now - prev;
+        prev = now;
+        if (delta > window.__E2E_PASTE_MAX_RAF__) {
+          window.__E2E_PASTE_MAX_RAF__ = delta;
+        }
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
     if (chatCtx.exact3) {
       await pageA.locator('body > div.fixed button:has-text("Вставить")').click();
-      await sleep(150);
+      await sleep(220);
     }
+    const pasteFrameMs = await pageA.evaluate(() => {
+      window.__E2E_PASTE_RAF_ON__ = false;
+      return Math.round(window.__E2E_PASTE_MAX_RAF__ || 0);
+    });
     const pastedChatText = await chatInputA.inputValue();
     recordCheck(
       "1c",
-      "Chat custom context menu 'Вставить' inserts clipboard text",
-      pastedChatText === "Привет из буфера!",
-      `val="${pastedChatText}"`
+      "Chat custom context menu 'Вставить' inserts clipboard text non-blockingly (<120ms frame)",
+      pastedChatText === "Привет из буфера!" && pasteFrameMs < 120,
+      `val="${pastedChatText}", maxRafMs=${pasteFrameMs}ms`
     );
 
     // Select text and test 'Копировать' + 'Вырезать'
@@ -1604,11 +1831,12 @@ async function main() {
       `muted=${micMutedState}, deafened=${deafenState}, micRestored=${micRestoredAfterUndeafen}`
     );
 
-    // Start 60 FPS Screen Share on Client A
+    // Start 60 FPS Screen Share on Client A (starting with HD 720p @ 60 FPS + GPU H.264)
     await pageA.locator('footer button:has-text("Стрим экрана")').click();
     await pageA.waitForSelector('h2:has-text("Настройка трансляции экрана")', {
       timeout: 5000,
     });
+    await pageA.locator('button:has-text("HD (720p)")').first().click();
     await pageA.locator('button:has-text("60 FPS")').first().click();
     await pageA.locator('button:has-text("Выбрать окно и начать стрим")').click();
 
@@ -1633,13 +1861,138 @@ async function main() {
       bVideoReady
     );
 
-    // Let RTP flow steadily, then take 2 getStats() samples 2.5s apart
-    await sleep(2500);
+    // Wait for initial Answer negotiation to settle
+    await sleep(1200);
+
+    // Verify HARD-BOUND bitrate preset grid & live switching across 720p / 1080p / 2K @ 60 & 30 FPS
+    const preset720_60 = await inspectActiveVideoSenderAndSdp(pageA);
+    report.presetGridStats["720p@60"] = preset720_60;
+    recordCheck(
+      "1e",
+      "Screen preset 720p@60 binds maxBitrate=8Mbps, min/start>=4Mbps, maintain-framerate, H.264",
+      Boolean(
+        preset720_60 &&
+          preset720_60.maxBitrate === 8_000_000 &&
+          preset720_60.maxFramerate === 60 &&
+          preset720_60.degradationPreference === "maintain-framerate" &&
+          preset720_60.contentHint === "motion" &&
+          preset720_60.firstCodec === "H264" &&
+          preset720_60.xGoogleMax === 8000 &&
+          (preset720_60.xGoogleMin ?? 0) >= 4000 &&
+          (preset720_60.xGoogleStart ?? 0) >= 4000
+      ),
+      JSON.stringify(preset720_60)
+    );
+
+    // Open Settings -> Видео и экран WHILE streaming to verify live on-the-fly preset switching
+    await pageA.locator('aside button[title^="Настройки"]').click();
+    await pageA.waitForSelector('h2:has-text("Настройки Andromeda")', {
+      timeout: 5000,
+    });
+    await pageA
+      .locator('nav[aria-label="Разделы настроек"] button:has-text("Видео и экран")')
+      .click();
+    await sleep(250);
+
+    const livePresetSteps = [
+      {
+        key: "720p@30",
+        resBtn: null,
+        fpsBtn: "30 FPS",
+        expectedMaxBps: 4_000_000,
+        expectedFps: 30,
+        expectedSdpMaxKbps: 4000,
+        minSdpStartKbps: 2000,
+      },
+      {
+        key: "1080p@30",
+        resBtn: "Full HD (1080p)",
+        fpsBtn: null,
+        expectedMaxBps: 8_000_000,
+        expectedFps: 30,
+        expectedSdpMaxKbps: 8000,
+        minSdpStartKbps: 4000,
+      },
+      {
+        key: "1080p@60",
+        resBtn: null,
+        fpsBtn: "60 FPS",
+        expectedMaxBps: 15_000_000,
+        expectedFps: 60,
+        expectedSdpMaxKbps: 15000,
+        minSdpStartKbps: 8000,
+      },
+      {
+        key: "2k@30",
+        resBtn: "2K (1440p)",
+        fpsBtn: "30 FPS",
+        expectedMaxBps: 10_000_000,
+        expectedFps: 30,
+        expectedSdpMaxKbps: 10000,
+        minSdpStartKbps: 5000,
+      },
+      {
+        key: "2k@60",
+        resBtn: null,
+        fpsBtn: "60 FPS",
+        expectedMaxBps: 20_000_000,
+        expectedFps: 60,
+        expectedSdpMaxKbps: 20000,
+        minSdpStartKbps: 10000,
+      },
+    ];
+
+    const settingsModalA = pageA.locator('div.fixed:has(h2:has-text("Настройки Andromeda"))');
+    for (const step of livePresetSteps) {
+      if (step.resBtn) {
+        await settingsModalA.locator(`button:has-text("${step.resBtn}")`).first().click();
+        await sleep(350);
+      }
+      if (step.fpsBtn) {
+        await settingsModalA.locator(`button:has-text("${step.fpsBtn}")`).first().click();
+      }
+      // Wait for immediate RTCRtpSender.setParameters + SDP renegotiation
+      await sleep(900);
+      const liveInfo = await inspectActiveVideoSenderAndSdp(pageA);
+      report.presetGridStats[step.key] = liveInfo;
+      recordCheck(
+        "1e",
+        `Live switch ${step.key} applies maxBitrate=${step.expectedMaxBps / 1_000_000}Mbps, SDP>=${step.minSdpStartKbps}kbps & maintain-framerate`,
+        Boolean(
+          liveInfo &&
+            liveInfo.maxBitrate === step.expectedMaxBps &&
+            liveInfo.maxFramerate === step.expectedFps &&
+            liveInfo.degradationPreference === "maintain-framerate" &&
+            liveInfo.firstCodec === "H264" &&
+            liveInfo.xGoogleMax === step.expectedSdpMaxKbps &&
+            (liveInfo.xGoogleMin ?? 0) >= step.minSdpStartKbps &&
+            (liveInfo.xGoogleStart ?? 0) >= step.minSdpStartKbps
+        ),
+        JSON.stringify(liveInfo)
+      );
+    }
+
+    // Switch to 1080p @ 60 FPS for sustained 60 FPS getStats() & tray-hidden test
+    await settingsModalA.locator('button:has-text("Full HD (1080p)")').first().click();
+    await sleep(300);
+    await pageA.locator('button[aria-label="Закрыть настройки"]').click();
+    await sleep(400);
+
+    // Let RTP flow steadily at 1080p@60, then take 2 getStats() samples 2.5s apart
+    await sleep(3000);
     const statsA1 = await collectRtcStats(pageA);
     const statsB1 = await collectRtcStats(pageB);
     await sleep(2500);
     const statsA2 = await collectRtcStats(pageA);
     const statsB2 = await collectRtcStats(pageB);
+
+    // Also verify streaming stays at high FPS & multi-Mbps when Client A is minimized/hidden (tray simulation)
+    await pageA.evaluate(() => window.__E2E_SET_HIDDEN__(true));
+    await sleep(2200);
+    const statsTrayB1 = await collectRtcStats(pageB);
+    await sleep(2000);
+    const statsTrayB2 = await collectRtcStats(pageB);
+    await pageA.evaluate(() => window.__E2E_SET_HIDDEN__(false));
 
     await takeShot(pageA, "15-call-and-60fps-screenshare-A.png");
     await takeShot(pageB, "16-call-and-60fps-screenshare-B.png");
@@ -1664,15 +2017,20 @@ async function main() {
     const outV2 = pickBest(statsA2, "outboundVideo");
     const inV1 = pickBest(statsB1, "inboundVideo");
     const inV2 = pickBest(statsB2, "inboundVideo");
+    const trayV1 = pickBest(statsTrayB1, "inboundVideo");
+    const trayV2 = pickBest(statsTrayB2, "inboundVideo");
     const inA2 = pickBest(statsB2, "inboundAudio");
 
     let outboundBitrateKbps = 0;
     let inboundBitrateKbps = 0;
+    let trayInboundBitrateKbps = 0;
+    let trayInboundFps = trayV2?.stat?.fps || 0;
     let packetLossPct = 0;
     let outboundCodec = outV2?.stat?.codec || "";
     let inboundCodec = inV2?.stat?.codec || "";
     let encoderImpl = outV2?.stat?.encoderImplementation || "";
     let decoderImpl = inV2?.stat?.decoderImplementation || "";
+    let qualityLimitationReason = outV2?.stat?.qualityLimitationReason || "none";
     let inboundFps = inV2?.stat?.fps || 0;
     let outboundFps = outV2?.stat?.fps || 0;
     let resLabel = `${inV2?.stat?.width || 0}x${inV2?.stat?.height || 0}`;
@@ -1701,14 +2059,26 @@ async function main() {
         packetLossPct = Math.round((dLost / (dLost + dRec)) * 1000) / 10;
       }
     }
+    if (trayV1 && trayV2) {
+      const dt = (trayV2.stat.timestamp - trayV1.stat.timestamp) / 1000;
+      if (dt > 0.2) {
+        trayInboundBitrateKbps = Math.round(
+          ((trayV2.stat.bytesReceived - trayV1.stat.bytesReceived) * 8) /
+            (dt * 1000)
+        );
+      }
+    }
 
     report.webrtcStats = {
       outboundBitrateKbps,
       inboundBitrateKbps,
+      trayInboundBitrateKbps,
       outboundFps,
       inboundFps,
+      trayInboundFps,
       resolution: resLabel,
       packetLossPct,
+      qualityLimitationReason,
       outboundCodec,
       inboundCodec,
       encoderImpl,
@@ -1719,14 +2089,19 @@ async function main() {
     };
     console.log("WebRTC getStats() summary:", JSON.stringify(report.webrtcStats));
 
-    const codecIsPreferred = /h264|av1/i.test(`${outboundCodec} ${inboundCodec}`);
+    const codecIsH264 = /h264/i.test(`${outboundCodec} ${inboundCodec}`);
     recordCheck(
       "1e",
-      "WebRTC getStats(): real video bitrate > 0, zero packet loss, active H.264/AV1 codec",
-      outboundBitrateKbps > 100 &&
-        inboundBitrateKbps > 100 &&
+      "WebRTC getStats(): real 60 FPS video (H.264 GPU), multi-Mbps (>3Mbps), zero packet loss, no bandwidth limit, sustains in tray",
+      outboundBitrateKbps >= 3000 &&
+        inboundBitrateKbps >= 3000 &&
+        trayInboundBitrateKbps >= 3000 &&
         packetLossPct <= 1 &&
-        codecIsPreferred,
+        codecIsH264 &&
+        qualityLimitationReason !== "bandwidth" &&
+        outboundFps >= 48 &&
+        inboundFps >= 48 &&
+        trayInboundFps >= 48,
       JSON.stringify(report.webrtcStats)
     );
 
@@ -1740,6 +2115,78 @@ async function main() {
       .then(() => true)
       .catch(() => false);
     recordCheck("1e", "Stop screen share tears down video stream cleanly on both sides", streamStoppedOnB);
+
+    // Bug 2 Stress Test: Offline -> Relay Drop -> Online + connection.change (8ms race) during active Call + DM!
+    console.log("Testing active Call + DM network flap recovery (offline -> online + connection.change 8ms race)...");
+    await clientB.context.setOffline(true);
+    for (const r of relays) r.dropConnectionsForPubkey(profileB.nostrPubkey);
+    await sleep(3200);
+
+    await clientB.context.setOffline(false);
+    await pageB.evaluate(() => {
+      window.dispatchEvent(new Event("online"));
+      // Reproduce exact v1.4.5 8ms race where navigator.connection.change overwrote trigger="online"
+      setTimeout(() => {
+        const navConn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+        if (navConn && typeof navConn.dispatchEvent === "function") {
+          navConn.dispatchEvent(new Event("change"));
+        }
+      }, 8);
+    });
+
+    await pageB.waitForSelector('aside button:has-text("3/3")', { timeout: 15000 });
+    await sleep(3500);
+
+    const postFlapStatsA = await collectRtcStats(pageA);
+    const postFlapStatsB = await collectRtcStats(pageB);
+    const callHealthyA = postFlapStatsA.some(
+      (p) =>
+        (p.iceState === "connected" || p.iceState === "completed") &&
+        p.outboundAudio.length > 0
+    );
+    const callHealthyB = postFlapStatsB.some(
+      (p) =>
+        (p.iceState === "connected" || p.iceState === "completed") &&
+        p.outboundAudio.length > 0
+    );
+    const exhaustedEvents = await Promise.all([
+      pageA.evaluate(() =>
+        (window.__E2E_BLACKBOX_STREAM__ || []).filter(
+          (e) => e.type === "WEBRTC_ICE_RESTART_EXHAUSTED"
+        )
+      ),
+      pageB.evaluate(() =>
+        (window.__E2E_BLACKBOX_STREAM__ || []).filter(
+          (e) => e.type === "WEBRTC_ICE_RESTART_EXHAUSTED"
+        )
+      ),
+    ]);
+    // Verify call chat still delivers after network flap
+    if (!(await pageA.locator('aside:has-text("Чат звонка")').isVisible().catch(() => false))) {
+      await pageA.locator('header button[title="Чат звонка"]').click();
+    }
+    if (!(await pageB.locator('aside:has-text("Чат звонка")').isVisible().catch(() => false))) {
+      await pageB.locator('header button[title="Чат звонка"]').click();
+    }
+    const postFlapMarker = `POST_FLAP_OK_${Date.now()}`;
+    const flapChatInpA = pageA.locator('input[placeholder*="Сообщение"]');
+    await flapChatInpA.fill(postFlapMarker);
+    await flapChatInpA.press("Enter");
+    const postFlapDelivered = await pageB
+      .locator(`p:has-text("${postFlapMarker}")`)
+      .waitFor({ state: "visible", timeout: 10000 })
+      .then(() => true)
+      .catch(() => false);
+    recordCheck(
+      "1e",
+      "Active call survives offline->online + connection.change race with zero ICE_RESTART_EXHAUSTED & working Call Chat",
+      callHealthyA &&
+        callHealthyB &&
+        postFlapDelivered &&
+        exhaustedEvents[0].length === 0 &&
+        exhaustedEvents[1].length === 0,
+      `healthyA=${callHealthyA}, healthyB=${callHealthyB}, postFlapChat=${postFlapDelivered}, exhaustedA=${exhaustedEvents[0].length}, exhaustedB=${exhaustedEvents[1].length}`
+    );
 
     // Hang up call on Client A and Client B, verify no UI freeze & ControlDock removed
     await pageA.locator('footer button:has-text("Выйти")').click();
@@ -1931,7 +2378,80 @@ async function main() {
     await takeShot(pageA, "18-after-chaos-monkey-test.png");
 
     // ------------------------------------------------------------------------
-    // Collect Unhandled Rejections & BlackBox Diagnostic Logs from BOTH Clients
+    // STAGE 1g: Mobile Viewport (390x844) Full UI & Sync E2E
+    // ------------------------------------------------------------------------
+    console.log("\n=== STAGE 1g: Mobile Viewport (390x844) UI & Sync E2E ===");
+    clientM = await setupClientPage(browser, "M", staticServer.url, relayUrls, {
+      viewport: { width: 390, height: 844 },
+      screen: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    const pageM = clientM.page;
+    await pageM.waitForSelector('h1:has-text("Добро пожаловать в Andromeda")', {
+      timeout: 15000,
+    });
+    await pageM.locator('form input[type="text"]').first().fill("MobileTester");
+    await pageM.locator('button:has-text("Создать профиль и войти")').click();
+    await pageM.waitForSelector('nav[aria-label="Мобильная навигация"]', {
+      timeout: 15000,
+    });
+    await pageM.waitForSelector('header button[title="Состояние релеев Nostr"]:has-text("3/3")', {
+      timeout: 15000,
+    });
+
+    // Add AlphaTester on Mobile and verify zero horizontal overflow across all 3 tabs
+    await pageM.locator('header button[title="Добавить друга по ID"]').click();
+    const mobileAddInput = pageM.locator('input[placeholder="Ник#1234"]');
+    await mobileAddInput.fill(profileA.userId);
+    await mobileAddInput.press("Enter");
+    await sleep(1200);
+
+    const mobileTabs = ["Друзья", "Чаты / Звонок", "Профиль / Настройки"];
+    let mobileOverflowFound = false;
+    for (const tabLabel of mobileTabs) {
+      await pageM
+        .locator(`nav[aria-label="Мобильная навигация"] button:has-text("${tabLabel}")`)
+        .click();
+      await sleep(250);
+      const ovf = await pageM.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth + 2
+      );
+      if (ovf) mobileOverflowFound = true;
+    }
+    await takeShot(pageM, "19-mobile-390x844-profile.png");
+
+    // Back to Friends tab -> open DM chat -> check reload persistence
+    await pageM
+      .locator('nav[aria-label="Мобильная навигация"] button:has-text("Друзья")')
+      .click();
+    await sleep(300);
+    await takeShot(pageM, "20-mobile-390x844-friends.png");
+
+    await pageM.reload({ waitUntil: "domcontentloaded" });
+    await pageM.waitForSelector('nav[aria-label="Мобильная навигация"]', {
+      timeout: 15000,
+    });
+    await pageM.waitForSelector('header button[title="Состояние релеев Nostr"]:has-text("3/3")', {
+      timeout: 15000,
+    });
+    const mobilePersisted = await pageM
+      .locator('button:has-text("AlphaTester")')
+      .first()
+      .isVisible()
+      .catch(() => false);
+    report.unhandledRejections.M = await pageM.evaluate(
+      () => window.__E2E_UNHANDLED__ || []
+    );
+    recordCheck(
+      "1g",
+      "Mobile 390x844 UI: bottom tabs, friend add, zero horizontal overflow & reload persistence",
+      !mobileOverflowFound && mobilePersisted,
+      `overflow=${mobileOverflowFound}, friendPersisted=${mobilePersisted}`
+    );
+
+    // ------------------------------------------------------------------------
+    // Collect Unhandled Rejections & BlackBox Diagnostic Logs from ALL Clients
     // ------------------------------------------------------------------------
     report.unhandledRejections.A = await pageA.evaluate(
       () => window.__E2E_UNHANDLED__ || []
@@ -1947,18 +2467,22 @@ async function main() {
 
     recordCheck(
       "AUDIT",
-      "Zero console errors on Client A & Client B",
-      report.consoleErrors.A.length === 0 && report.consoleErrors.B.length === 0,
-      `A=${report.consoleErrors.A.length}, B=${report.consoleErrors.B.length}`
+      "Zero console errors on Client A, Client B & Mobile M",
+      report.consoleErrors.A.length === 0 &&
+        report.consoleErrors.B.length === 0 &&
+        report.consoleErrors.M.length === 0,
+      `A=${report.consoleErrors.A.length}, B=${report.consoleErrors.B.length}, M=${report.consoleErrors.M.length}`
     );
     recordCheck(
       "AUDIT",
       "Zero uncaught page errors & unhandled Promise rejections",
       report.pageErrors.A.length === 0 &&
         report.pageErrors.B.length === 0 &&
+        report.pageErrors.M.length === 0 &&
         report.unhandledRejections.A.length === 0 &&
-        report.unhandledRejections.B.length === 0,
-      `pageErr=(${report.pageErrors.A.length},${report.pageErrors.B.length}), unhandled=(${report.unhandledRejections.A.length},${report.unhandledRejections.B.length})`
+        report.unhandledRejections.B.length === 0 &&
+        report.unhandledRejections.M.length === 0,
+      `pageErr=(${report.pageErrors.A.length},${report.pageErrors.B.length},${report.pageErrors.M.length}), unhandled=(${report.unhandledRejections.A.length},${report.unhandledRejections.B.length},${report.unhandledRejections.M.length})`
     );
     recordCheck(
       "AUDIT",

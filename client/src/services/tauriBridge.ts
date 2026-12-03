@@ -507,9 +507,13 @@ export async function checkDesktopClipboard(): Promise<ClipboardAvailability | n
   return invoke<ClipboardAvailability>("check_desktop_clipboard");
 }
 
-export async function readDesktopClipboard(): Promise<DesktopClipboardContent | null> {
+export async function readDesktopClipboard(options?: {
+  textOnly?: boolean;
+}): Promise<DesktopClipboardContent | null> {
   if (!isTauriRuntime() || isAndroidPlatform()) return null;
-  return invoke<DesktopClipboardContent>("read_desktop_clipboard");
+  return invoke<DesktopClipboardContent>("read_desktop_clipboard", {
+    textOnly: Boolean(options?.textOnly),
+  });
 }
 
 export async function writeDesktopClipboardText(text: string): Promise<void> {
