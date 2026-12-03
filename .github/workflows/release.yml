@@ -79,252 +79,8 @@ jobs:
           path: windows-artifact
           retention-days: 1
 
-  build-android:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: "npm"
-          cache-dependency-path: "client/package-lock.json"
-
-      - name: Setup JDK 17
-        uses: actions/setup-java@v5
-        with:
-          distribution: "temurin"
-          java-version: "17"
-
-      - name: Setup Rust stable with Android target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-
-      - name: Rust build cache (Android)
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "client/src-tauri -> target"
-          key: android-aarch64
-
-      - name: Setup Android SDK, NDK, and build tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -n 1)
-          fi
-          echo "Using sdkmanager: $SDKMANAGER (ANDROID_HOME=$SDK_ROOT)"
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "ndk;27.2.12479018" "build-tools;36.0.0" "platform-tools"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
-
-      - name: Gradle cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-android-${{ hashFiles('client/package-lock.json', 'client/src-tauri/Cargo.lock') }}
-          restore-keys: |
-            gradle-android-
-
-      - name: Install frontend dependencies
-        working-directory: client
-        run: npm ci
-
-      - name: Initialize Android project and sync native Kotlin layer
-        shell: bash
-        working-directory: client
-        run: |
-          set -euo pipefail
-          npx tauri android init --ci --skip-targets-install --config '{"build":{"beforeBuildCommand":"npm run build"}}'
-
-          NATIVE_DIR="src-tauri/android-native"
-          ANDROID_MAIN="src-tauri/gen/android/app/src/main"
-          KOTLIN_DIR="$ANDROID_MAIN/java/app/sparta/messenger"
-          mkdir -p "$ANDROID_MAIN/res/xml" "$KOTLIN_DIR"
-
-          cp "$NATIVE_DIR/AndroidManifest.xml" "$ANDROID_MAIN/AndroidManifest.xml"
-          cp "$NATIVE_DIR/file_paths.xml" "$ANDROID_MAIN/res/xml/file_paths.xml"
-          cp "$NATIVE_DIR/"*.kt "$KOTLIN_DIR/"
-
-          cat <<'EOF' > src-tauri/gen/android/buildSrc/settings.gradle.kts
-          pluginManagement {
-              repositories {
-                  maven {
-                      name = "GoogleMavenCentralUS"
-                      url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
-                  }
-                  maven {
-                      name = "GoogleMavenCentralEU"
-                      url = uri("https://maven-central-eu.storage-download.googleapis.com/maven2/")
-                  }
-                  google()
-                  gradlePluginPortal()
-                  mavenCentral()
-              }
-          }
-          EOF
-
-          node <<'NODE'
-          const fs = require("fs");
-
-          const appGradlePath = "src-tauri/gen/android/app/build.gradle.kts";
-          let appGradle = fs.readFileSync(appGradlePath, "utf8");
-          if (!appGradle.includes("isDebuggable = false")) {
-            appGradle = appGradle.replace(
-              /getByName\("release"\)\s*\{/,
-              `getByName("release") {\n            manifestPlaceholders["usesCleartextTraffic"] = "false"\n            isDebuggable = false\n            isJniDebuggable = false`
-            );
-            fs.writeFileSync(appGradlePath, appGradle, "utf8");
-          }
-
-          // Prepend Google Maven Central mirrors ahead of mavenCentral() to avoid HTTP 429 on shared CI runners
-          const mirrorKts = [
-            'maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }',
-            'maven { url = uri("https://maven-central-eu.storage-download.googleapis.com/maven2/") }',
-            'mavenCentral()',
-          ].join("\n        ");
-
-          for (const gradleFile of [
-            "src-tauri/gen/android/build.gradle.kts",
-            "src-tauri/gen/android/buildSrc/build.gradle.kts",
-          ]) {
-            let content = fs.readFileSync(gradleFile, "utf8");
-            if (!content.includes("maven-central.storage-download.googleapis.com")) {
-              content = content.replace(/mavenCentral\(\)/g, mirrorKts);
-              fs.writeFileSync(gradleFile, content, "utf8");
-            }
-          }
-
-          const settingsPath = "src-tauri/gen/android/settings.gradle";
-          let settingsSrc = fs.readFileSync(settingsPath, "utf8");
-          if (!settingsSrc.includes("pluginManagement")) {
-            const pluginMgmt = [
-              "pluginManagement {",
-              "    repositories {",
-              '        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }',
-              '        maven { url = uri("https://maven-central-eu.storage-download.googleapis.com/maven2/") }',
-              "        google()",
-              "        gradlePluginPortal()",
-              "        mavenCentral()",
-              "    }",
-              "}",
-              "",
-              "",
-            ].join("\n");
-            fs.writeFileSync(settingsPath, pluginMgmt + settingsSrc, "utf8");
-          }
-          NODE
-
-          cat <<'EOF' >> src-tauri/gen/android/gradle.properties
-
-          # CI resilience: prevent Maven Central 429 bursts and extend HTTP timeouts
-          systemProp.org.gradle.internal.http.connectionTimeout=60000
-          systemProp.org.gradle.internal.http.socketTimeout=60000
-          org.gradle.workers.max=2
-          EOF
-
-          cat <<'EOF' >> src-tauri/gen/android/app/proguard-rules.pro
-
-          # Keep WebView JavaScript bridge and native Andromeda Android classes under R8
-          -keepattributes *Annotation*
-          -keepclassmembers class * {
-              @android.webkit.JavascriptInterface <methods>;
-          }
-          -keep class app.sparta.messenger.** { *; }
-          EOF
-
-          chmod +x src-tauri/gen/android/gradlew
-
-      - name: Build Android ARM64 APK
-        shell: bash
-        working-directory: client
-        run: |
-          set -euo pipefail
-          MAX_ATTEMPTS=3
-          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
-            echo "=== Android ARM64 APK build attempt ${attempt}/${MAX_ATTEMPTS} ==="
-            if npx tauri android build --apk --target aarch64 --ci --config '{"build":{"beforeBuildCommand":"npm run build"}}'; then
-              exit 0
-            fi
-            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
-              echo "Android APK build failed on attempt ${attempt}; clearing Gradle configuration cache and retrying in 20s..."
-              rm -rf src-tauri/gen/android/.gradle/configuration-cache
-              sleep 20
-            fi
-          done
-          echo "Android APK build failed after ${MAX_ATTEMPTS} attempts." >&2
-          exit 1
-
-      - name: Align, sign, and stage Android APK
-        shell: bash
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          VERSION=$(node -p "require('./client/package.json').version")
-          RAW_APK=$(find client/src-tauri/gen/android/app/build/outputs/apk -path "*/release/*" -type f -name "*.apk" | head -n 1)
-          if [ -z "$RAW_APK" ]; then
-            echo "Android release APK output not found!" >&2
-            exit 1
-          fi
-          echo "Built raw release APK: $RAW_APK"
-
-          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ]; then
-            echo "Missing required Android release signing secrets (ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS)!" >&2
-            exit 1
-          fi
-
-          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          mkdir -p android-artifact
-          ALIGNED_APK="android-artifact/aligned.apk"
-          SIGNED_APK="android-artifact/Andromeda-v${VERSION}.apk"
-
-          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
-
-          KEYSTORE_PATH="/tmp/andromeda-signing.keystore"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-          KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
-          KEY_ALIAS="${ANDROID_KEY_ALIAS}"
-          KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
-
-          "$BUILD_TOOLS_DIR/apksigner" sign \
-            --v1-signing-enabled true \
-            --v2-signing-enabled true \
-            --v3-signing-enabled true \
-            --ks "$KEYSTORE_PATH" \
-            --ks-pass "pass:$KS_PASS" \
-            --ks-key-alias "$KEY_ALIAS" \
-            --key-pass "pass:$KEY_PASS" \
-            --out "$SIGNED_APK" \
-            "$ALIGNED_APK"
-
-          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$SIGNED_APK"
-          rm -f "$ALIGNED_APK" "$KEYSTORE_PATH"
-          ls -lh "$SIGNED_APK"
-
-      - name: Upload Android artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-release-assets
-          path: android-artifact
-          retention-days: 1
-
   publish-release:
-    needs: [build-windows, build-android]
+    needs: [build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -344,13 +100,7 @@ jobs:
           name: windows-release-assets
           path: release-assets
 
-      - name: Download Android artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: android-release-assets
-          path: release-assets
-
-      - name: Prepare clean release notes and unified latest.json (UTF-8 without BOM)
+      - name: Prepare clean Windows release notes and latest.json (UTF-8 without BOM)
         id: prep
         shell: bash
         env:
@@ -369,42 +119,38 @@ jobs:
 
           const outDir = "release-assets";
           const exeName = `Andromeda-v${version}-setup.exe`;
-          const apkName = `Andromeda-v${version}.apk`;
           const exePath = path.join(outDir, exeName);
-          const apkPath = path.join(outDir, apkName);
           const sigPath = path.join(outDir, "windows-signature.txt");
 
           if (!fs.existsSync(exePath)) throw new Error(`Missing ${exePath}`);
-          if (!fs.existsSync(apkPath)) throw new Error(`Missing ${apkPath}`);
           if (!fs.existsSync(sigPath)) throw new Error(`Missing ${sigPath}`);
 
           const signature = fs.readFileSync(sigPath, "utf8").trim();
           if (!signature) throw new Error("Windows updater signature is empty");
-          const apkSize = fs.statSync(apkPath).size;
 
           const releaseSections = [
             {
               heading: "✨ Что нового",
               items: [
-                "Появилась полноценная система заявок в друзья: теперь добавление работает по взаимному согласию через вкладки «Друзья», «Входящие» со счётчиком новых заявок и «Исходящие».",
-                "Умный поиск по позывному автоматически убирает лишние пробелы, не зависит от регистра букв и сразу показывает карточку найденного пользователя с аватаркой перед отправкой заявки.",
-                "Все заявки, подтверждения, отмены и удаления из друзей мгновенно синхронизируются между компьютером и смартфоном в реальном времени без перезапуска приложения.",
-                "При встречной заявке от обоих пользователей дружба подтверждается автоматически, а все существующие друзья с прошлых версий сохраняются без повторного добавления.",
-              ],
-            },
-            {
-              heading: "🛠 Исправлено",
-              items: [
-                "Исправлена ошибка проверки обновлений на компьютере и телефоне, из-за которой в разделе «О приложении» мог возникать сбой при поиске новой версии на мобильных сетях и при использовании защищённых подключений.",
-                "Полностью устранено добавление пустых контактов при опечатке или неполном позывном: если такого пользователя нет, приложение сразу предупреждает об этом и не создаёт «призраков» в списке.",
-                "Удаление из друзей теперь разрывает связь у обоих собеседников, а при отклонении заявки её можно корректно отправить повторно.",
+                "Полностью новый встроенный движок демонстрации экрана и игр для Windows: можно выбрать конкретное окно игры или весь монитор, а видео автоматически задействует видеокарту с подстройкой качества под скорость вашего интернета.",
+                "Изолированный захват игрового звука передаёт звук игры зрителям чисто и без эха голоса собеседников.",
+                "В настройках профиля появился удобный генератор QR-кода для быстрого переноса публичного и приватного ключей с обязательным подтверждением перед показом секретного ключа.",
+                "Обновлённый диагностический отчёт теперь охватывает все модули приложения, объединяет повторяющиеся сообщения, автоматически скрывает ключи и пароли и позволяет скопировать отчёт или сохранить его в текстовый файл одним нажатием.",
               ],
             },
             {
               heading: "⚡ Улучшено",
               items: [
-                "Действия с заявками и списком друзей работают плавно даже при временном пропадании интернета и автоматически синхронизируются сразу после восстановления связи.",
-                "Интерфейс вкладок «Друзья», «Входящие» и «Исходящие» адаптирован под мобильный экран для удобной работы одной рукой без наложения кнопок.",
+                "Andromeda теперь полностью сосредоточена на настольной версии для Windows: ускорен запуск приложения, уменьшена нагрузка на систему и повышена общая стабильность звонков и чатов.",
+                "Улучшена работа со звуковыми устройствами при переключении наушников или микрофона во время разговора, а также повышена надёжность автоматической проверки и установки обновлений.",
+              ],
+            },
+            {
+              heading: "🛠 Исправлено",
+              items: [
+                "Устранено появление эха голоса собеседников во время трансляции экрана и игр со звуком.",
+                "Устранены рывки и снижение плавности картинки при демонстрации игр в полноэкранном и оконном режимах.",
+                "Убраны лишние записи из диагностического журнала, чтобы причины возможных сбоев определялись быстрее и точнее.",
               ],
             },
           ];
@@ -432,12 +178,6 @@ jobs:
                 signature,
                 url: `https://github.com/${repo}/releases/download/${tag}/${exeName}`,
               },
-              "android-aarch64": {
-                version,
-                url: `https://github.com/${repo}/releases/download/${tag}/${apkName}`,
-                signature: `android-apk-v${version}`,
-                size: apkSize,
-              },
             },
           };
 
@@ -459,10 +199,10 @@ jobs:
             "utf8"
           );
 
-          console.log(`Prepared ${tag} assets: ${exeName}, ${apkName} (${apkSize} bytes), latest.json`);
+          console.log(`Prepared Windows Desktop ${tag} assets: ${exeName}, latest.json`);
           NODE
 
-      - name: Publish clean GitHub Release (strictly 3 assets)
+      - name: Publish clean Windows Desktop GitHub Release (strictly 2 assets)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.prep.outputs.tag }}
@@ -473,10 +213,9 @@ jobs:
           generate_release_notes: false
           files: |
             release-assets/Andromeda-v${{ steps.prep.outputs.version }}-setup.exe
-            release-assets/Andromeda-v${{ steps.prep.outputs.version }}.apk
             release-assets/latest.json
 
-      - name: Verify published release has strictly 3 assets and is not a draft
+      - name: Verify published release has strictly 2 Windows assets and is not a draft
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -485,13 +224,12 @@ jobs:
         run: |
           set -euo pipefail
           ALLOWED_EXE="Andromeda-v${VERSION}-setup.exe"
-          ALLOWED_APK="Andromeda-v${VERSION}.apk"
           ALLOWED_JSON="latest.json"
 
           ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name')
           while IFS= read -r asset; do
             [ -z "$asset" ] && continue
-            if [ "$asset" != "$ALLOWED_EXE" ] && [ "$asset" != "$ALLOWED_APK" ] && [ "$asset" != "$ALLOWED_JSON" ]; then
+            if [ "$asset" != "$ALLOWED_EXE" ] && [ "$asset" != "$ALLOWED_JSON" ]; then
               echo "Removing unexpected extra release asset: $asset"
               gh release delete-asset "$TAG" "$asset" --yes
             fi
@@ -500,7 +238,7 @@ jobs:
           IS_DRAFT=$(gh release view "$TAG" --json isDraft --jq '.isDraft')
           ASSET_COUNT=$(gh release view "$TAG" --json assets --jq '.assets | length')
           echo "Release $TAG status: isDraft=$IS_DRAFT, assetCount=$ASSET_COUNT"
-          if [ "$IS_DRAFT" != "false" ] || [ "$ASSET_COUNT" != "3" ]; then
+          if [ "$IS_DRAFT" != "false" ] || [ "$ASSET_COUNT" != "2" ]; then
             echo "Release verification failed!" >&2
             exit 1
           fi

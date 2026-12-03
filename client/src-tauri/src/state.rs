@@ -1,6 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU32};
-#[cfg(not(target_os = "android"))]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Дефолтная клавиша Push-to-Talk: 'V' (Win32 VK_V = 0x56)
 pub const DEFAULT_PTT_VK: u32 = 0x56;
@@ -32,27 +30,22 @@ impl AppRuntimeState {
         }
     }
 
-    #[cfg(not(target_os = "android"))]
     pub fn is_ptt_enabled(&self) -> bool {
         self.ptt_enabled.load(Ordering::Relaxed)
     }
 
-    #[cfg(not(target_os = "android"))]
     pub fn ptt_vk(&self) -> u32 {
         self.ptt_vk_code.load(Ordering::Relaxed)
     }
 
-    #[cfg(not(target_os = "android"))]
     pub fn is_capturing_key(&self) -> bool {
         self.ptt_capturing.load(Ordering::Acquire)
     }
 
-    #[cfg(not(target_os = "android"))]
     pub fn is_in_call(&self) -> bool {
         self.in_call.load(Ordering::Relaxed)
     }
 
-    #[cfg(not(target_os = "android"))]
     pub fn is_streaming(&self) -> bool {
         self.streaming.load(Ordering::Relaxed)
     }

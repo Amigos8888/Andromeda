@@ -91,6 +91,14 @@ export function encodeNsec(secretKeyHex: string): string {
   }
 }
 
+export function encodeNpub(pubkeyHex: string): string {
+  try {
+    return nip19.npubEncode(pubkeyHex.trim().toLowerCase());
+  } catch {
+    return pubkeyHex;
+  }
+}
+
 export function formatLastSeen(ts: number | null): string {
   if (!ts || !Number.isFinite(ts)) {
     return "Давно не был(а) в сети";

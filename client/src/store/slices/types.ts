@@ -7,8 +7,6 @@ import type {
   QueuedFriendAction,
   ResolvedUserProfile,
 } from "../../features/friends/friendProtocol";
-import type { AndroidUpdateProgressPayload } from "../../features/mobile/androidBridge";
-import type { AndroidReleaseInfo } from "../../features/mobile/androidUpdater";
 import type { CallLogEntry } from "../../features/nostr/historySync";
 import type { RelayConnectionState } from "../../services/nostrSignaling";
 import type {
@@ -208,10 +206,6 @@ export interface SettingsUiSlice {
   updateTotalBytes: number;
   updateError: string | null;
 
-  androidUpdateRelease: AndroidReleaseInfo | null;
-  androidUpdateChecking: boolean;
-  androidUpdateProgress: AndroidUpdateProgressPayload | null;
-
   updateModalOpen: boolean;
   dismissedUpdateModalVersion: string | null;
 
@@ -231,15 +225,10 @@ export interface SettingsUiSlice {
     options?: { autoOpenModal?: boolean }
   ) => Promise<boolean>;
   installAvailableUpdate: () => Promise<void>;
-  checkForAndroidUpdates: (
-    silent?: boolean,
-    options?: { autoOpenModal?: boolean }
-  ) => Promise<boolean>;
-  installAndroidUpdate: () => void;
   handleRealtimeUpdateAvailable: (payload: {
     version: string;
     notes?: string | null;
-    source: "websocket" | "backend_poller" | "android_poller";
+    source: "websocket" | "backend_poller";
   }) => Promise<void>;
 }
 

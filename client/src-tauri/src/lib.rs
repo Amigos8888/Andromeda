@@ -1,4 +1,4 @@
-#[cfg(all(not(debug_assertions), dev, not(target_os = "android")))]
+#[cfg(all(not(debug_assertions), dev))]
 compile_error!(
     "Release sparta.exe must be built via `npm run tauri build` so ../dist is embedded instead of devUrl localhost"
 );
@@ -8,6 +8,7 @@ mod clipboard;
 mod diagnostics;
 mod game_activity;
 mod incoming_call;
+mod native_stream;
 mod notifications;
 mod overlay;
 mod performance;
@@ -20,6 +21,9 @@ mod updater_watch;
 
 use capture::CaptureSourcesResponse;
 use diagnostics::HardwareProfileInfo;
+use native_stream::{
+    NativeStreamConfig, NativeStreamStartInfo, NetworkFeedbackPayload, VideoEncoderInfo,
+};
 use overlay::OverlayWindowConfig;
 use performance::ProcessMemoryInfo;
 use serde::Serialize;
@@ -29,17 +33,14 @@ use storage::{
     PersistedAppConfig, PersistedChatHistory, PersistentAvatarRecord, PersistentAvatarSavePayload,
 };
 use system_audio::SystemAudioStartInfo;
-use tauri::{AppHandle, State, Webview};
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{AppHandle, Emitter, Manager, State, Webview, WindowEvent};
 use updater_watch::{BuildRuntimeInfo, ResolvedLatestRelease, UpdateCheckMetadata};
-
-#[cfg(not(target_os = "android"))]
-use tauri::{Emitter, Manager, WindowEvent};
 
 pub fn install_early_crash_logger() {
     storage::install_early_crash_logger();
 }
 
-#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MainWindowVisibilityPayload {
@@ -260,23 +261,91 @@ fn append_diagnostic_event(app: AppHandle, entry: serde_json::Value) -> Result<(
 }
 
 #[tauri::command]
-async fn export_black_box_zip(app: AppHandle, label: Option<String>) -> Result<String, String> {
+fn append_black_box_log(
+    app: AppHandle,
+    tag: String,
+    level: String,
+    message: String,
+) -> Result<(), String> {
+    diagnostics::append_black_box_log(&app, tag, level, message)
+}
+
+#[tauri::command]
+fn get_black_box_report() -> String {
+    diagnostics::get_black_box_report()
+}
+
+#[tauri::command]
+async fn export_black_box_txt(
+    app: AppHandle,
+    frontend_report: Option<String>,
+) -> Result<String, String> {
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        diagnostics::export_black_box_zip(&app_clone, label)
+        diagnostics::export_black_box_txt(&app_clone, frontend_report)
+    })
+    .await
+    .map_err(|err| format!("Ошибка сохранения отчёта чёрного ящика (.txt): {err}"))?
+}
+
+#[tauri::command]
+async fn export_black_box_zip(
+    app: AppHandle,
+    label: Option<String>,
+    frontend_report: Option<String>,
+) -> Result<String, String> {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        diagnostics::export_black_box_zip(&app_clone, label, frontend_report)
     })
     .await
     .map_err(|err| format!("Ошибка фоновой упаковки чёрного ящика: {err}"))?
 }
 
 #[tauri::command]
-fn start_system_audio_loopback(app: AppHandle) -> Result<SystemAudioStartInfo, String> {
-    system_audio::start_system_audio_loopback(app)
+fn start_system_audio_loopback(
+    app: AppHandle,
+    target_pid: Option<u32>,
+) -> Result<SystemAudioStartInfo, String> {
+    system_audio::start_system_audio_loopback(app, target_pid)
 }
 
 #[tauri::command]
 fn stop_system_audio_loopback() -> bool {
     system_audio::stop_system_audio_loopback()
+}
+
+#[tauri::command]
+fn start_native_screen_stream(
+    config: NativeStreamConfig,
+    on_frame: Channel<InvokeResponseBody>,
+) -> Result<NativeStreamStartInfo, String> {
+    native_stream::start_native_screen_stream(config, on_frame)
+}
+
+#[tauri::command]
+fn stop_native_screen_stream() -> bool {
+    native_stream::stop_native_screen_stream()
+}
+
+#[tauri::command]
+fn update_native_stream_config(bitrate_kbps: Option<u32>, fps: Option<u32>) -> bool {
+    native_stream::update_native_stream_config(bitrate_kbps, fps)
+}
+
+#[tauri::command]
+fn update_native_stream_network_feedback(feedback: NetworkFeedbackPayload) -> u32 {
+    native_stream::update_native_stream_network_feedback(feedback)
+}
+
+#[tauri::command]
+fn force_native_stream_keyframe() -> bool {
+    native_stream::force_native_stream_keyframe()
+}
+
+#[tauri::command]
+fn list_available_video_encoders() -> Vec<VideoEncoderInfo> {
+    native_stream::list_available_video_encoders()
 }
 
 #[tauri::command]
@@ -360,116 +429,100 @@ fn open_external_url(url: String) -> Result<(), String> {
     }
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(target_os = "android")]
-    storage::install_early_crash_logger();
-
     let runtime_state = Arc::new(AppRuntimeState::new());
+    let hook_state = Arc::clone(&runtime_state);
+    let close_state = Arc::clone(&runtime_state);
 
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            tray::restore_main_window(app);
+        }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .setup(move |app| {
+            storage::update_crash_logger_dir(app.handle());
+            diagnostics::update_diagnostics_dir_cache(app.handle());
+            if let Err(err) = tray::init_tray(app) {
+                storage::append_crash_log(&format!("Tray init warning: {err}"));
+            }
+            ptt::start_ptt_listener(app.handle().clone(), Arc::clone(&hook_state));
+            game_activity::start_game_activity_monitor(app.handle().clone());
+            updater_watch::start_update_watcher(app.handle().clone());
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+                performance::disable_webview_background_throttling();
+            });
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if window.label() != "main" {
+                return;
+            }
 
-    #[cfg(not(target_os = "android"))]
-    let builder = {
-        let hook_state = Arc::clone(&runtime_state);
-        let close_state = Arc::clone(&runtime_state);
-
-        builder
-            .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-                tray::restore_main_window(app);
-            }))
-            .plugin(tauri_plugin_updater::Builder::new().build())
-            .plugin(tauri_plugin_process::init())
-            .setup(move |app| {
-                storage::update_crash_logger_dir(app.handle());
-                diagnostics::update_diagnostics_dir_cache(app.handle());
-                if let Err(err) = tray::init_tray(app) {
-                    storage::append_crash_log(&format!("Tray init warning: {err}"));
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    if let Err(err) = window.hide() {
+                        storage::append_crash_log(&format!("Window hide warning: {err}"));
+                    }
+                    let _ = window.app_handle().emit_to(
+                        "main",
+                        "main-window-visibility",
+                        MainWindowVisibilityPayload { obscured: true },
+                    );
+                    let is_streaming = close_state.is_streaming();
+                    let is_in_call = close_state.is_in_call();
+                    if is_streaming || is_in_call {
+                        std::thread::spawn(move || {
+                            performance::apply_runtime_priority(is_in_call, is_streaming);
+                        });
+                    } else {
+                        performance::trim_working_set();
+                        std::thread::spawn(|| {
+                            performance::disable_webview_background_throttling();
+                        });
+                    }
                 }
-                ptt::start_ptt_listener(app.handle().clone(), Arc::clone(&hook_state));
-                game_activity::start_game_activity_monitor(app.handle().clone());
-                updater_watch::start_update_watcher(app.handle().clone());
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(2500));
-                    performance::disable_webview_background_throttling();
-                });
-                Ok(())
-            })
-            .on_window_event(move |window, event| {
-                if window.label() != "main" {
-                    return;
+                WindowEvent::Focused(focused) => {
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    let visible = window.is_visible().unwrap_or(false);
+                    let obscured = !focused || minimized || !visible;
+                    let _ = window.app_handle().emit_to(
+                        "main",
+                        "main-window-visibility",
+                        MainWindowVisibilityPayload { obscured },
+                    );
+                    if obscured && close_state.is_streaming() {
+                        std::thread::spawn(|| {
+                            performance::apply_runtime_priority(true, true);
+                        });
+                    }
                 }
-
-                match event {
-                    WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        if let Err(err) = window.hide() {
-                            storage::append_crash_log(&format!("Window hide warning: {err}"));
-                        }
+                WindowEvent::Resized(_) => {
+                    if window.is_minimized().unwrap_or(false) {
                         let _ = window.app_handle().emit_to(
                             "main",
                             "main-window-visibility",
                             MainWindowVisibilityPayload { obscured: true },
                         );
-                        let is_streaming = close_state.is_streaming();
-                        let is_in_call = close_state.is_in_call();
-                        if is_streaming || is_in_call {
-                            std::thread::spawn(move || {
-                                performance::apply_runtime_priority(is_in_call, is_streaming);
-                            });
-                        } else {
-                            performance::trim_working_set();
-                            std::thread::spawn(|| {
-                                performance::disable_webview_background_throttling();
-                            });
-                        }
-                    }
-                    WindowEvent::Focused(focused) => {
-                        let minimized = window.is_minimized().unwrap_or(false);
-                        let visible = window.is_visible().unwrap_or(false);
-                        let obscured = !focused || minimized || !visible;
-                        let _ = window.app_handle().emit_to(
-                            "main",
-                            "main-window-visibility",
-                            MainWindowVisibilityPayload { obscured },
-                        );
-                        if obscured && close_state.is_streaming() {
+                        if close_state.is_streaming() {
                             std::thread::spawn(|| {
                                 performance::apply_runtime_priority(true, true);
                             });
                         }
                     }
-                    WindowEvent::Resized(_) => {
-                        if window.is_minimized().unwrap_or(false) {
-                            let _ = window.app_handle().emit_to(
-                                "main",
-                                "main-window-visibility",
-                                MainWindowVisibilityPayload { obscured: true },
-                            );
-                            if close_state.is_streaming() {
-                                std::thread::spawn(|| {
-                                    performance::apply_runtime_priority(true, true);
-                                });
-                            }
-                        }
-                    }
-                    WindowEvent::Destroyed => {
-                        let _ = system_audio::stop_system_audio_loopback();
-                        performance::apply_runtime_priority(false, false);
-                        overlay::close_overlay_window(window.app_handle());
-                        incoming_call::close_incoming_call_window(window.app_handle());
-                    }
-                    _ => {}
                 }
-            })
-    };
-
-    #[cfg(target_os = "android")]
-    let builder = builder.setup(|app| {
-        storage::update_crash_logger_dir(app.handle());
-        diagnostics::update_diagnostics_dir_cache(app.handle());
-        Ok(())
-    });
+                WindowEvent::Destroyed => {
+                    let _ = native_stream::stop_native_screen_stream();
+                    let _ = system_audio::stop_system_audio_loopback();
+                    performance::apply_runtime_priority(false, false);
+                    overlay::close_overlay_window(window.app_handle());
+                    incoming_call::close_incoming_call_window(window.app_handle());
+                }
+                _ => {}
+            }
+        });
 
     let result = builder
         .manage(runtime_state)
@@ -503,9 +556,18 @@ pub fn run() {
             check_update_nocache,
             resolve_latest_github_release,
             append_diagnostic_event,
+            append_black_box_log,
+            get_black_box_report,
+            export_black_box_txt,
             export_black_box_zip,
             start_system_audio_loopback,
             stop_system_audio_loopback,
+            start_native_screen_stream,
+            stop_native_screen_stream,
+            update_native_stream_config,
+            update_native_stream_network_feedback,
+            force_native_stream_keyframe,
+            list_available_video_encoders,
             check_desktop_clipboard,
             read_desktop_clipboard,
             write_desktop_clipboard_text,

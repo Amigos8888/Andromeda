@@ -16,7 +16,6 @@ import {
   rmsToDb,
 } from "../../webrtc/audioEngine";
 import { blackBox } from "../diagnostics/blackBox";
-import { isAndroidPlatform } from "../mobile/platform";
 import {
   createRnnoiseSuppressor,
   type RnnoiseSuppressorHandle,
@@ -269,18 +268,14 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
 
   const startAudioGraph = useCallback(async (): Promise<MediaStream> => {
     const s = settingsRef.current;
-    const isAndroid = isAndroidPlatform();
     // Браузерный/системный WebRTC NS всегда выключен — работает исключительно RNNoise AI.
-    // На Android не форсируем 48 kHz и отключаем системный AGC, чтобы исключить рывки и обрезку слогов.
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
-        echoCancellation: isAndroid
-          ? hearSelfRef.current && s.echoCancellation
-          : s.echoCancellation,
+        echoCancellation: s.echoCancellation,
         noiseSuppression: false,
-        autoGainControl: isAndroid ? false : s.autoGainControl,
+        autoGainControl: s.autoGainControl,
         channelCount: 1,
-        ...(!isAndroid ? { sampleRate: 48_000 } : {}),
+        sampleRate: 48_000,
         ...(s.inputDeviceId && s.inputDeviceId !== "default"
           ? { deviceId: { ideal: s.inputDeviceId } }
           : {}),
@@ -288,24 +283,9 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       video: false,
     });
 
-    const nativeTrackRate = stream.getAudioTracks()[0]?.getSettings?.().sampleRate;
-    const ctxOptions: AudioContextOptions = {
-      latencyHint: isAndroid ? "playback" : "interactive",
-      ...(isAndroid &&
-      typeof nativeTrackRate === "number" &&
-      nativeTrackRate >= 16_000 &&
-      nativeTrackRate <= 96_000
-        ? { sampleRate: nativeTrackRate }
-        : {}),
-    };
-    let ctx: SinkableTestAudioContext;
-    try {
-      ctx = new AudioContext(ctxOptions) as SinkableTestAudioContext;
-    } catch {
-      ctx = new AudioContext({
-        latencyHint: isAndroid ? "playback" : "interactive",
-      }) as SinkableTestAudioContext;
-    }
+    const ctx = new AudioContext({
+      latencyHint: "interactive",
+    }) as SinkableTestAudioContext;
     if (ctx.state !== "running") {
       await ctx.resume();
     }
@@ -330,7 +310,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       ctx,
       s.noiseSuppression,
       undefined,
-      isAndroid ? VOICE_DSP_CONFIG.androidJitterBufferMs : 0
+      0
     );
 
     const analyser = ctx.createAnalyser();
@@ -339,9 +319,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
 
     const gateGain = ctx.createGain();
     const initialFloor = s.noiseSuppression
-      ? isAndroid
-        ? VOICE_DSP_CONFIG.androidNoiseGateFloorWithRnnoise
-        : VOICE_DSP_CONFIG.noiseGateFloorWithRnnoise
+      ? VOICE_DSP_CONFIG.noiseGateFloorWithRnnoise
       : VOICE_DSP_CONFIG.noiseGateFloorDirect;
     gateGain.gain.value = s.noiseGateEnabled ? initialFloor : 1;
 
@@ -394,20 +372,14 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       const curSettings = settingsRef.current;
       const now = performance.now();
       if (curSettings.noiseGateEnabled && gateGainRef.current) {
-        const baseThresh = isAndroid
-          ? Math.max(-75, curSettings.noiseGateThresholdDb - 6)
-          : curSettings.noiseGateThresholdDb;
+        const baseThresh = curSettings.noiseGateThresholdDb;
         const threshold = gateOpen
           ? baseThresh - VOICE_DSP_CONFIG.noiseGateHysteresisDb
           : baseThresh;
         const floorGain = curSettings.noiseSuppression
-          ? isAndroid
-            ? VOICE_DSP_CONFIG.androidNoiseGateFloorWithRnnoise
-            : VOICE_DSP_CONFIG.noiseGateFloorWithRnnoise
+          ? VOICE_DSP_CONFIG.noiseGateFloorWithRnnoise
           : VOICE_DSP_CONFIG.noiseGateFloorDirect;
-        const holdMs = isAndroid
-          ? VOICE_DSP_CONFIG.androidNoiseGateHoldMs
-          : VOICE_DSP_CONFIG.noiseGateHoldMs;
+        const holdMs = VOICE_DSP_CONFIG.noiseGateHoldMs;
 
         if (db >= threshold) {
           gateHoldUntil = now + holdMs;

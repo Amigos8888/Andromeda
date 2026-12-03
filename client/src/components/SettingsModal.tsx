@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   Bell,
-  Camera,
   Check,
   ChevronDown,
   Copy,
@@ -9,6 +8,7 @@ import {
   Eye,
   EyeOff,
   FileArchive,
+  FileText,
   Gamepad2,
   KeyRound,
   Keyboard,
@@ -26,16 +26,7 @@ import {
   X,
 } from "lucide-react";
 import { blackBox } from "../features/diagnostics/blackBox";
-import { shareAndroidDiagnosticFile } from "../features/mobile/androidBridge";
-import {
-  isAndroidPlatform,
-  useHideDesktopOnlyFeatures,
-} from "../features/mobile/platform";
 import { NetworkStatusSummary } from "../features/nostr/NetworkStatusSummary";
-import {
-  parsePcAuthQrUri,
-  sendSecretKeyToPcViaNostr,
-} from "../features/nostr/qrAuthProtocol";
 import {
   computeOverlayCapsuleMetrics,
   computeOverlayResolutionFactor,
@@ -47,7 +38,6 @@ import {
 import { CreatorBadge } from "../features/profile/CreatorBadge";
 import { GameActivityCard } from "../features/profile/GameActivityCard";
 import { NsecQrModal } from "../features/profile/NsecQrModal";
-import { QrCameraScannerModal } from "../features/profile/QrCameraScannerModal";
 import { AboutAppTab } from "../features/settings/AboutAppTab";
 import {
   findSettingsNavItem,
@@ -59,7 +49,6 @@ import { MicTestCard } from "../features/voice/MicTestCard";
 import { writeClipboardText } from "../services/clipboardService";
 import {
   cancelPttKeyCapture,
-  exportBlackBoxZip,
   getProcessMemoryMb,
   optimizeMemory,
   startPttKeyCapture,
@@ -128,12 +117,8 @@ export function SettingsModal() {
   const appVersion = useAppStore((s) => s.appVersion);
   const availableUpdate = useAppStore((s) => s.availableUpdate);
   const updateVersion = useAppStore((s) => s.updateVersion);
-  const androidUpdateRelease = useAppStore((s) => s.androidUpdateRelease);
 
   const [tab, setTab] = useState<SettingsTabId>("profile");
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const isAndroid = isAndroidPlatform();
-  const hideDesktopOnly = useHideDesktopOnlyFeatures();
   const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
   const [outputs, setOutputs] = useState<MediaDeviceInfo[]>([]);
   const [micLevelDb, setMicLevelDb] = useState(-100);
@@ -163,20 +148,16 @@ export function SettingsModal() {
   const [showRecoveryKey, setShowRecoveryKey] = useState(false);
   const [copiedRecoveryKey, setCopiedRecoveryKey] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
-  const [pcScannerOpen, setPcScannerOpen] = useState(false);
-  const [linkingPc, setLinkingPc] = useState(false);
-  const [pcLinkedNotice, setPcLinkedNotice] = useState<string | null>(null);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [exportingBlackBox, setExportingBlackBox] = useState(false);
+  const [savingBlackBoxTxt, setSavingBlackBoxTxt] = useState(false);
+  const [copyingBlackBox, setCopyingBlackBox] = useState(false);
   const [memoryInfo, setMemoryInfo] = useState<ProcessMemoryInfo | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
-  const visibleCategories = getVisibleSettingsCategories(hideDesktopOnly);
-  const flatVisibleTabs = visibleCategories.flatMap((c) => c.items);
+  const visibleCategories = getVisibleSettingsCategories();
   const activeTabMeta = findSettingsNavItem(tab);
-  const hasAnyUpdate = isAndroid
-    ? Boolean(androidUpdateRelease)
-    : Boolean(availableUpdate && updateVersion);
+  const hasAnyUpdate = Boolean(availableUpdate && updateVersion);
 
   const loadAudioDevices = async () => {
     try {
@@ -199,12 +180,6 @@ export function SettingsModal() {
   };
 
   useEffect(() => {
-    if (hideDesktopOnly && tab === "overlay") {
-      setTab("audio");
-    }
-  }, [hideDesktopOnly, tab]);
-
-  useEffect(() => {
     if (!open && capturingPttKey) {
       setCapturingPttKey(false);
       void cancelPttKeyCapture();
@@ -214,10 +189,7 @@ export function SettingsModal() {
   useEffect(() => {
     if (!open) {
       setQrModalOpen(false);
-      setPcScannerOpen(false);
-      setPcLinkedNotice(null);
       setAdvancedNetworkOpen(false);
-      setMobileMenuOpen(false);
       return;
     }
 
@@ -245,7 +217,6 @@ export function SettingsModal() {
 
   const selectTab = (next: SettingsTabId) => {
     setTab(next);
-    setMobileMenuOpen(false);
   };
 
   const handleSaveNetwork = () => {
@@ -323,26 +294,65 @@ export function SettingsModal() {
     pushToast("Профиль обновлен", "success");
   };
 
+  const handleCopyBlackBoxReport = async () => {
+    if (copyingBlackBox) return;
+    setCopyingBlackBox(true);
+    try {
+      const report = await blackBox.buildBlackBoxReport();
+      const res = await writeClipboardText(
+        report,
+        "settings_copy_blackbox_report"
+      );
+      if (res.ok) {
+        pushToast(
+          "Отчёт Чёрного ящика скопирован в буфер обмена (ключи и пароли скрыты)",
+          "success"
+        );
+      } else {
+        pushToast(
+          "Не удалось скопировать отчёт Чёрного ящика в буфер обмена",
+          "error"
+        );
+      }
+    } catch (err) {
+      blackBox.logUiActionError("settings_copy_blackbox_report", err);
+      pushToast("Не удалось сформировать отчёт Чёрного ящика", "error");
+    } finally {
+      setCopyingBlackBox(false);
+    }
+  };
+
+  const handleSaveBlackBoxTxt = async () => {
+    if (savingBlackBoxTxt) return;
+    setSavingBlackBoxTxt(true);
+    try {
+      const savedPath = await blackBox.exportTextReport();
+      const fileName = savedPath.split(/[\\/]/).pop() ?? savedPath;
+      pushToast(
+        `Отчёт Чёрного ящика сохранён: ${fileName}`,
+        "success"
+      );
+    } catch (err) {
+      blackBox.logUiActionError("settings_save_blackbox_txt", err);
+      pushToast(
+        err instanceof Error
+          ? err.message
+          : "Не удалось сохранить отчёт (.txt)",
+        "error"
+      );
+    } finally {
+      setSavingBlackBoxTxt(false);
+    }
+  };
+
   const handleExportBlackBox = async () => {
     if (exportingBlackBox) return;
     setExportingBlackBox(true);
     try {
       blackBox.flushPendingForExport();
-      const savedPath = await exportBlackBoxZip(
-        isAndroidPlatform() ? "android" : profile?.nickname
-      );
-      if (isAndroidPlatform()) {
-        const shared = shareAndroidDiagnosticFile(savedPath);
-        pushToast(
-          shared
-            ? "Архив чёрного ящика готов к отправке"
-            : `Чёрный ящик сохранён: ${savedPath}`,
-          "success"
-        );
-      } else {
-        const fileName = savedPath.split(/[\\/]/).pop() ?? savedPath;
-        pushToast(`Чёрный ящик сохранён на Рабочий стол: ${fileName}`, "success");
-      }
+      const savedPath = await blackBox.exportZipArchive(profile?.nickname);
+      const fileName = savedPath.split(/[\\/]/).pop() ?? savedPath;
+      pushToast(`Чёрный ящик сохранён на Рабочий стол: ${fileName}`, "success");
     } catch (err) {
       blackBox.logUiActionError("settings_export_black_box", err);
       pushToast(
@@ -447,110 +457,12 @@ export function SettingsModal() {
           </button>
         </div>
 
-        {/* Адаптивный корпус: вертикальная полоса сверху на узких экранах (< 768px), двухколоночная Discord-сетка на ПК (>= 768px) */}
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
-          {/* Мобильная / узкая верхняя навигация (занимает 100% ширины, не сжимает контент сбоку) */}
-          <div className="shrink-0 border-b border-white/[0.06] bg-[#101318] md:hidden">
-            {/* Выпадающий переключатель категорий в стиле Discord */}
-            <div className="flex items-center justify-between gap-2 px-3 pt-2.5 pb-1.5">
-              <button
-                type="button"
-                aria-expanded={mobileMenuOpen}
-                onClick={() => setMobileMenuOpen((v) => !v)}
-                className="flex min-h-[36px] min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-1.5 text-left transition active:bg-white/[0.06]"
-              >
-                <div className="min-w-0">
-                  <div className="truncate text-[9px] font-semibold uppercase tracking-wider text-zinc-500">
-                    {activeTabMeta?.category.title ?? "НАСТРОЙКИ"}
-                  </div>
-                  <div className="truncate text-xs font-semibold text-zinc-100">
-                    {activeTabMeta?.item.label ?? "Профиль и аккаунт"}
-                  </div>
-                </div>
-                <ChevronDown
-                  className={`h-4 w-4 shrink-0 text-zinc-400 transition-transform duration-150 ${
-                    mobileMenuOpen ? "rotate-180 text-zinc-200" : ""
-                  }`}
-                />
-              </button>
-            </div>
-
-            {mobileMenuOpen && (
-              <div className="max-h-64 space-y-2.5 overflow-y-auto border-t border-white/[0.06] bg-[#0d0f12] px-3 py-2.5">
-                {visibleCategories.map((category, catIdx) => (
-                  <div
-                    key={category.id}
-                    className={
-                      catIdx > 0 ? "border-t border-white/[0.05] pt-2" : ""
-                    }
-                  >
-                    <div className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                      {category.title}
-                    </div>
-                    <div className="space-y-1">
-                      {category.items.map(({ id, label, icon: Icon }) => {
-                        const isActive = tab === id;
-                        return (
-                          <button
-                            key={id}
-                            type="button"
-                            onClick={() => selectTab(id)}
-                            className={`flex min-h-[40px] w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium transition ${
-                              isActive
-                                ? "bg-[#3b82f6]/15 text-white ring-1 ring-[#3b82f6]/40"
-                                : "text-zinc-400 active:bg-white/[0.05]"
-                            }`}
-                          >
-                            <span className="flex min-w-0 items-center gap-2">
-                              <Icon
-                                className={`h-3.5 w-3.5 shrink-0 ${
-                                  isActive ? "text-[#3b82f6]" : "text-zinc-500"
-                                }`}
-                              />
-                              <span className="truncate">{label}</span>
-                            </span>
-                            {id === "about" && hasAnyUpdate && (
-                              <span className="h-2 w-2 shrink-0 rounded-full bg-[#10b981]" />
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Горизонтальная прокручиваемая полоса вкладок для переключения в 1 клик */}
-            <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto px-3 pb-2.5 pt-1">
-              {flatVisibleTabs.map(({ id, shortLabel, icon: Icon }) => {
-                const isActive = tab === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => selectTab(id)}
-                    className={`relative inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-medium transition ${
-                      isActive
-                        ? "bg-[#3b82f6] text-white shadow-sm"
-                        : "border border-white/[0.06] bg-[#14171c] text-zinc-400 active:bg-white/[0.06]"
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5 shrink-0" />
-                    <span>{shortLabel}</span>
-                    {id === "about" && hasAnyUpdate && (
-                      <span className="h-2 w-2 shrink-0 rounded-full bg-[#10b981]" />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Левое меню в стиле Discord с 4 категориями (только ПК >= 768px) */}
+        {/* Двухколоночная Discord-сетка настроек Windows Desktop */}
+        <div className="flex min-h-0 flex-1 flex-row overflow-hidden">
+          {/* Левое меню с 4 категориями */}
           <nav
             aria-label="Разделы настроек"
-            className="hidden w-56 shrink-0 flex-col overflow-y-auto border-r border-white/[0.06] bg-[#101318] p-3 md:flex"
+            className="flex w-56 shrink-0 flex-col overflow-y-auto border-r border-white/[0.06] bg-[#101318] p-3"
           >
             {visibleCategories.map((category, catIdx) => (
               <div
@@ -603,8 +515,8 @@ export function SettingsModal() {
             ))}
           </nav>
 
-          {/* Правая область контента (100% ширины на мобильных, без горизонтального скролла) */}
-          <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-5">
+          {/* Правая область контента */}
+          <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-5">
             {/* Заголовок активного раздела в стиле Discord */}
             {activeTabMeta && (
               <div className="mb-4 flex items-center justify-between border-b border-white/[0.06] pb-3">
@@ -901,60 +813,38 @@ export function SettingsModal() {
                         <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-500/20 bg-amber-500/[0.06] px-3 py-2.5">
                           <div className="min-w-0 flex-1 text-[11px] text-zinc-300">
                             <span className="font-medium text-amber-200">
-                              {isAndroid || hideDesktopOnly
-                                ? "Вход по QR-коду (телефон ↔ ПК):"
-                                : "Вход с телефона (Android):"}
+                              QR-код ключей профиля:
                             </span>{" "}
                             <span className="text-zinc-400">
-                              {isAndroid || hideDesktopOnly
-                                ? "покажите QR ключа или отсканируйте код на экране входа ПК"
-                                : "откройте защищённый QR-код ключа nsec"}
+                              быстрый показ публичного ключа (npub) или защищённый перенос приватного ключа (nsec)
                             </span>
                           </div>
                           <div className="flex flex-wrap items-center gap-2">
                             <button
                               type="button"
                               onClick={() => setQrModalOpen(true)}
+                              data-testid="open-key-qr-btn"
                               className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25"
                             >
                               <QrCode className="h-3.5 w-3.5" />
-                              Показать QR
+                              QR-код ключа
                             </button>
-                            {(isAndroid || hideDesktopOnly) && (
-                              <button
-                                type="button"
-                                disabled={linkingPc}
-                                onClick={() => {
-                                  setPcLinkedNotice(null);
-                                  setPcScannerOpen(true);
-                                }}
-                                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-3 py-1.5 text-xs font-semibold text-blue-200 transition hover:bg-[#3b82f6]/25 disabled:opacity-50"
-                              >
-                                {linkingPc ? (
-                                  <>
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                    Подключение...
-                                  </>
-                                ) : (
-                                  <>
-                                    <Camera className="h-3.5 w-3.5" />
-                                    Подключить ПК (сканировать QR)
-                                  </>
-                                )}
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              disabled={copyingBlackBox}
+                              onClick={() => void handleCopyBlackBoxReport()}
+                              data-testid="profile-copy-blackbox-btn"
+                              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition hover:bg-[#10b981]/25 disabled:opacity-50"
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                              Скопировать отчёт Чёрного ящика
+                            </button>
                           </div>
                         </div>
 
-                        {pcLinkedNotice && (
-                          <div className="rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 px-3 py-2 text-xs font-medium text-emerald-200">
-                            {pcLinkedNotice}
-                          </div>
-                        )}
-
                         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3">
                           <span className="text-[11px] text-zinc-500">
-                            Завершить текущую сессию на этом устройстве
+                            Завершить текущую сессию на этом ПК
                           </span>
                           <button
                             type="button"
@@ -969,54 +859,12 @@ export function SettingsModal() {
                         <NsecQrModal
                           open={qrModalOpen}
                           nsec={nsec}
+                          npubHex={profile.nostrPubkey}
                           userId={profile.userId}
                           onClose={() => setQrModalOpen(false)}
-                          onCopySuccess={() =>
-                            pushToast("Секретный ключ nsec скопирован", "success")
+                          onCopySuccess={(label) =>
+                            pushToast(label || "Ключ скопирован", "success")
                           }
-                        />
-
-                        <QrCameraScannerModal
-                          open={pcScannerOpen}
-                          title="Подключить ПК"
-                          subtitle="Наведите камеру на QR-код на экране входа ПК"
-                          onClose={() => setPcScannerOpen(false)}
-                          onDetected={(rawText) => {
-                            setPcScannerOpen(false);
-                            const pk = parsePcAuthQrUri(rawText);
-                            if (!pk) {
-                              pushToast(
-                                "Отсканируйте QR-код со страницы входа на ПК («Войти по QR-коду»)",
-                                "error"
-                              );
-                              return;
-                            }
-                            setLinkingPc(true);
-                            void sendSecretKeyToPcViaNostr(
-                              pk,
-                              profile.nostrSecretKeyHex,
-                              networkSettings.relays
-                            )
-                              .then(() => {
-                                setPcLinkedNotice("Вход на ПК выполнен");
-                                pushToast("Вход на ПК выполнен", "success");
-                              })
-                              .catch((err) => {
-                                blackBox.logUiActionError(
-                                  "settings_qr_link_pc",
-                                  err
-                                );
-                                pushToast(
-                                  err instanceof Error
-                                    ? err.message
-                                    : "Не удалось подключить ПК по QR-коду",
-                                  "error"
-                                );
-                              })
-                              .finally(() => {
-                                setLinkingPc(false);
-                              });
-                          }}
                         />
                       </div>
                     );
@@ -1285,90 +1133,86 @@ export function SettingsModal() {
                   onNotify={pushToast}
                 />
 
-                {!hideDesktopOnly && (
-                  <div className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
-                    <label className="flex cursor-pointer items-center justify-between gap-3">
+                <div className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
+                  <label className="flex cursor-pointer items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
+                        <Keyboard className="h-4 w-4 text-[#3b82f6]" />
+                        Режим Push-to-Talk (нативный Win32-хук поверх игр)
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-zinc-500">
+                        Работает в полноэкранных DirectX/Vulkan играх,
+                        поддерживает Mouse4/Mouse5 и Alt/Ctrl/CapsLock
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={audioSettings.pttEnabled}
+                      onChange={(e) =>
+                        void updateAudioSettings({
+                          pttEnabled: e.target.checked,
+                        })
+                      }
+                      className="h-4 w-4 shrink-0 accent-[#3b82f6]"
+                    />
+                  </label>
+
+                  {audioSettings.pttEnabled && (
+                    <div className="mt-3.5 space-y-3 border-t border-white/[0.06] pt-3.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs text-zinc-300">
+                          Клавиша активации
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleTogglePttCapture()}
+                          className={`rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition ${
+                            capturingPttKey
+                              ? "animate-pulse border-[#10b981] bg-[#10b981]/20 text-[#10b981]"
+                              : "border-white/[0.1] bg-[#14171c] text-zinc-100 hover:border-[#3b82f6]"
+                          }`}
+                        >
+                          {capturingPttKey
+                            ? "Нажмите любую клавишу / Mouse4..."
+                            : audioSettings.pttKeyLabel}
+                        </button>
+                      </div>
+
                       <div>
-                        <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
-                          <Keyboard className="h-4 w-4 text-[#3b82f6]" />
-                          Режим Push-to-Talk (нативный Win32-хук поверх игр)
-                        </div>
-                        <p className="mt-0.5 text-[11px] text-zinc-500">
-                          Работает в полноэкранных DirectX/Vulkan играх,
-                          поддерживает Mouse4/Mouse5 и Alt/Ctrl/CapsLock
-                        </p>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={audioSettings.pttEnabled}
-                        onChange={(e) =>
-                          void updateAudioSettings({
-                            pttEnabled: e.target.checked,
-                          })
-                        }
-                        className="h-4 w-4 shrink-0 accent-[#3b82f6]"
-                      />
-                    </label>
-
-                    {audioSettings.pttEnabled && (
-                      <div className="mt-3.5 space-y-3 border-t border-white/[0.06] pt-3.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs text-zinc-300">
-                            Клавиша активации
+                        <div className="mb-1 flex justify-between text-[11px]">
+                          <span className="text-zinc-400">
+                            Задержка отпускания (чтобы не обрезать конец
+                            слова)
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => void handleTogglePttCapture()}
-                            className={`rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition ${
-                              capturingPttKey
-                                ? "animate-pulse border-[#10b981] bg-[#10b981]/20 text-[#10b981]"
-                                : "border-white/[0.1] bg-[#14171c] text-zinc-100 hover:border-[#3b82f6]"
-                            }`}
-                          >
-                            {capturingPttKey
-                              ? "Нажмите любую клавишу / Mouse4..."
-                              : audioSettings.pttKeyLabel}
-                          </button>
+                          <span className="font-mono text-zinc-300">
+                            {audioSettings.pttReleaseDelayMs} мс
+                          </span>
                         </div>
-
-                        <div>
-                          <div className="mb-1 flex justify-between text-[11px]">
-                            <span className="text-zinc-400">
-                              Задержка отпускания (чтобы не обрезать конец
-                              слова)
-                            </span>
-                            <span className="font-mono text-zinc-300">
-                              {audioSettings.pttReleaseDelayMs} мс
-                            </span>
-                          </div>
-                          <input
-                            type="range"
-                            min={0}
-                            max={400}
-                            step={20}
-                            value={audioSettings.pttReleaseDelayMs}
-                            onChange={(e) =>
-                              void updateAudioSettings({
-                                pttReleaseDelayMs: Number(e.target.value),
-                              })
-                            }
-                            className="sparta-range w-full"
-                          />
-                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={400}
+                          step={20}
+                          value={audioSettings.pttReleaseDelayMs}
+                          onChange={(e) =>
+                            void updateAudioSettings({
+                              pttReleaseDelayMs: Number(e.target.value),
+                            })
+                          }
+                          className="sparta-range w-full"
+                        />
                       </div>
-                    )}
-                  </div>
-                )}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
             {/* 3. ВИДЕО И ЭКРАН */}
-            {tab === "video" && (
-              <VideoScreenSettingsTab hideDesktopOnly={hideDesktopOnly} />
-            )}
+            {tab === "video" && <VideoScreenSettingsTab />}
 
-            {/* 4. ИГРОВОЙ ОВЕРЛЕЙ И ИНДИКАТОР АКТИВНОСТИ (только ПК) */}
-            {!hideDesktopOnly && tab === "overlay" && (
+            {/* 4. ИГРОВОЙ ОВЕРЛЕЙ И ИНДИКАТОР АКТИВНОСТИ */}
+            {tab === "overlay" && (
               <div className="space-y-4">
                 {/* Главный тумблер + кнопка теста 5 сек */}
                 <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
@@ -1843,7 +1687,7 @@ export function SettingsModal() {
                             <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
                               <Shield className="h-3.5 w-3.5 text-[#3b82f6]" />
                               Серверы TURN / STUN (Starlink / Symmetric NAT /
-                              мобильная сеть)
+                              CGNAT)
                             </div>
                             <p className="mt-0.5 text-[11px] text-zinc-500">
                               Включён по умолчанию (Metered TURN + публичные
@@ -1969,45 +1813,43 @@ export function SettingsModal() {
             {/* 6. СИСТЕМА И ДИАГНОСТИКА */}
             {tab === "system" && (
               <div className="space-y-4">
-                {!hideDesktopOnly && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
-                    <div className="flex min-w-0 items-center gap-3">
-                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#10b981]/15 text-[#10b981]">
-                        <Cpu className="h-4 w-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-zinc-200">
-                          Контроль и оптимизация ОЗУ (Ядро Rust / Tauri v2)
-                        </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
-                          {memoryInfo && memoryInfo.workingSetMb > 0
-                            ? `Текущее ОЗУ оболочки: ${memoryInfo.workingSetMb} МБ (пик ${memoryInfo.peakWorkingSetMb} МБ)`
-                            : "Нативная оптимизация памяти активна в .exe"}
-                        </div>
-                      </div>
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#10b981]/15 text-[#10b981]">
+                      <Cpu className="h-4 w-4" />
                     </div>
-
-                    <div className="flex shrink-0 items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void refreshMemory()}
-                        title="Обновить показатели ОЗУ"
-                        className="rounded-xl border border-white/[0.08] bg-white/[0.04] p-2 text-zinc-300 transition hover:bg-white/[0.08]"
-                      >
-                        <RefreshCw className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleOptimizeRam()}
-                        className="rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
-                      >
-                        Очистить ОЗУ
-                      </button>
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-zinc-200">
+                        Контроль и оптимизация ОЗУ (Ядро Rust / Tauri v2)
+                      </div>
+                      <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
+                        {memoryInfo && memoryInfo.workingSetMb > 0
+                          ? `Текущее ОЗУ оболочки: ${memoryInfo.workingSetMb} МБ (пик ${memoryInfo.peakWorkingSetMb} МБ)`
+                          : "Нативная оптимизация памяти активна в .exe"}
+                      </div>
                     </div>
                   </div>
-                )}
 
-                {/* Блок «Чёрный ящик» (доступен на ПК и Android) */}
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void refreshMemory()}
+                      title="Обновить показатели ОЗУ"
+                      className="rounded-xl border border-white/[0.08] bg-white/[0.04] p-2 text-zinc-300 transition hover:bg-white/[0.08]"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOptimizeRam()}
+                      className="rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
+                    >
+                      Очистить ОЗУ
+                    </button>
+                  </div>
+                </div>
+
+                {/* Блок «Чёрный ящик v2» */}
                 <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
                   <div className="flex min-w-0 items-center gap-3">
                     <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#3b82f6]/15 text-[#3b82f6]">
@@ -2015,12 +1857,10 @@ export function SettingsModal() {
                     </div>
                     <div className="min-w-0">
                       <div className="text-xs font-semibold text-zinc-200">
-                        Диагностика («Чёрный ящик»)
+                        Диагностика («Чёрный ящик v2»)
                       </div>
                       <div className="mt-0.5 text-[11px] text-zinc-400">
-                        {isAndroid
-                          ? "Упаковывает паспорт устройства, логи звонков, WebRTC и нативной службы в ZIP без секретных ключей и переписки."
-                          : "Упаковывает паспорт железа и логи звонков/стрима в ZIP на Рабочий стол или копирует выжимку ошибок для ИИ без секретных ключей и переписки."}
+                        Сквозной журнал всех модулей Andromeda (приложение, обновления, голос, сеть, друзья и нативный стрим) с автоматической очисткой секретных ключей и токенов.
                       </div>
                     </div>
                   </div>
@@ -2028,35 +1868,49 @@ export function SettingsModal() {
                   <div className="flex flex-wrap items-center justify-end gap-2">
                     <button
                       type="button"
-                      onClick={() => {
-                        const summary = blackBox.buildAiDiagnosticLog();
-                        void writeClipboardText(
-                          summary,
-                          "settings_copy_ai_log"
-                        ).then((res) => {
-                          if (res.ok) {
-                            pushToast(
-                              "Лог для ИИ скопирован в буфер обмена",
-                              "success"
-                            );
-                          } else {
-                            pushToast(
-                              "Не удалось скопировать лог в буфер обмена",
-                              "error"
-                            );
-                          }
-                        });
-                      }}
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition hover:bg-[#10b981]/25"
+                      disabled={copyingBlackBox}
+                      onClick={() => void handleCopyBlackBoxReport()}
+                      data-testid="copy-blackbox-report-btn"
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition hover:bg-[#10b981]/25 disabled:opacity-50"
                     >
-                      <Copy className="h-3.5 w-3.5" />
-                      Скопировать лог для ИИ
+                      {copyingBlackBox ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Сборка...
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          Скопировать отчёт Чёрного ящика
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={savingBlackBoxTxt}
+                      onClick={() => void handleSaveBlackBoxTxt()}
+                      data-testid="save-blackbox-txt-btn"
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+                    >
+                      {savingBlackBoxTxt ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Сохранение...
+                        </>
+                      ) : (
+                        <>
+                          <FileText className="h-3.5 w-3.5" />
+                          Сохранить отчёт (.txt)
+                        </>
+                      )}
                     </button>
 
                     <button
                       type="button"
                       disabled={exportingBlackBox}
                       onClick={() => void handleExportBlackBox()}
+                      data-testid="export-blackbox-zip-btn"
                       className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#3b82f6]/35 bg-[#3b82f6]/15 px-3 py-1.5 text-xs font-semibold text-blue-200 transition hover:bg-[#3b82f6]/25 disabled:opacity-50"
                     >
                       {exportingBlackBox ? (
@@ -2067,7 +1921,7 @@ export function SettingsModal() {
                       ) : (
                         <>
                           <FileArchive className="h-3.5 w-3.5" />
-                          Выгрузить чёрный ящик (.zip)
+                          Выгрузить архив (.zip)
                         </>
                       )}
                     </button>

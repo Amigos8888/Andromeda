@@ -11,12 +11,11 @@ export interface FriendsSectionTabsProps {
   friendsCount: number;
   incomingCount: number;
   outgoingCount: number;
-  mobileMode?: boolean;
 }
 
 /**
- * Компактные вкладки «Друзья», «Входящие» и «Исходящие» с бейджем-счётчиком,
- * адаптированные как под десктопный Sidebar (240px), так и под Android (390x844).
+ * Компактные вкладки «Друзья», «Входящие» и «Исходящие» с бейджем-счётчиком
+ * для десктопной боковой панели Sidebar (240px).
  */
 export function FriendsSectionTabs({
   activeTab,
@@ -24,7 +23,6 @@ export function FriendsSectionTabs({
   friendsCount,
   incomingCount,
   outgoingCount,
-  mobileMode = false,
 }: FriendsSectionTabsProps) {
   const tabs: Array<{
     id: FriendsSectionTab;
@@ -47,11 +45,7 @@ export function FriendsSectionTabs({
       role="tablist"
       aria-label="Разделы друзей и заявок"
       data-testid="friends-section-tabs"
-      className={
-        mobileMode
-          ? "grid grid-cols-3 gap-1 border-t border-white/[0.06] bg-[#101318] px-3 py-2"
-          : "mt-2 grid grid-cols-3 gap-1 rounded-lg bg-[#0d0f12] p-0.5"
-      }
+      className="mt-2 grid grid-cols-3 gap-1 rounded-lg bg-[#0d0f12] p-0.5"
     >
       {tabs.map((tab) => {
         const active = activeTab === tab.id;
@@ -63,11 +57,7 @@ export function FriendsSectionTabs({
             aria-selected={active}
             data-testid={`friends-tab-${tab.id}`}
             onClick={() => onSelectTab(tab.id)}
-            className={`relative flex min-w-0 items-center justify-center gap-1 rounded-md font-medium transition ${
-              mobileMode
-                ? "min-h-[38px] px-1.5 text-[11px]"
-                : "px-1 py-1 text-[10px]"
-            } ${
+            className={`relative flex min-w-0 items-center justify-center gap-1 rounded-md px-1 py-1 text-[10px] font-medium transition ${
               active
                 ? "bg-white/[0.1] text-zinc-100 shadow-sm"
                 : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
@@ -98,13 +88,9 @@ export function FriendsSectionTabs({
 
 export interface FriendRequestsListProps {
   mode: "incoming" | "outgoing";
-  mobileMode?: boolean;
 }
 
-export function FriendRequestsList({
-  mode,
-  mobileMode = false,
-}: FriendRequestsListProps) {
+export function FriendRequestsList({ mode }: FriendRequestsListProps) {
   const incomingFriendRequests = useAppStore((s) => s.incomingFriendRequests);
   const outgoingFriendRequests = useAppStore((s) => s.outgoingFriendRequests);
   const friendActionInFlight = useAppStore((s) => s.friendActionInFlight);
@@ -121,11 +107,7 @@ export function FriendRequestsList({
     return (
       <div
         data-testid={`friend-requests-empty-${mode}`}
-        className={
-          mobileMode
-            ? "mt-8 rounded-2xl border border-white/[0.06] bg-[#14171c] p-6 text-center"
-            : "mt-8 px-3 text-center"
-        }
+        className="mt-8 px-3 text-center"
       >
         <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-xl bg-white/[0.04] text-zinc-500">
           {mode === "incoming" ? (
@@ -151,7 +133,7 @@ export function FriendRequestsList({
   return (
     <div
       data-testid={`friend-requests-list-${mode}`}
-      className={mobileMode ? "space-y-2.5" : "space-y-1.5"}
+      className="space-y-1.5"
     >
       {items.map((req) => {
         const busy = Boolean(friendActionInFlight[req.peerPubkey]);
@@ -160,18 +142,14 @@ export function FriendRequestsList({
             key={req.peerPubkey}
             data-testid={`friend-request-card-${mode}`}
             data-peer-userid={req.userId}
-            className={
-              mobileMode
-                ? "rounded-2xl border border-white/[0.07] bg-[#14171c] p-3"
-                : "rounded-xl border border-white/[0.06] bg-[#0d0f12] p-2.5"
-            }
+            className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-2.5"
           >
             <div className="flex items-center gap-2.5">
               <UserAvatar
                 nickname={req.nickname}
                 avatarColor={req.avatarColor}
                 avatarUrl={req.avatarUrl}
-                className={mobileMode ? "h-10 w-10 text-xs" : "h-8 w-8 text-xs"}
+                className="h-8 w-8 text-xs"
               />
               <div className="min-w-0 flex-1">
                 <div className="flex min-w-0 flex-wrap items-center gap-1">
@@ -203,11 +181,7 @@ export function FriendRequestsList({
                   disabled={busy}
                   onClick={() => void acceptFriendRequest(req.peerPubkey)}
                   data-testid="friend-request-accept-btn"
-                  className={`inline-flex items-center justify-center gap-1 rounded-lg bg-[#10b981] font-semibold text-[#051811] transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 ${
-                    mobileMode
-                      ? "min-h-[42px] px-3 text-xs"
-                      : "py-1.5 px-2 text-[11px]"
-                  }`}
+                  className="inline-flex items-center justify-center gap-1 rounded-lg bg-[#10b981] px-2 py-1.5 text-[11px] font-semibold text-[#051811] transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {busy ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -221,11 +195,7 @@ export function FriendRequestsList({
                   disabled={busy}
                   onClick={() => void rejectFriendRequest(req.peerPubkey)}
                   data-testid="friend-request-reject-btn"
-                  className={`inline-flex items-center justify-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] font-medium text-zinc-300 transition hover:bg-red-500/15 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-50 ${
-                    mobileMode
-                      ? "min-h-[42px] px-3 text-xs"
-                      : "py-1.5 px-2 text-[11px]"
-                  }`}
+                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 py-1.5 text-[11px] font-medium text-zinc-300 transition hover:bg-red-500/15 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <X className="h-3.5 w-3.5 shrink-0" />
                   <span className="truncate">Отклонить</span>
@@ -240,11 +210,7 @@ export function FriendRequestsList({
                     void cancelOutgoingFriendRequest(req.peerPubkey)
                   }
                   data-testid="friend-request-cancel-btn"
-                  className={`flex w-full items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] font-medium text-zinc-300 transition hover:bg-red-500/15 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-50 ${
-                    mobileMode
-                      ? "min-h-[42px] px-3 text-xs"
-                      : "py-1.5 px-2 text-[11px]"
-                  }`}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 py-1.5 text-[11px] font-medium text-zinc-300 transition hover:bg-red-500/15 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {busy ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />

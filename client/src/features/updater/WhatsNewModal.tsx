@@ -25,7 +25,7 @@ export interface WhatsNewModalProps {
 }
 
 /**
- * Единое модальное окно «Что нового» (Windows + Android).
+ * Модальное окно «Что нового» (Windows Desktop).
  * Открывается мгновенно при получении события `app:update_available`,
  * а также вручную из вкладки «О приложении» в настройках.
  */
@@ -165,7 +165,7 @@ export function WhatsNewModal({
         </div>
 
         {/* Кнопки «Позже» и «Установить сейчас» */}
-        <div className="safe-area-bottom flex shrink-0 flex-col-reverse gap-2 border-t border-white/[0.06] bg-[#0d0f12]/80 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-end sm:gap-2.5 sm:px-5">
+        <div className="flex shrink-0 flex-row items-center justify-end gap-2.5 border-t border-white/[0.06] bg-[#0d0f12]/80 px-5 py-3.5">
           <button
             type="button"
             disabled={isBusy}

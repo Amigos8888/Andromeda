@@ -1,6 +1,6 @@
 use tauri::AppHandle;
 
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 mod win_toast {
     use serde::Serialize;
     use std::ffi::OsStr;
@@ -304,7 +304,7 @@ mod win_toast {
     }
 }
 
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 pub fn show_system_notification(
     app: &AppHandle,
     title: String,
@@ -315,7 +315,7 @@ pub fn show_system_notification(
     win_toast::show(app, title, body, channel_key, silent)
 }
 
-#[cfg(not(all(windows, not(target_os = "android"))))]
+#[cfg(not(windows))]
 pub fn show_system_notification(
     _app: &AppHandle,
     _title: String,

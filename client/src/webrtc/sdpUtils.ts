@@ -124,31 +124,15 @@ function codecHardwarePriority(
       ? 1
       : 2;
 
-  if (encoder === "gpu_h264") {
+  if (encoder === "software") {
     if (upper === "H264") return h264Rank;
-    if (upper === "AV1" || upper === "AV1X") return 10;
-    if (upper === "VP9") return 11;
-    if (upper === "VP8") return 12;
-    return 50;
-  }
-
-  if (encoder === "gpu_av1_vp9") {
-    if (upper === "AV1" || upper === "AV1X") return 0;
-    if (upper === "VP9") return 1;
-    if (upper === "H264") return 10 + h264Rank;
-    if (upper === "VP8") return 15;
-    return 50;
-  }
-
-  if (encoder === "cpu_vp8") {
-    if (upper === "VP8") return 0;
+    if (upper === "VP8") return 5;
     if (upper === "VP9") return 10;
-    if (upper === "H264") return 11 + h264Rank;
     if (upper === "AV1" || upper === "AV1X") return 15;
     return 50;
   }
 
-  // auto: H264 -> AV1 -> VP9 -> VP8
+  // auto / nvenc / amf / qsv: H264 -> AV1 -> VP9 -> VP8
   if (upper === "H264") return h264Rank;
   if (upper === "AV1" || upper === "AV1X") return 4;
   if (upper === "VP9") return 5;

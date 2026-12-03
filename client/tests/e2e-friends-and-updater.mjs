@@ -396,14 +396,6 @@ async function createClient(browser, label, appUrl, relayUrls, opts = {}) {
   const context = await browser.newContext({
     viewport,
     screen: viewport,
-    hasTouch: Boolean(opts.isMobile),
-    isMobile: Boolean(opts.isMobile),
-    ...(opts.isMobile
-      ? {
-          userAgent:
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
-        }
-      : {}),
     permissions: ["clipboard-read", "clipboard-write"],
   });
 
@@ -460,18 +452,12 @@ async function createClient(browser, label, appUrl, relayUrls, opts = {}) {
         contentType: "application/json",
         headers: { "access-control-allow-origin": "*" },
         body: JSON.stringify({
-          version: "1.0.0",
-          notes: "Актуальная версия Andromeda",
+          version: "2.0.0",
+          notes: "Актуальная версия Andromeda для Windows",
           platforms: {
             "windows-x86_64": {
-              url: "https://github.com/Amigos8888/Andromeda/releases/download/v1.0.0/Andromeda-v1.0.0-setup.exe",
+              url: "https://github.com/Amigos8888/Andromeda/releases/download/v2.0.0/Andromeda-v2.0.0-setup.exe",
               signature: "sig",
-            },
-            "android-aarch64": {
-              version: "1.0.0",
-              url: "https://github.com/Amigos8888/Andromeda/releases/download/v1.0.0/Andromeda-v1.0.0.apk",
-              signature: "android-apk-v1.0.0",
-              size: 12345678,
             },
           },
         }),
@@ -507,28 +493,18 @@ async function createClient(browser, label, appUrl, relayUrls, opts = {}) {
   return { context, page, label };
 }
 
-async function registerUser(page, nickname, isMobile = false) {
+async function registerUser(page, nickname) {
   await page.waitForSelector('h1:has-text("Добро пожаловать в Andromeda")', {
     timeout: 15000,
   });
   await page.locator('form input[type="text"]').first().fill(nickname);
   await page.locator('button:has-text("Создать профиль и войти")').click();
-  if (isMobile) {
-    await page.waitForSelector('nav[aria-label="Мобильная навигация"]', {
-      timeout: 15000,
-    });
-    await page.waitForSelector(
-      'header button[title="Состояние релеев Nostr"]:has-text("3/3")',
-      { timeout: 15000 }
-    );
-  } else {
-    await page.waitForSelector('h1:has-text("Andromeda готова к звонкам")', {
-      timeout: 15000,
-    });
-    await page.waitForSelector('aside button:has-text("3/3")', {
-      timeout: 15000,
-    });
-  }
+  await page.waitForSelector('h1:has-text("Andromeda готова к звонкам")', {
+    timeout: 15000,
+  });
+  await page.waitForSelector('aside button:has-text("3/3")', {
+    timeout: 15000,
+  });
   // Wait briefly for directory record publication to propagate across relays
   await sleep(450);
   return page.evaluate(() =>
@@ -536,14 +512,12 @@ async function registerUser(page, nickname, isMobile = false) {
   );
 }
 
-async function ensureSearchOpen(page, isMobile = false) {
+async function ensureSearchOpen(page) {
   const input = page.locator('[data-testid="friend-search-input"]');
   if (await input.isVisible().catch(() => false)) {
     return input;
   }
-  const btn = isMobile
-    ? page.locator('header button[title="Добавить друга по ID"]')
-    : page.locator('aside button[title="Добавить друга по ID"]');
+  const btn = page.locator('aside button[title="Добавить друга по ID"]');
   await btn.click();
   await input.waitFor({ state: "visible", timeout: 5000 });
   return input;
@@ -607,12 +581,12 @@ async function main() {
       .isVisible();
     recordCheck(
       "COMPAT",
-      "Existing v1.4.6 friends automatically preserved after upgrade to v1.5.0",
+      "Existing friends automatically preserved after upgrade to v2.0.0",
       legacyVisible
     );
 
     // ------------------------------------------------------------------------
-    // 2. Register Main PC Clients A, B, C and Mobile Client D (390x844)
+    // 2. Register Main Desktop Clients A and B
     // ------------------------------------------------------------------------
     console.log("\n=== 2. Smart Search, Anti-Ghost & Case-Insensitive Lookup ===");
     const clientA = await createClient(browser, "A", staticServer.url, relayUrls);
@@ -817,137 +791,59 @@ async function main() {
     );
 
     // ------------------------------------------------------------------------
-    // 5. Cross-Device Sync (PC + Mobile 390x844 on SAME account) + Mobile UI
+    // 5. Third Desktop Client C -> Friend Request & Real-time Accept
     // ------------------------------------------------------------------------
-    console.log("\n=== 5. Cross-Device Sync (PC + Android 390x844) & Mobile Layout ===");
-    const clientAMobile = await createClient(
-      browser,
-      "A_MOBILE",
-      staticServer.url,
-      relayUrls,
-      {
-        viewport: { width: 390, height: 844 },
-        isMobile: true,
-        seedProfile: profileA,
-      }
-    );
-    clients.push(clientAMobile);
-    const pageAM = clientAMobile.page;
-    await pageAM.waitForSelector('nav[aria-label="Мобильная навигация"]', {
-      timeout: 15000,
-    });
-    await pageAM.waitForSelector(
-      'header button[title="Состояние релеев Nostr"]:has-text("3/3")',
-      { timeout: 15000 }
-    );
-
-    // Mobile device with same key automatically syncs ElenaUser from relays!
-    const mobileSyncedB = await pageAM
-      .locator('button:has-text("ElenaUser")')
-      .first()
-      .waitFor({ state: "visible", timeout: 12000 })
-      .then(() => true)
-      .catch(() => false);
-    recordCheck(
-      "SYNC",
-      "Mobile 390x844 device on same account automatically pulls synced friends from Nostr relays on startup",
-      mobileSyncedB
-    );
-
-    // Register Client C (Mobile 390x844) and send friend request C -> A
-    const clientC = await createClient(browser, "C_MOBILE", staticServer.url, relayUrls, {
-      viewport: { width: 390, height: 844 },
-      isMobile: true,
-    });
+    console.log("\n=== 5. Desktop Client C Friend Request & Real-Time Accept ===");
+    const clientC = await createClient(browser, "C_DESKTOP", staticServer.url, relayUrls);
     clients.push(clientC);
     const pageC = clientC.page;
-    const profileC = await registerUser(pageC, "MobileGamma", true);
+    await registerUser(pageC, "DesktopGamma");
 
-    // Test ghost error on Mobile 390x844 too
-    const searchC = await ensureSearchOpen(pageC, true);
-    await searchC.fill("NoTagMobile");
+    // Verify anti-ghost on Client C and uppercase callsign search
+    const searchC = await ensureSearchOpen(pageC);
+    await searchC.fill("NoTagUser");
     await searchC.press("Enter");
-    const mobileNoTagErr = await pageC
+    const cNoTagErr = await pageC
       .locator('[data-testid="friend-search-error"]:has-text("Такого пользователя не существует")')
       .waitFor({ state: "visible", timeout: 5000 })
       .then(() => true)
       .catch(() => false);
 
-    // Search RustemPc in UPPERCASE on Mobile -> preview -> send request
     await searchC.fill(` ${profileA.userId.toUpperCase()} `);
     await pageC
       .locator(`[data-testid="friend-preview-userid"]:has-text("${profileA.userId}")`)
       .waitFor({ state: "visible", timeout: 8000 });
     await pageC.locator('[data-testid="friend-preview-add-btn"]').click();
 
-    // Verify BOTH A (PC) AND A_MOBILE (390x844) receive incoming badge 1 in real time!
     const aPcSawC = await pageA
       .locator('[data-testid="friends-tab-badge-incoming"]:has-text("1")')
       .waitFor({ state: "visible", timeout: 12000 })
       .then(() => true)
       .catch(() => false);
-    const aMobSawC = await pageAM
-      .locator('[data-testid="friends-tab-badge-incoming"]:has-text("1")')
-      .waitFor({ state: "visible", timeout: 12000 })
-      .then(() => true)
-      .catch(() => false);
 
-    // Check Mobile 390x844 layout: zero horizontal overflow and zero overlapping tabs/buttons!
-    await pageAM.locator('[data-testid="friends-tab-incoming"]').click();
-    await pageAM
-      .locator('[data-testid="friend-request-card-incoming"]')
-      .waitFor({ state: "visible", timeout: 5000 });
-    const mobileLayoutCheck = await pageAM.evaluate(() => {
-      const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
-      const tabs = Array.from(
-        document.querySelectorAll('[data-testid="friends-section-tabs"] button')
-      ).map((b) => b.getBoundingClientRect());
-      let tabOverlap = false;
-      for (let i = 0; i < tabs.length - 1; i += 1) {
-        if (tabs[i].right > tabs[i + 1].left + 1) tabOverlap = true;
-      }
-      const acceptRect = document
-        .querySelector('[data-testid="friend-request-accept-btn"]')
-        ?.getBoundingClientRect();
-      const rejectRect = document
-        .querySelector('[data-testid="friend-request-reject-btn"]')
-        ?.getBoundingClientRect();
-      const btnOverlap = Boolean(
-        acceptRect && rejectRect && acceptRect.right > rejectRect.left + 1
-      );
-      return { overflow, tabOverlap, btnOverlap, tabCount: tabs.length };
-    });
+    await pageA.locator('[data-testid="friends-tab-incoming"]').click();
+    await pageA
+      .locator('[data-testid="friend-request-accept-btn"]')
+      .first()
+      .click();
+    await pageA.locator('[data-testid="friends-tab-friends"]').click();
 
-    recordCheck(
-      "MOBILE_UI",
-      "Mobile 390x844: anti-ghost, real-time cross-device incoming badge on PC+Android, 0 overflow & 0 overlap",
-      mobileNoTagErr &&
-        aPcSawC &&
-        aMobSawC &&
-        !mobileLayoutCheck.overflow &&
-        !mobileLayoutCheck.tabOverlap &&
-        !mobileLayoutCheck.btnOverlap,
-      JSON.stringify({ mobileNoTagErr, aPcSawC, aMobSawC, ...mobileLayoutCheck })
-    );
-
-    // Accept C on A_MOBILE -> A (PC) reactively adds MobileGamma to Friends WITHOUT reload!
-    await pageAM.locator('[data-testid="friend-request-accept-btn"]').first().click();
-    const aPcSyncedAccept = await pageA
-      .locator('aside:has-text("MobileGamma")')
+    const aHasC = await pageA
+      .locator('aside:has-text("DesktopGamma")')
       .waitFor({ state: "visible", timeout: 12000 })
       .then(() => true)
       .catch(() => false);
     const cGotA = await pageC
-      .locator('button:has-text("RustemPc")')
+      .locator('aside:has-text("RustemPc")')
       .first()
       .waitFor({ state: "visible", timeout: 12000 })
       .then(() => true)
       .catch(() => false);
     recordCheck(
-      "SYNC",
-      "Accepting request on Android immediately updates PC & sender in real time without restart",
-      aPcSyncedAccept && cGotA,
-      `aPcSynced=${aPcSyncedAccept}, cGotA=${cGotA}`
+      "DESKTOP_SYNC",
+      "Desktop C anti-ghost, uppercase search, and real-time mutual accept with Desktop A",
+      cNoTagErr && aPcSawC && aHasC && cGotA,
+      `noTagErr=${cNoTagErr}, aSawC=${aPcSawC}, aHasC=${aHasC}, cGotA=${cGotA}`
     );
 
     // ------------------------------------------------------------------------
@@ -966,12 +862,10 @@ async function main() {
       .locator(`[data-testid="friend-preview-userid"]:has-text("${profileB.userId}")`)
       .waitFor({ state: "visible", timeout: 8000 });
     await pageD.locator('[data-testid="friend-preview-add-btn"]').click();
-    // Wait for B to receive D's incoming request
     await pageB
       .locator('[data-testid="friends-tab-badge-incoming"]:has-text("1")')
       .waitFor({ state: "visible", timeout: 12000 });
 
-    // Instead of clicking Accept in Incoming, B searches for D and clicks "Добавить в друзья" (counter-request!)
     const searchB = await ensureSearchOpen(pageB);
     await searchB.fill(profileD.userId.toUpperCase());
     await pageB
@@ -1002,16 +896,13 @@ async function main() {
     );
 
     // ------------------------------------------------------------------------
-    // 7. Mutual Unfriend (Cross-User & Cross-Device) + Offline Resilience + Reload
+    // 7. Mutual Unfriend + Offline Resilience + Reload Persistence
     // ------------------------------------------------------------------------
     console.log("\n=== 7. Mutual Unfriend, Offline Sync & Reload Persistence ===");
-    // Close search box on A so friend row is easy to target, then unfriend ElenaUser
     const rowBOnA = pageA.locator('aside div.group:has-text("ElenaUser")').first();
     await rowBOnA.hover();
     await rowBOnA.locator('button[title="Удалить из списка"]').click();
 
-    // Verify ElenaUser removed on A (PC), A_MOBILE (Android), AND RustemPc removed on B!
-    await pageAM.locator('[data-testid="friends-tab-friends"]').click();
     const removedOnA = await pageA
       .waitForFunction(
         () =>
@@ -1020,17 +911,6 @@ async function main() {
           ),
         undefined,
         { timeout: 8000 }
-      )
-      .then(() => true)
-      .catch(() => false);
-    const removedOnAMobile = await pageAM
-      .waitForFunction(
-        () =>
-          !JSON.parse(localStorage.getItem("sparta:friends:v2") || "[]").some(
-            (f) => f.nickname === "ElenaUser"
-          ),
-        undefined,
-        { timeout: 12000 }
       )
       .then(() => true)
       .catch(() => false);
@@ -1047,9 +927,9 @@ async function main() {
       .catch(() => false);
     recordCheck(
       "UNFRIEND",
-      "Unfriend breaks friendship mutually across A (PC), A (Android 390x844), and B",
-      removedOnA && removedOnAMobile && removedOnB,
-      `A=${removedOnA}, AM=${removedOnAMobile}, B=${removedOnB}`
+      "Unfriend breaks friendship mutually across Desktop A and Desktop B",
+      removedOnA && removedOnB,
+      `A=${removedOnA}, B=${removedOnB}`
     );
 
     // Re-send request A -> B after unfriend!
@@ -1080,7 +960,6 @@ async function main() {
       );
       return friends.some((f) => f.nickname === "RustemPc") && queued.length >= 1;
     });
-    // Restore network on B
     await clientB.context.setOffline(false);
     await pageB.evaluate(() => window.dispatchEvent(new Event("online")));
     await pageB.waitForSelector('aside button:has-text("3/3")', { timeout: 15000 });
@@ -1103,30 +982,25 @@ async function main() {
       `queuedOffline=${bQueuedOfflineLocal}, syncedToA=${aSyncedAfterBReconnect}`
     );
 
-    // Reload persistence on BOTH PC (A) and Mobile (A_MOBILE)
+    // Reload persistence on Desktop A
     await pageA.reload({ waitUntil: "domcontentloaded" });
     await pageA.waitForSelector('aside button:has-text("3/3")', { timeout: 15000 });
-    await pageAM.reload({ waitUntil: "domcontentloaded" });
-    await pageAM.waitForSelector('nav[aria-label="Мобильная навигация"]', { timeout: 15000 });
-    await sleep(1000);
+    await sleep(800);
 
     const aPersistedCount = await pageA.evaluate(
       () => JSON.parse(localStorage.getItem("sparta:friends:v2") || "[]").length
     );
-    const amPersistedCount = await pageAM.evaluate(
-      () => JSON.parse(localStorage.getItem("sparta:friends:v2") || "[]").length
-    );
     recordCheck(
       "PERSIST",
-      "Friends & request state persist cleanly after full reload on PC and Mobile 390x844",
-      aPersistedCount === 2 && amPersistedCount === 2,
-      `pcFriends=${aPersistedCount}, mobileFriends=${amPersistedCount}`
+      "Friends & request state persist cleanly after full reload on Windows Desktop",
+      aPersistedCount === 2,
+      `desktopFriends=${aPersistedCount}`
     );
 
     // ------------------------------------------------------------------------
-    // 8. Updater Check (Zero HTTP 403 on Desktop & Mobile, Manifest + Redirect)
+    // 8. Windows Desktop Updater Check (Zero HTTP 403, Manifest + Redirect)
     // ------------------------------------------------------------------------
-    console.log("\n=== 8. Updater Check Without HTTP 403 (Desktop + Mobile) ===");
+    console.log("\n=== 8. Windows Desktop Updater Check Without HTTP 403 ===");
     let api403HitsDesktop = 0;
     await pageA.unroute("https://github.com/Amigos8888/Andromeda/**");
     await pageA.unroute("https://api.github.com/**");
@@ -1148,17 +1022,11 @@ async function main() {
           headers: { "access-control-allow-origin": "*" },
           body: JSON.stringify({
             version: "9.9.9",
-            notes: "✨ Что нового\n• Тестовое обновление без лимитов GitHub API",
+            notes: "✨ Что нового\n• Тестовое обновление Windows Desktop без лимитов GitHub API",
             platforms: {
               "windows-x86_64": {
                 url: "https://github.com/Amigos8888/Andromeda/releases/download/v9.9.9/Andromeda-v9.9.9-setup.exe",
                 signature: "sig-999",
-              },
-              "android-aarch64": {
-                version: "9.9.9",
-                url: "https://github.com/Amigos8888/Andromeda/releases/download/v9.9.9/Andromeda-v9.9.9.apk",
-                signature: "android-apk-v9.9.9",
-                size: 20480000,
               },
             },
           }),
@@ -1191,7 +1059,7 @@ async function main() {
       window.__E2E_DESKTOP_URL__ = null;
       window.open = (url) => {
         window.__E2E_DESKTOP_URL__ = String(url || "");
-        return null;
+        return { closed: false };
       };
     });
     await pageA.locator('button:has-text("Скачать обновление")').click();
@@ -1202,7 +1070,7 @@ async function main() {
 
     recordCheck(
       "UPDATER",
-      "Desktop 'Проверить обновления' resolves v9.9.9 via static latest.json with direct setup.exe URL, 0 api.github.com hits, and 0 HTTP 403",
+      "Windows Desktop 'Проверить обновления' resolves v9.9.9 via static latest.json with direct setup.exe URL, 0 api.github.com hits, and 0 HTTP 403",
       desktopModalShown &&
         desktopHas999 &&
         !desktopHas403Text &&
@@ -1211,14 +1079,14 @@ async function main() {
       `modal=${desktopModalShown}, v999=${desktopHas999}, has403=${desktopHas403Text}, apiHits=${api403HitsDesktop}, url=${desktopDownloadUrl}`
     );
 
-    // Mobile 390x844: test DIRECT REDIRECT fallback `/releases/latest` -> `/releases/tag/v9.9.8`
+    // Desktop B: test DIRECT REDIRECT fallback `/releases/latest` -> `/releases/tag/v9.9.8`
     // while `latest.json` fails AND `api.github.com` returns HTTP 403!
-    let mobileRedirectUsed = false;
-    let mobileApiHits = 0;
-    await pageAM.unroute("https://github.com/Amigos8888/Andromeda/**");
-    await pageAM.unroute("https://api.github.com/**");
-    await pageAM.route("https://api.github.com/**", async (route) => {
-      mobileApiHits += 1;
+    let redirectUsed = false;
+    let redirectApiHits = 0;
+    await pageB.unroute("https://github.com/Amigos8888/Andromeda/**");
+    await pageB.unroute("https://api.github.com/**");
+    await pageB.route("https://api.github.com/**", async (route) => {
+      redirectApiHits += 1;
       await route.fulfill({
         status: 403,
         contentType: "application/json",
@@ -1226,7 +1094,7 @@ async function main() {
         body: JSON.stringify({ message: "API rate limit exceeded" }),
       });
     });
-    await pageAM.route("https://github.com/Amigos8888/Andromeda/**", async (route) => {
+    await pageB.route("https://github.com/Amigos8888/Andromeda/**", async (route) => {
       if (route.request().method() === "OPTIONS") {
         await route.fulfill({
           status: 204,
@@ -1241,7 +1109,6 @@ async function main() {
       }
       const url = route.request().url();
       if (url.includes("latest.json")) {
-        // Пустой/устаревший ответ манифеста — проверяем переход на прямой редирект /releases/latest
         await route.fulfill({
           status: 200,
           contentType: "application/json",
@@ -1251,8 +1118,7 @@ async function main() {
         return;
       }
       if (url.includes("/releases/latest")) {
-        mobileRedirectUsed = true;
-        // Эмулируем ответ конечного редиректа с заголовком Location -> /releases/tag/v9.9.8
+        redirectUsed = true;
         await route.fulfill({
           status: 200,
           contentType: "text/html",
@@ -1268,52 +1134,48 @@ async function main() {
       await route.fulfill({ status: 404, body: "" });
     });
 
-    await pageAM
-      .locator('nav[aria-label="Мобильная навигация"] button:has-text("Профиль / Настройки")')
+    await pageB.locator('aside button[title^="Настройки"]').click();
+    await pageB
+      .locator('nav[aria-label="Разделы настроек"] button:has-text("О приложении")')
       .click();
-    await pageAM
-      .locator('button:has-text("О приложении")')
-      .first()
-      .click();
-    await pageAM.locator('button:has-text("Проверить обновления")').click();
+    await pageB.locator('button:has-text("Проверить обновления")').click();
 
-    const mobileModalShown = await pageAM
+    const redirectModalShown = await pageB
       .locator('h2:has-text("v9.9.8")')
       .waitFor({ state: "visible", timeout: 10000 })
       .then(() => true)
       .catch(() => false);
-    const mobileHas403Text = await pageAM
+    const redirectHas403Text = await pageB
       .locator("text=403")
       .isVisible()
       .catch(() => false);
-    await pageAM.evaluate(() => {
-      window.__E2E_APK_INSTALL__ = null;
-      window.__ANDROMEDA_ANDROID__ = {
-        downloadAndInstallApk(url, version) {
-          window.__E2E_APK_INSTALL__ = { url: String(url || ""), version: String(version || "") };
-          return true;
-        },
+    await pageB.evaluate(() => {
+      window.__E2E_DESKTOP_REDIRECT_URL__ = null;
+      window.open = (url) => {
+        window.__E2E_DESKTOP_REDIRECT_URL__ = String(url || "");
+        return { closed: false };
       };
     });
-    await pageAM.locator('button:has-text("Установить сейчас")').click();
-    const mobileApkInstall = await pageAM.evaluate(() => window.__E2E_APK_INSTALL__);
-    const mobileDirectApkOk =
-      mobileApkInstall?.url ===
-        "https://github.com/Amigos8888/Andromeda/releases/download/v9.9.8/Andromeda-v9.9.8.apk" &&
-      mobileApkInstall?.version === "9.9.8";
+    await pageB.locator('button:has-text("Скачать обновление")').click();
+    const redirectDownloadUrl = await pageB.evaluate(
+      () => window.__E2E_DESKTOP_REDIRECT_URL__
+    );
+    const redirectDirectExeOk =
+      redirectDownloadUrl ===
+      "https://github.com/Amigos8888/Andromeda/releases/download/v9.9.8/Andromeda-v9.9.8-setup.exe";
     recordCheck(
       "UPDATER",
-      "Mobile 390x844 'Проверить обновления' resolves v9.9.8 via /releases/latest redirect with direct .apk URL even when latest.json fails and api.github.com returns 403",
-      mobileModalShown &&
-        mobileRedirectUsed &&
-        !mobileHas403Text &&
-        mobileApiHits === 0 &&
-        mobileDirectApkOk,
-      `modal=${mobileModalShown}, redirectUsed=${mobileRedirectUsed}, has403=${mobileHas403Text}, apiHits=${mobileApiHits}, apkUrl=${mobileApkInstall?.url}`
+      "Windows Desktop fallback resolves v9.9.8 via /releases/latest redirect with direct setup.exe URL when latest.json is empty and api.github.com returns 403",
+      redirectModalShown &&
+        redirectUsed &&
+        !redirectHas403Text &&
+        redirectApiHits === 0 &&
+        redirectDirectExeOk,
+      `modal=${redirectModalShown}, redirectUsed=${redirectUsed}, has403=${redirectHas403Text}, apiHits=${redirectApiHits}, exeUrl=${redirectDownloadUrl}`
     );
 
     // ------------------------------------------------------------------------
-    // 9. Audit console, pageerror, unhandledrejection, BlackBox anomalies
+    // 9. Audit console, pageerror, unhandledrejection, BlackBox v2 errors
     // ------------------------------------------------------------------------
     let totalConsoleErrors = 0;
     let totalPageErrors = 0;
@@ -1329,26 +1191,26 @@ async function main() {
       const bb = await c.page
         .evaluate(() => window.__E2E_BLACKBOX_STREAM__ || [])
         .catch(() => []);
-      const anomalies = bb.filter((e) => e.ANOMALY === true);
+      const anomalies = bb.filter((e) => e.level === "ERROR");
       totalConsoleErrors += report.consoleErrors[c.label].length;
       totalPageErrors += report.pageErrors[c.label].length;
       totalUnhandled += unhandled.length;
       totalAnomalies += anomalies.length;
       if (anomalies.length > 0) {
         anomalyDetails.push(
-          `${c.label}:${anomalies.map((a) => `${a.type}(${JSON.stringify(a.data || {})})`).join(",")}`
+          `${c.label}:${anomalies.map((a) => `[${a.tag}] ${a.message || ""}`).join(",")}`
         );
       }
     }
 
     recordCheck(
       "AUDIT",
-      "Zero console errors, page errors, unhandled rejections, and BlackBox anomalies across all clients",
+      "Zero console errors, page errors, unhandled rejections, and BlackBox v2 errors across all desktop clients",
       totalConsoleErrors === 0 &&
         totalPageErrors === 0 &&
         totalUnhandled === 0 &&
         totalAnomalies === 0,
-      `console=${totalConsoleErrors}, pageErr=${totalPageErrors}, unhandled=${totalUnhandled}, anomalies=${totalAnomalies} ${anomalyDetails.join(";")}`
+      `console=${totalConsoleErrors}, pageErr=${totalPageErrors}, unhandled=${totalUnhandled}, errors=${totalAnomalies} ${anomalyDetails.join(";")}`
     );
   } finally {
     report.finishedAt = new Date().toISOString();

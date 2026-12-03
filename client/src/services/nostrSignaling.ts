@@ -31,11 +31,6 @@ import {
   type IncomingHistorySyncEvent,
 } from "../features/nostr/historySync";
 import {
-  CURRENT_DEVICE_ID,
-  type SelfDeviceSyncAction,
-  type SelfDeviceSyncPayload,
-} from "../features/nostr/multiDeviceSync";
-import {
   DEFAULT_NOSTR_RELAYS,
   type RelayHealth,
   type UserProfile,
@@ -124,7 +119,6 @@ type SignalListener = (signal: IncomingVerifiedSignal) => void;
 type StatusBeaconListener = (beacon: IncomingStatusBeacon) => void;
 type ProfileMetadataListener = (meta: IncomingProfileMetadata) => void;
 type SelfContactsRestoreListener = (backup: IncomingSelfContactsBackup) => void;
-type SelfDeviceSyncListener = (sync: SelfDeviceSyncPayload) => void;
 type HistorySyncListener = (event: IncomingHistorySyncEvent) => void;
 type FriendRelationListener = (
   edge: FriendActionEdge,
@@ -153,7 +147,6 @@ interface IceBatchBucket {
   scope: SignalScope;
   roomId?: string;
   targetId: string;
-  targetDeviceId?: string;
   candidates: RTCIceCandidatePayload[];
   timer: number | null;
 }
@@ -287,7 +280,6 @@ export class NostrSignalingTransport {
   private profileListeners = new Set<ProfileMetadataListener>();
   private selfProfileRestoreListeners = new Set<ProfileMetadataListener>();
   private selfContactsRestoreListeners = new Set<SelfContactsRestoreListener>();
-  private selfDeviceSyncListeners = new Set<SelfDeviceSyncListener>();
   private historySyncListeners = new Set<HistorySyncListener>();
   private friendRelationListeners = new Set<FriendRelationListener>();
   private appUpdateListeners = new Set<AppUpdateListener>();
@@ -341,34 +333,6 @@ export class NostrSignalingTransport {
     return derived;
   }
 
-  /**
-   * Экспортирует парные NIP-44 conversation keys друзей и bootstrap-ключ (БЕЗ секретного nsec)
-   * для защищённого хранения в AndroidKeyStore нативного NostrBackgroundWatcher.
-   */
-  public exportBackgroundCryptoKeys(friendPubkeys: string[]): {
-    bootstrapKeyHex: string;
-    convKeysByPubkey: Record<string, string>;
-  } {
-    if (!this.profile || !this.secretKey) {
-      return { bootstrapKeyHex: "", convKeysByPubkey: {} };
-    }
-    const bootstrapKeyHex = bytesToHex(
-      bootstrapEncryptionKey(this.profile.userId)
-    );
-    const convKeysByPubkey: Record<string, string> = {};
-    for (const rawPk of friendPubkeys) {
-      const pk = rawPk.trim().toLowerCase();
-      if (pk.length !== 64 || pk === this.profile.nostrPubkey.toLowerCase()) {
-        continue;
-      }
-      const key = this.getCachedConversationKey(pk);
-      if (key) {
-        convKeysByPubkey[pk] = bytesToHex(key);
-      }
-    }
-    return { bootstrapKeyHex, convKeysByPubkey };
-  }
-
   public onSignal(listener: SignalListener): () => void {
     this.signalListeners.add(listener);
     return () => {
@@ -403,13 +367,6 @@ export class NostrSignalingTransport {
     this.selfContactsRestoreListeners.add(listener);
     return () => {
       this.selfContactsRestoreListeners.delete(listener);
-    };
-  }
-
-  public onSelfDeviceSync(listener: SelfDeviceSyncListener): () => void {
-    this.selfDeviceSyncListeners.add(listener);
-    return () => {
-      this.selfDeviceSyncListeners.delete(listener);
     };
   }
 
@@ -849,8 +806,7 @@ export class NostrSignalingTransport {
   public sendDirect(
     targetId: string,
     body: DirectSignalBody,
-    explicitPubkey?: string,
-    targetDeviceId?: string
+    explicitPubkey?: string
   ): boolean {
     if (!this.profile || !this.secretKey || !this.running) return false;
 
@@ -864,8 +820,6 @@ export class NostrSignalingTransport {
       v: 2,
       fromId: this.profile.userId,
       toId: targetId,
-      fromDeviceId: CURRENT_DEVICE_ID,
-      ...(targetDeviceId ? { toDeviceId: targetDeviceId } : {}),
       ts: Date.now(),
       body,
     };
@@ -921,23 +875,19 @@ export class NostrSignalingTransport {
     scope: SignalScope,
     roomId: string | undefined,
     targetId: string,
-    candidate: RTCIceCandidatePayload,
-    targetDeviceId?: string
+    candidate: RTCIceCandidatePayload
   ): void {
-    const key = `${scope}:${roomId ?? ""}:${normalizeId(targetId)}:${targetDeviceId ?? ""}`;
+    const key = `${scope}:${roomId ?? ""}:${normalizeId(targetId)}`;
     let bucket = this.iceBatches.get(key);
     if (!bucket) {
       bucket = {
         scope,
         roomId,
         targetId,
-        targetDeviceId,
         candidates: [],
         timer: null,
       };
       this.iceBatches.set(key, bucket);
-    } else if (targetDeviceId) {
-      bucket.targetDeviceId = targetDeviceId;
     }
 
     bucket.candidates.push(candidate);
@@ -961,10 +911,9 @@ export class NostrSignalingTransport {
   public flushIceCandidates(
     scope: SignalScope,
     roomId: string | undefined,
-    targetId: string,
-    targetDeviceId?: string
+    targetId: string
   ): void {
-    const key = `${scope}:${roomId ?? ""}:${normalizeId(targetId)}:${targetDeviceId ?? ""}`;
+    const key = `${scope}:${roomId ?? ""}:${normalizeId(targetId)}`;
     this.flushIceBucket(key);
   }
 
@@ -1059,9 +1008,8 @@ export class NostrSignalingTransport {
 
   /**
    * Публикует действие по дружбе (`request` | `accept` | `reject` | `cancel` | `unfriend`)
-   * в постоянный сетевой слой Nostr (NIP-78 kind: 30078 с NIP-44 v2 шифрованием),
-   * дублирует мгновенным эфемерным сигналом для нулевой задержки и синхронизирует
-   * между всеми устройствами одного аккаунта (ПК ↔ Android).
+   * в постоянный сетевой слой Nostr (NIP-78 kind: 30078 с NIP-44 v2 шифрованием)
+   * и дублирует мгновенным эфемерным сигналом для нулевой задержки.
    */
   public publishFriendAction(payload: FriendActionPayload): boolean {
     if (
@@ -1110,35 +1058,6 @@ export class NostrSignalingTransport {
         { type: "friend_action", payload },
         peerPk
       );
-
-      // Мгновенная синхронизация между другими устройствами своего же аккаунта (ПК ↔ Android)
-      if (this.selfInboxHash) {
-        const selfConvKey =
-          this.getCachedConversationKey(this.profile.nostrPubkey) ??
-          nip44.getConversationKey(this.secretKey, this.profile.nostrPubkey);
-        const selfCipher = nip44.encrypt(
-          JSON.stringify({
-            kind: "self_friend_sync",
-            deviceId: CURRENT_DEVICE_ID,
-            payload,
-          }),
-          selfConvKey
-        );
-        const selfSyncEvent = finalizeEvent(
-          {
-            kind: SPARTA_EVENT_KIND,
-            created_at: Math.floor(Date.now() / 1000),
-            tags: [
-              ["p", this.selfInboxHash],
-              ["enc", "self_friend_sync"],
-            ],
-            content: selfCipher,
-          },
-          this.secretKey
-        );
-        this.rememberSeenEventId(selfSyncEvent.id);
-        this.broadcastEvent(selfSyncEvent);
-      }
 
       return sentPersistent;
     } catch (err) {
@@ -1345,7 +1264,7 @@ export class NostrSignalingTransport {
 
     this.broadcastEvent(event);
 
-    // Дополнительно публикуем NIP-51 kind: 30000 (Follow Set) для синхронизации между ПК и телефоном
+    // Дополнительно публикуем NIP-51 kind: 30000 (Follow Set) как резервную копию контактов
     const setEvent = finalizeEvent(
       {
         kind: CONTACTS_SET_EVENT_KIND,
@@ -1362,55 +1281,8 @@ export class NostrSignalingTransport {
   }
 
   /**
-   * Синхронизирует состояние звонка между несколькими устройствами одного аккаунта npub
-   * (например, ПК + телефон), чтобы при ответе на первом второе мгновенно остановило звонок.
-   */
-  public publishSelfDeviceSync(
-    action: SelfDeviceSyncAction,
-    roomId: string
-  ): boolean {
-    if (!this.profile || !this.secretKey || !this.running || !this.selfInboxHash) {
-      return false;
-    }
-
-    const payload: SelfDeviceSyncPayload = {
-      kind: "self_device_sync",
-      deviceId: CURRENT_DEVICE_ID,
-      action,
-      roomId,
-      ts: Date.now(),
-    };
-
-    const convKey =
-      this.getCachedConversationKey(this.profile.nostrPubkey) ??
-      nip44.getConversationKey(this.secretKey, this.profile.nostrPubkey);
-    const ciphertext = nip44.encrypt(JSON.stringify(payload), convKey);
-
-    const tags: string[][] = [
-      ["p", this.selfInboxHash],
-      ["enc", "self_sync"],
-      ["room", roomId],
-    ];
-    if (action === "call_answered" || action === "call_declined") {
-      tags.push(["t", "andromeda-call-end"]);
-    }
-
-    const event = finalizeEvent(
-      {
-        kind: SPARTA_EVENT_KIND,
-        created_at: Math.floor(Date.now() / 1000),
-        tags,
-        content: ciphertext,
-      },
-      this.secretKey
-    );
-
-    return this.broadcastEvent(event);
-  }
-
-  /**
    * Публикует зашифрованную NIP-44 запись истории сообщений или журнала звонков
-   * (постоянный NIP-01 kind: 4444) для автоматической кросс-девайсной синхронизации ПК ↔ Android.
+   * (постоянный NIP-01 kind: 4444) для резервного восстановления аккаунта по nsec.
    */
   public publishHistorySyncRecord(payload: HistorySyncPayload): string | null {
     if (!this.profile || !this.secretKey || !this.running) {
@@ -1626,17 +1498,12 @@ export class NostrSignalingTransport {
 
     if (bucket.candidates.length === 0) return;
 
-    this.sendDirect(
-      bucket.targetId,
-      {
-        type: "rtc_ice_batch",
-        scope: bucket.scope,
-        roomId: bucket.roomId,
-        candidates: bucket.candidates,
-      },
-      undefined,
-      bucket.targetDeviceId
-    );
+    this.sendDirect(bucket.targetId, {
+      type: "rtc_ice_batch",
+      scope: bucket.scope,
+      roomId: bucket.roomId,
+      candidates: bucket.candidates,
+    });
   }
 
   private connectRelay(managed: ManagedRelaySocket): void {
@@ -1673,6 +1540,11 @@ export class NostrSignalingTransport {
       managed.lastActivityAt = managed.connectedAt;
       managed.lastPingSentAt = 0;
       managed.pendingPingSince = 0;
+
+      blackBox.logNostr(
+        "INFO",
+        `Relay connected: ${managed.url} (latency=${managed.latencyMs}ms, totalConnected=${this.getConnectedCount()})`
+      );
 
       this.subscribeOwnInbox(ws);
       this.subscribeFriendStatuses(ws);
@@ -1777,13 +1649,20 @@ export class NostrSignalingTransport {
           ) +
           Math.random() * 600;
     managed.reconnectAttempts += 1;
+    const delayMs = Math.round(baseDelay);
+    if (managed.reconnectAttempts <= 3 || managed.reconnectAttempts % 5 === 0) {
+      blackBox.logNostr(
+        "WARN",
+        `Scheduling relay reconnect: ${managed.url} (attempt=${managed.reconnectAttempts}, delay=${delayMs}ms)`
+      );
+    }
 
     managed.reconnectTimer = window.setTimeout(() => {
       managed.reconnectTimer = null;
       if (this.running && !this.isBrowserOffline()) {
         this.connectRelay(managed);
       }
-    }, Math.round(baseDelay));
+    }, delayMs);
   }
 
   private subscribeOwnInbox(ws: WebSocket): void {
@@ -2041,8 +1920,7 @@ export class NostrSignalingTransport {
 
     // Собственные события:
     // - kind: 0 и kind: 3 / 30000 используем для восстановления профиля/аватара/друзей
-    // - kind: 30078 (andromeda-fr-v1) — исходящие заявки/принятия/удаления (синхронизация ПК ↔ Android)
-    // - kind: 24242 с enc=self_sync / self_friend_sync — мгновенная меж-устройственная синхронизация
+    // - kind: 30078 (andromeda-fr-v1) — исходящие заявки/принятия/удаления для восстановления после входа по nsec
     // - ВСЕ остальные эхо-сигналы (WebRTC Offer/Answer/ICE, статусы) от собственного pubkey строго игнорируем
     if (event.pubkey === this.profile.nostrPubkey) {
       if (event.kind === PROFILE_EVENT_KIND) {
@@ -2071,23 +1949,6 @@ export class NostrSignalingTransport {
         );
         if (hasTag) {
           this.enqueueHistorySyncDecrypt(event);
-        }
-      } else if (event.kind === SPARTA_EVENT_KIND) {
-        const encTag = event.tags.find((t) => t[0] === "enc")?.[1];
-        if (encTag === "self_sync") {
-          const nowSec = Math.floor(Date.now() / 1000);
-          if (Math.abs(nowSec - event.created_at) <= EVENT_MAX_AGE_SEC) {
-            if (verifyEvent(event)) {
-              this.handleIncomingSelfDeviceSync(event);
-            }
-          }
-        } else if (encTag === "self_friend_sync") {
-          const nowSec = Math.floor(Date.now() / 1000);
-          if (Math.abs(nowSec - event.created_at) <= EVENT_MAX_AGE_SEC) {
-            if (verifyEvent(event)) {
-              this.handleIncomingSelfFriendSync(event);
-            }
-          }
         }
       }
       return;
@@ -2241,72 +2102,6 @@ export class NostrSignalingTransport {
       };
       this.emitFriendRelationEdge(edge, false);
     }
-  }
-
-  private handleIncomingSelfFriendSync(event: NostrEvent): void {
-    if (!this.profile || !this.secretKey) return;
-    const myPubkey = this.profile.nostrPubkey.toLowerCase();
-
-    let plaintext: string;
-    try {
-      const convKey =
-        this.getCachedConversationKey(myPubkey) ??
-        nip44.getConversationKey(this.secretKey, myPubkey);
-      plaintext = nip44.decrypt(event.content, convKey);
-    } catch {
-      return;
-    }
-
-    let parsed: {
-      kind?: unknown;
-      deviceId?: unknown;
-      payload?: unknown;
-    };
-    try {
-      parsed = JSON.parse(plaintext) as {
-        kind?: unknown;
-        deviceId?: unknown;
-        payload?: unknown;
-      };
-    } catch {
-      return;
-    }
-
-    if (
-      parsed.kind !== "self_friend_sync" ||
-      typeof parsed.deviceId !== "string" ||
-      parsed.deviceId === CURRENT_DEVICE_ID ||
-      !isValidFriendActionPayload(parsed.payload)
-    ) {
-      return;
-    }
-
-    const payload = parsed.payload;
-    const peerPubkey = payload.to.nostrPubkey.toLowerCase();
-    if (peerPubkey === myPubkey) return;
-    const peerId = payload.to.userId.trim();
-    const edge: FriendActionEdge = {
-      action: payload.action,
-      actionId: payload.actionId,
-      lamport: Math.floor(payload.lamport),
-      seenPeerLamport: Math.max(0, Math.floor(payload.seenPeerLamport || 0)),
-      ts: payload.ts,
-      createdAtSec: event.created_at,
-      authorPubkey: myPubkey,
-      peerPubkey,
-      peer: {
-        userId: peerId,
-        nickname:
-          payload.to.nickname?.trim() || (peerId.split("#")[0] ?? peerId),
-        avatarColor: payload.to.avatarColor || "#3b82f6",
-        avatarUrl: isValidAvatarUrl(payload.to.avatarUrl)
-          ? payload.to.avatarUrl
-          : undefined,
-        about: payload.to.about?.slice(0, 180),
-        nostrPubkey: peerPubkey,
-      },
-    };
-    this.emitFriendRelationEdge(edge, true);
   }
 
   private recordLookupCandidate(
@@ -2619,44 +2414,6 @@ export class NostrSignalingTransport {
     }
   }
 
-  private handleIncomingSelfDeviceSync(event: NostrEvent): void {
-    if (!this.profile || !this.secretKey) return;
-
-    let plaintext: string;
-    try {
-      const convKey =
-        this.getCachedConversationKey(this.profile.nostrPubkey) ??
-        nip44.getConversationKey(this.secretKey, this.profile.nostrPubkey);
-      plaintext = nip44.decrypt(event.content, convKey);
-    } catch {
-      return;
-    }
-
-    let payload: SelfDeviceSyncPayload;
-    try {
-      payload = JSON.parse(plaintext) as SelfDeviceSyncPayload;
-    } catch {
-      return;
-    }
-
-    if (
-      payload.kind !== "self_device_sync" ||
-      typeof payload.deviceId !== "string" ||
-      typeof payload.roomId !== "string"
-    ) {
-      return;
-    }
-
-    // Игнорируем собственное эхо от этого же устройства
-    if (payload.deviceId === CURRENT_DEVICE_ID) {
-      return;
-    }
-
-    for (const listener of this.selfDeviceSyncListeners) {
-      listener(payload);
-    }
-  }
-
   private enqueueHistorySyncDecrypt(event: NostrEvent): void {
     this.historyDecryptQueue.push(event);
     if (this.historyDecryptTimer !== null) return;
@@ -2755,14 +2512,8 @@ export class NostrSignalingTransport {
       return;
     }
 
-    // Дополнительная защита от эхо (один и тот же ID или deviceId) и адресации на другое наше устройство
+    // Дополнительная защита от эхо собственного ID
     if (normalizeId(envelope.fromId) === normalizeId(this.profile.userId)) {
-      return;
-    }
-    if (envelope.fromDeviceId && envelope.fromDeviceId === CURRENT_DEVICE_ID) {
-      return;
-    }
-    if (envelope.toDeviceId && envelope.toDeviceId !== CURRENT_DEVICE_ID) {
       return;
     }
 
@@ -2824,7 +2575,6 @@ export class NostrSignalingTransport {
     const verified: IncomingVerifiedSignal = {
       fromId: envelope.fromId,
       fromPubkey: event.pubkey,
-      fromDeviceId: envelope.fromDeviceId,
       encryptedMode: encMode,
       body: envelope.body,
     };

@@ -21,7 +21,6 @@ import {
 } from "./friendProtocol";
 
 export interface FriendSearchBoxProps {
-  mobileMode?: boolean;
   onRequestSent?: (outcome: "sent" | "accepted_mutual") => void;
   onClose?: () => void;
 }
@@ -40,7 +39,6 @@ type SearchUiState =
  * защитой от создания контактов-«призраков» и мини-карточкой предпросмотра.
  */
 export function FriendSearchBox({
-  mobileMode = false,
   onRequestSent,
   onClose,
 }: FriendSearchBoxProps) {
@@ -176,28 +174,17 @@ export function FriendSearchBox({
   };
 
   return (
-    <div
-      data-testid="friend-search-box"
-      className={
-        mobileMode
-          ? "border-t border-white/[0.06] px-4 py-3"
-          : "mt-2 space-y-2"
-      }
-    >
+    <div data-testid="friend-search-box" className="mt-2 space-y-2">
       <form onSubmit={handleSubmit} className="flex items-center gap-1.5">
         <div className="relative min-w-0 flex-1">
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={mobileMode ? "Ник#1234 или npub..." : "Никнейм#0000"}
+            placeholder="Никнейм#0000"
             autoFocus
             data-testid="friend-search-input"
-            className={
-              mobileMode
-                ? "min-h-[44px] w-full min-w-0 rounded-xl border border-white/[0.08] bg-[#0d0f12] pl-3.5 pr-9 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6]"
-                : "w-full min-w-0 rounded-lg border border-white/[0.08] bg-[#0d0f12] py-1.5 pl-2.5 pr-7 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6]"
-            }
+            className="w-full min-w-0 rounded-lg border border-white/[0.08] bg-[#0d0f12] py-1.5 pl-2.5 pr-7 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6]"
           />
           {query && (
             <button
@@ -217,11 +204,7 @@ export function FriendSearchBox({
           type="submit"
           title="Найти пользователя"
           data-testid="friend-search-submit"
-          className={
-            mobileMode
-              ? "flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl bg-[#3b82f6] px-3.5 text-white transition active:bg-blue-500"
-              : "flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-lg bg-[#3b82f6] text-white transition hover:bg-blue-500"
-          }
+          className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-lg bg-[#3b82f6] text-white transition hover:bg-blue-500"
         >
           {searchState.kind === "searching" ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -273,7 +256,7 @@ export function FriendSearchBox({
               nickname={foundProfile.nickname}
               avatarColor={foundProfile.avatarColor}
               avatarUrl={foundProfile.avatarUrl}
-              className={mobileMode ? "h-10 w-10 text-xs" : "h-8 w-8 text-xs"}
+              className="h-8 w-8 text-xs"
             />
             <div className="min-w-0 flex-1">
               <div className="flex min-w-0 flex-wrap items-center gap-1">
@@ -314,9 +297,7 @@ export function FriendSearchBox({
                 type="button"
                 disabled
                 data-testid="friend-preview-already-friends"
-                className={`flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#10b981]/25 bg-[#10b981]/10 text-xs font-medium text-emerald-300 opacity-85 ${
-                  mobileMode ? "min-h-[42px] px-3" : "py-1.5 px-2.5"
-                }`}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#10b981]/25 bg-[#10b981]/10 px-2.5 py-1.5 text-xs font-medium text-emerald-300 opacity-85"
               >
                 <UserCheck className="h-3.5 w-3.5 shrink-0" />
                 <span>Уже в друзьях</span>
@@ -326,9 +307,7 @@ export function FriendSearchBox({
                 type="button"
                 disabled
                 data-testid="friend-preview-pending"
-                className={`flex w-full items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] text-xs font-medium text-zinc-400 ${
-                  mobileMode ? "min-h-[42px] px-3" : "py-1.5 px-2.5"
-                }`}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-400"
               >
                 <Clock className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                 <span>Запрос отправлен</span>
@@ -339,9 +318,7 @@ export function FriendSearchBox({
                 disabled={isSending}
                 onClick={() => void handleSendRequest()}
                 data-testid="friend-preview-add-btn"
-                className={`flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#10b981] text-xs font-semibold text-[#051811] transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-55 ${
-                  mobileMode ? "min-h-[42px] px-3" : "py-1.5 px-2.5"
-                }`}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#10b981] px-2.5 py-1.5 text-xs font-semibold text-[#051811] transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-55"
               >
                 {isSending ? (
                   <>

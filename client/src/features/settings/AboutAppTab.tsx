@@ -19,26 +19,15 @@ import {
 import { useAppStore } from "../../store/useAppStore";
 import { formatBytes } from "../../utils/identity";
 import { blackBox } from "../diagnostics/blackBox";
-import {
-  getAndroidDeviceDiagnosticsSnapshot,
-  type AndroidDeviceDiagnosticsSnapshot,
-} from "../mobile/androidBridge";
-import { isAndroidPlatform } from "../mobile/platform";
 
 const GITHUB_REPO_SLUG = "Amigos8888/Andromeda";
 const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO_SLUG}`;
 
-function parseWebViewFromUserAgent(isAndroid: boolean): string {
+function parseWebViewFromUserAgent(): string {
   if (typeof navigator === "undefined") {
-    return isAndroid ? "Android WebView" : "WebView2";
+    return "WebView2";
   }
   const ua = navigator.userAgent || "";
-  if (isAndroid) {
-    const chromeMatch = ua.match(/Chrome\/([\d.]+)/i);
-    return chromeMatch?.[1]
-      ? `Android WebView ${chromeMatch[1]}`
-      : "Android System WebView";
-  }
   const edgeMatch = ua.match(/Edg\/([\d.]+)/i);
   if (edgeMatch?.[1]) {
     return `WebView2 (Edge ${edgeMatch[1]})`;
@@ -50,22 +39,15 @@ function parseWebViewFromUserAgent(isAndroid: boolean): string {
   return "Microsoft Edge WebView2";
 }
 
-function formatArchLabel(rawArch?: string, androidAbi?: string): string {
+function formatArchLabel(rawArch?: string): string {
   const arch = (rawArch || "").toLowerCase();
   if (arch === "x86_64" || arch === "amd64") return "x64 (x86_64)";
-  if (arch === "aarch64" || arch === "arm64") {
-    return androidAbi && androidAbi !== "unknown"
-      ? `arm64 (${androidAbi})`
-      : "arm64 (aarch64)";
-  }
-  if (androidAbi && androidAbi !== "unknown") {
-    return androidAbi.includes("arm64") ? `arm64 (${androidAbi})` : androidAbi;
-  }
+  if (arch === "aarch64" || arch === "arm64") return "arm64 (aarch64)";
   if (typeof navigator !== "undefined") {
     if (/arm64|aarch64/i.test(navigator.userAgent)) return "arm64";
     if (/win64|x64|wow64/i.test(navigator.userAgent)) return "x64";
   }
-  return arch || "unknown";
+  return arch || "x64";
 }
 
 export interface AboutAppTabProps {
@@ -73,7 +55,7 @@ export interface AboutAppTabProps {
 }
 
 /**
- * Вкладка «О приложении» (категория «ИНФОРМАЦИЯ») для ПК и Android:
+ * Вкладка «О приложении» (Windows Desktop):
  * - Верхняя карточка с логотипом Andromeda, заголовком и описанием клиента
  * - Блок «Информация о сборке» с реальными динамическими данными рантайма,
  *   кликабельной ссылкой на GitHub и кнопкой «Скопировать инфо о сборке»
@@ -91,18 +73,11 @@ export function AboutAppTab({
   const updateDownloadedBytes = useAppStore((s) => s.updateDownloadedBytes);
   const updateTotalBytes = useAppStore((s) => s.updateTotalBytes);
   const updateError = useAppStore((s) => s.updateError);
-  const androidUpdateRelease = useAppStore((s) => s.androidUpdateRelease);
-  const androidUpdateChecking = useAppStore((s) => s.androidUpdateChecking);
-  const androidUpdateProgress = useAppStore((s) => s.androidUpdateProgress);
   const checkForUpdates = useAppStore((s) => s.checkForUpdates);
-  const checkForAndroidUpdates = useAppStore((s) => s.checkForAndroidUpdates);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const isAndroid = isAndroidPlatform();
   const [runtimeInfo, setRuntimeInfo] = useState<BuildRuntimeInfo | null>(null);
-  const [androidSnapshot, setAndroidSnapshot] =
-    useState<AndroidDeviceDiagnosticsSnapshot | null>(null);
   const [copiedBuildInfo, setCopiedBuildInfo] = useState(false);
 
   useEffect(() => {
@@ -112,46 +87,25 @@ export function AboutAppTab({
         setRuntimeInfo(info);
       }
     });
-    if (isAndroid) {
-      setAndroidSnapshot(getAndroidDeviceDiagnosticsSnapshot());
-    }
     return () => {
       active = false;
     };
-  }, [isAndroid]);
+  }, []);
 
   const resolvedVersion = runtimeInfo?.appVersion || appVersion;
-  const archLabel = formatArchLabel(runtimeInfo?.arch, androidSnapshot?.abi);
-  const osLabel = isAndroid
-    ? androidSnapshot
-      ? `Android ${androidSnapshot.androidVersion} (API ${androidSnapshot.sdkInt})${
-          androidSnapshot.model && androidSnapshot.model !== "unknown"
-            ? ` · ${androidSnapshot.model}`
-            : ""
-        }`
-      : "Android"
-    : runtimeInfo?.osVersion
-      ? runtimeInfo.osVersion
-      : "Windows";
+  const archLabel = formatArchLabel(runtimeInfo?.arch);
+  const osLabel = runtimeInfo?.osVersion ? runtimeInfo.osVersion : "Windows";
 
   const engineLabel = runtimeInfo
     ? `Tauri ${runtimeInfo.tauriVersion} · Rust ${runtimeInfo.rustVersion}`
     : "Tauri v2 · Rust";
 
-  const webviewLabel = isAndroid
-    ? androidSnapshot?.webviewVersion
-      ? `Android WebView ${androidSnapshot.webviewVersion}`
-      : parseWebViewFromUserAgent(true)
-    : runtimeInfo?.webviewVersion
-      ? `WebView2 ${runtimeInfo.webviewVersion}`
-      : parseWebViewFromUserAgent(false);
+  const webviewLabel = runtimeInfo?.webviewVersion
+    ? `WebView2 ${runtimeInfo.webviewVersion}`
+    : parseWebViewFromUserAgent();
 
   const buildSummaryText = [
-    `Andromeda v${resolvedVersion}${
-      isAndroid && androidSnapshot?.appVersionCode
-        ? ` (build ${androidSnapshot.appVersionCode})`
-        : ""
-    }`,
+    `Andromeda v${resolvedVersion} (Windows Desktop)`,
     `Движок: ${engineLabel}`,
     `WebView: ${webviewLabel}`,
     `ОС и архитектура: ${osLabel} · ${archLabel}`,
@@ -172,47 +126,17 @@ export function AboutAppTab({
     }
   };
 
-  const hasReadyUpdate = isAndroid
-    ? Boolean(androidUpdateRelease)
-    : Boolean((availableUpdate || updateDownloadUrl) && updateVersion);
-  const readyUpdateVersion = isAndroid
-    ? androidUpdateRelease?.version ?? null
-    : updateVersion;
-  const isChecking = isAndroid
-    ? androidUpdateChecking
-    : updateStatus === "checking";
-  const isAndroidBusyInstall =
-    isAndroid &&
-    (androidUpdateProgress?.phase === "downloading" ||
-      androidUpdateProgress?.phase === "installing");
-  const isBusyInstall = isAndroid
-    ? isAndroidBusyInstall
-    : updateStatus === "downloading" || updateStatus === "installing";
-  const activeProgressPercent = isAndroid
-    ? androidUpdateProgress?.percent ?? 0
-    : updateProgress;
+  const hasReadyUpdate = Boolean(
+    (availableUpdate || updateDownloadUrl) && updateVersion
+  );
+  const readyUpdateVersion = updateVersion;
+  const isChecking = updateStatus === "checking";
+  const isBusyInstall =
+    updateStatus === "downloading" || updateStatus === "installing";
+  const activeProgressPercent = updateProgress;
 
-  const statusLine = isAndroid
-    ? androidUpdateChecking
-      ? "Проверка релизов GitHub..."
-      : androidUpdateProgress?.phase === "downloading"
-        ? androidUpdateProgress.totalBytes > 0
-          ? `Загрузка APK... ${androidUpdateProgress.percent}% (${formatBytes(androidUpdateProgress.downloadedBytes)} / ${formatBytes(androidUpdateProgress.totalBytes)})`
-          : `Загрузка APK... ${androidUpdateProgress.percent}%`
-        : androidUpdateProgress?.phase === "installing"
-          ? "Запуск системного установщика Android..."
-          : (androidUpdateProgress?.phase === "error" ||
-                androidUpdateProgress?.phase === "permission_required") &&
-              androidUpdateProgress.error
-            ? androidUpdateProgress.error
-            : androidUpdateRelease
-              ? `Доступна новая версия Andromeda v${androidUpdateRelease.version}${
-                  androidUpdateRelease.apkSizeBytes > 0
-                    ? ` (${formatBytes(androidUpdateRelease.apkSizeBytes)})`
-                    : ""
-                }`
-              : "Мгновенная доставка уведомлений об обновлениях активна"
-    : updateStatus === "checking"
+  const statusLine =
+    updateStatus === "checking"
       ? "Проверка релизов GitHub без кэша..."
       : updateStatus === "downloading"
         ? updateTotalBytes > 0
@@ -229,23 +153,13 @@ export function AboutAppTab({
                 : "Мгновенная доставка уведомлений об обновлениях активна";
 
   const handleCheckUpdatesClick = () => {
-    if (isAndroid) {
-      void checkForAndroidUpdates(false, { autoOpenModal: true })
-        .then((found) => {
-          if (found) setUpdateModalOpen(true);
-        })
-        .catch((err) => {
-          blackBox.logUiActionError("about_check_android_updates", err);
-        });
-    } else {
-      void checkForUpdates(false, { autoOpenModal: true })
-        .then((found) => {
-          if (found) setUpdateModalOpen(true);
-        })
-        .catch((err) => {
-          blackBox.logUiActionError("about_check_desktop_updates", err);
-        });
-    }
+    void checkForUpdates(false, { autoOpenModal: true })
+      .then((found) => {
+        if (found) setUpdateModalOpen(true);
+      })
+      .catch((err) => {
+        blackBox.logUiActionError("about_check_desktop_updates", err);
+      });
   };
 
   return (
@@ -263,14 +177,14 @@ export function AboutAppTab({
               </h3>
               <span className="inline-flex items-center gap-1 rounded-md border border-[#10b981]/30 bg-[#10b981]/10 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300">
                 <ShieldCheck className="h-3 w-3" />
-                {isAndroid ? "Android" : "Desktop"}
+                Windows Desktop
               </span>
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
-              Лёгкий кроссплатформенный P2P-мессенджер без центральных серверов:
+              Лёгкий десктопный P2P-мессенджер для Windows без центральных серверов:
               чистые голосовые комнаты с нейросетевым шумоподавлением RNNoise AI,
-              демонстрация экрана до 60 FPS, игровой оверлей и сквозное
-              шифрование переписки поверх сети Nostr.
+              нативная трансляция игр и экрана на Rust с изолированным захватом
+              звука, игровой оверлей и сквозное шифрование переписки поверх сети Nostr.
             </p>
           </div>
         </div>
@@ -309,11 +223,6 @@ export function AboutAppTab({
             </div>
             <div className="mt-0.5 font-mono text-xs font-semibold text-zinc-100">
               v{resolvedVersion}
-              {isAndroid && androidSnapshot?.appVersionCode ? (
-                <span className="ml-1.5 font-normal text-zinc-500">
-                  (build {androidSnapshot.appVersionCode})
-                </span>
-              ) : null}
             </div>
           </div>
 
@@ -403,13 +312,9 @@ export function AboutAppTab({
               </div>
               <p
                 className={`mt-0.5 text-[11px] ${
-                  hasReadyUpdate || (!isAndroid && updateStatus === "up_to_date")
+                  hasReadyUpdate || updateStatus === "up_to_date"
                     ? "text-[#10b981]"
-                    : (!isAndroid && updateStatus === "error") ||
-                        (isAndroid &&
-                          (androidUpdateProgress?.phase === "error" ||
-                            androidUpdateProgress?.phase ===
-                              "permission_required"))
+                    : updateStatus === "error"
                       ? "text-amber-400"
                       : "text-zinc-400"
                 }`}
@@ -424,7 +329,7 @@ export function AboutAppTab({
               <button
                 type="button"
                 onClick={() => setUpdateModalOpen(true)}
-                className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#10b981] px-3.5 py-2 text-xs font-semibold text-[#051811] shadow-[0_0_12px_rgba(16,185,129,0.28)] transition hover:bg-emerald-400 sm:min-h-0 sm:flex-none"
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#10b981] px-3.5 py-2 text-xs font-semibold text-[#051811] shadow-[0_0_12px_rgba(16,185,129,0.28)] transition hover:bg-emerald-400"
               >
                 <ArrowDownToLine className="h-3.5 w-3.5" />
                 Обновить до v{readyUpdateVersion}
@@ -435,7 +340,7 @@ export function AboutAppTab({
               type="button"
               disabled={isChecking || isBusyInstall}
               onClick={handleCheckUpdatesClick}
-              className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-0 sm:flex-none"
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-50"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${isChecking ? "animate-spin" : ""}`}

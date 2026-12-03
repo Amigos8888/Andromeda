@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AppWindow,
+  Check,
   Cpu,
   Loader2,
   Monitor,
@@ -9,7 +10,11 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { listCaptureSources } from "../services/tauriBridge";
+import {
+  listAvailableVideoEncoders,
+  listCaptureSources,
+  type VideoEncoderInfo,
+} from "../services/tauriBridge";
 import { useAppStore } from "../store/useAppStore";
 import type {
   CaptureSourcesResponse,
@@ -46,6 +51,9 @@ export function StreamConfigModal() {
     monitors: [],
     windows: [],
   });
+  const [detectedEncoders, setDetectedEncoders] = useState<VideoEncoderInfo[]>(
+    []
+  );
   const [loadingSources, setLoadingSources] = useState(false);
   const [startingStream, setStartingStream] = useState(false);
   const startingRef = useRef(false);
@@ -65,8 +73,39 @@ export function StreamConfigModal() {
   const refreshSources = async () => {
     setLoadingSources(true);
     try {
-      const res = await listCaptureSources();
+      const [res, encoders] = await Promise.all([
+        listCaptureSources(),
+        listAvailableVideoEncoders(),
+      ]);
       setSources(res);
+      setDetectedEncoders(encoders);
+
+      // Если источник ещё не выбран — автоматически выбираем основной монитор
+      setConfig((prev) => {
+        if (prev.sourceKind === "window" && prev.hwnd) {
+          const stillExists = res.windows.some((w) => w.hwnd === prev.hwnd);
+          if (stillExists) return prev;
+        }
+        const primary =
+          res.monitors.find((m) => m.isPrimary) ?? res.monitors[0];
+        if (!primary) return prev;
+        if (
+          prev.sourceKind === "monitor" &&
+          prev.hmonitor &&
+          res.monitors.some((m) => m.hmonitor === prev.hmonitor)
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          sourceKind: "monitor",
+          sourceId: primary.id,
+          sourceName: primary.name,
+          hmonitor: primary.hmonitor,
+          hwnd: null,
+          targetPid: null,
+        };
+      });
     } finally {
       setLoadingSources(false);
     }
@@ -99,17 +138,30 @@ export function StreamConfigModal() {
   const selectedEncoderMeta =
     STREAM_ENCODER_OPTIONS.find((opt) => opt.id === config.encoder) ??
     STREAM_ENCODER_OPTIONS[0];
+  const hwEncoderSummary = detectedEncoders
+    .filter((e) => e.hardware)
+    .map((e) => e.id.toUpperCase())
+    .filter((v, i, a) => a.indexOf(v) === i)
+    .join(" / ");
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+    <div
+      data-testid="stream-config-modal"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+    >
       <div className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#14171c] shadow-2xl">
         {/* Шапка */}
         <div className="flex shrink-0 items-center justify-between border-b border-white/[0.06] px-5 py-4">
           <div className="flex items-center gap-2.5">
             <Monitor className="h-4 w-4 text-[#3b82f6]" />
-            <h2 className="text-sm font-semibold text-zinc-100">
-              Настройка трансляции экрана
-            </h2>
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">
+                Нативная трансляция экрана (Rust)
+              </h2>
+              <p className="text-[11px] text-zinc-500">
+                Windows Graphics Capture / DXGI · Изолированный звук без эха
+              </p>
+            </div>
           </div>
           <button
             type="button"
@@ -121,11 +173,11 @@ export function StreamConfigModal() {
         </div>
 
         <div className="flex-1 space-y-5 overflow-y-auto p-5">
-          {/* Обнаруженные окна игр и мониторы Windows */}
+          {/* Выбор монитора или конкретного окна игры */}
           <div>
             <div className="mb-2 flex items-center justify-between">
-              <span className="text-xs font-medium text-zinc-400">
-                Обнаруженные экраны и окна игр (WGC)
+              <span className="text-xs font-medium text-zinc-300">
+                Выберите монитор или окно игры
               </span>
               <button
                 type="button"
@@ -138,45 +190,90 @@ export function StreamConfigModal() {
                 Обновить
               </button>
             </div>
-            <div className="max-h-24 space-y-1 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0d0f12] p-2 text-xs">
-              {sources.monitors.map((m) => (
-                <div
-                  key={m.id}
-                  className="flex items-center justify-between rounded-lg px-2 py-1 text-zinc-300"
-                >
-                  <span className="flex items-center gap-2 truncate">
-                    <Monitor className="h-3.5 w-3.5 shrink-0 text-[#10b981]" />
-                    <span className="truncate">{m.name}</span>
-                  </span>
-                  <span className="font-mono text-[11px] text-zinc-500">
-                    {m.width}×{m.height}
-                  </span>
-                </div>
-              ))}
-              {sources.windows.slice(0, 6).map((w) => (
-                <div
-                  key={w.hwnd}
-                  className="flex items-center justify-between rounded-lg px-2 py-1 text-zinc-300"
-                >
-                  <span className="flex items-center gap-2 truncate">
-                    <AppWindow className="h-3.5 w-3.5 shrink-0 text-[#3b82f6]" />
-                    <span className="truncate">{w.title}</span>
-                  </span>
-                  <span className="ml-2 shrink-0 font-mono text-[10px] text-zinc-500">
-                    {w.processName || `${w.width}×${w.height}`}
-                  </span>
-                </div>
-              ))}
+            <div className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0d0f12] p-2 text-xs">
+              {sources.monitors.map((m) => {
+                const selected =
+                  config.sourceKind !== "window" &&
+                  (config.hmonitor === m.hmonitor ||
+                    (!config.hmonitor && m.isPrimary));
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() =>
+                      setConfig({
+                        ...config,
+                        sourceKind: "monitor",
+                        sourceId: m.id,
+                        sourceName: m.name,
+                        hmonitor: m.hmonitor,
+                        hwnd: null,
+                        targetPid: null,
+                      })
+                    }
+                    className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
+                      selected
+                        ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
+                        : "border-transparent text-zinc-300 hover:bg-white/[0.04]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 truncate">
+                      <Monitor className="h-3.5 w-3.5 shrink-0 text-[#10b981]" />
+                      <span className="truncate font-medium">{m.name}</span>
+                    </span>
+                    <span className="ml-2 flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-zinc-400">
+                      {m.width}×{m.height}
+                      {selected && <Check className="h-3.5 w-3.5 text-[#3b82f6]" />}
+                    </span>
+                  </button>
+                );
+              })}
+
+              {sources.windows.slice(0, 12).map((w) => {
+                const selected =
+                  config.sourceKind === "window" && config.hwnd === w.hwnd;
+                return (
+                  <button
+                    key={w.hwnd}
+                    type="button"
+                    onClick={() =>
+                      setConfig({
+                        ...config,
+                        sourceKind: "window",
+                        sourceId: String(w.hwnd),
+                        sourceName: w.title,
+                        hwnd: w.hwnd,
+                        hmonitor: null,
+                        targetPid: w.pid,
+                      })
+                    }
+                    className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
+                      selected
+                        ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
+                        : "border-transparent text-zinc-300 hover:bg-white/[0.04]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 truncate">
+                      <AppWindow className="h-3.5 w-3.5 shrink-0 text-[#3b82f6]" />
+                      <span className="truncate">{w.title}</span>
+                    </span>
+                    <span className="ml-2 flex shrink-0 items-center gap-1.5 font-mono text-[10px] text-zinc-400">
+                      {w.processName || `${w.width}×${w.height}`}
+                      {selected && <Check className="h-3.5 w-3.5 text-[#3b82f6]" />}
+                    </span>
+                  </button>
+                );
+              })}
+
               {sources.monitors.length === 0 && sources.windows.length === 0 && (
                 <div className="py-2 text-center text-[11px] text-zinc-500">
-                  Конкретное окно или монитор выбирается в системном окне Windows
-                  на следующем шаге
+                  Будет захвачен основной монитор Windows
                 </div>
               )}
             </div>
           </div>
 
-          {/* Умный выбор разрешения с проверкой физического монитора */}
+          {/* Выбор разрешения */}
           <div>
             <div className="mb-2 flex items-center justify-between">
               <label className="text-xs font-medium text-zinc-300">
@@ -214,7 +311,7 @@ export function StreamConfigModal() {
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 text-xs font-semibold">
                         <span>{r.label}</span>
-                        {r.id === "native" && (
+                        {r.id === "1080p" && (
                           <span className="rounded bg-[#10b981]/20 px-1.5 py-0.5 text-[10px] font-medium text-[#34d399]">
                             Рекомендуется
                           </span>
@@ -233,12 +330,19 @@ export function StreamConfigModal() {
             </div>
           </div>
 
-          {/* Кодировщик трансляции (GPU / CPU) */}
+          {/* Нативный кодировщик (NVENC / AMF / QSV / Software) */}
           <div className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
-            <label className="mb-2 flex items-center gap-2 text-xs font-medium text-zinc-200">
-              <Cpu className="h-3.5 w-3.5 text-[#10b981]" />
-              Кодировщик трансляции (GPU / CPU)
-            </label>
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <label className="flex items-center gap-2 text-xs font-medium text-zinc-200">
+                <Cpu className="h-3.5 w-3.5 text-[#10b981]" />
+                Кодировщик видео (GPU / CPU)
+              </label>
+              {hwEncoderSummary && (
+                <span className="rounded bg-[#10b981]/15 px-1.5 py-0.5 font-mono text-[10px] text-[#34d399]">
+                  GPU: {hwEncoderSummary}
+                </span>
+              )}
+            </div>
             <select
               value={config.encoder}
               onChange={(e) => {
@@ -327,14 +431,18 @@ export function StreamConfigModal() {
             </div>
           </div>
 
-          {/* Жёсткий видеобитрейт (CBR-Lock) */}
+          {/* Адаптивный видеобитрейт */}
           <div>
             <div className="mb-2 flex items-center justify-between text-xs">
               <span className="font-medium text-zinc-300">
-                Битрейт пресета ({minBitrateMbps}–{maxBitrateMbps} Мбит/с)
+                Целевой битрейт ({minBitrateMbps}–{maxBitrateMbps} Мбит/с)
               </span>
               <span className="font-mono font-semibold text-[#3b82f6]">
-                {maxBitrateMbps} Мбит/с
+                {Math.max(
+                  minBitrateMbps,
+                  Math.min(maxBitrateMbps, config.bitrateMbps)
+                ).toFixed(1)}{" "}
+                Мбит/с
               </span>
             </div>
             <input
@@ -358,11 +466,13 @@ export function StreamConfigModal() {
             </div>
           </div>
 
-          {/* Системный звук игры */}
+          {/* Изолированный звук игры (WASAPI Process Loopback без PID Andromeda) */}
           <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/[0.06] bg-[#0d0f12] px-3.5 py-2.5">
             <span className="flex items-center gap-2 text-xs text-zinc-200">
-              <Volume2 className="h-4 w-4 text-[#10b981]" />
-              Захватывать системный звук игры (стерео Opus 192 kbps)
+              <Volume2 className="h-4 w-4 shrink-0 text-[#10b981]" />
+              <span>
+                Звук игры (WASAPI Process Loopback — без эха голоса собеседников)
+              </span>
             </span>
             <input
               type="checkbox"
@@ -370,7 +480,7 @@ export function StreamConfigModal() {
               onChange={(e) =>
                 setConfig({ ...config, includeAudio: e.target.checked })
               }
-              className="h-4 w-4 accent-[#3b82f6]"
+              className="ml-2 h-4 w-4 accent-[#3b82f6]"
             />
           </label>
         </div>
@@ -386,6 +496,7 @@ export function StreamConfigModal() {
           </button>
           <button
             type="button"
+            data-testid="start-native-stream-btn"
             disabled={startingStream}
             onClick={() => void handleStartClick()}
             className="inline-flex items-center gap-2 rounded-xl bg-[#3b82f6] px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
@@ -393,12 +504,12 @@ export function StreamConfigModal() {
             {startingStream ? (
               <>
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                Выбор окна...
+                Запуск стрима...
               </>
             ) : (
               <>
                 <Zap className="h-3.5 w-3.5" />
-                Выбрать окно и начать стрим
+                Начать трансляцию
               </>
             )}
           </button>

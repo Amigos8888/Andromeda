@@ -29,7 +29,7 @@ impl DesktopClipboardContent {
     }
 }
 
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 mod win_clipboard {
     use super::{ClipboardAvailability, DesktopClipboardContent};
     use std::ffi::OsStr;
@@ -417,12 +417,12 @@ mod win_clipboard {
 }
 
 pub fn check_clipboard_availability() -> ClipboardAvailability {
-    #[cfg(all(windows, not(target_os = "android")))]
+    #[cfg(windows)]
     {
         win_clipboard::check_clipboard_availability()
     }
 
-    #[cfg(not(all(windows, not(target_os = "android"))))]
+    #[cfg(not(windows))]
     {
         ClipboardAvailability {
             has_text: false,
@@ -432,12 +432,12 @@ pub fn check_clipboard_availability() -> ClipboardAvailability {
 }
 
 pub fn read_desktop_clipboard(text_only: bool) -> Result<DesktopClipboardContent, String> {
-    #[cfg(all(windows, not(target_os = "android")))]
+    #[cfg(windows)]
     {
         win_clipboard::read_desktop_clipboard(text_only)
     }
 
-    #[cfg(not(all(windows, not(target_os = "android"))))]
+    #[cfg(not(windows))]
     {
         let _ = text_only;
         Ok(DesktopClipboardContent::empty())
@@ -445,12 +445,12 @@ pub fn read_desktop_clipboard(text_only: bool) -> Result<DesktopClipboardContent
 }
 
 pub fn write_desktop_clipboard_text(text: &str) -> Result<(), String> {
-    #[cfg(all(windows, not(target_os = "android")))]
+    #[cfg(windows)]
     {
         win_clipboard::write_desktop_clipboard_text(text)
     }
 
-    #[cfg(not(all(windows, not(target_os = "android"))))]
+    #[cfg(not(windows))]
     {
         let _ = text;
         Err("Native desktop clipboard write is only supported on Windows".to_string())

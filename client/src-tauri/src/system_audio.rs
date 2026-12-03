@@ -8,30 +8,48 @@ pub struct SystemAudioStartInfo {
     pub channels: u16,
     pub source_sample_rate: u32,
     pub source_channels: u16,
+    pub mode: String,
+    pub self_pid: u32,
+    pub target_pid: Option<u32>,
+    pub self_pid_excluded: bool,
 }
 
 #[cfg(windows)]
 mod win_wasapi {
     use super::SystemAudioStartInfo;
     use serde::Serialize;
-    use std::ffi::c_void;
+    use std::mem::{size_of, ManuallyDrop};
     use std::ptr;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, SyncSender},
         Arc, Mutex, OnceLock,
     };
     use std::thread::JoinHandle;
     use std::time::Duration;
     use tauri::{AppHandle, Emitter};
-    use windows_sys::core::{GUID, HRESULT};
-    use windows_sys::Win32::Media::Audio::{
-        eConsole, eRender, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    use windows::core::{implement, Interface, Ref, Result as WinResult, GUID};
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+        IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+        IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+        AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
     };
-    use windows_sys::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-        COINIT_MULTITHREADED,
+    use windows::Win32::System::Com::StructuredStorage::{
+        PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
     };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
+        IAgileObject_Impl, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::System::Variant::VT_BLOB;
 
     const TARGET_SAMPLE_RATE: u32 = 48_000;
     const TARGET_CHANNELS: u16 = 2;
@@ -40,53 +58,13 @@ mod win_wasapi {
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
-    // {BCDE0395-E52F-467C-8E3D-C4579291692E}
-    const CLSID_MM_DEVICE_ENUMERATOR: GUID = GUID {
-        data1: 0xBCDE_0395,
-        data2: 0xE52F,
-        data3: 0x467C,
-        data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
-    };
-
-    // {A95664D2-9614-4F35-A746-DE8DB63617E6}
-    const IID_IMM_DEVICE_ENUMERATOR: GUID = GUID {
-        data1: 0xA956_64D2,
-        data2: 0x9614,
-        data3: 0x4F35,
-        data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
-    };
-
-    // {1CB9AD4C-DBFA-4C32-B178-C2F568A703B2}
-    const IID_IAUDIO_CLIENT: GUID = GUID {
-        data1: 0x1CB9_AD4C,
-        data2: 0xDBFA,
-        data3: 0x4C32,
-        data4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2],
-    };
-
-    // {C8ADBD64-E71E-48A0-A4DE-185C395CD317}
-    const IID_IAUDIO_CAPTURE_CLIENT: GUID = GUID {
-        data1: 0xC8AD_BD64,
-        data2: 0xE71E,
-        data3: 0x48A0,
-        data4: [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17],
-    };
-
     // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: {00000003-0000-0010-8000-00AA00389B71}
-    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID {
-        data1: 0x0000_0003,
-        data2: 0x0000,
-        data3: 0x0010,
-        data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
-    };
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+        GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
     // KSDATAFORMAT_SUBTYPE_PCM: {00000001-0000-0010-8000-00AA00389B71}
-    const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID {
-        data1: 0x0000_0001,
-        data2: 0x0000,
-        data3: 0x0010,
-        data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
-    };
+    const KSDATAFORMAT_SUBTYPE_PCM: GUID =
+        GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 
     #[derive(Debug, Clone, Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -108,82 +86,6 @@ mod win_wasapi {
         ACTIVE_SESSION.get_or_init(|| Mutex::new(None))
     }
 
-    #[repr(C)]
-    struct IUnknownVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-        release: unsafe extern "system" fn(*mut c_void) -> u32,
-    }
-
-    #[repr(C)]
-    struct IMMDeviceEnumeratorVtbl {
-        base: IUnknownVtbl,
-        enum_audio_endpoints: unsafe extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> HRESULT,
-        get_default_audio_endpoint: unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> HRESULT,
-    }
-
-    #[repr(C)]
-    struct IMMDeviceVtbl {
-        base: IUnknownVtbl,
-        activate: unsafe extern "system" fn(*mut c_void, *const GUID, u32, *mut c_void, *mut *mut c_void) -> HRESULT,
-    }
-
-    #[repr(C)]
-    struct IAudioClientVtbl {
-        base: IUnknownVtbl,
-        initialize: unsafe extern "system" fn(*mut c_void, i32, u32, i64, i64, *const WAVEFORMATEX, *const GUID) -> HRESULT,
-        get_buffer_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-        get_stream_latency: unsafe extern "system" fn(*mut c_void, *mut i64) -> HRESULT,
-        get_current_padding: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-        is_format_supported: unsafe extern "system" fn(*mut c_void, i32, *const WAVEFORMATEX, *mut *mut WAVEFORMATEX) -> HRESULT,
-        get_mix_format: unsafe extern "system" fn(*mut c_void, *mut *mut WAVEFORMATEX) -> HRESULT,
-        get_device_period: unsafe extern "system" fn(*mut c_void, *mut i64, *mut i64) -> HRESULT,
-        start: unsafe extern "system" fn(*mut c_void) -> HRESULT,
-        stop: unsafe extern "system" fn(*mut c_void) -> HRESULT,
-        reset: unsafe extern "system" fn(*mut c_void) -> HRESULT,
-        set_event_handle: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
-        get_service: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    }
-
-    #[repr(C)]
-    struct IAudioCaptureClientVtbl {
-        base: IUnknownVtbl,
-        get_buffer: unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32, *mut u64, *mut u64) -> HRESULT,
-        release_buffer: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
-        get_next_packet_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-    }
-
-    struct ComPtr {
-        raw: *mut c_void,
-    }
-
-    impl ComPtr {
-        fn new(raw: *mut c_void) -> Option<Self> {
-            if raw.is_null() {
-                None
-            } else {
-                Some(Self { raw })
-            }
-        }
-
-        fn as_ptr(&self) -> *mut c_void {
-            self.raw
-        }
-    }
-
-    impl Drop for ComPtr {
-        fn drop(&mut self) {
-            if !self.raw.is_null() {
-                unsafe {
-                    let vtbl = *(self.raw as *const *const IUnknownVtbl);
-                    if !vtbl.is_null() {
-                        ((*vtbl).release)(self.raw);
-                    }
-                }
-            }
-        }
-    }
-
     struct ComGuard {
         initialized: bool,
     }
@@ -198,22 +100,64 @@ mod win_wasapi {
         }
     }
 
-    struct CoTaskMemPtr {
+    struct CoTaskMemWaveFormat {
         raw: *mut WAVEFORMATEX,
     }
 
-    impl Drop for CoTaskMemPtr {
+    impl Drop for CoTaskMemWaveFormat {
         fn drop(&mut self) {
             if !self.raw.is_null() {
                 unsafe {
-                    CoTaskMemFree(self.raw as *const c_void);
+                    CoTaskMemFree(Some(self.raw as *const std::ffi::c_void));
                 }
             }
         }
     }
 
-    fn guid_eq(a: &GUID, b: &GUID) -> bool {
-        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+    struct ActivationHandler {
+        tx: Mutex<Option<SyncSender<Result<IAudioClient, String>>>>,
+    }
+
+    impl IAgileObject_Impl for ActivationHandler_Impl {}
+
+    impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
+        fn ActivateCompleted(
+            &self,
+            activate_operation: Ref<'_, IActivateAudioInterfaceAsyncOperation>,
+        ) -> WinResult<()> {
+            let outcome = match activate_operation.as_ref() {
+                Some(op) => unsafe {
+                    let mut hr_result = windows::core::HRESULT(0);
+                    let mut unk = None;
+                    match op.GetActivateResult(&mut hr_result, &mut unk) {
+                        Ok(()) => {
+                            if hr_result.is_err() {
+                                Err(format!(
+                                    "WASAPI Process Loopback activation failed (hr=0x{:08X})",
+                                    hr_result.0 as u32
+                                ))
+                            } else if let Some(obj) = unk {
+                                obj.cast::<IAudioClient>().map_err(|e| {
+                                    format!("IAudioClient cast failed: {e}")
+                                })
+                            } else {
+                                Err("WASAPI Process Loopback returned null IAudioClient".to_string())
+                            }
+                        }
+                        Err(e) => Err(format!("GetActivateResult failed: {e}")),
+                    }
+                },
+                None => Err("Null IActivateAudioInterfaceAsyncOperation".to_string()),
+            };
+
+            if let Ok(mut slot) = self.tx.lock() {
+                if let Some(sender) = slot.take() {
+                    let _ = sender.send(outcome);
+                }
+            }
+            Ok(())
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -241,10 +185,10 @@ mod win_wasapi {
         if tag == WAVE_FORMAT_EXTENSIBLE && wfx.cbSize >= 22 {
             let ext = unsafe { ptr::read_unaligned(wfx_ptr as *const WAVEFORMATEXTENSIBLE) };
             let sub = ext.SubFormat;
-            if guid_eq(&sub, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) && bits == 32 {
+            if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
                 return Some(SampleEncoding::Float32);
             }
-            if guid_eq(&sub, &KSDATAFORMAT_SUBTYPE_PCM) {
+            if sub == KSDATAFORMAT_SUBTYPE_PCM {
                 return match bits {
                     16 => Some(SampleEncoding::Pcm16),
                     32 => Some(SampleEncoding::Pcm32),
@@ -404,6 +348,99 @@ mod win_wasapi {
         }
     }
 
+    /// Активирует WASAPI Process Loopback (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`):
+    /// - Если передан `target_pid` игры (!= PID Andromeda) — захватывает ТОЛЬКО дерево процессов игры.
+    /// - Иначе (захват монитора) — захватывает весь системный звук, ИСКЛЮЧАЯ дерево процессов Andromeda (эхо голоса собеседников невозможно).
+    fn activate_process_loopback_client(
+        self_pid: u32,
+        target_pid: Option<u32>,
+    ) -> Result<(IAudioClient, String, Option<u32>), String> {
+        let (process_id, loopback_mode, mode_label, bound_pid) = match target_pid {
+            Some(pid) if pid != 0 && pid != self_pid => (
+                pid,
+                PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                "process_loopback_include".to_string(),
+                Some(pid),
+            ),
+            _ => (
+                self_pid,
+                PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                "process_loopback_exclude_self".to_string(),
+                None,
+            ),
+        };
+
+        let mut activation_params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: process_id,
+                    ProcessLoopbackMode: loopback_mode,
+                },
+            },
+        };
+
+        // Оборачиваем PROPVARIANT в ManuallyDrop, чтобы PropVariantClear не пытался
+        // освободить стековый указатель activation_params при выходе из функции.
+        let propvar = ManuallyDrop::new(PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_BLOB,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 {
+                        blob: BLOB {
+                            cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                            pBlobData: &mut activation_params as *mut AUDIOCLIENT_ACTIVATION_PARAMS
+                                as *mut u8,
+                        },
+                    },
+                }),
+            },
+        });
+
+        let (tx, rx) = mpsc::sync_channel::<Result<IAudioClient, String>>(1);
+        let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler {
+            tx: Mutex::new(Some(tx)),
+        }
+        .into();
+
+        let _async_op = unsafe {
+            ActivateAudioInterfaceAsync(
+                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+                &IAudioClient::IID,
+                Some(&*propvar as *const PROPVARIANT),
+                &handler,
+            )
+            .map_err(|e| format!("ActivateAudioInterfaceAsync failed: {e}"))?
+        };
+
+        let client = rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "Таймаут активации WASAPI Process Loopback".to_string())??;
+
+        Ok((client, mode_label, bound_pid))
+    }
+
+    fn activate_default_render_loopback_client() -> Result<(IAudioClient, *mut WAVEFORMATEX), String> {
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(|e| format!("IMMDeviceEnumerator creation failed: {e}"))?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .map_err(|e| format!("Default audio render endpoint unavailable: {e}"))?;
+            let audio_client: IAudioClient = device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("IAudioClient activation failed: {e}"))?;
+            let mix_fmt = audio_client
+                .GetMixFormat()
+                .map_err(|e| format!("GetMixFormat failed: {e}"))?;
+            Ok((audio_client, mix_fmt))
+        }
+    }
+
     pub fn stop() -> bool {
         let existing = session_lock().lock().ok().and_then(|mut g| g.take());
         if let Some(mut session) = existing {
@@ -411,28 +448,36 @@ mod win_wasapi {
             if let Some(handle) = session.join.take() {
                 let _ = handle.join();
             }
+            crate::diagnostics::log_rust_event(
+                "RUST-AUDIO",
+                "INFO",
+                "WASAPI loopback capture stopped",
+            );
             return true;
         }
         false
     }
 
-    pub fn start(app: AppHandle) -> Result<SystemAudioStartInfo, String> {
+    pub fn start(
+        app: AppHandle,
+        target_pid: Option<u32>,
+    ) -> Result<SystemAudioStartInfo, String> {
         stop();
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop_flag);
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<SystemAudioStartInfo, String>>(1);
+        let (tx, rx) = mpsc::sync_channel::<Result<SystemAudioStartInfo, String>>(1);
 
         let join = std::thread::Builder::new()
-            .name("wasapi-loopback".to_string())
+            .name("wasapi-process-loopback".to_string())
             .spawn(move || {
-                run_wasapi_loop(app, thread_stop, tx);
+                run_wasapi_loop(app, target_pid, thread_stop, tx);
             })
             .map_err(|e| format!("Не удалось запустить поток WASAPI loopback: {e}"))?;
 
         let start_res = rx
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|_| "Таймаут инициализации WASAPI loopback".to_string())?;
+            .recv_timeout(Duration::from_secs(4))
+            .map_err(|_| "Таймаут инициализации WASAPI Process Loopback".to_string())?;
 
         match start_res {
             Ok(info) => {
@@ -454,218 +499,188 @@ mod win_wasapi {
 
     fn run_wasapi_loop(
         app: AppHandle,
+        target_pid: Option<u32>,
         stop_flag: Arc<AtomicBool>,
-        ready_tx: std::sync::mpsc::SyncSender<Result<SystemAudioStartInfo, String>>,
+        ready_tx: SyncSender<Result<SystemAudioStartInfo, String>>,
     ) {
-        let hr_com = unsafe { CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) };
-        // S_OK (0) или S_FALSE (1) означают успешную инициализацию COM в текущем потоке
+        let co_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let _com_guard = ComGuard {
-            initialized: hr_com >= 0,
+            initialized: co_hr.is_ok(),
         };
 
-        let mut enum_raw: *mut c_void = ptr::null_mut();
-        let hr_enum = unsafe {
-            CoCreateInstance(
-                &CLSID_MM_DEVICE_ENUMERATOR,
-                ptr::null_mut(),
-                CLSCTX_ALL,
-                &IID_IMM_DEVICE_ENUMERATOR,
-                &mut enum_raw,
-            )
-        };
-        let Some(enumerator) = (hr_enum >= 0)
-            .then(|| ComPtr::new(enum_raw))
-            .flatten()
-        else {
-            let _ = ready_tx.send(Err(format!(
-                "WASAPI CoCreateInstance failed (0x{:08X})",
-                hr_enum as u32
-            )));
-            return;
-        };
+        let self_pid = unsafe { GetCurrentProcessId() };
 
-        let mut device_raw: *mut c_void = ptr::null_mut();
-        let hr_dev = unsafe {
-            let vtbl = *(enumerator.as_ptr() as *const *const IMMDeviceEnumeratorVtbl);
-            ((*vtbl).get_default_audio_endpoint)(
-                enumerator.as_ptr(),
-                eRender,
-                eConsole,
-                &mut device_raw,
-            )
-        };
-        let Some(device) = (hr_dev >= 0).then(|| ComPtr::new(device_raw)).flatten() else {
-            let _ = ready_tx.send(Err(format!(
-                "WASAPI default render endpoint unavailable (0x{:08X})",
-                hr_dev as u32
-            )));
-            return;
-        };
-
-        let mut client_raw: *mut c_void = ptr::null_mut();
-        let hr_client = unsafe {
-            let vtbl = *(device.as_ptr() as *const *const IMMDeviceVtbl);
-            ((*vtbl).activate)(
-                device.as_ptr(),
-                &IID_IAUDIO_CLIENT,
-                CLSCTX_ALL,
-                ptr::null_mut(),
-                &mut client_raw,
-            )
-        };
-        let Some(audio_client) = (hr_client >= 0)
-            .then(|| ComPtr::new(client_raw))
-            .flatten()
-        else {
-            let _ = ready_tx.send(Err(format!(
-                "WASAPI Activate IAudioClient failed (0x{:08X})",
-                hr_client as u32
-            )));
-            return;
-        };
-
-        let mut mix_raw: *mut WAVEFORMATEX = ptr::null_mut();
-        let hr_mix = unsafe {
-            let vtbl = *(audio_client.as_ptr() as *const *const IAudioClientVtbl);
-            ((*vtbl).get_mix_format)(audio_client.as_ptr(), &mut mix_raw)
-        };
-        if hr_mix < 0 || mix_raw.is_null() {
-            let _ = ready_tx.send(Err(format!(
-                "WASAPI GetMixFormat failed (0x{:08X})",
-                hr_mix as u32
-            )));
-            return;
-        }
-        let _mix_guard = CoTaskMemPtr { raw: mix_raw };
-        let wfx = unsafe { ptr::read_unaligned(mix_raw) };
-        let format_tag = wfx.wFormatTag;
-        let bits_per_sample = wfx.wBitsPerSample;
-        let Some(encoding) = detect_sample_encoding(mix_raw) else {
-            let _ = ready_tx.send(Err(format!(
-                "Unsupported WASAPI mix format (tag={format_tag}, bits={bits_per_sample})"
-            )));
-            return;
-        };
-
-        let src_rate = wfx.nSamplesPerSec;
-        let src_channels = wfx.nChannels;
-        let block_align = wfx.nBlockAlign as usize;
-        if src_rate == 0 || src_channels == 0 || block_align == 0 {
-            let _ = ready_tx.send(Err("Invalid WASAPI mix format parameters".to_string()));
-            return;
-        }
-
-        // Буфер 40 мс (400 000 * 100 нс) в shared loopback режиме — не требует эксклюзивного доступа
-        let hr_init = unsafe {
-            let vtbl = *(audio_client.as_ptr() as *const *const IAudioClientVtbl);
-            ((*vtbl).initialize)(
-                audio_client.as_ptr(),
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                400_000,
-                0,
-                mix_raw,
-                ptr::null(),
-            )
-        };
-        if hr_init < 0 {
-            let _ = ready_tx.send(Err(format!(
-                "WASAPI Initialize loopback failed (0x{:08X})",
-                hr_init as u32
-            )));
-            return;
-        }
-
-        let mut cap_raw: *mut c_void = ptr::null_mut();
-        let hr_cap = unsafe {
-            let vtbl = *(audio_client.as_ptr() as *const *const IAudioClientVtbl);
-            ((*vtbl).get_service)(audio_client.as_ptr(), &IID_IAUDIO_CAPTURE_CLIENT, &mut cap_raw)
-        };
-        let Some(capture_client) = (hr_cap >= 0).then(|| ComPtr::new(cap_raw)).flatten() else {
-            let _ = ready_tx.send(Err(format!(
-                "WASAPI GetService IAudioCaptureClient failed (0x{:08X})",
-                hr_cap as u32
-            )));
-            return;
-        };
-
-        let hr_start = unsafe {
-            let vtbl = *(audio_client.as_ptr() as *const *const IAudioClientVtbl);
-            ((*vtbl).start)(audio_client.as_ptr())
-        };
-        if hr_start < 0 {
-            let _ = ready_tx.send(Err(format!(
-                "WASAPI Start failed (0x{:08X})",
-                hr_start as u32
-            )));
-            return;
-        }
-
-        let _ = ready_tx.send(Ok(SystemAudioStartInfo {
-            sample_rate: TARGET_SAMPLE_RATE,
-            channels: TARGET_CHANNELS,
-            source_sample_rate: src_rate,
-            source_channels: src_channels,
-        }));
-
-        let chunk_byte_len = CHUNK_FRAMES * (TARGET_CHANNELS as usize) * 2;
-        let mut stereo_scratch: Vec<f32> = Vec::with_capacity(2048);
-        let mut pending_pcm: Vec<u8> = Vec::with_capacity(chunk_byte_len * 2);
-
-        while !stop_flag.load(Ordering::Acquire) {
-            let mut packet_frames: u32 = 0;
-            let hr_next = unsafe {
-                let vtbl = *(capture_client.as_ptr() as *const *const IAudioCaptureClientVtbl);
-                ((*vtbl).get_next_packet_size)(capture_client.as_ptr(), &mut packet_frames)
-            };
-            if hr_next < 0 {
-                break;
-            }
-            if packet_frames == 0 {
-                std::thread::sleep(Duration::from_millis(8));
-                continue;
-            }
-
-            while packet_frames > 0 && !stop_flag.load(Ordering::Acquire) {
-                let mut data_ptr: *mut u8 = ptr::null_mut();
-                let mut frames_read: u32 = 0;
-                let mut flags: u32 = 0;
-                let hr_buf = unsafe {
-                    let vtbl = *(capture_client.as_ptr() as *const *const IAudioCaptureClientVtbl);
-                    ((*vtbl).get_buffer)(
-                        capture_client.as_ptr(),
-                        &mut data_ptr,
-                        &mut frames_read,
-                        &mut flags,
-                        ptr::null_mut(),
-                        ptr::null_mut(),
+        // 1. Основной путь: Windows 10/11 WASAPI Process Loopback с гарантированным исключением PID Andromeda
+        let init_result: Result<
+            (IAudioClient, u32, u16, SampleEncoding, SystemAudioStartInfo),
+            String,
+        > = match activate_process_loopback_client(self_pid, target_pid) {
+            Ok((client, mode_label, bound_pid)) => {
+                let desired_fmt = WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+                    nChannels: TARGET_CHANNELS,
+                    nSamplesPerSec: TARGET_SAMPLE_RATE,
+                    nAvgBytesPerSec: TARGET_SAMPLE_RATE * (TARGET_CHANNELS as u32) * 4,
+                    nBlockAlign: TARGET_CHANNELS * 4,
+                    wBitsPerSample: 32,
+                    cbSize: 0,
+                };
+                let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                let init_hr = unsafe {
+                    client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        flags,
+                        200_000, // 20 ms
+                        0,
+                        &desired_fmt,
+                        None,
                     )
                 };
-                if hr_buf < 0 {
+
+                if init_hr.is_ok() {
+                    let info = SystemAudioStartInfo {
+                        sample_rate: TARGET_SAMPLE_RATE,
+                        channels: TARGET_CHANNELS,
+                        source_sample_rate: TARGET_SAMPLE_RATE,
+                        source_channels: TARGET_CHANNELS,
+                        mode: mode_label.clone(),
+                        self_pid,
+                        target_pid: bound_pid,
+                        self_pid_excluded: true,
+                    };
+                    crate::diagnostics::log_rust_event(
+                        "RUST-AUDIO",
+                        "INFO",
+                        &format!(
+                            "WASAPI Process Loopback active: mode={} target_pid={:?} self_pid={} self_pid_excluded=true (echo protection ON)",
+                            mode_label, bound_pid, self_pid
+                        ),
+                    );
+                    Ok((
+                        client,
+                        TARGET_SAMPLE_RATE,
+                        TARGET_CHANNELS,
+                        SampleEncoding::Float32,
+                        info,
+                    ))
+                } else {
+                    let reason = format!(
+                        "Process Loopback Initialize failed ({:?}), falling back to shared endpoint loopback",
+                        init_hr
+                    );
+                    crate::diagnostics::log_rust_event("RUST-AUDIO", "WARN", &reason);
+                    init_shared_fallback(self_pid, target_pid)
+                }
+            }
+            Err(proc_err) => {
+                crate::diagnostics::log_rust_event(
+                    "RUST-AUDIO",
+                    "WARN",
+                    &format!(
+                        "Process Loopback unavailable ({proc_err}), falling back to default render loopback"
+                    ),
+                );
+                init_shared_fallback(self_pid, target_pid)
+            }
+        };
+
+        let (audio_client, src_rate, src_channels, encoding, start_info) = match init_result {
+            Ok(v) => v,
+            Err(e) => {
+                crate::diagnostics::log_rust_event(
+                    "RUST-AUDIO",
+                    "ERROR",
+                    &format!("WASAPI loopback init failed: {e}"),
+                );
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        };
+
+        let capture_client: IAudioCaptureClient = match unsafe { audio_client.GetService() } {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("IAudioCaptureClient unavailable: {e}");
+                crate::diagnostics::log_rust_event("RUST-AUDIO", "ERROR", &msg);
+                let _ = ready_tx.send(Err(msg));
+                return;
+            }
+        };
+
+        if let Err(e) = unsafe { audio_client.Start() } {
+            let msg = format!("IAudioClient::Start failed: {e}");
+            crate::diagnostics::log_rust_event("RUST-AUDIO", "ERROR", &msg);
+            let _ = ready_tx.send(Err(msg));
+            return;
+        }
+
+        let _ = ready_tx.send(Ok(start_info));
+
+        let mut stereo_buf: Vec<f32> = Vec::with_capacity(4096);
+        let mut pending_pcm: Vec<u8> = Vec::with_capacity(CHUNK_FRAMES * 4 * 2);
+        let chunk_bytes = CHUNK_FRAMES * (TARGET_CHANNELS as usize) * 2;
+        let bytes_per_src_frame = match encoding {
+            SampleEncoding::Float32 | SampleEncoding::Pcm32 => (src_channels as usize) * 4,
+            SampleEncoding::Pcm16 => (src_channels as usize) * 2,
+        };
+
+        while !stop_flag.load(Ordering::Acquire) {
+            let mut processed_any = false;
+            loop {
+                let next_packet = match unsafe { capture_client.GetNextPacketSize() } {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                if next_packet == 0 {
                     break;
                 }
 
-                let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT as u32)) != 0;
-                if frames_read > 0 && !is_silent && !data_ptr.is_null() {
-                    let byte_len = (frames_read as usize).saturating_mul(block_align);
-                    let raw_slice = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
-                    decode_stereo_frames(
-                        raw_slice,
-                        frames_read as usize,
-                        src_channels as usize,
-                        encoding,
-                        &mut stereo_scratch,
-                    );
-                    append_resampled_i16(&stereo_scratch, src_rate, &mut pending_pcm);
+                let mut data_ptr: *mut u8 = ptr::null_mut();
+                let mut frames_avail: u32 = 0;
+                let mut flags: u32 = 0;
+
+                if unsafe {
+                    capture_client.GetBuffer(
+                        &mut data_ptr,
+                        &mut frames_avail,
+                        &mut flags,
+                        None,
+                        None,
+                    )
+                }
+                .is_err()
+                {
+                    break;
                 }
 
-                unsafe {
-                    let vtbl = *(capture_client.as_ptr() as *const *const IAudioCaptureClientVtbl);
-                    let _ = ((*vtbl).release_buffer)(capture_client.as_ptr(), frames_read);
+                let frames = frames_avail as usize;
+                if frames > 0 {
+                    processed_any = true;
+                    let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
+                        || data_ptr.is_null();
+                    if is_silent {
+                        stereo_buf.clear();
+                        stereo_buf.resize(frames * 2, 0.0);
+                    } else {
+                        let byte_len = frames * bytes_per_src_frame;
+                        let slice = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
+                        decode_stereo_frames(
+                            slice,
+                            frames,
+                            src_channels as usize,
+                            encoding,
+                            &mut stereo_buf,
+                        );
+                    }
+                    append_resampled_i16(&stereo_buf, src_rate, &mut pending_pcm);
                 }
 
-                while pending_pcm.len() >= chunk_byte_len {
-                    let chunk: Vec<u8> = pending_pcm.drain(..chunk_byte_len).collect();
+                let _ = unsafe { capture_client.ReleaseBuffer(frames_avail) };
+
+                while pending_pcm.len() >= chunk_bytes {
+                    let chunk: Vec<u8> = pending_pcm.drain(..chunk_bytes).collect();
                     let payload = SystemAudioPcmPayload {
                         pcm_b64: encode_base64(&chunk),
                         frames: CHUNK_FRAMES,
@@ -674,44 +689,90 @@ mod win_wasapi {
                     };
                     let _ = app.emit_to("main", "system-audio-pcm", payload);
                 }
+            }
 
-                packet_frames = 0;
-                let hr_more = unsafe {
-                    let vtbl = *(capture_client.as_ptr() as *const *const IAudioCaptureClientVtbl);
-                    ((*vtbl).get_next_packet_size)(capture_client.as_ptr(), &mut packet_frames)
-                };
-                if hr_more < 0 {
-                    break;
-                }
+            if !processed_any {
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
 
+        let _ = unsafe { audio_client.Stop() };
+    }
+
+    fn init_shared_fallback(
+        self_pid: u32,
+        target_pid: Option<u32>,
+    ) -> Result<(IAudioClient, u32, u16, SampleEncoding, SystemAudioStartInfo), String> {
+        let (audio_client, mix_fmt_raw) = activate_default_render_loopback_client()?;
+        let _mix_guard = CoTaskMemWaveFormat { raw: mix_fmt_raw };
+        let wfx = unsafe { ptr::read_unaligned(mix_fmt_raw) };
+        let src_rate = wfx.nSamplesPerSec;
+        let src_channels = wfx.nChannels;
+        let tag = wfx.wFormatTag;
+        let bits = wfx.wBitsPerSample;
+        let encoding = detect_sample_encoding(mix_fmt_raw).ok_or_else(|| {
+            format!(
+                "Неподдерживаемый формат аудиовыхода (tag={tag}, bits={bits}, ch={src_channels})"
+            )
+        })?;
+
         unsafe {
-            let vtbl = *(audio_client.as_ptr() as *const *const IAudioClientVtbl);
-            let _ = ((*vtbl).stop)(audio_client.as_ptr());
+            audio_client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    200_000,
+                    0,
+                    mix_fmt_raw,
+                    None,
+                )
+                .map_err(|e| format!("IAudioClient::Initialize loopback fallback failed: {e}"))?;
         }
+
+        let info = SystemAudioStartInfo {
+            sample_rate: TARGET_SAMPLE_RATE,
+            channels: TARGET_CHANNELS,
+            source_sample_rate: src_rate,
+            source_channels: src_channels,
+            mode: "system_loopback_fallback".to_string(),
+            self_pid,
+            target_pid,
+            self_pid_excluded: false,
+        };
+        crate::diagnostics::log_rust_event(
+            "RUST-AUDIO",
+            "WARN",
+            &format!(
+                "WASAPI shared fallback active ({src_rate}Hz {src_channels}ch) self_pid={self_pid} self_pid_excluded=false"
+            ),
+        );
+
+        Ok((audio_client, src_rate, src_channels, encoding, info))
     }
 }
 
-pub fn start_system_audio_loopback(app: AppHandle) -> Result<SystemAudioStartInfo, String> {
-    #[cfg(windows)]
-    {
-        win_wasapi::start(app)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = app;
-        Err("WASAPI loopback поддерживается только на Windows".to_string())
-    }
+#[cfg(windows)]
+pub fn start_system_audio_loopback(
+    app: AppHandle,
+    target_pid: Option<u32>,
+) -> Result<SystemAudioStartInfo, String> {
+    win_wasapi::start(app, target_pid)
 }
 
+#[cfg(windows)]
 pub fn stop_system_audio_loopback() -> bool {
-    #[cfg(windows)]
-    {
-        win_wasapi::stop()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    win_wasapi::stop()
+}
+
+#[cfg(not(windows))]
+pub fn start_system_audio_loopback(
+    _app: AppHandle,
+    _target_pid: Option<u32>,
+) -> Result<SystemAudioStartInfo, String> {
+    Err("WASAPI Process Loopback доступен только на Windows".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn stop_system_audio_loopback() -> bool {
+    false
 }

@@ -1,6 +1,4 @@
 import { blackBox } from "../../features/diagnostics/blackBox";
-import { showAndroidMessageNotification } from "../../features/mobile/androidBridge";
-import { isAndroidPlatform } from "../../features/mobile/platform";
 import {
   buildCallLogChatMessage,
   chatMessageToSyncPayload,
@@ -165,7 +163,6 @@ export function scheduleDmPrewarm(
               friend.userId,
               friend.nickname,
               true,
-              undefined,
               false,
               true
             );
@@ -251,19 +248,6 @@ export function notifyIncomingChatMessage(
 
   if (isChatVisible) {
     if (shouldPlaySound) {
-      soundFX.playMessageReceived();
-    }
-    return;
-  }
-
-  if (isAndroidPlatform()) {
-    const shownNative = showAndroidMessageNotification({
-      peerId: params.channelKey,
-      senderName: params.senderName,
-      bodyText,
-      playSound: shouldPlaySound,
-    });
-    if (!shownNative && shouldPlaySound) {
       soundFX.playMessageReceived();
     }
     return;
@@ -690,7 +674,7 @@ export const createChatHistorySlice: AppSliceCreator<ChatHistorySlice> = (
         [normKey(canonicalId)]: "connecting",
       },
     }));
-    meshManager.ensureDmConnection(canonicalId, nickname, true, undefined, true);
+    meshManager.ensureDmConnection(canonicalId, nickname, true, true);
   },
 
   openCallChat: () => {
@@ -799,6 +783,10 @@ export const createChatHistorySlice: AppSliceCreator<ChatHistorySlice> = (
 
     // Если в момент отправки релеи ещё переподключаются и P2P не открыт — дошлём при первом подключении релея
     if (!sentViaP2p && !deliveredViaNostr) {
+      blackBox.logFriends(
+        "WARN",
+        `DM queued (relays offline, P2P closed) -> peer=${channelKey} | msgId=${msgId}`
+      );
       pendingNostrDmQueue.push({
         channelKey,
         msgId,
@@ -813,6 +801,11 @@ export const createChatHistorySlice: AppSliceCreator<ChatHistorySlice> = (
         pendingNostrDmQueue.shift();
       }
       nostrSignaling.reconnectDisconnectedRelaysImmediately();
+    } else {
+      blackBox.logFriends(
+        "INFO",
+        `DM sent -> peer=${channelKey} | transport=${sentViaP2p && deliveredViaNostr ? "p2p+nostr" : sentViaP2p ? "p2p" : "nostr"} | msgId=${msgId}`
+      );
     }
 
     publishAndPersistChatMessage(optimisticMsg, get);

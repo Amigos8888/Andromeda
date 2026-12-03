@@ -2,7 +2,6 @@ import {
   blackBox,
   formatDiagnosticError,
 } from "../features/diagnostics/blackBox";
-import { isAndroidPlatform } from "../features/mobile/platform";
 import {
   checkDesktopClipboard,
   isTauriRuntime,
@@ -26,7 +25,7 @@ export type ChatClipboardPasteResult =
   | { kind: "error"; error: string };
 
 function isDesktopTauri(): boolean {
-  return isTauriRuntime() && !isAndroidPlatform();
+  return isTauriRuntime();
 }
 
 async function base64ToBlobAsync(base64: string, mimeType: string): Promise<Blob> {

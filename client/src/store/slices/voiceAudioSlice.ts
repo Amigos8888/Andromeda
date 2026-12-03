@@ -93,6 +93,17 @@ export const createVoiceAudioSlice: AppSliceCreator<VoiceAudioSlice> = (
     ) {
       soundFX.setUiSoundSettings(next.uiSoundsVolume, next.uiSoundsMuted);
     }
+    if (
+      patch.inputDeviceId !== undefined ||
+      patch.outputDeviceId !== undefined ||
+      patch.noiseSuppression !== undefined
+    ) {
+      blackBox.logVoice(
+        "INFO",
+        `Audio settings changed: input=${next.inputDeviceId} | output=${next.outputDeviceId} | rnnoise=${next.noiseSuppression}`
+      );
+    }
+
     if (patch.outputDeviceId !== undefined) {
       soundFX.setOutputDevice(next.outputDeviceId);
     }

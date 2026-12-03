@@ -2,15 +2,13 @@ import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Copy, Minus, Square, X } from "lucide-react";
 import { blackBox } from "../features/diagnostics/blackBox";
-import { isAndroidPlatform } from "../features/mobile/platform";
 import { isTauriRuntime } from "../services/tauriBridge";
 
 export function TitleBar() {
-  const isAndroid = isAndroidPlatform();
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
-    if (!isTauriRuntime() || isAndroid) return;
+    if (!isTauriRuntime()) return;
     const win = getCurrentWindow();
     let active = true;
     let unlisten: (() => void) | null = null;
@@ -44,11 +42,7 @@ export function TitleBar() {
       active = false;
       unlisten?.();
     };
-  }, [isAndroid]);
-
-  if (isAndroid) {
-    return null;
-  }
+  }, []);
 
   const handleMinimize = () => {
     if (!isTauriRuntime()) return;

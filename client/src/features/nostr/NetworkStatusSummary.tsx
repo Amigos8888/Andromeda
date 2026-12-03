@@ -5,18 +5,16 @@ interface NetworkStatusSummaryProps {
   relays: RelayHealth[];
   turnEnabled: boolean;
   forceRelay: boolean;
-  compactMobile?: boolean;
 }
 
 /**
- * Компактная статус-карточка «Состояние сети» (общая для ПК и Android):
+ * Компактная статус-карточка «Состояние сети»:
  * показывает зелёный индикатор, число онлайн-релеев со средним пингом и статус резервного TURN.
  */
 export function NetworkStatusSummary({
   relays,
   turnEnabled,
   forceRelay,
-  compactMobile = false,
 }: NetworkStatusSummaryProps) {
   const totalRelays = relays.length;
   const connectedRelays = relays.filter((r) => r.status === "connected");
@@ -35,13 +33,7 @@ export function NetworkStatusSummary({
   const isConnecting = !isOnline && connectingRelays.length > 0;
 
   return (
-    <div
-      className={`space-y-3 border border-white/[0.06] ${
-        compactMobile
-          ? "rounded-2xl bg-[#14171c] p-4"
-          : "rounded-xl bg-[#0d0f12] p-4"
-      }`}
-    >
+    <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
       <div className="flex items-start justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2.5">
           <div
@@ -111,11 +103,7 @@ export function NetworkStatusSummary({
         </span>
       </div>
 
-      <div
-        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.05] px-3 py-2 text-[11px] ${
-          compactMobile ? "bg-[#0d0f12]" : "bg-[#14171c]"
-        }`}
-      >
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.05] bg-[#14171c] px-3 py-2 text-[11px]">
         <div className="flex items-center gap-2 text-zinc-300">
           <Shield
             className={`h-3.5 w-3.5 shrink-0 ${

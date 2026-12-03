@@ -33,8 +33,7 @@ fn fallback_appdata_dir() -> Option<PathBuf> {
 }
 
 /// Основная постоянная директория данных приложения (`app_data_dir()`):
-/// - Windows: `%APPDATA%\app.sparta.messenger` (вне папки установки и кэша WebView2)
-/// - Android: `/data/user/0/app.sparta.messenger/files` (сохраняется при обновлении APK поверх)
+/// Windows: `%APPDATA%\app.sparta.messenger` (вне папки установки и кэша WebView2).
 pub fn resolve_persistent_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()

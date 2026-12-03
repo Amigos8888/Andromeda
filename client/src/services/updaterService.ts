@@ -2,7 +2,6 @@ import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, Update } from "@tauri-apps/plugin-updater";
 import { blackBox } from "../features/diagnostics/blackBox";
-import { isAndroidPlatform } from "../features/mobile/platform";
 import {
   checkUpdateNoCache,
   isTauriRuntime,
@@ -18,7 +17,7 @@ export const UNIFIED_OTA_MANIFEST_URL =
 export const GITHUB_RELEASES_API_BASE =
   "https://api.github.com/repos/Amigos8888/Andromeda/releases";
 
-export const FALLBACK_APP_VERSION = "1.5.0";
+export const FALLBACK_APP_VERSION = "2.0.0";
 
 export const NO_CACHE_REQUEST_HEADERS: Record<string, string> = {
   "User-Agent": UPDATER_USER_AGENT,
@@ -40,13 +39,9 @@ export interface ResolvedReleaseInfo {
   version: string;
   notes: string;
   desktopUrl: string;
-  apkUrl: string;
-  apkName: string;
-  apkSizeBytes: number;
   releaseUrl: string;
   source:
     | "native_rust"
-    | "native_android"
     | "manifest"
     | "redirect_manifest"
     | "redirect"
@@ -122,11 +117,6 @@ export function extractVersionFromReleaseUrl(
   return m?.[1] ?? null;
 }
 
-export function buildDirectApkDownloadUrl(version: string): string {
-  const clean = normalizeSemverString(version) ?? version.trim().replace(/^v/i, "");
-  return `${GITHUB_REPO_URL}/releases/download/v${clean}/Andromeda-v${clean}.apk`;
-}
-
 export function buildDirectDesktopSetupDownloadUrl(version: string): string {
   const clean = normalizeSemverString(version) ?? version.trim().replace(/^v/i, "");
   return `${GITHUB_REPO_URL}/releases/download/v${clean}/Andromeda-v${clean}-setup.exe`;
@@ -158,6 +148,14 @@ export async function fetchJsonNoCache<T>(
       signal,
     });
     if (!res.ok) {
+      if (res.status === 403 || res.status === 429) {
+        blackBox.logUpdater(
+          "WARN",
+          `HTTP ${res.status} rate limit on ${url}`
+        );
+      } else {
+        blackBox.logUpdater("WARN", `HTTP ${res.status} fetching ${url}`);
+      }
       return { ok: false, status: res.status, data: null };
     }
     const data = (await res.json()) as T;
@@ -176,6 +174,10 @@ export async function fetchJsonNoCache<T>(
         signal,
       });
       if (!retryRes.ok) {
+        blackBox.logUpdater(
+          retryRes.status === 403 || retryRes.status === 429 ? "WARN" : "WARN",
+          `HTTP ${retryRes.status} (fallback) fetching ${url}`
+        );
         return { ok: false, status: retryRes.status, data: null };
       }
       const data = (await retryRes.json()) as T;
@@ -258,38 +260,21 @@ function parseUnifiedManifestToRelease(
   manifest: UnifiedOtaManifest,
   source: ResolvedReleaseInfo["source"]
 ): ResolvedReleaseInfo | null {
-  const androidEntry = manifest.platforms?.["android-aarch64"];
   const windowsEntry = manifest.platforms?.["windows-x86_64"];
   const version = normalizeSemverString(
-    androidEntry?.version || manifest.version || ""
+    windowsEntry?.version || manifest.version || ""
   );
   if (!version) return null;
 
-  const apkUrl =
-    androidEntry?.url &&
-    /^https:\/\//i.test(androidEntry.url) &&
-    /\.apk(?:$|\?)/i.test(androidEntry.url)
-      ? androidEntry.url.trim()
-      : buildDirectApkDownloadUrl(version);
   const desktopUrl =
     windowsEntry?.url && /^https:\/\//i.test(windowsEntry.url)
       ? windowsEntry.url.trim()
       : buildDirectDesktopSetupDownloadUrl(version);
-  const urlParts = apkUrl.split("/");
-  const apkName =
-    (urlParts[urlParts.length - 1] ?? "").split("?")[0] ||
-    `Andromeda-v${version}.apk`;
 
   return {
     version,
     notes: typeof manifest.notes === "string" ? manifest.notes.trim() : "",
     desktopUrl,
-    apkUrl,
-    apkName,
-    apkSizeBytes:
-      typeof androidEntry?.size === "number" && androidEntry.size > 0
-        ? androidEntry.size
-        : 0,
     releaseUrl: `${GITHUB_REPO_URL}/releases/tag/v${version}`,
     source,
   };
@@ -373,16 +358,6 @@ async function resolveViaGitHubApiFallback(
   if (!version) return null;
 
   const assets = Array.isArray(res.data.assets) ? res.data.assets : [];
-  const apkAsset =
-    assets.find(
-      (a) =>
-        typeof a.name === "string" &&
-        a.name.toLowerCase().endsWith(".apk") &&
-        a.name.toLowerCase().includes("andromeda")
-    ) ??
-    assets.find(
-      (a) => typeof a.name === "string" && a.name.toLowerCase().endsWith(".apk")
-    );
   const exeAsset =
     assets.find(
       (a) =>
@@ -400,10 +375,6 @@ async function resolveViaGitHubApiFallback(
     desktopUrl:
       exeAsset?.browser_download_url ||
       buildDirectDesktopSetupDownloadUrl(version),
-    apkUrl:
-      apkAsset?.browser_download_url || buildDirectApkDownloadUrl(version),
-    apkName: apkAsset?.name || `Andromeda-v${version}.apk`,
-    apkSizeBytes: typeof apkAsset?.size === "number" ? apkAsset.size : 0,
     releaseUrl:
       typeof res.data.html_url === "string" && res.data.html_url.trim()
         ? res.data.html_url.trim()
@@ -413,8 +384,8 @@ async function resolveViaGitHubApiFallback(
 }
 
 /**
- * Определяет последний релиз Andromeda БЕЗ лимитов GitHub API:
- * 1) На Desktop Tauri — нативный Rust (`releases/latest` редирект -> `latest.json` с `User-Agent: Andromeda-Updater`)
+ * Определяет последний релиз Andromeda Windows Desktop БЕЗ лимитов GitHub API:
+ * 1) Нативный Rust (`releases/latest` редирект -> `latest.json` с `User-Agent: Andromeda-Updater`)
  * 2) Статический манифест `latest.json` из ассетов релиза
  * 3) Прямая проверка редиректа `github.com/.../releases/latest` -> `/releases/tag/vX.Y.Z`
  * 4) Резервный fallback `api.github.com` (только если все безлимитные источники недоступны)
@@ -422,7 +393,7 @@ async function resolveViaGitHubApiFallback(
 export async function resolveLatestReleaseWithoutApiLimits(
   signal?: AbortSignal
 ): Promise<ResolvedReleaseInfo> {
-  if (isTauriRuntime() && !isAndroidPlatform()) {
+  if (isTauriRuntime()) {
     try {
       const nativeRes = await resolveLatestGithubRelease();
       if (nativeRes && nativeRes.version) {
@@ -433,16 +404,13 @@ export async function resolveLatestReleaseWithoutApiLimits(
           notes: (nativeRes.notes ?? "").trim(),
           desktopUrl:
             nativeRes.desktopUrl || buildDirectDesktopSetupDownloadUrl(cleanVer),
-          apkUrl: nativeRes.apkUrl || buildDirectApkDownloadUrl(cleanVer),
-          apkName: `Andromeda-v${cleanVer}.apk`,
-          apkSizeBytes: nativeRes.apkSizeBytes ?? 0,
           releaseUrl:
             nativeRes.releaseUrl || `${GITHUB_REPO_URL}/releases/tag/v${cleanVer}`,
           source: "native_rust",
         };
       }
     } catch {
-      // Переходим к кросс-платформенным безлимитным путям
+      // Переходим к безлимитным путям через манифест
     }
   }
 
@@ -471,9 +439,6 @@ export async function resolveLatestReleaseWithoutApiLimits(
       version: redirectVersion,
       notes: "",
       desktopUrl: buildDirectDesktopSetupDownloadUrl(redirectVersion),
-      apkUrl: buildDirectApkDownloadUrl(redirectVersion),
-      apkName: `Andromeda-v${redirectVersion}.apk`,
-      apkSizeBytes: 0,
       releaseUrl: `${GITHUB_REPO_URL}/releases/tag/v${redirectVersion}`,
       source: "redirect",
     };
@@ -583,7 +548,7 @@ export async function fetchReleaseNotesForVersion(
 }
 
 export async function checkForAppUpdate(): Promise<Update | null> {
-  if (!isTauriRuntime() || isAndroidPlatform()) {
+  if (!isTauriRuntime()) {
     return null;
   }
   // Основной путь: нативный Rust-запрос с `User-Agent: Andromeda-Updater`, прямым редиректом
@@ -606,6 +571,7 @@ export async function downloadAndInstallUpdate(
 ): Promise<void> {
   let totalBytes = 0;
   let downloadedBytes = 0;
+  blackBox.logUpdater("INFO", `Download started for v${update.version}`);
 
   await update.download(
     (event) => {
@@ -613,6 +579,10 @@ export async function downloadAndInstallUpdate(
         case "Started": {
           totalBytes = event.data.contentLength ?? 0;
           downloadedBytes = 0;
+          blackBox.logUpdater(
+            "INFO",
+            `Downloading v${update.version} (${totalBytes} bytes)`
+          );
           onProgress({
             percent: 0,
             downloadedBytes: 0,
@@ -636,6 +606,10 @@ export async function downloadAndInstallUpdate(
           break;
         }
         case "Finished": {
+          blackBox.logUpdater(
+            "INFO",
+            `Download finished for v${update.version} (${totalBytes || downloadedBytes} bytes), launching installer`
+          );
           onProgress({
             percent: 100,
             downloadedBytes: totalBytes || downloadedBytes,
@@ -653,5 +627,6 @@ export async function downloadAndInstallUpdate(
     await beforeInstall();
   }
   await update.install();
+  blackBox.logUpdater("INFO", `Install invoked for v${update.version}, relaunching`);
   await relaunch();
 }

@@ -3415,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "sparta"
-version = "1.5.0"
+version = "2.0.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -3425,6 +3425,8 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "windows",
+ "windows-core",
  "windows-sys 0.59.0",
 ]
 

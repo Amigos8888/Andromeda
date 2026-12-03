@@ -1,10 +1,9 @@
-import { blackBox } from "../diagnostics/blackBox";
-import { isAndroidPlatform } from "../mobile/platform";
 import {
   isTauriRuntime,
   onSystemAudioPcm,
   startSystemAudioLoopback,
   stopSystemAudioLoopback,
+  type SystemAudioStartInfo,
 } from "../../services/tauriBridge";
 
 const WORKLET_PROCESSOR_CODE = `
@@ -141,11 +140,14 @@ export function stopNativeSystemAudioTrack(): void {
 }
 
 /**
- * Нативный fallback захвата системного звука Windows через Rust WASAPI Shared Loopback.
- * Возвращает живой stereo 48 kHz MediaStreamTrack без повторного вызова getDisplayMedia.
+ * Нативный захват игрового/системного звука Windows через Rust WASAPI Process Loopback.
+ * При передаче `targetPid` захватывает только дерево процессов выбранного окна игры,
+ * иначе — системный звук со строгим исключением процесса самой Andromeda (защита от эха).
  */
-export async function startNativeSystemAudioTrack(): Promise<MediaStreamTrack | null> {
-  if (!isTauriRuntime() || isAndroidPlatform()) return null;
+export async function startNativeSystemAudioTrack(
+  targetPid?: number | null
+): Promise<{ track: MediaStreamTrack; info: SystemAudioStartInfo } | null> {
+  if (!isTauriRuntime()) return null;
   if (typeof AudioContext === "undefined" || typeof AudioWorkletNode === "undefined") {
     return null;
   }
@@ -192,9 +194,9 @@ export async function startNativeSystemAudioTrack(): Promise<MediaStreamTrack | 
       worklet.port.postMessage(decoded, [decoded.l.buffer, decoded.r.buffer]);
     });
 
-    const info = await startSystemAudioLoopback();
+    const info = await startSystemAudioLoopback(targetPid);
     if (!info) {
-      throw new Error("Rust WASAPI loopback unavailable");
+      throw new Error("Rust WASAPI Process Loopback unavailable");
     }
 
     activePipeline = {
@@ -211,14 +213,7 @@ export async function startNativeSystemAudioTrack(): Promise<MediaStreamTrack | 
       }
     });
 
-    blackBox.logEvent("SYSTEM_AUDIO_WASAPI_FALLBACK_STARTED", {
-      sampleRate: info.sampleRate,
-      channels: info.channels,
-      sourceSampleRate: info.sourceSampleRate,
-      sourceChannels: info.sourceChannels,
-    });
-
-    return track;
+    return { track, info };
   } catch (err) {
     console.warn("[SystemAudio] Native WASAPI fallback unavailable:", err);
     if (unlisten) {

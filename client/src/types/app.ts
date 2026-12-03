@@ -59,17 +59,24 @@ export type StreamFps = 30 | 60;
 export type StreamPriority = "smoothness" | "clarity";
 export type StreamEncoderPreference =
   | "auto"
-  | "gpu_h264"
-  | "gpu_av1_vp9"
-  | "cpu_vp8";
+  | "nvenc"
+  | "amf"
+  | "qsv"
+  | "software";
 
 export interface StreamQualityConfig {
   resolution: StreamResolution;
   fps: StreamFps;
-  bitrateMbps: number; // 3..35
+  bitrateMbps: number; // 2..20
   priority: StreamPriority;
   encoder: StreamEncoderPreference;
   includeAudio: boolean;
+  sourceKind?: "monitor" | "window";
+  sourceId?: string;
+  sourceName?: string;
+  hwnd?: number | null;
+  hmonitor?: number | null;
+  targetPid?: number | null;
 }
 
 export interface StreamTelemetry {
@@ -82,6 +89,8 @@ export interface StreamTelemetry {
   hardwareMode: "GPU" | "CPU";
   rttMs: number;
   transportType: "p2p" | "turn" | "unknown";
+  captureMethod?: string;
+  droppedFrames?: number;
 }
 
 export interface RemoteScreenStream {
@@ -157,6 +166,7 @@ export interface RelayHealth {
 
 export interface CaptureMonitor {
   id: string;
+  hmonitor: number;
   name: string;
   width: number;
   height: number;
@@ -165,6 +175,7 @@ export interface CaptureMonitor {
 
 export interface CaptureWindow {
   hwnd: number;
+  pid: number;
   title: string;
   processName: string;
   width: number;
@@ -220,6 +231,8 @@ export interface HardwareProfileInfo {
   cpuCores: number;
   ramTotalMb: number;
   gpuAdapters: string[];
+  audioOutputs?: string[];
+  audioInputs?: string[];
   appVersion: string;
 }
 

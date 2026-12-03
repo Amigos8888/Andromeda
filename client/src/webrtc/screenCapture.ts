@@ -1,5 +1,10 @@
 import { blackBox } from "../features/diagnostics/blackBox";
 import {
+  startNativeStreamSession,
+  stopNativeStreamSession,
+  type NativeEncodedFrame,
+} from "../features/video/nativeStreamBridge";
+import {
   startNativeSystemAudioTrack,
   stopNativeSystemAudioTrack,
 } from "../features/video/systemAudioBridge";
@@ -12,19 +17,14 @@ import {
   type StreamTelemetry,
 } from "../types/app";
 
-export const MAX_SCALE_RESOLUTION_DOWN_BY = 2.0;
-
-export interface ScreenSenderTuneOptions {
-  rampStage?: 0 | 1 | 2;
-  protectResolutionFloor?: boolean;
-  isRelay?: boolean;
-  maxScaleDown?: number;
-  referenceDimensions?: { width: number; height: number } | null;
-}
-
 export interface CapturedScreenResult {
   stream: MediaStream;
   audioFallback: boolean;
+  captureMethod: string;
+  encoderName: string;
+  encoderFriendlyName: string;
+  audioMode: string | null;
+  selfPidExcluded: boolean;
 }
 
 export interface DynamicStreamBitrates {
@@ -33,20 +33,9 @@ export interface DynamicStreamBitrates {
   maxBitrate: number;
 }
 
-interface ChromiumDisplayMediaOptions extends DisplayMediaStreamOptions {
-  systemAudio?: "include" | "exclude";
-  surfaceSwitching?: "include" | "exclude";
-  selfBrowserSurface?: "include" | "exclude";
-  preferCurrentTab?: boolean;
-}
-
 interface ChromiumRtpEncodingParameters extends RTCRtpEncodingParameters {
   networkPriority?: "very-low" | "low" | "medium" | "high";
   minBitrate?: number;
-}
-
-interface ChromiumVideoTrackConstraints extends MediaTrackConstraints {
-  resizeMode?: "none" | "crop-and-scale";
 }
 
 export interface StatsSnapshot {
@@ -78,27 +67,35 @@ export interface EncoderOption {
 export const STREAM_ENCODER_OPTIONS: EncoderOption[] = [
   {
     id: "auto",
-    label: "Авто (Рекомендуется — Видеокарта / GPU)",
+    label: "Авто (Рекомендуется — Аппаратный GPU + автофолбэк)",
     shortLabel: "Авто (GPU)",
-    description: "Приоритет: H.264 → AV1 → VP9 → VP8",
+    description:
+      "Автовыбор NVENC / AMD AMF / Intel QuickSync с автоматическим откатом на Software",
   },
   {
-    id: "gpu_h264",
-    label: "Видеокарта NVIDIA / AMD / Intel (H.264 — Макс. FPS)",
-    shortLabel: "GPU H.264 (NVENC/VCN/QSV)",
-    description: "Аппаратное кодирование NVENC / AMD VCN / Intel QuickSync",
+    id: "nvenc",
+    label: "NVIDIA NVENC (H.264 GPU)",
+    shortLabel: "NVIDIA NVENC",
+    description: "Аппаратное кодирование на видеокартах NVIDIA GeForce / RTX",
   },
   {
-    id: "gpu_av1_vp9",
-    label: "Видеокарта RTX 40-50 / RX 7000 / Intel Arc (AV1 / VP9 — Чёткость)",
-    shortLabel: "GPU AV1 / VP9",
-    description: "Максимальная чёткость картинки: AV1, затем VP9",
+    id: "amf",
+    label: "AMD AMF / VCN (H.264 GPU)",
+    shortLabel: "AMD AMF",
+    description: "Аппаратное кодирование на видеокартах AMD Radeon RX",
   },
   {
-    id: "cpu_vp8",
-    label: "Процессор (VP8 — Режим совместимости)",
-    shortLabel: "CPU VP8",
-    description: "Программное кодирование на CPU для старых драйверов",
+    id: "qsv",
+    label: "Intel QuickSync (H.264 GPU)",
+    shortLabel: "Intel QSV",
+    description: "Аппаратное кодирование на графике Intel Arc / Iris / UHD",
+  },
+  {
+    id: "software",
+    label: "Software H.264 (CPU — Совместимость)",
+    shortLabel: "Software CPU",
+    description:
+      "Программный H.264 энкодер Windows Media Foundation на процессоре",
   },
 ];
 
@@ -162,11 +159,12 @@ export function resolveStreamPresetTier(
 }
 
 /**
- * Жёсткая сетка битрейтов по пресетам разрешения и FPS:
- * - 720p @ 60 FPS: maxBitrate = 8 Mbps, start/min >= 4 Mbps (30 FPS -> 4 Mbps)
- * - 1080p / 1920x1200 @ 60 FPS: maxBitrate = 15 Mbps, start/min >= 8 Mbps (30 FPS -> 8 Mbps)
- * - 2K (1440p) @ 60 FPS: maxBitrate = 20 Mbps, start/min >= 10 Mbps (30 FPS -> 10 Mbps)
- * - 4K (2160p) @ 60 FPS: maxBitrate = 25 Mbps, start/min >= 12 Mbps (30 FPS -> 14 Mbps)
+ * Оптимизированная сетка битрейтов для нативного Rust-движка под стабильную работу
+ * на каналах ~15–20 Мбит/с отдачи без рассыпания картинки:
+ * - 720p @ 60 FPS: 4..8 Mbps (30 FPS: 2..5 Mbps)
+ * - 1080p @ 60 FPS: 6..15 Mbps (30 FPS: 4..10 Mbps)
+ * - 2K @ 60 FPS: 8..20 Mbps (30 FPS: 5..12 Mbps)
+ * - 4K @ 60 FPS: 10..20 Mbps (30 FPS: 7..15 Mbps)
  */
 export function getDynamicStreamBitrates(
   resolution: StreamResolution,
@@ -176,66 +174,23 @@ export function getDynamicStreamBitrates(
   const tier = resolveStreamPresetTier(resolution, referenceDimensions);
   if (tier === "720p") {
     return fps === 30
-      ? {
-          minBitrate: 2_000_000,
-          startBitrate: 3_000_000,
-          maxBitrate: 4_000_000,
-        }
-      : {
-          minBitrate: 4_000_000,
-          startBitrate: 4_000_000,
-          maxBitrate: 8_000_000,
-        };
+      ? { minBitrate: 2_000_000, startBitrate: 3_500_000, maxBitrate: 5_000_000 }
+      : { minBitrate: 4_000_000, startBitrate: 6_000_000, maxBitrate: 8_000_000 };
   }
   if (tier === "2k") {
     return fps === 30
-      ? {
-          minBitrate: 5_000_000,
-          startBitrate: 6_000_000,
-          maxBitrate: 10_000_000,
-        }
-      : {
-          minBitrate: 10_000_000,
-          startBitrate: 10_000_000,
-          maxBitrate: 20_000_000,
-        };
+      ? { minBitrate: 5_000_000, startBitrate: 8_000_000, maxBitrate: 12_000_000 }
+      : { minBitrate: 8_000_000, startBitrate: 14_000_000, maxBitrate: 20_000_000 };
   }
   if (tier === "4k") {
     return fps === 30
-      ? {
-          minBitrate: 7_000_000,
-          startBitrate: 8_000_000,
-          maxBitrate: 14_000_000,
-        }
-      : {
-          minBitrate: 12_000_000,
-          startBitrate: 12_000_000,
-          maxBitrate: 25_000_000,
-        };
+      ? { minBitrate: 7_000_000, startBitrate: 10_000_000, maxBitrate: 15_000_000 }
+      : { minBitrate: 10_000_000, startBitrate: 16_000_000, maxBitrate: 20_000_000 };
   }
-  // 1080p / 1920x1200 / Native FHD
+  // 1080p / Native FHD
   return fps === 30
-    ? {
-        minBitrate: 4_000_000,
-        startBitrate: 5_000_000,
-        maxBitrate: 8_000_000,
-      }
-    : {
-        minBitrate: 8_000_000,
-        startBitrate: 8_000_000,
-        maxBitrate: 15_000_000,
-      };
-}
-
-/**
- * Всегда используем `contentHint = "motion"` для демонстрации экрана, чтобы Chromium WebRTC
- * не переводил H.264/GPU энкодер в конференц-режим `is_screencast` с внутренним потолком 2.5 Мбит/с.
- */
-export function resolveScreenContentHint(
-  _config: StreamQualityConfig
-): "motion" {
-  void _config;
-  return "motion";
+    ? { minBitrate: 4_000_000, startBitrate: 6_000_000, maxBitrate: 10_000_000 }
+    : { minBitrate: 6_000_000, startBitrate: 12_000_000, maxBitrate: 15_000_000 };
 }
 
 export function getTargetBitrateMbps(
@@ -270,7 +225,7 @@ export function getResolutionOptions(
     {
       id: "1080p",
       label: "Full HD (1080p)",
-      sub: can1080 ? "Без искажения пропорций" : UNSUPPORTED_MONITOR_HINT,
+      sub: can1080 ? "Оптимально для 60 FPS (до 15 Мбит/с)" : UNSUPPORTED_MONITOR_HINT,
       supported: can1080,
       disabledReason: can1080 ? undefined : UNSUPPORTED_MONITOR_HINT,
       defaultBitrateMbps: getTargetBitrateMbps("1080p", fps),
@@ -278,7 +233,7 @@ export function getResolutionOptions(
     {
       id: "2k",
       label: "2K (1440p)",
-      sub: can2k ? "QHD высокая чёткость" : UNSUPPORTED_MONITOR_HINT,
+      sub: can2k ? "QHD высокая чёткость (до 20 Мбит/с)" : UNSUPPORTED_MONITOR_HINT,
       supported: can2k,
       disabledReason: can2k ? undefined : UNSUPPORTED_MONITOR_HINT,
       defaultBitrateMbps: getTargetBitrateMbps("2k", fps),
@@ -294,7 +249,7 @@ export function getResolutionOptions(
     {
       id: "720p",
       label: "HD (720p)",
-      sub: "Экономия трафика",
+      sub: "Максимальная стабильность при слабом канале",
       supported: true,
       defaultBitrateMbps: getTargetBitrateMbps("720p", fps),
     },
@@ -317,9 +272,10 @@ export function getResolutionLabel(resolution: StreamResolution): string {
 }
 
 export function sanitizeStreamConfig(
-  raw: Partial<Omit<StreamQualityConfig, "resolution" | "fps">> & {
+  raw: Partial<Omit<StreamQualityConfig, "resolution" | "fps" | "encoder">> & {
     resolution?: string;
     fps?: number;
+    encoder?: string;
   }
 ): StreamQualityConfig {
   const screenSize = getPhysicalScreenResolution();
@@ -344,16 +300,19 @@ export function sanitizeStreamConfig(
     res = "native";
   }
 
-  const validEncoders: StreamEncoderPreference[] = [
-    "auto",
-    "gpu_h264",
-    "gpu_av1_vp9",
-    "cpu_vp8",
-  ];
-  const encoder: StreamEncoderPreference =
-    raw.encoder && validEncoders.includes(raw.encoder)
-      ? raw.encoder
-      : DEFAULT_STREAM_CONFIG.encoder;
+  // Миграция устаревших значений кодировщика v1.x в нативные Rust-профили v2.0
+  let encoder: StreamEncoderPreference = DEFAULT_STREAM_CONFIG.encoder;
+  if (
+    raw.encoder === "auto" ||
+    raw.encoder === "nvenc" ||
+    raw.encoder === "amf" ||
+    raw.encoder === "qsv" ||
+    raw.encoder === "software"
+  ) {
+    encoder = raw.encoder;
+  } else if (raw.encoder === "cpu_vp8") {
+    encoder = "software";
+  }
 
   const fps: StreamFps = raw.fps === 30 ? 30 : 60;
   const priority = raw.priority === "clarity" ? "clarity" : "smoothness";
@@ -364,7 +323,7 @@ export function sanitizeStreamConfig(
     typeof raw.bitrateMbps === "number" && Number.isFinite(raw.bitrateMbps)
       ? Math.max(
           minAllowedMbps,
-          Math.min(defaultMbps, Math.round(raw.bitrateMbps * 10) / 10)
+          Math.min(20, Math.round(raw.bitrateMbps * 10) / 10)
         )
       : defaultMbps;
 
@@ -378,6 +337,12 @@ export function sanitizeStreamConfig(
       typeof raw.includeAudio === "boolean"
         ? raw.includeAudio
         : DEFAULT_STREAM_CONFIG.includeAudio,
+    sourceKind: raw.sourceKind === "window" ? "window" : "monitor",
+    sourceId: typeof raw.sourceId === "string" ? raw.sourceId : undefined,
+    sourceName: typeof raw.sourceName === "string" ? raw.sourceName : undefined,
+    hwnd: typeof raw.hwnd === "number" ? raw.hwnd : null,
+    hmonitor: typeof raw.hmonitor === "number" ? raw.hmonitor : null,
+    targetPid: typeof raw.targetPid === "number" ? raw.targetPid : null,
   };
 }
 
@@ -398,29 +363,29 @@ function getTargetHeight(resolution: StreamResolution): number | null {
 
 export function resolveLockedTargetDimensions(
   resolution: StreamResolution,
-  trackSettings?: MediaTrackSettings
+  sourceSize?: { width?: number; height?: number }
 ): { width: number; height: number } {
   const screen = getPhysicalScreenResolution();
   const baseWidth =
-    trackSettings?.width && trackSettings.width >= 320
-      ? Math.round(trackSettings.width)
+    sourceSize?.width && sourceSize.width >= 320
+      ? Math.round(sourceSize.width)
       : screen.width;
   const baseHeight =
-    trackSettings?.height && trackSettings.height >= 240
-      ? Math.round(trackSettings.height)
+    sourceSize?.height && sourceSize.height >= 240
+      ? Math.round(sourceSize.height)
       : screen.height;
 
   const targetHeight = getTargetHeight(resolution);
   if (targetHeight === null) {
     return {
-      width: Math.max(320, baseWidth - (baseWidth % 2)),
-      height: Math.max(240, baseHeight - (baseHeight % 2)),
+      width: Math.max(640, baseWidth - (baseWidth % 2)),
+      height: Math.max(360, baseHeight - (baseHeight % 2)),
     };
   }
 
   const aspect = baseHeight > 0 ? baseWidth / baseHeight : 16 / 9;
   const rawWidth = Math.round(targetHeight * aspect);
-  const evenWidth = Math.max(320, rawWidth - (rawWidth % 2));
+  const evenWidth = Math.max(640, rawWidth - (rawWidth % 2));
   return {
     width: evenWidth,
     height: targetHeight,
@@ -428,363 +393,64 @@ export function resolveLockedTargetDimensions(
 }
 
 /**
- * Принудительно блокирует разрешение и FPS видеотрека (`resizeMode: "none"`, `exact` с фолбэком на `ideal`),
- * чтобы WebRTC физически не мог менять разрешение при сворачивании/открытии окон и Alt+Tab.
+ * Запускает 100% нативный Rust-захват экрана/окна (WGC / DXGI Desktop Duplication + MF H.264)
+ * и изолированный захват системного/игрового звука через WASAPI Process Loopback
+ * с обязательным исключением PID процесса Andromeda (защита от эха собеседника).
  */
-export async function applyLockedTrackConstraints(
-  videoTrack: MediaStreamTrack,
+export async function captureNativeScreenStream(
   config: StreamQualityConfig,
-  lockedSize?: { width: number; height: number }
-): Promise<{ width: number; height: number }> {
-  videoTrack.contentHint = resolveScreenContentHint(config);
-  const settings = videoTrack.getSettings();
-  const target =
-    lockedSize ?? resolveLockedTargetDimensions(config.resolution, settings);
-
-  const exactConstraints: ChromiumVideoTrackConstraints = {
-    width: { exact: target.width },
-    height: { exact: target.height },
-    frameRate: { ideal: config.fps, max: config.fps },
-    resizeMode: "none",
-  };
-
-  try {
-    await videoTrack.applyConstraints(exactConstraints);
-    return target;
-  } catch {
-    const idealConstraints: ChromiumVideoTrackConstraints = {
-      width: { ideal: target.width },
-      height: { ideal: target.height },
-      frameRate: { ideal: config.fps, max: config.fps },
-      resizeMode: "none",
-    };
-    try {
-      await videoTrack.applyConstraints(idealConstraints);
-    } catch {
-      try {
-        await videoTrack.applyConstraints({
-          frameRate: { ideal: config.fps, max: config.fps },
-        });
-      } catch (err) {
-        console.warn("[ScreenCapture] Track constraint fallback failed:", err);
-      }
-    }
-    const after = videoTrack.getSettings();
-    return {
-      width: after.width ? Math.round(after.width) : target.width,
-      height: after.height ? Math.round(after.height) : target.height,
-    };
-  }
-}
-
-function isUserCancelDisplayPickerError(err: unknown): boolean {
-  if (!(err instanceof DOMException) && !(err instanceof Error)) {
-    return false;
-  }
-  if (err.name !== "NotAllowedError") {
-    return false;
-  }
-  const msg = (err.message ?? "").toLowerCase();
-  if (
-    msg.includes("by system") ||
-    msg.includes("audio") ||
-    msg.includes("sound") ||
-    msg.includes("wasapi")
-  ) {
-    return false;
-  }
-  return true;
-}
-
-export async function captureScreenStream(
-  config: StreamQualityConfig
+  onEncodedFrame: (frame: NativeEncodedFrame) => void
 ): Promise<CapturedScreenResult> {
   const safeConfig = sanitizeStreamConfig(config);
-  const preTarget = resolveLockedTargetDimensions(safeConfig.resolution);
+  const targetDimensions = resolveLockedTargetDimensions(safeConfig.resolution);
 
-  // Спецификация W3C и WebView2/Chromium запрещают свойство `min` в getDisplayMedia — используем только ideal/max
-  const videoConstraints: ChromiumVideoTrackConstraints =
-    safeConfig.resolution === "native"
-      ? {
-          frameRate: { ideal: safeConfig.fps, max: safeConfig.fps },
-          resizeMode: "none",
-        }
-      : {
-          width: { ideal: preTarget.width, max: preTarget.width },
-          height: { ideal: preTarget.height, max: preTarget.height },
-          frameRate: { ideal: safeConfig.fps, max: safeConfig.fps },
-          resizeMode: "none",
-        };
-
-  const baseOptions: ChromiumDisplayMediaOptions = {
-    video: videoConstraints,
-    audio: false,
-    systemAudio: "exclude",
-    surfaceSwitching: "include",
-    selfBrowserSurface: "exclude",
-    preferCurrentTab: false,
-  };
-
-  let stream: MediaStream;
-  let audioFallback = false;
-
-  // Сбрасываем возможный предыдущий нативный WASAPI loopback перед новым захватом
   stopNativeSystemAudioTrack();
+  stopNativeStreamSession();
+
+  const { previewStream, startInfo } = await startNativeStreamSession(
+    safeConfig,
+    targetDimensions,
+    onEncodedFrame
+  );
+
+  let audioFallback = false;
+  let audioMode: string | null = null;
+  let selfPidExcluded = false;
 
   if (safeConfig.includeAudio) {
-    // Без жёстких sampleRate / channelCount (вызывают "Could not start audio source" на 44.1/96 kHz и Spatial Audio драйверах Windows)
-    const withAudioOptions: ChromiumDisplayMediaOptions = {
-      ...baseOptions,
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      },
-      systemAudio: "include",
-    };
-
-    try {
-      stream = await navigator.mediaDevices.getDisplayMedia(withAudioOptions);
-    } catch (err) {
-      if (isUserCancelDisplayPickerError(err)) {
-        throw err;
-      }
-      console.warn(
-        "[ScreenCapture] getDisplayMedia со звуком системы не удался, переходим на видео + WASAPI fallback:",
-        err
+    const targetPid =
+      safeConfig.sourceKind === "window" ? (safeConfig.targetPid ?? null) : null;
+    const nativeAudio = await startNativeSystemAudioTrack(targetPid);
+    if (nativeAudio) {
+      previewStream.addTrack(nativeAudio.track);
+      audioMode = nativeAudio.info.mode;
+      selfPidExcluded = nativeAudio.info.selfPidExcluded;
+      blackBox.logRustAudio(
+        "INFO",
+        `WASAPI Process Loopback attached: mode=${nativeAudio.info.mode} targetPid=${nativeAudio.info.targetPid ?? "all-except-self"} selfPid=${nativeAudio.info.selfPid} selfPidExcluded=${nativeAudio.info.selfPidExcluded}`
       );
-      blackBox.logEvent("SCREEN_CAPTURE_AUDIO_FALLBACK", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      stream = await navigator.mediaDevices.getDisplayMedia(baseOptions);
+    } else {
+      audioFallback = true;
+      blackBox.logRustAudio(
+        "WARN",
+        "WASAPI Process Loopback unavailable — streaming video without system audio"
+      );
     }
-
-    // Если WebView2 не отдал системный звук (ошибка аудиоисточника или захват отдельного окна) —
-    // прозрачно подключаем нативный WASAPI Loopback из Rust без прерывания видеотрека
-    if (stream.getAudioTracks().length === 0) {
-      const nativeAudioTrack = await startNativeSystemAudioTrack();
-      if (nativeAudioTrack) {
-        stream.addTrack(nativeAudioTrack);
-        audioFallback = false;
-      } else {
-        audioFallback = true;
-      }
-    }
-  } else {
-    stream = await navigator.mediaDevices.getDisplayMedia(baseOptions);
   }
-
-  const videoTrack = stream.getVideoTracks()[0];
-  if (videoTrack) {
-    await applyLockedTrackConstraints(videoTrack, safeConfig);
-  }
-
-  return { stream, audioFallback };
-}
-
-function codecMimePriority(
-  mimeType: string,
-  encoder: StreamEncoderPreference
-): number {
-  const lower = mimeType.toLowerCase();
-  const isAux =
-    lower === "video/rtx" ||
-    lower === "video/red" ||
-    lower === "video/ulpfec" ||
-    lower === "video/flexfec-03";
-  if (isAux) return 90;
-
-  switch (encoder) {
-    case "gpu_h264":
-      if (lower === "video/h264") return 0;
-      if (lower === "video/av1") return 10;
-      if (lower === "video/vp9") return 11;
-      if (lower === "video/vp8") return 12;
-      return 30;
-    case "gpu_av1_vp9":
-      if (lower === "video/av1") return 0;
-      if (lower === "video/vp9") return 1;
-      if (lower === "video/h264") return 10;
-      if (lower === "video/vp8") return 12;
-      return 30;
-    case "cpu_vp8":
-      if (lower === "video/vp8") return 0;
-      if (lower === "video/vp9") return 10;
-      if (lower === "video/h264") return 11;
-      if (lower === "video/av1") return 12;
-      return 30;
-    case "auto":
-    default:
-      if (lower === "video/h264") return 0;
-      if (lower === "video/av1") return 1;
-      if (lower === "video/vp9") return 2;
-      if (lower === "video/vp8") return 3;
-      return 30;
-  }
-}
-
-export function applyVideoCodecPreferences(
-  pc: RTCPeerConnection,
-  sender: RTCRtpSender,
-  encoder: StreamEncoderPreference
-): void {
-  if (
-    typeof RTCRtpSender === "undefined" ||
-    typeof RTCRtpSender.getCapabilities !== "function"
-  ) {
-    return;
-  }
-
-  const transceiver = pc.getTransceivers().find((t) => t.sender === sender);
-  if (!transceiver || typeof transceiver.setCodecPreferences !== "function") {
-    return;
-  }
-
-  const capabilities = RTCRtpSender.getCapabilities("video");
-  if (!capabilities?.codecs || capabilities.codecs.length === 0) {
-    return;
-  }
-
-  const ordered = [...capabilities.codecs].sort((a, b) => {
-    const diff =
-      codecMimePriority(a.mimeType, encoder) -
-      codecMimePriority(b.mimeType, encoder);
-    if (diff !== 0) return diff;
-    if (
-      a.mimeType.toLowerCase() === "video/h264" &&
-      b.mimeType.toLowerCase() === "video/h264"
-    ) {
-      const aHigh = (a.sdpFmtpLine ?? "").includes("profile-level-id=640")
-        ? 0
-        : (a.sdpFmtpLine ?? "").includes("profile-level-id=42e0")
-          ? 1
-          : 2;
-      const bHigh = (b.sdpFmtpLine ?? "").includes("profile-level-id=640")
-        ? 0
-        : (b.sdpFmtpLine ?? "").includes("profile-level-id=42e0")
-          ? 1
-          : 2;
-      return aHigh - bHigh;
-    }
-    return 0;
-  });
-
-  try {
-    transceiver.setCodecPreferences(ordered);
-  } catch (err) {
-    console.warn("[WebRTC] setCodecPreferences fallback:", err);
-  }
-}
-
-export async function applyLiveScreenTrackConstraints(
-  stream: MediaStream,
-  config: StreamQualityConfig
-): Promise<{ width: number; height: number } | null> {
-  const videoTrack = stream.getVideoTracks()[0];
-  if (!videoTrack || videoTrack.readyState !== "live") return null;
-  return applyLockedTrackConstraints(videoTrack, config);
-}
-
-export function computeEffectiveScreenSenderTargets(
-  config: StreamQualityConfig,
-  options: ScreenSenderTuneOptions = {}
-): {
-  minBitrate: number;
-  startBitrate: number;
-  maxBitrate: number;
-  maxFramerate: number;
-  scaleResolutionDownBy: number;
-  degradationPreference: RTCDegradationPreference;
-} {
-  const preset = getDynamicStreamBitrates(
-    config.resolution,
-    config.fps,
-    options.referenceDimensions
-  );
-
-  let resolvedMaxBitrate = preset.maxBitrate;
-  let resolvedMinBitrate = preset.minBitrate;
-  let resolvedStartBitrate = preset.startBitrate;
-
-  if (options.isRelay) {
-    // При TURN relay ограничиваем пик, чтобы не провоцировать потерю пакетов и рост RTT
-    const relayCap = config.fps === 30 ? 6_000_000 : 10_000_000;
-    resolvedMaxBitrate = Math.min(preset.maxBitrate, relayCap);
-    resolvedMinBitrate = Math.min(
-      preset.minBitrate,
-      Math.max(1_500_000, Math.round(resolvedMaxBitrate * 0.5))
-    );
-    resolvedStartBitrate = Math.min(
-      resolvedMaxBitrate,
-      Math.max(resolvedMinBitrate, Math.round(resolvedMaxBitrate * 0.65))
-    );
-  }
-
-  const requestedScale = options.maxScaleDown ?? 1.0;
-  const scaleResolutionDownBy = Math.max(
-    1.0,
-    Math.min(MAX_SCALE_RESOLUTION_DOWN_BY, requestedScale)
-  );
-
-  // Для всех режимов демонстрации экрана жёстко удерживаем приоритет плавности (60/30 FPS)
-  const degradationPreference: RTCDegradationPreference = "maintain-framerate";
 
   return {
-    minBitrate: resolvedMinBitrate,
-    startBitrate: resolvedStartBitrate,
-    maxBitrate: resolvedMaxBitrate,
-    maxFramerate: config.fps,
-    scaleResolutionDownBy,
-    degradationPreference,
+    stream: previewStream,
+    audioFallback,
+    captureMethod: startInfo.captureMethod,
+    encoderName: startInfo.encoderName,
+    encoderFriendlyName: startInfo.encoderFriendlyName,
+    audioMode,
+    selfPidExcluded,
   };
 }
 
 /**
- * Применяет стабилизированные параметры энкодера демонстрации экрана:
- * - плавный ramp-up битрейта без перегруза BWE на старте,
- * - жёсткий предел масштабирования scaleResolutionDownBy <= 2.0 и защита от падения в 320x200,
- * - корректный degradationPreference ("maintain-framerate" / "balanced" / "maintain-resolution").
- */
-export async function applyScreenVideoSenderParameters(
-  sender: RTCRtpSender,
-  config: StreamQualityConfig,
-  options: ScreenSenderTuneOptions = {}
-): Promise<void> {
-  const params = sender.getParameters();
-  if (!params.encodings || params.encodings.length === 0) {
-    params.encodings = [{}];
-  }
-
-  const target = computeEffectiveScreenSenderTargets(config, options);
-  const encoding = params.encodings[0] as ChromiumRtpEncodingParameters;
-  encoding.minBitrate = target.minBitrate;
-  encoding.maxBitrate = target.maxBitrate;
-  encoding.maxFramerate = target.maxFramerate;
-  encoding.scaleResolutionDownBy = target.scaleResolutionDownBy;
-  encoding.priority = "high";
-  encoding.networkPriority = "high";
-
-  params.degradationPreference = target.degradationPreference;
-
-  try {
-    await sender.setParameters(params);
-  } catch {
-    delete encoding.networkPriority;
-    try {
-      await sender.setParameters(params);
-    } catch {
-      delete encoding.minBitrate;
-      try {
-        await sender.setParameters(params);
-      } catch (err) {
-        console.warn("[WebRTC] Failed to set screen video parameters:", err);
-      }
-    }
-  }
-}
-
-/**
- * Максимальный сетевой приоритет для голоса микрофона, чтобы видеострим 20–25 Мбит/с
+ * Максимальный сетевой приоритет для голоса микрофона, чтобы видеострим до 20 Мбит/с
  * никогда не вытеснял пакеты Opus в P2P/TURN канале.
  */
 export async function applyVoiceSenderParameters(
@@ -796,7 +462,10 @@ export async function applyVoiceSenderParameters(
     params.encodings = [{}];
   }
   const encoding = params.encodings[0] as ChromiumRtpEncodingParameters;
-  encoding.maxBitrate = Math.max(64_000, Math.min(160_000, opusBitrateKbps * 1_000));
+  encoding.maxBitrate = Math.max(
+    64_000,
+    Math.min(160_000, opusBitrateKbps * 1_000)
+  );
   encoding.priority = "high";
   encoding.networkPriority = "high";
 
@@ -839,122 +508,27 @@ export async function applyScreenAudioSenderParameters(
   }
 }
 
-/**
- * Проверяет, не сбросил ли WebView2/WebRTC параметры фиксатора после Alt+Tab/сворачивания окон
- * или просадки BWE, и восстанавливает потолок битрейта, плавный ramp-up и нижний порог разрешения.
- */
-export async function enforceScreenLockIfDrifted(
-  sender: RTCRtpSender,
-  config: StreamQualityConfig,
-  videoTrack: MediaStreamTrack | null,
-  lockedSize: { width: number; height: number } | null,
-  options: ScreenSenderTuneOptions = {}
-): Promise<boolean> {
-  let restored = false;
-
-  try {
-    const params = sender.getParameters();
-    const enc = params.encodings?.[0] as ChromiumRtpEncodingParameters | undefined;
-    const target = computeEffectiveScreenSenderTargets(config, options);
-    const scaleDrifted =
-      enc?.scaleResolutionDownBy !== undefined &&
-      (enc.scaleResolutionDownBy > MAX_SCALE_RESOLUTION_DOWN_BY ||
-        Math.abs(enc.scaleResolutionDownBy - target.scaleResolutionDownBy) > 0.05);
-    const fpsDrifted = enc?.maxFramerate !== target.maxFramerate;
-    const maxDrifted =
-      enc?.maxBitrate === undefined ||
-      Math.abs(enc.maxBitrate - target.maxBitrate) > 400_000;
-    const degDrifted = params.degradationPreference !== target.degradationPreference;
-
-    if (!enc || scaleDrifted || fpsDrifted || maxDrifted || degDrifted) {
-      await applyScreenVideoSenderParameters(sender, config, options);
-      restored = true;
-    }
-  } catch (err) {
-    console.warn("[ScreenWatchdog] getParameters check warning:", err);
-  }
-
-  if (videoTrack && videoTrack.readyState === "live" && lockedSize) {
-    const expectedHint = resolveScreenContentHint(config);
-    if (videoTrack.contentHint !== expectedHint) {
-      videoTrack.contentHint = expectedHint;
-    }
-    const settings = videoTrack.getSettings();
-    const widthDrifted =
-      typeof settings.width === "number" &&
-      Math.abs(settings.width - lockedSize.width) > 16;
-    const heightDrifted =
-      typeof settings.height === "number" &&
-      Math.abs(settings.height - lockedSize.height) > 16;
-    const trackFpsDrifted =
-      typeof settings.frameRate === "number" &&
-      settings.frameRate > 0 &&
-      settings.frameRate < config.fps - 6;
-
-    if (widthDrifted || heightDrifted || trackFpsDrifted) {
-      await applyLockedTrackConstraints(videoTrack, config, lockedSize);
-      restored = true;
-    }
-  }
-
-  return restored;
-}
-
-function normalizeCodecName(rawMime: string | undefined): string {
-  if (!rawMime) return "H264";
-  const cleaned = rawMime.replace(/^video\//i, "").toUpperCase();
-  if (cleaned.includes("H264") || cleaned.includes("AVC")) return "H264";
-  if (cleaned.includes("AV1")) return "AV1";
-  if (cleaned.includes("VP9")) return "VP9";
-  if (cleaned.includes("VP8")) return "VP8";
-  if (cleaned.includes("H265") || cleaned.includes("HEVC")) return "H265";
-  return cleaned;
-}
-
-function detectHardwareMode(
-  implementation: string,
-  codec: string
-): "GPU" | "CPU" {
-  const lower = implementation.toLowerCase();
-  if (
-    lower.includes("libvpx") ||
-    lower.includes("openh264") ||
-    lower.includes("libaom") ||
-    lower.includes("ffmpeg") ||
-    lower.includes("dav1d") ||
-    lower.includes("software") ||
-    lower.includes("cpu")
-  ) {
-    return "CPU";
-  }
-  if (
-    lower.includes("mediafoundation") ||
-    lower.includes("external") ||
-    lower.includes("nvenc") ||
-    lower.includes("nvdec") ||
-    lower.includes("vcn") ||
-    lower.includes("amf") ||
-    lower.includes("qsv") ||
-    lower.includes("d3d") ||
-    lower.includes("mojo") ||
-    lower.includes("hardware") ||
-    lower.includes("vaapi") ||
-    lower.includes("videotoolbox")
-  ) {
-    return "GPU";
-  }
-  return codec === "VP8" ? "CPU" : "GPU";
-}
-
 export type PeerCandidateType = "host" | "srflx" | "relay" | "unknown";
 
-function normalizePeerCandidateType(raw: string | undefined): PeerCandidateType {
+function normalizePeerCandidateType(
+  raw: string | undefined
+): PeerCandidateType {
   if (!raw) return "unknown";
   const lower = raw.toLowerCase();
   if (lower === "relay") return "relay";
   if (lower === "srflx" || lower === "prflx") return "srflx";
   if (lower === "host") return "host";
   return "unknown";
+}
+
+export interface PeerVoiceAndNetMetrics {
+  rttMs: number;
+  jitterMs: number;
+  packetLossPct: number;
+  candidateType: PeerCandidateType;
+  transportType: "p2p" | "turn" | "unknown";
+  bytesSent: number;
+  bytesReceived: number;
 }
 
 export function extractActiveCandidatePairMetrics(stats: RTCStatsReport): {
@@ -992,7 +566,8 @@ export function extractActiveCandidatePairMetrics(stats: RTCStatsReport): {
   stats.forEach((rawReport) => {
     const report = rawReport as Record<string, unknown>;
     if (report.type !== "candidate-pair") return;
-    const isExactSelected = selectedPairId.length > 0 && report.id === selectedPairId;
+    const isExactSelected =
+      selectedPairId.length > 0 && report.id === selectedPairId;
     const isSelected = report.selected === true;
     const isNominated = report.nominated === true;
     const isSucceeded = report.state === "succeeded";
@@ -1043,21 +618,76 @@ export function extractActiveCandidatePairMetrics(stats: RTCStatsReport): {
   return { rttMs, candidateType, transportType };
 }
 
-export async function collectPeerLinkMetrics(pc: RTCPeerConnection): Promise<{
-  rttMs: number;
-  candidateType: PeerCandidateType;
-  transportType: "p2p" | "turn" | "unknown";
-}> {
+export async function collectPeerLinkMetrics(
+  pc: RTCPeerConnection
+): Promise<PeerVoiceAndNetMetrics> {
   if (pc.signalingState === "closed") {
-    return { rttMs: 0, candidateType: "unknown", transportType: "unknown" };
+    return {
+      rttMs: 0,
+      jitterMs: 0,
+      packetLossPct: 0,
+      candidateType: "unknown",
+      transportType: "unknown",
+      bytesSent: 0,
+      bytesReceived: 0,
+    };
   }
   const stats = await pc.getStats();
-  return extractActiveCandidatePairMetrics(stats);
+  const base = extractActiveCandidatePairMetrics(stats);
+
+  let jitterMs = 0;
+  let packetsLost = 0;
+  let packetsReceived = 0;
+  let bytesSent = 0;
+  let bytesReceived = 0;
+
+  stats.forEach((rawReport) => {
+    const r = rawReport as Record<string, unknown>;
+    if (r.type === "inbound-rtp" && r.kind === "audio") {
+      if (typeof r.jitter === "number" && Number.isFinite(r.jitter)) {
+        jitterMs = Math.max(jitterMs, Math.round(r.jitter * 1_000 * 10) / 10);
+      }
+      if (typeof r.packetsLost === "number" && r.packetsLost > 0) {
+        packetsLost += r.packetsLost;
+      }
+      if (typeof r.packetsReceived === "number" && r.packetsReceived > 0) {
+        packetsReceived += r.packetsReceived;
+      }
+    } else if (r.type === "remote-inbound-rtp") {
+      if (typeof r.jitter === "number" && Number.isFinite(r.jitter)) {
+        jitterMs = Math.max(jitterMs, Math.round(r.jitter * 1_000 * 10) / 10);
+      }
+      if (typeof r.fractionLost === "number" && Number.isFinite(r.fractionLost)) {
+        const pct = r.fractionLost * 100;
+        if (pct > 0) {
+          packetsLost += Math.round(pct);
+          packetsReceived += 100;
+        }
+      }
+    } else if (r.type === "transport") {
+      if (typeof r.bytesSent === "number") bytesSent += r.bytesSent;
+      if (typeof r.bytesReceived === "number") bytesReceived += r.bytesReceived;
+    }
+  });
+
+  const totalPackets = packetsLost + packetsReceived;
+  const packetLossPct =
+    totalPackets > 0
+      ? Math.round((packetsLost / totalPackets) * 1000) / 10
+      : 0;
+
+  return {
+    ...base,
+    jitterMs,
+    packetLossPct,
+    bytesSent,
+    bytesReceived,
+  };
 }
 
 export async function collectStreamTelemetry(
   pc: RTCPeerConnection,
-  direction: "inbound" | "outbound",
+  _direction: "inbound" | "outbound",
   previous: StatsSnapshot | null
 ): Promise<{
   telemetry: StreamTelemetry;
@@ -1065,92 +695,21 @@ export async function collectStreamTelemetry(
   candidateType: PeerCandidateType;
   nextSnapshot: StatsSnapshot | null;
 }> {
-  const stats = await pc.getStats();
-  const codecs = new Map<string, string>();
-  const linkMetrics = extractActiveCandidatePairMetrics(stats);
-
-  let width = 0;
-  let height = 0;
-  let fps = 0;
-  let bytes = 0;
-  let timestamp = 0;
-  let codecId = "";
-  let implementation = "";
-  let qualityLimitationReason = "none";
-  let bestScore = -1;
-
-  stats.forEach((report) => {
-    if (report.type === "codec" && typeof report.mimeType === "string") {
-      codecs.set(report.id, report.mimeType);
-    }
-  });
-
-  const targetType = direction === "inbound" ? "inbound-rtp" : "outbound-rtp";
-
-  stats.forEach((report) => {
-    if (report.type === targetType && report.kind === "video") {
-      const reportBytes = Number(
-        direction === "inbound"
-          ? (report.bytesReceived ?? 0)
-          : (report.bytesSent ?? 0)
-      );
-      const reportWidth = Number(report.frameWidth ?? 0);
-      const reportHeight = Number(report.frameHeight ?? 0);
-      const reportFps = Math.round(Number(report.framesPerSecond ?? 0));
-      const reportTs = Number(report.timestamp ?? 0);
-      const isActive = report.active !== false;
-
-      const score =
-        (isActive ? 1_000_000_000 : 0) +
-        (reportWidth > 0 ? 100_000_000 : 0) +
-        reportBytes;
-
-      if (score > bestScore) {
-        bestScore = score;
-        width = reportWidth;
-        height = reportHeight;
-        fps = reportFps;
-        bytes = reportBytes;
-        timestamp = reportTs;
-        codecId = String(report.codecId ?? "");
-        const impl =
-          direction === "inbound"
-            ? report.decoderImplementation
-            : report.encoderImplementation;
-        implementation = typeof impl === "string" ? impl : "";
-        if (typeof report.qualityLimitationReason === "string") {
-          qualityLimitationReason = report.qualityLimitationReason;
-        }
-      }
-    }
-  });
-
-  let bitrateMbps = 0;
-  if (previous && timestamp > previous.timestamp && bytes >= previous.bytes) {
-    const deltaMs = timestamp - previous.timestamp;
-    const deltaBytes = bytes - previous.bytes;
-    if (deltaMs > 0) {
-      bitrateMbps = Math.round(((deltaBytes * 8) / (deltaMs * 1_000)) * 10) / 10;
-    }
-  }
-
-  const codec = normalizeCodecName(codecs.get(codecId));
-  const hardwareMode = detectHardwareMode(implementation, codec);
-
+  const link = await collectPeerLinkMetrics(pc);
   return {
     telemetry: {
-      width,
-      height,
-      fps,
-      bitrateMbps,
-      codec,
-      implementation: implementation || hardwareMode,
-      hardwareMode,
-      rttMs: linkMetrics.rttMs,
-      transportType: linkMetrics.transportType,
+      width: 0,
+      height: 0,
+      fps: 0,
+      bitrateMbps: 0,
+      codec: "H264",
+      implementation: "NativeRust",
+      hardwareMode: "GPU",
+      rttMs: link.rttMs,
+      transportType: link.transportType,
     },
-    qualityLimitationReason,
-    candidateType: linkMetrics.candidateType,
-    nextSnapshot: timestamp > 0 && bytes >= 0 ? { bytes, timestamp } : previous,
+    qualityLimitationReason: "none",
+    candidateType: link.candidateType,
+    nextSnapshot: previous,
   };
 }

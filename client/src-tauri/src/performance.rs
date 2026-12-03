@@ -8,7 +8,7 @@ pub struct ProcessMemoryInfo {
 }
 
 /// Высвобождает неиспользуемые страницы памяти процесса (минимальное ОЗУ в трее).
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 pub fn trim_working_set() -> bool {
     use windows_sys::Win32::System::{
         ProcessStatus::EmptyWorkingSet, Threading::GetCurrentProcess,
@@ -17,12 +17,12 @@ pub fn trim_working_set() -> bool {
     unsafe { EmptyWorkingSet(GetCurrentProcess()) != 0 }
 }
 
-#[cfg(not(all(windows, not(target_os = "android"))))]
+#[cfg(not(windows))]
 pub fn trim_working_set() -> bool {
     false
 }
 
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 mod win_perf {
     use std::collections::{HashMap, HashSet};
     use std::mem::size_of;
@@ -250,28 +250,28 @@ mod win_perf {
 /// - активная демонстрация экрана: HIGH_PRIORITY_CLASS + 1 мс таймер Windows + анти-EcoQoS
 /// - активный голосовой звонок: ABOVE_NORMAL_PRIORITY_CLASS + анти-EcoQoS
 /// - простой в трее: NORMAL_PRIORITY_CLASS с защитой таймеров от троттлинга
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 pub fn apply_runtime_priority(in_call: bool, streaming: bool) -> bool {
     win_perf::apply_runtime_priority(in_call, streaming)
 }
 
-#[cfg(not(all(windows, not(target_os = "android"))))]
+#[cfg(not(windows))]
 pub fn apply_runtime_priority(_in_call: bool, _streaming: bool) -> bool {
     false
 }
 
 /// Защищает дочерние процессы WebView2 от Windows 11 EcoQoS и деградации таймеров в трее.
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 pub fn disable_webview_background_throttling() {
     win_perf::disable_webview_background_throttling();
 }
 
-#[cfg(not(all(windows, not(target_os = "android"))))]
+#[cfg(not(windows))]
 #[allow(dead_code)]
 pub fn disable_webview_background_throttling() {}
 
 /// Возвращает текущее потребление физической ОЗУ процессом Rust-оболочки (в МБ).
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 pub fn query_process_memory() -> ProcessMemoryInfo {
     use std::mem::size_of;
     use windows_sys::Win32::System::{
@@ -305,7 +305,7 @@ pub fn query_process_memory() -> ProcessMemoryInfo {
     }
 }
 
-#[cfg(not(all(windows, not(target_os = "android"))))]
+#[cfg(not(windows))]
 pub fn query_process_memory() -> ProcessMemoryInfo {
     ProcessMemoryInfo {
         working_set_mb: 0.0,

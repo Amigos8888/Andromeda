@@ -1,49 +1,29 @@
 import {
-  appendDiagnosticEvent,
+  appendBlackBoxLog,
+  exportBlackBoxTxt,
+  exportBlackBoxZip,
+  getBlackBoxReport,
   getHardwareProfile,
   isTauriRuntime,
   registerTauriBridgeErrorReporter,
 } from "../../services/tauriBridge";
-import {
-  flushAndroidNativeDiagnostics,
-  getAndroidDeviceDiagnosticsSnapshot,
-  readRecentAndroidNativeDiagnostics,
-  type AndroidDeviceDiagnosticsSnapshot,
-} from "../mobile/androidBridge";
-import { isAndroidPlatform } from "../mobile/platform";
+import type { HardwareProfileInfo } from "../../types/app";
 
-const NSEC_PATTERN = /nsec1[0-9a-z]{20,}/gi;
-const SENSITIVE_KEY_PATTERN =
-  /(nsec|secret|password|credential|token|privatekey|convkey|conversationkey|bootstrapkey|sharedsecret|keyhex|chattext|messagebody|plaintext|bodytext|ciphertext)/i;
+export type BlackBoxTag =
+  | "APP"
+  | "UPDATER"
+  | "VOICE"
+  | "NOSTR"
+  | "FRIENDS"
+  | "RUST-CAPTURE"
+  | "RUST-AUDIO"
+  | "WEBRTC-NET";
 
-const LAG_FRAME_THRESHOLD_MS = 120;
-const LOW_FPS_THRESHOLD = 30;
-const LAG_REPORT_COOLDOWN_MS = 5_000;
-const TELEMETRY_INTERVAL_MS = 5_000;
-const RTC_STATS_POLL_INTERVAL_MS = 3_000;
-const STREAM_DEGRADED_COOLDOWN_MS = 5_000;
-const ERROR_DEDUP_WINDOW_MS = 2_000;
-const MAX_BREADCRUMBS = 12;
-const MAX_RECENT_ERRORS = 50;
-const AI_EXPORT_ERROR_LIMIT = 25;
+export type BlackBoxLevel = "INFO" | "WARN" | "ERROR";
 
 export interface DiagnosticAppState {
   window: "fg" | "bg" | "tray";
   call: "idle" | "calling" | "in_call" | "streaming";
-}
-
-export interface CompactRtcSnapshot {
-  iceState: string;
-  candidateType: "host" | "srflx" | "relay" | "unknown";
-  rttMs: number;
-  packetLossPct: number;
-  video?: {
-    resolution: string;
-    fps: number;
-    bitrateKbps: number;
-    framesDropped: number;
-    qualityLimitationReason: "none" | "cpu" | "bandwidth" | "other";
-  };
 }
 
 export interface DiagnosticTelemetrySnapshot {
@@ -78,54 +58,81 @@ export interface DiagnosticTelemetrySnapshot {
   }>;
 }
 
-interface BreadcrumbEntry {
-  ts: string;
-  action: string;
-}
-
-interface DedupBucket {
-  key: string;
-  entry: Record<string, unknown>;
+interface RingEntry {
+  tsMs: number;
+  lastTsMs: number;
+  tag: BlackBoxTag;
+  level: BlackBoxLevel;
+  message: string;
   count: number;
-  timer: number | null;
 }
 
-interface TrackedPcPrevStats {
-  videoBytes: number;
-  videoTs: number;
-  framesDropped: number;
-  packetsLost: number;
-  packetsTotal: number;
-  lastFps: number;
+const RING_WINDOW_MS = 15 * 60 * 1_000; // Кольцевой буфер 15 минут
+const RING_MAX_ENTRIES = 4_000;
+const DEDUP_WINDOW_MS = 5_000; // 5-секундная дедупликация -> (xN)
+const LAST_LOGGED_VERSION_STORAGE_KEY = "sparta:diag:last_logged_version";
+
+const NSEC_PATTERN = /nsec1[0-9a-z]{20,}/gi;
+const BEARER_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const KV_SECRET_PATTERN =
+  /((?:nostrSecretKeyHex|secretKeyHex|privateKey|turnCredential|credential|password|token|authorization|sharedSecret|conversationKey|bootstrapKey|chatText|messageBody|plaintext|bodyText|ciphertext)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,}&;]+)/gi;
+const SENSITIVE_KEY_PATTERN =
+  /(nsec|secret|password|credential|token|privatekey|convkey|conversationkey|bootstrapkey|sharedsecret|keyhex|chattext|messagebody|plaintext|bodytext|ciphertext)/i;
+
+export function scrubSensitiveSecrets(raw: string): string {
+  if (!raw) return "";
+  return raw
+    .replace(NSEC_PATTERN, "[REDACTED_NSEC]")
+    .replace(BEARER_PATTERN, "Bearer [REDACTED_TOKEN]")
+    .replace(KV_SECRET_PATTERN, "$1[REDACTED]");
 }
 
-function sanitizeValue(value: unknown, depth = 0): unknown {
-  if (depth > 5) return "[depth-limit]";
-  if (typeof value === "string") {
-    return value.replace(NSEC_PATTERN, "[REDACTED_NSEC]").slice(0, 600);
+function sanitizeDetailsObject(
+  value: unknown,
+  depth = 0
+): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value) || depth > 3) {
+    return undefined;
   }
-  if (
-    value === null ||
-    typeof value === "number" ||
-    typeof value === "boolean"
-  ) {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.slice(0, 24).map((item) => sanitizeValue(item, depth + 1));
-  }
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_KEY_PATTERN.test(k)) {
-        out[k] = "[REDACTED]";
-      } else {
-        out[k] = sanitizeValue(v, depth + 1);
-      }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_KEY_PATTERN.test(k)) {
+      out[k] = "[REDACTED]";
+    } else if (typeof v === "string") {
+      out[k] = scrubSensitiveSecrets(v).slice(0, 240);
+    } else if (
+      typeof v === "number" ||
+      typeof v === "boolean" ||
+      v === null
+    ) {
+      out[k] = v;
+    } else if (Array.isArray(v)) {
+      out[k] = v
+        .slice(0, 8)
+        .map((item) =>
+          typeof item === "string"
+            ? scrubSensitiveSecrets(item).slice(0, 120)
+            : String(item)
+        );
+    } else if (v && typeof v === "object") {
+      out[k] = sanitizeDetailsObject(v, depth + 1) ?? "[object]";
     }
-    return out;
   }
-  return String(value);
+  return out;
+}
+
+function formatDetailsInline(details?: Record<string, unknown>): string {
+  if (!details) return "";
+  const safe = sanitizeDetailsObject(details);
+  if (!safe) return "";
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(safe)) {
+    if (v === undefined || v === "") continue;
+    const valStr =
+      typeof v === "string" ? v : JSON.stringify(v);
+    parts.push(`${k}=${valStr}`);
+  }
+  return parts.length > 0 ? ` | ${parts.join(", ")}` : "";
 }
 
 function extractShortStack(rawStack?: string): string | undefined {
@@ -135,80 +142,134 @@ function extractShortStack(rawStack?: string): string | undefined {
     .map((l) => l.trim())
     .filter(Boolean)
     .slice(0, 4);
-  return lines.join(" | ").replace(NSEC_PATTERN, "[REDACTED_NSEC]").slice(0, 320);
+  return scrubSensitiveSecrets(lines.join(" | ")).slice(0, 320);
 }
 
-function detectWebGlRenderer(): { renderer: string; vendor: string } {
-  if (typeof document === "undefined") {
-    return { renderer: "unknown", vendor: "unknown" };
+export function formatDiagnosticError(err: unknown): string {
+  if (err instanceof Error) {
+    const name = err.name && err.name !== "Error" ? `${err.name}: ` : "";
+    return scrubSensitiveSecrets(`${name}${err.message || "Unknown error"}`).slice(
+      0,
+      320
+    );
   }
+  if (typeof err === "string") {
+    return scrubSensitiveSecrets(err.trim()).slice(0, 320) || "Unknown error";
+  }
+  try {
+    return scrubSensitiveSecrets(JSON.stringify(err)).slice(0, 320);
+  } catch {
+    return scrubSensitiveSecrets(String(err)).slice(0, 320);
+  }
+}
+
+function formatUtcHmsMs(tsMs: number): string {
+  const d = new Date(tsMs);
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  const ss = String(d.getUTCSeconds()).padStart(2, "0");
+  const ms = String(d.getUTCMilliseconds()).padStart(3, "0");
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
+function formatUtcStamp(tsMs: number): string {
+  const d = new Date(tsMs);
+  const yyyy = d.getUTCFullYear();
+  const mo = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  const ss = String(d.getUTCSeconds()).padStart(2, "0");
+  return `${yyyy}${mo}${dd}-${hh}${mm}${ss}`;
+}
+
+function normalizeTag(raw: string): BlackBoxTag {
+  switch (raw.trim().toUpperCase()) {
+    case "UPDATER":
+      return "UPDATER";
+    case "VOICE":
+      return "VOICE";
+    case "NOSTR":
+      return "NOSTR";
+    case "FRIENDS":
+      return "FRIENDS";
+    case "RUST-CAPTURE":
+    case "RUST_CAPTURE":
+      return "RUST-CAPTURE";
+    case "RUST-AUDIO":
+    case "RUST_AUDIO":
+      return "RUST-AUDIO";
+    case "WEBRTC-NET":
+    case "WEBRTC_NET":
+      return "WEBRTC-NET";
+    default:
+      return "APP";
+  }
+}
+
+function inferTagFromCategory(category: string): BlackBoxTag {
+  const u = category.toUpperCase();
+  if (u.includes("UPDATER") || u.includes("UPDATE")) return "UPDATER";
+  if (u.includes("LOOPBACK") || u.includes("WASAPI") || u.includes("RUST_AUDIO")) {
+    return "RUST-AUDIO";
+  }
+  if (
+    u.includes("CAPTURE") ||
+    u.includes("STREAM") ||
+    u.includes("VIDEO") ||
+    u.includes("SCREEN")
+  ) {
+    return "RUST-CAPTURE";
+  }
+  if (
+    u.includes("WEBRTC") ||
+    u.includes("ICE") ||
+    u.includes("TURN") ||
+    u.includes("DATACHANNEL") ||
+    u.includes("P2P") ||
+    u.includes("SDP")
+  ) {
+    return "WEBRTC-NET";
+  }
+  if (
+    u.includes("VOICE") ||
+    u.includes("MIC") ||
+    u.includes("AUDIO") ||
+    u.includes("RNNOISE") ||
+    u.includes("SOUND_FX") ||
+    u.includes("CALL")
+  ) {
+    return "VOICE";
+  }
+  if (u.includes("NOSTR") || u.includes("RELAY")) return "NOSTR";
+  if (u.includes("FRIEND") || u.includes("PRESENCE") || u.includes("CHAT")) {
+    return "FRIENDS";
+  }
+  return "APP";
+}
+
+function detectWebGlRenderer(): string {
+  if (typeof document === "undefined") return "N/A";
   try {
     const canvas = document.createElement("canvas");
     const gl =
       canvas.getContext("webgl2") ??
       canvas.getContext("webgl") ??
       (canvas.getContext("experimental-webgl") as WebGLRenderingContext | null);
-    if (!gl) {
-      return { renderer: "unavailable", vendor: "unavailable" };
-    }
+    if (!gl) return "unavailable";
     const debugInfo = gl.getExtension("WEBGL_debug_renderer_info");
     const renderer = debugInfo
       ? String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) ?? "unknown")
       : String(gl.getParameter(gl.RENDERER) ?? "unknown");
-    const vendor = debugInfo
-      ? String(gl.getParameter(debugInfo.UNMASKED_VENDOR_WEBGL) ?? "unknown")
-      : String(gl.getParameter(gl.VENDOR) ?? "unknown");
-
     const loseExt = gl.getExtension("WEBGL_lose_context");
     loseExt?.loseContext();
-    return { renderer, vendor };
+    return renderer;
   } catch {
-    return { renderer: "error", vendor: "error" };
+    return "unknown";
   }
 }
 
-async function estimateRefreshRateHz(): Promise<number> {
-  if (
-    typeof window === "undefined" ||
-    typeof requestAnimationFrame !== "function"
-  ) {
-    return 60;
-  }
-  return new Promise<number>((resolve) => {
-    const timestamps: number[] = [];
-    let settled = false;
-    const timeoutId = window.setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        resolve(60);
-      }
-    }, 650);
-
-    const step = (ts: number) => {
-      if (settled) return;
-      timestamps.push(ts);
-      if (timestamps.length >= 12) {
-        settled = true;
-        window.clearTimeout(timeoutId);
-        const first = timestamps[2] ?? timestamps[0] ?? 0;
-        const last = timestamps[timestamps.length - 1] ?? first;
-        const frames = timestamps.length - 3;
-        const elapsed = last - first;
-        if (elapsed > 20 && frames > 0) {
-          const hz = Math.round((frames * 1_000) / elapsed);
-          resolve(Math.max(30, Math.min(360, hz)));
-        } else {
-          resolve(60);
-        }
-        return;
-      }
-      requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
-  });
-}
-
-async function enumerateAudioDeviceSummary(): Promise<{
+async function enumerateBrowserAudioDevices(): Promise<{
   inputs: string[];
   outputs: string[];
 }> {
@@ -233,106 +294,36 @@ async function enumerateAudioDeviceSummary(): Promise<{
   }
 }
 
-function normalizeCandidateType(
-  raw?: string
-): "host" | "srflx" | "relay" | "unknown" {
-  if (raw === "host" || raw === "srflx" || raw === "relay") return raw;
-  if (raw === "prflx") return "srflx";
-  return "unknown";
-}
-
-function normalizeQualityReason(
-  raw?: string
-): "none" | "cpu" | "bandwidth" | "other" {
-  if (raw === "cpu" || raw === "bandwidth" || raw === "none") return raw;
-  return raw ? "other" : "none";
-}
-
-const LAST_LOGGED_VERSION_STORAGE_KEY = "sparta:diag:last_logged_version";
-
-export function formatDiagnosticError(err: unknown): string {
-  if (err instanceof Error) {
-    const name = err.name && err.name !== "Error" ? `${err.name}: ` : "";
-    return `${name}${err.message || "Unknown error"}`.slice(0, 320);
-  }
-  if (typeof err === "string") {
-    return err.trim().slice(0, 320) || "Unknown error";
-  }
-  try {
-    return JSON.stringify(err).slice(0, 320);
-  } catch {
-    return String(err).slice(0, 320);
-  }
-}
-
-class BlackBoxDiagnostics {
+class UniversalBlackBoxV2 {
   private started = false;
-  private interceptorsInstalled = false;
-  private rafId: number | null = null;
-  private telemetryTimer: number | null = null;
-  private rtcPollTimer: number | null = null;
-  private lastLagReportAt = 0;
-  private lastStreamDegradedAt = 0;
-
-  private appVersion = "1.5.0";
-  private osTag: "windows" | "android" = "windows";
-  private hwCompact = "initializing";
-  private hardwareProfileEntry: Record<string, unknown> | null = null;
-  private androidDeviceSnapshot: AndroidDeviceDiagnosticsSnapshot | null = null;
-
-  private breadcrumbs: BreadcrumbEntry[] = [];
-  private recentErrors: Array<Record<string, unknown>> = [];
-  private dedupBuckets = new Map<string, DedupBucket>();
+  private appVersion = "2.0.0";
+  private ringBuffer: RingEntry[] = [];
   private cleanupHooks: Array<() => void> = [];
-
-  private trackedPcs = new Set<RTCPeerConnection>();
-  private prevPcStats = new WeakMap<RTCPeerConnection, TrackedPcPrevStats>();
-  private latestRtcSnapshot: CompactRtcSnapshot | null = null;
+  private startupSnapshotLogged = false;
+  private hwProfile: HardwareProfileInfo | null = null;
+  private browserAudioSummary: { inputs: string[]; outputs: string[] } = {
+    inputs: [],
+    outputs: [],
+  };
+  private webglRenderer = "N/A";
 
   private appStateProvider: (() => DiagnosticAppState) | null = null;
-  private telemetryCollector:
-    | (() => Promise<DiagnosticTelemetrySnapshot | null>)
-    | null = null;
 
-  /**
-   * Сравнивает текущую версию приложения с `last_logged_version` в localStorage:
-   * - совпадают -> сохраняет накопленные буферы;
-   * - отличаются (обновление/откат) -> очищает все буферы ошибок/breadcrumbs до записи новых событий.
-   */
-  private syncLocalVersionIsolation(targetVersion: string): boolean {
+  private syncLocalVersionIsolation(targetVersion: string): void {
     const clean = targetVersion.trim();
-    if (!clean) return false;
+    if (!clean) return;
     try {
+      if (typeof window === "undefined" || !window.localStorage) return;
       const stored =
-        typeof window !== "undefined" && window.localStorage
-          ? window.localStorage.getItem(LAST_LOGGED_VERSION_STORAGE_KEY)?.trim() ?? null
-          : null;
-
-      if (stored === clean) {
-        return false;
-      }
-
-      this.clearInMemoryDiagnosticBuffers();
-      if (typeof window !== "undefined" && window.localStorage) {
-        window.localStorage.setItem(LAST_LOGGED_VERSION_STORAGE_KEY, clean);
-      }
-      return true;
+        window.localStorage.getItem(LAST_LOGGED_VERSION_STORAGE_KEY)?.trim() ??
+        null;
+      if (stored === clean) return;
+      this.ringBuffer = [];
+      this.startupSnapshotLogged = false;
+      window.localStorage.setItem(LAST_LOGGED_VERSION_STORAGE_KEY, clean);
     } catch {
-      return false;
+      // Безопасная изоляция localStorage
     }
-  }
-
-  private clearInMemoryDiagnosticBuffers(): void {
-    for (const bucket of this.dedupBuckets.values()) {
-      if (bucket.timer !== null) {
-        window.clearTimeout(bucket.timer);
-      }
-    }
-    this.dedupBuckets.clear();
-    this.recentErrors = [];
-    this.breadcrumbs = [];
-    this.hardwareProfileEntry = null;
-    this.androidDeviceSnapshot = null;
   }
 
   public start(appVersion: string): void {
@@ -340,10 +331,10 @@ class BlackBoxDiagnostics {
       if (appVersion) {
         this.appVersion = appVersion;
       }
-      this.osTag = isAndroidPlatform() ? "android" : "windows";
       this.syncLocalVersionIsolation(this.appVersion);
       if (this.started) return;
       this.started = true;
+
       registerTauriBridgeErrorReporter((action, err, details) => {
         this.logUiActionError(action, err, details);
       });
@@ -354,16 +345,19 @@ class BlackBoxDiagnostics {
             ? event.filename.split("/").pop() || event.filename
             : "";
           const loc = fileShort
-            ? `${fileShort}:${event.lineno ?? 0}:${event.colno ?? 0}`
-            : undefined;
+            ? ` at ${fileShort}:${event.lineno ?? 0}:${event.colno ?? 0}`
+            : "";
           const stack =
             event.error instanceof Error
               ? extractShortStack(event.error.stack)
               : undefined;
-          this.logError("WINDOW_ERROR", event.message || "Unhandled error", {
-            ...(loc ? { loc } : {}),
-            ...(stack ? { stack } : {}),
-          });
+          this.log(
+            "APP",
+            "ERROR",
+            `Unhandled window error: ${event.message || "Unknown error"}${loc}${
+              stack ? ` | stack=${stack}` : ""
+            }`
+          );
         } catch {
           // Телеметрия никогда не роняет приложение
         }
@@ -371,74 +365,218 @@ class BlackBoxDiagnostics {
 
       const onUnhandledRejection = (event: PromiseRejectionEvent) => {
         try {
-          const reason =
-            event.reason instanceof Error
-              ? `${event.reason.name}: ${event.reason.message}`
-              : String(event.reason);
+          const reason = formatDiagnosticError(event.reason);
           const stack =
             event.reason instanceof Error
               ? extractShortStack(event.reason.stack)
               : undefined;
-          this.logError("UNHANDLED_REJECTION", reason, {
-            ...(stack ? { stack } : {}),
-          });
+          this.log(
+            "APP",
+            "ERROR",
+            `Unhandled promise rejection: ${reason}${
+              stack ? ` | stack=${stack}` : ""
+            }`
+          );
         } catch {
           // Телеметрия никогда не роняет приложение
         }
       };
 
-      const onClickBreadcrumb = (ev: MouseEvent) => {
+      const onOnline = () => {
+        this.log("APP", "INFO", "Network connectivity restored (online)");
+      };
+      const onOffline = () => {
+        this.log("APP", "WARN", "Network connectivity lost (offline)");
+      };
+
+      if (typeof window !== "undefined") {
+        window.addEventListener("error", onWindowError);
+        window.addEventListener("unhandledrejection", onUnhandledRejection);
+        window.addEventListener("online", onOnline);
+        window.addEventListener("offline", onOffline);
+
+        this.cleanupHooks.push(
+          () => window.removeEventListener("error", onWindowError),
+          () =>
+            window.removeEventListener(
+              "unhandledrejection",
+              onUnhandledRejection
+            ),
+          () => window.removeEventListener("online", onOnline),
+          () => window.removeEventListener("offline", onOffline)
+        );
+      }
+
+      this.exposeDiagnosticApi();
+      void this.captureStartupEnvironmentOnce();
+    } catch {
+      // Изоляция инициализации телеметрии
+    }
+  }
+
+  private exposeDiagnosticApi(): void {
+    if (typeof window === "undefined") return;
+    (
+      window as unknown as {
+        __ANDROMEDA_BLACKBOX__?: {
+          log: (tag: string, level: BlackBoxLevel, message: string) => void;
+          getReport: () => Promise<string>;
+          buildLocalReport: () => string;
+          scrub: (raw: string) => string;
+          clear: () => void;
+        };
+      }
+    ).__ANDROMEDA_BLACKBOX__ = {
+      log: (tag: string, level: BlackBoxLevel, message: string) => {
+        this.log(normalizeTag(tag), level, message);
+      },
+      getReport: () => this.buildBlackBoxReport(),
+      buildLocalReport: () => this.buildLocalReportSync(),
+      scrub: (raw: string) => scrubSensitiveSecrets(raw),
+      clear: () => {
+        this.ringBuffer = [];
+      },
+    };
+  }
+
+  private async captureStartupEnvironmentOnce(): Promise<void> {
+    if (this.startupSnapshotLogged) return;
+    this.startupSnapshotLogged = true;
+
+    this.webglRenderer = detectWebGlRenderer();
+    this.browserAudioSummary = await enumerateBrowserAudioDevices();
+
+    if (isTauriRuntime()) {
+      // В Tauri нативный снимок [APP] уже записан в Rust при старте приложения (log_startup_environment_once),
+      // здесь только кэшируем профиль железа для локального заголовка отчёта.
+      this.hwProfile = await getHardwareProfile();
+      return;
+    }
+
+    const osLabel =
+      typeof navigator !== "undefined"
+        ? navigator.platform || "Windows"
+        : "Windows";
+    const outs =
+      this.browserAudioSummary.outputs.length > 0
+        ? this.browserAudioSummary.outputs.join(", ")
+        : "default";
+    const ins =
+      this.browserAudioSummary.inputs.length > 0
+        ? this.browserAudioSummary.inputs.join(", ")
+        : "default";
+
+    this.log(
+      "APP",
+      "INFO",
+      `Startup snapshot: Andromeda v${this.appVersion} | OS=${osLabel} | GPU=[${this.webglRenderer}] | AudioOut=[${outs}] | AudioIn=[${ins}]`
+    );
+  }
+
+  public log(
+    tag: BlackBoxTag,
+    level: BlackBoxLevel,
+    message: string
+  ): void {
+    try {
+      const safeMsg = scrubSensitiveSecrets(message.trim());
+      if (!safeMsg) return;
+
+      const now = Date.now();
+      const cutoff = now - RING_WINDOW_MS;
+
+      // Очистка записей старше 15 минут
+      while (
+        this.ringBuffer.length > 0 &&
+        ((this.ringBuffer[0]?.lastTsMs ?? 0) < cutoff ||
+          this.ringBuffer.length >= RING_MAX_ENTRIES)
+      ) {
+        this.ringBuffer.shift();
+      }
+
+      // 5-секундная дедупликация -> (xN)
+      let deduplicated = false;
+      const startIdx = Math.max(0, this.ringBuffer.length - 16);
+      for (let i = this.ringBuffer.length - 1; i >= startIdx; i -= 1) {
+        const entry = this.ringBuffer[i];
+        if (!entry) continue;
+        if (now - entry.lastTsMs > DEDUP_WINDOW_MS) {
+          break;
+        }
+        if (
+          entry.tag === tag &&
+          entry.level === level &&
+          entry.message === safeMsg
+        ) {
+          entry.count += 1;
+          entry.lastTsMs = now;
+          deduplicated = true;
+          break;
+        }
+      }
+
+      if (!deduplicated) {
+        this.ringBuffer.push({
+          tsMs: now,
+          lastTsMs: now,
+          tag,
+          level,
+          message: safeMsg,
+          count: 1,
+        });
+      }
+
+      if (typeof window !== "undefined") {
         try {
-          const target = ev.target as HTMLElement | null;
-          if (!target) return;
-          const btn = target.closest(
-            "button, [role='button'], [role='tab'], a"
-          ) as HTMLElement | null;
-          if (!btn) return;
-          const rawLabel =
-            btn.getAttribute("title") ||
-            btn.getAttribute("aria-label") ||
-            btn.textContent ||
-            "";
-          const label = rawLabel.replace(/\s+/g, " ").trim().slice(0, 48);
-          if (label) {
-            this.addBreadcrumb(`ui: ${label}`);
-          }
+          window.dispatchEvent(
+            new CustomEvent("andromeda:blackbox", {
+              detail: { tsMs: now, tag, level, message: safeMsg },
+            })
+          );
         } catch {
           // Игнорируем
         }
-      };
+      }
 
-      const onOnline = () => this.addBreadcrumb("net: online");
-      const onOffline = () => this.addBreadcrumb("net: offline");
-
-      window.addEventListener("error", onWindowError);
-      window.addEventListener("unhandledrejection", onUnhandledRejection);
-      document.addEventListener("click", onClickBreadcrumb, {
-        capture: true,
-        passive: true,
-      });
-      window.addEventListener("online", onOnline);
-      window.addEventListener("offline", onOffline);
-
-      this.cleanupHooks.push(
-        () => window.removeEventListener("error", onWindowError),
-        () =>
-          window.removeEventListener("unhandledrejection", onUnhandledRejection),
-        () =>
-          document.removeEventListener("click", onClickBreadcrumb, {
-            capture: true,
-          }),
-        () => window.removeEventListener("online", onOnline),
-        () => window.removeEventListener("offline", onOffline)
-      );
-
-      this.installGlobalInterceptors();
-      void this.emitHardwareProfile(this.appVersion);
-      this.startUiLagMonitor();
+      if (isTauriRuntime()) {
+        // Пробрасываем в единый сквозной Rust-буфер (Rust выполняет собственную 5с дедупликацию без лишней записи на диск)
+        void appendBlackBoxLog(tag, level, safeMsg);
+      }
     } catch {
-      // Безопасная изоляция телеметрии
+      // Телеметрия никогда не ломает основной поток
     }
+  }
+
+  public logApp(level: BlackBoxLevel, message: string): void {
+    this.log("APP", level, message);
+  }
+
+  public logUpdater(level: BlackBoxLevel, message: string): void {
+    this.log("UPDATER", level, message);
+  }
+
+  public logVoice(level: BlackBoxLevel, message: string): void {
+    this.log("VOICE", level, message);
+  }
+
+  public logNostr(level: BlackBoxLevel, message: string): void {
+    this.log("NOSTR", level, message);
+  }
+
+  public logFriends(level: BlackBoxLevel, message: string): void {
+    this.log("FRIENDS", level, message);
+  }
+
+  public logRustCapture(level: BlackBoxLevel, message: string): void {
+    this.log("RUST-CAPTURE", level, message);
+  }
+
+  public logRustAudio(level: BlackBoxLevel, message: string): void {
+    this.log("RUST-AUDIO", level, message);
+  }
+
+  public logWebRtcNet(level: BlackBoxLevel, message: string): void {
+    this.log("WEBRTC-NET", level, message);
   }
 
   public setAppStateProvider(
@@ -448,78 +586,37 @@ class BlackBoxDiagnostics {
   }
 
   public setTelemetryCollector(
-    collector: (() => Promise<DiagnosticTelemetrySnapshot | null>) | null
+    _collector: (() => Promise<DiagnosticTelemetrySnapshot | null>) | null
   ): void {
-    this.telemetryCollector = collector;
+    // Периодическая телеметрия передаётся напрямую через logVoice / logWebRtcNet / logRustCapture
   }
 
+  /**
+   * Сохраняется для обратной совместимости: записывает только целевые системные
+   * вехи (не клики UI!), направляя их в соответствующий слой Чёрного ящика v2.
+   */
   public addBreadcrumb(action: string): void {
-    try {
-      const clean = action
-        .replace(NSEC_PATTERN, "[REDACTED_NSEC]")
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 96);
-      if (!clean) return;
-      this.breadcrumbs.push({
-        ts: new Date().toISOString().slice(11, 23),
-        action: clean,
-      });
-      if (this.breadcrumbs.length > MAX_BREADCRUMBS) {
-        this.breadcrumbs.shift();
-      }
-    } catch {
-      // Игнорируем
+    const clean = scrubSensitiveSecrets(action).trim();
+    if (!clean || clean.startsWith("ui:")) return;
+    if (clean.startsWith("nostr:")) {
+      this.log("NOSTR", "INFO", clean.slice("nostr:".length).trim());
+    } else if (clean.startsWith("friends:")) {
+      this.log("FRIENDS", "INFO", clean.slice("friends:".length).trim());
+    } else {
+      this.log("APP", "INFO", clean);
     }
   }
 
   public startCallTelemetry(): void {
-    try {
-      if (this.telemetryTimer !== null) return;
-      this.telemetryTimer = window.setInterval(() => {
-        void this.collectAndWriteTelemetry();
-      }, TELEMETRY_INTERVAL_MS);
-    } catch {
-      // Игнорируем
-    }
-  }
-
-  public clearActiveVideoTelemetry(): void {
-    try {
-      if (this.latestRtcSnapshot && this.latestRtcSnapshot.video) {
-        const { video: _unused, ...rest } = this.latestRtcSnapshot;
-        void _unused;
-        this.latestRtcSnapshot = rest;
-      }
-      for (const pc of Array.from(this.trackedPcs)) {
-        const prev = this.prevPcStats.get(pc);
-        if (prev) {
-          this.prevPcStats.set(pc, {
-            ...prev,
-            videoBytes: 0,
-            videoTs: 0,
-            framesDropped: 0,
-            lastFps: 0,
-          });
-        }
-      }
-    } catch {
-      // Игнорируем
-    }
+    // Периодическая сетевая телеметрия звонка и стрима отправляется напрямую из MeshManager ([VOICE] и [WEBRTC-NET])
   }
 
   public stopCallTelemetry(): void {
-    try {
-      if (this.telemetryTimer !== null) {
-        window.clearInterval(this.telemetryTimer);
-        this.telemetryTimer = null;
-      }
-      if (this.trackedPcs.size === 0) {
-        this.latestRtcSnapshot = null;
-      }
-    } catch {
-      // Игнорируем
-    }
+    // No-op: интервалы управляются жизненным циклом MeshManager
+  }
+
+  public clearActiveVideoTelemetry(): void {
+    // No-op: телеметрия стрима активна только во время трансляции
   }
 
   public logEvent(
@@ -527,44 +624,18 @@ class BlackBoxDiagnostics {
     payload: Record<string, unknown> = {},
     anomaly = false
   ): void {
-    try {
-      const safePayload = sanitizeValue(payload) as Record<string, unknown>;
-      const appState = this.resolveAppState();
-      const isErrorOrAnomaly =
-        anomaly || type.includes("ERROR") || type.includes("DEGRADED");
-
-      const entry: Record<string, unknown> = {
-        type,
-        ts: new Date().toISOString(),
-        v: this.appVersion,
-        os: this.osTag,
-        hw: this.hwCompact,
-        appState,
-        ...(this.latestRtcSnapshot && appState.call !== "idle"
-          ? { rtc: this.latestRtcSnapshot }
-          : {}),
-        ...(anomaly ? { ANOMALY: true } : {}),
-        ...safePayload,
-        ...(isErrorOrAnomaly && this.breadcrumbs.length > 0
-          ? {
-              breadcrumbs: this.breadcrumbs.map((b) => `${b.ts} ${b.action}`),
-            }
-          : {}),
-      };
-
-      if (type === "HARDWARE_PROFILE") {
-        this.hardwareProfileEntry = entry;
-      }
-
-      if (isErrorOrAnomaly) {
-        this.enqueueDeduplicatedError(type, safePayload, entry);
-        return;
-      }
-
-      this.writeEntryNow(entry, false);
-    } catch {
-      // Телеметрия никогда не должна ломать основной поток
-    }
+    const tag = inferTagFromCategory(type);
+    const level: BlackBoxLevel =
+      anomaly || type.includes("ERROR") || type.includes("FAILED")
+        ? "ERROR"
+        : type.includes("WARN") ||
+            type.includes("DEGRADED") ||
+            type.includes("DISCONNECT") ||
+            type.includes("TIMEOUT")
+          ? "WARN"
+          : "INFO";
+    const detailsText = formatDetailsInline(payload);
+    this.log(tag, level, `${type}${detailsText}`);
   }
 
   public logError(
@@ -572,20 +643,11 @@ class BlackBoxDiagnostics {
     message: string,
     details?: Record<string, unknown>
   ): void {
-    this.logEvent(
-      category,
-      {
-        message,
-        ...(details ?? {}),
-      },
-      true
-    );
+    const tag = inferTagFromCategory(category);
+    const detailsText = formatDetailsInline(details);
+    this.log(tag, "ERROR", `${category}: ${message}${detailsText}`);
   }
 
-  /**
-   * Записывает технический отказ чтения/записи буфера обмена (`CLIPBOARD_ERROR`).
-   * Не вызывается, если буфер обмена просто пуст.
-   */
   public logClipboardError(
     operation: "read" | "write" | "read_paste" | "check",
     context: string,
@@ -593,180 +655,151 @@ class BlackBoxDiagnostics {
     details?: Record<string, unknown>
   ): void {
     const reason = formatDiagnosticError(error);
-    const stack =
-      error instanceof Error ? extractShortStack(error.stack) : undefined;
-    this.logEvent(
-      "CLIPBOARD_ERROR",
-      {
-        operation,
-        context,
-        message: reason,
-        ...(stack ? { stack } : {}),
-        ...(details ?? {}),
-      },
-      true
-    );
+    const detailsText = formatDetailsInline({
+      op: operation,
+      context,
+      ...(details ?? {}),
+    });
+    this.log("APP", "ERROR", `CLIPBOARD_ERROR: ${reason}${detailsText}`);
   }
 
-  /**
-   * Записывает «тихий» или необработанный сбой пользовательского действия в UI (`UI_ACTION_ERROR`)
-   * с названием действия/элемента и причиной отказа, сохраняя версионную изоляцию логов.
-   */
   public logUiActionError(
     action: string,
     error: unknown,
     details?: Record<string, unknown>
   ): void {
+    const tag = inferTagFromCategory(action);
     const reason = formatDiagnosticError(error);
-    const stack =
-      error instanceof Error ? extractShortStack(error.stack) : undefined;
-    this.logEvent(
-      "UI_ACTION_ERROR",
-      {
-        action,
-        message: reason,
-        ...(stack ? { stack } : {}),
-        ...(details ?? {}),
-      },
-      true
-    );
+    const detailsText = formatDetailsInline(details);
+    this.log(tag, "ERROR", `${action}: ${reason}${detailsText}`);
   }
 
-  /**
-   * Записывает расхождение статуса присутствия друга (`PRESENCE_MISMATCH`), например
-   * при получении живого P2P-трафика от контакта, ошибочно помеченного как офлайн.
-   */
   public logPresenceMismatch(
     reason: string,
     details?: Record<string, unknown>
   ): void {
-    this.logEvent(
-      "PRESENCE_MISMATCH",
-      {
-        reason,
-        message: reason,
-        ...(details ?? {}),
-      },
-      true
-    );
+    const detailsText = formatDetailsInline(details);
+    this.log("FRIENDS", "WARN", `Presence mismatch (${reason})${detailsText}`);
   }
 
-  /**
-   * Синхронно сбрасывает буфер дедупликации WebView и нативную очередь логов Android
-   * перед упаковкой архива «Чёрного ящика».
-   */
   public flushPendingForExport(): void {
-    try {
-      this.flushAllDedupBuckets();
-      if (this.osTag === "android") {
-        flushAndroidNativeDiagnostics();
+    // Все записи попадают в 15-минутный кольцевой буфер немедленно
+  }
+
+  public buildLocalReportSync(): string {
+    const now = Date.now();
+    const cutoff = now - RING_WINDOW_MS;
+    const hw = this.hwProfile;
+    const osText =
+      hw?.osVersion ||
+      (typeof navigator !== "undefined" ? navigator.platform : "Windows");
+    const cpuText = hw
+      ? `${hw.cpuModel} (${hw.cpuCores} cores) | RAM: ${hw.ramTotalMb} MB`
+      : "Windows Desktop Runtime";
+    const gpuText =
+      hw && hw.gpuAdapters.length > 0
+        ? hw.gpuAdapters.join(" | ")
+        : this.webglRenderer;
+    const outs =
+      hw?.audioOutputs && hw.audioOutputs.length > 0
+        ? hw.audioOutputs.join(", ")
+        : this.browserAudioSummary.outputs.join(", ") || "N/A";
+    const ins =
+      hw?.audioInputs && hw.audioInputs.length > 0
+        ? hw.audioInputs.join(", ")
+        : this.browserAudioSummary.inputs.join(", ") || "N/A";
+
+    const stateLine = (() => {
+      try {
+        const st = this.appStateProvider?.();
+        return st ? `State: window=${st.window} | call=${st.call}` : null;
+      } catch {
+        return null;
       }
-    } catch {
-      // Игнорируем
+    })();
+
+    const lines: string[] = [
+      `=== Andromeda Black Box v2 Report (v${this.appVersion}) ===`,
+      `Generated (UTC): ${formatUtcStamp(now)}`,
+      `OS: ${osText}`,
+      `CPU: ${cpuText}`,
+      `GPU: ${gpuText}`,
+      `Audio Outputs: ${outs}`,
+      `Audio Inputs: ${ins}`,
+      ...(stateLine ? [stateLine] : []),
+      "------------------------------------------------------------",
+    ];
+
+    for (const entry of this.ringBuffer) {
+      if (entry.lastTsMs < cutoff) continue;
+      const ts = formatUtcHmsMs(entry.tsMs);
+      const suffix = entry.count > 1 ? ` (x${entry.count})` : "";
+      lines.push(
+        `${ts} [${entry.tag}] [${entry.level}] ${entry.message}${suffix}`
+      );
     }
+
+    if (lines.length === 8) {
+      lines.push(
+        `${formatUtcHmsMs(now)} [APP] [INFO] No diagnostic events recorded in the last 15 minutes.`
+      );
+    }
+
+    return scrubSensitiveSecrets(lines.join("\n"));
   }
 
   /**
-   * Собирает компактный отчёт текущей сессии для быстрого анализа ИИ:
-   * строка HARDWARE_PROFILE (со снимком Android-устройства и разрешений) + последние
-   * ошибки/аномалии WebView и нативных модулей Android.
+   * Возвращает единый хронологический plain-text отчёт «Чёрного ящика v2»
+   * (Rust + Frontend за последние 15 минут, с 5-секундной дедупликацией и вырезанными секретами).
+   */
+  public async buildBlackBoxReport(): Promise<string> {
+    if (isTauriRuntime()) {
+      const rustReport = await getBlackBoxReport();
+      if (rustReport && rustReport.trim().length > 0) {
+        return scrubSensitiveSecrets(rustReport);
+      }
+    }
+    return this.buildLocalReportSync();
+  }
+
+  /**
+   * Сохраняет отчёт Чёрного ящика v2 в `.txt` (UTF-8 без BOM):
+   * в Tauri — на Рабочий стол с открытием в Проводнике; в браузере — скачивание файла.
+   */
+  public async exportTextReport(): Promise<string> {
+    const report = await this.buildBlackBoxReport();
+    if (isTauriRuntime()) {
+      return exportBlackBoxTxt(report);
+    }
+    const fileName = `Andromeda-BlackBox-v${this.appVersion}-${formatUtcStamp(Date.now())}.txt`;
+    if (typeof document !== "undefined" && typeof Blob !== "undefined") {
+      const blob = new Blob([report], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    }
+    return fileName;
+  }
+
+  public async exportZipArchive(label?: string): Promise<string> {
+    const report = await this.buildBlackBoxReport();
+    return exportBlackBoxZip(label, report);
+  }
+
+  /**
+   * Обратная совместимость со старым именем метода.
    */
   public buildAiDiagnosticLog(): string {
-    try {
-      this.flushAllDedupBuckets();
-      const lines: string[] = [];
-      const freshAndroidSnapshot =
-        this.osTag === "android"
-          ? getAndroidDeviceDiagnosticsSnapshot() ?? this.androidDeviceSnapshot
-          : null;
-      if (freshAndroidSnapshot) {
-        this.androidDeviceSnapshot = freshAndroidSnapshot;
-      }
-
-      const currentVersion = this.appVersion;
-      if (
-        this.hardwareProfileEntry &&
-        this.hardwareProfileEntry.v === currentVersion
-      ) {
-        const hwOut = freshAndroidSnapshot
-          ? {
-              ...this.hardwareProfileEntry,
-              androidDevice: freshAndroidSnapshot,
-            }
-          : this.hardwareProfileEntry;
-        lines.push(JSON.stringify(hwOut));
-      } else {
-        lines.push(
-          JSON.stringify({
-            type: "HARDWARE_PROFILE",
-            ts: new Date().toISOString(),
-            v: currentVersion,
-            os: this.osTag,
-            hw: this.hwCompact,
-            ...(freshAndroidSnapshot ? { androidDevice: freshAndroidSnapshot } : {}),
-          })
-        );
-      }
-
-      const tail = this.recentErrors
-        .filter((item) => item.v === currentVersion)
-        .slice(-AI_EXPORT_ERROR_LIMIT);
-      if (tail.length === 0) {
-        lines.push(
-          JSON.stringify({
-            type: "SESSION_SUMMARY",
-            ts: new Date().toISOString(),
-            v: currentVersion,
-            os: this.osTag,
-            hw: this.hwCompact,
-            appState: this.resolveAppState(),
-            errorsCount: 0,
-            breadcrumbs: this.breadcrumbs.map((b) => `${b.ts} ${b.action}`),
-          })
-        );
-      } else {
-        for (const item of tail) {
-          lines.push(JSON.stringify(item));
-        }
-      }
-
-      if (this.osTag === "android") {
-        const nativeTail = readRecentAndroidNativeDiagnostics(AI_EXPORT_ERROR_LIMIT);
-        for (const rawLine of nativeTail) {
-          try {
-            const parsed = JSON.parse(rawLine) as { v?: unknown } | null;
-            if (parsed && parsed.v === currentVersion) {
-              lines.push(rawLine.replace(NSEC_PATTERN, "[REDACTED_NSEC]"));
-            }
-          } catch {
-            // Пропускаем невалидные или чужие строки без совпадения версии
-          }
-        }
-      }
-
-      return lines.join("\n").replace(NSEC_PATTERN, "[REDACTED_NSEC]");
-    } catch {
-      return JSON.stringify({
-        type: "SESSION_SUMMARY",
-        v: this.appVersion,
-        os: this.osTag,
-        hw: this.hwCompact,
-      });
-    }
+    return this.buildLocalReportSync();
   }
 
   public dispose(): void {
     try {
-      this.flushAllDedupBuckets();
-      this.stopCallTelemetry();
-      if (this.rtcPollTimer !== null) {
-        window.clearInterval(this.rtcPollTimer);
-        this.rtcPollTimer = null;
-      }
-      if (this.rafId !== null) {
-        window.cancelAnimationFrame(this.rafId);
-        this.rafId = null;
-      }
       for (const fn of this.cleanupHooks) {
         try {
           fn();
@@ -775,894 +808,12 @@ class BlackBoxDiagnostics {
         }
       }
       this.cleanupHooks = [];
-      this.trackedPcs.clear();
-      this.latestRtcSnapshot = null;
+      this.appStateProvider = null;
       this.started = false;
     } catch {
       // Игнорируем
     }
   }
-
-  private resolveAppState(): DiagnosticAppState {
-    try {
-      if (this.appStateProvider) {
-        return this.appStateProvider();
-      }
-    } catch {
-      // Fallback ниже
-    }
-    return {
-      window: typeof document !== "undefined" && document.hidden ? "bg" : "fg",
-      call: this.trackedPcs.size > 0 ? "in_call" : "idle",
-    };
-  }
-
-  private enqueueDeduplicatedError(
-    type: string,
-    payload: Record<string, unknown>,
-    entry: Record<string, unknown>
-  ): void {
-    const sigMsg =
-      typeof payload.message === "string"
-        ? payload.message.slice(0, 120)
-        : typeof payload.reason === "string"
-          ? payload.reason.slice(0, 120)
-          : "";
-    const key = `${type}|${sigMsg}`;
-
-    const existing = this.dedupBuckets.get(key);
-    if (existing) {
-      existing.count += 1;
-      existing.entry = {
-        ...entry,
-        count: existing.count,
-      };
-      return;
-    }
-
-    const bucket: DedupBucket = {
-      key,
-      entry,
-      count: 1,
-      timer: null,
-    };
-    bucket.timer = window.setTimeout(() => {
-      this.flushDedupBucket(key);
-    }, ERROR_DEDUP_WINDOW_MS);
-    this.dedupBuckets.set(key, bucket);
-  }
-
-  private flushDedupBucket(key: string): void {
-    const bucket = this.dedupBuckets.get(key);
-    if (!bucket) return;
-    if (bucket.timer !== null) {
-      window.clearTimeout(bucket.timer);
-      bucket.timer = null;
-    }
-    this.dedupBuckets.delete(key);
-    const finalEntry =
-      bucket.count > 1
-        ? { ...bucket.entry, count: bucket.count }
-        : bucket.entry;
-    this.writeEntryNow(finalEntry, true);
-  }
-
-  private flushAllDedupBuckets(): void {
-    for (const key of Array.from(this.dedupBuckets.keys())) {
-      this.flushDedupBucket(key);
-    }
-  }
-
-  private writeEntryNow(
-    entry: Record<string, unknown>,
-    recordInRecentErrors: boolean
-  ): void {
-    if (recordInRecentErrors) {
-      this.recentErrors.push(entry);
-      if (this.recentErrors.length > MAX_RECENT_ERRORS) {
-        this.recentErrors.shift();
-      }
-    }
-    if (typeof window !== "undefined") {
-      try {
-        window.dispatchEvent(
-          new CustomEvent("andromeda:blackbox", { detail: entry })
-        );
-      } catch {
-        // Игнорируем ошибку рассылки диагностического события
-      }
-    }
-    if (isTauriRuntime()) {
-      void appendDiagnosticEvent(entry);
-    }
-  }
-
-  private installGlobalInterceptors(): void {
-    if (this.interceptorsInstalled || typeof window === "undefined") return;
-    this.interceptorsInstalled = true;
-
-    // 1. Универсальный перехват RTCPeerConnection (звонки + стримы)
-    try {
-      const NativePC = window.RTCPeerConnection;
-      if (typeof NativePC === "function") {
-        const self = this;
-        const WrappedPC = function (
-          this: RTCPeerConnection,
-          configuration?: RTCConfiguration
-        ) {
-          const pc = new NativePC(configuration);
-          self.observePeerConnection(pc);
-          return pc;
-        } as unknown as typeof RTCPeerConnection;
-        WrappedPC.prototype = NativePC.prototype;
-        Object.setPrototypeOf(WrappedPC, NativePC);
-        window.RTCPeerConnection = WrappedPC;
-      }
-    } catch {
-      // Безопасный пропуск, если RTCPeerConnection read-only
-    }
-
-    // 2. Универсальный перехват захвата экрана (getDisplayMedia)
-    try {
-      const md = navigator.mediaDevices;
-      if (md && typeof md.getDisplayMedia === "function") {
-        const origGetDisplayMedia = md.getDisplayMedia.bind(md);
-        md.getDisplayMedia = async (options?: DisplayMediaStreamOptions) => {
-          const stream = await origGetDisplayMedia(options);
-          try {
-            const vTrack = stream.getVideoTracks()[0];
-            if (vTrack) {
-              const s = vTrack.getSettings();
-              this.addBreadcrumb(
-                `screen: start ${s.width ?? 0}x${s.height ?? 0}@${Math.round(s.frameRate ?? 0)}`
-              );
-              this.logEvent("DISPLAY_CAPTURE_STARTED", {
-                width: s.width ?? 0,
-                height: s.height ?? 0,
-                fps: Math.round(s.frameRate ?? 0),
-                displaySurface: (s as Record<string, unknown>).displaySurface ?? "unknown",
-              });
-              vTrack.addEventListener("ended", () => {
-                try {
-                  this.addBreadcrumb("screen: track ended");
-                  this.logEvent("DISPLAY_TRACK_ENDED", {
-                    label: vTrack.label.slice(0, 64),
-                  });
-                } catch {
-                  // Игнорируем
-                }
-              });
-            }
-          } catch {
-            // Игнорируем ошибку наблюдения
-          }
-          return stream;
-        };
-      }
-    } catch {
-      // Игнорируем
-    }
-  }
-
-  private observePeerConnection(pc: RTCPeerConnection): void {
-    try {
-      this.trackedPcs.add(pc);
-      this.ensureRtcStatsPoller();
-
-      const onIceState = () => {
-        try {
-          const state = pc.iceConnectionState;
-          if (state === "disconnected" || state === "failed") {
-            this.addBreadcrumb(`ice: ${state}`);
-            this.logEvent(
-              "WEBRTC_ICE_ANOMALY",
-              {
-                iceState: state,
-                connectionState: pc.connectionState,
-                signalingState: pc.signalingState,
-              },
-              true
-            );
-          } else if (state === "closed") {
-            this.trackedPcs.delete(pc);
-            this.stopRtcStatsPollerIfIdle();
-          }
-        } catch {
-          // Игнорируем
-        }
-      };
-
-      const onConnState = () => {
-        try {
-          const state = pc.connectionState;
-          if (state === "disconnected" || state === "failed") {
-            this.addBreadcrumb(`rtc: ${state}`);
-            this.logEvent(
-              "WEBRTC_CONN_ANOMALY",
-              {
-                connectionState: state,
-                iceState: pc.iceConnectionState,
-              },
-              true
-            );
-          } else if (state === "closed") {
-            this.trackedPcs.delete(pc);
-            this.stopRtcStatsPollerIfIdle();
-          }
-        } catch {
-          // Игнорируем
-        }
-      };
-
-      pc.addEventListener("iceconnectionstatechange", onIceState);
-      pc.addEventListener("connectionstatechange", onConnState);
-    } catch {
-      // Игнорируем
-    }
-  }
-
-  private ensureRtcStatsPoller(): void {
-    if (this.rtcPollTimer !== null) return;
-    this.rtcPollTimer = window.setInterval(() => {
-      void this.pollTrackedPeerStats();
-    }, RTC_STATS_POLL_INTERVAL_MS);
-  }
-
-  private stopRtcStatsPollerIfIdle(): void {
-    if (this.trackedPcs.size > 0) return;
-    if (this.rtcPollTimer !== null) {
-      window.clearInterval(this.rtcPollTimer);
-      this.rtcPollTimer = null;
-    }
-    this.latestRtcSnapshot = null;
-  }
-
-  private async pollTrackedPeerStats(): Promise<void> {
-    try {
-      for (const pc of Array.from(this.trackedPcs)) {
-        if (pc.connectionState === "closed" || pc.signalingState === "closed") {
-          this.trackedPcs.delete(pc);
-        }
-      }
-      if (this.trackedPcs.size === 0) {
-        this.stopRtcStatsPollerIfIdle();
-        return;
-      }
-
-      let bestSnapshot: CompactRtcSnapshot | null = null;
-      let bestSnapshotScore = -1;
-      const now = performance.now();
-
-      for (const pc of Array.from(this.trackedPcs)) {
-        try {
-          const hasLiveOutboundVideo = pc
-            .getSenders()
-            .some(
-              (s) =>
-                s.track &&
-                s.track.kind === "video" &&
-                s.track.readyState === "live"
-            );
-          const hasLiveInboundVideo = pc
-            .getReceivers()
-            .some(
-              (r) =>
-                r.track &&
-                r.track.kind === "video" &&
-                r.track.readyState === "live" &&
-                !r.track.muted
-            );
-          const hasLiveAudio =
-            pc
-              .getSenders()
-              .some(
-                (s) =>
-                  s.track &&
-                  s.track.kind === "audio" &&
-                  s.track.readyState === "live"
-              ) ||
-            pc
-              .getReceivers()
-              .some(
-                (r) =>
-                  r.track &&
-                  r.track.kind === "audio" &&
-                  r.track.readyState === "live"
-              );
-
-          const stats = await pc.getStats();
-          let candidateType: "host" | "srflx" | "relay" | "unknown" = "unknown";
-          let rttMs = 0;
-          let packetsLost = 0;
-          let packetsTotal = 0;
-          let videoWidth = 0;
-          let videoHeight = 0;
-          let videoFps = 0;
-          let videoBytes = 0;
-          let videoTs = 0;
-          let framesDropped = 0;
-          const qualityReasonRef: {
-            value: "none" | "cpu" | "bandwidth" | "other";
-          } = { value: "none" };
-
-          const localCandidates = new Map<string, string>();
-          const remoteCandidates = new Map<string, string>();
-          let selectedPairId = "";
-          let selectedPair: Record<string, unknown> | null = null;
-          let selectedPairScore = -1;
-
-          stats.forEach((report: Record<string, unknown>) => {
-            if (report.type === "local-candidate" && typeof report.id === "string") {
-              localCandidates.set(
-                report.id,
-                typeof report.candidateType === "string"
-                  ? report.candidateType
-                  : "unknown"
-              );
-            } else if (
-              report.type === "remote-candidate" &&
-              typeof report.id === "string"
-            ) {
-              remoteCandidates.set(
-                report.id,
-                typeof report.candidateType === "string"
-                  ? report.candidateType
-                  : "unknown"
-              );
-            } else if (
-              report.type === "transport" &&
-              typeof report.selectedCandidatePairId === "string" &&
-              report.selectedCandidatePairId.length > 0
-            ) {
-              selectedPairId = report.selectedCandidatePairId;
-            }
-          });
-
-          stats.forEach((report: Record<string, unknown>) => {
-            if (report.type === "candidate-pair") {
-              const isExact =
-                selectedPairId.length > 0 && report.id === selectedPairId;
-              const isSelected = report.selected === true;
-              const isNominated = report.nominated === true;
-              const isSucceeded = report.state === "succeeded";
-              if (isExact || isSelected || isNominated || isSucceeded) {
-                const pairScore =
-                  (isExact ? 1000 : 0) +
-                  (isSelected ? 400 : 0) +
-                  (isNominated ? 200 : 0) +
-                  (isSucceeded ? 100 : 0) +
-                  (typeof report.currentRoundTripTime === "number" ? 10 : 0);
-                if (pairScore > selectedPairScore) {
-                  selectedPairScore = pairScore;
-                  selectedPair = report;
-                }
-              }
-            } else if (
-              report.type === "inbound-rtp" &&
-              (report.kind === "audio" || report.kind === "video")
-            ) {
-              const lost =
-                typeof report.packetsLost === "number" ? report.packetsLost : 0;
-              const rec =
-                typeof report.packetsReceived === "number"
-                  ? report.packetsReceived
-                  : 0;
-              packetsLost += Math.max(0, lost);
-              packetsTotal += Math.max(0, lost) + Math.max(0, rec);
-
-              if (report.kind === "video" && hasLiveInboundVideo) {
-                videoWidth =
-                  typeof report.frameWidth === "number"
-                    ? report.frameWidth
-                    : videoWidth;
-                videoHeight =
-                  typeof report.frameHeight === "number"
-                    ? report.frameHeight
-                    : videoHeight;
-                videoFps =
-                  typeof report.framesPerSecond === "number"
-                    ? Math.round(report.framesPerSecond)
-                    : videoFps;
-                if (typeof report.bytesReceived === "number") {
-                  videoBytes = report.bytesReceived;
-                  videoTs =
-                    typeof report.timestamp === "number"
-                      ? report.timestamp
-                      : now;
-                }
-                if (typeof report.framesDropped === "number") {
-                  framesDropped = Math.max(framesDropped, report.framesDropped);
-                }
-              }
-            } else if (
-              report.type === "outbound-rtp" &&
-              report.kind === "video" &&
-              hasLiveOutboundVideo &&
-              report.active !== false
-            ) {
-              videoWidth =
-                typeof report.frameWidth === "number"
-                  ? report.frameWidth
-                  : videoWidth;
-              videoHeight =
-                typeof report.frameHeight === "number"
-                  ? report.frameHeight
-                  : videoHeight;
-              videoFps =
-                typeof report.framesPerSecond === "number"
-                  ? Math.round(report.framesPerSecond)
-                  : videoFps;
-              if (typeof report.bytesSent === "number") {
-                videoBytes = report.bytesSent;
-                videoTs =
-                  typeof report.timestamp === "number" ? report.timestamp : now;
-              }
-              if (typeof report.qualityLimitationReason === "string") {
-                qualityReasonRef.value = normalizeQualityReason(
-                  report.qualityLimitationReason
-                );
-              }
-            }
-          });
-
-          if (selectedPair) {
-            const sp = selectedPair as Record<string, unknown>;
-            if (typeof sp.currentRoundTripTime === "number") {
-              rttMs = Math.round(sp.currentRoundTripTime * 1_000);
-            }
-            const localCand =
-              typeof sp.localCandidateId === "string"
-                ? normalizeCandidateType(localCandidates.get(sp.localCandidateId))
-                : "unknown";
-            const remoteCand =
-              typeof sp.remoteCandidateId === "string"
-                ? normalizeCandidateType(remoteCandidates.get(sp.remoteCandidateId))
-                : "unknown";
-            candidateType =
-              localCand === "relay" || remoteCand === "relay"
-                ? "relay"
-                : localCand !== "unknown"
-                  ? localCand
-                  : remoteCand;
-          }
-
-          const prev = this.prevPcStats.get(pc);
-          let bitrateKbps = 0;
-          let droppedDelta = 0;
-          let lossPct = 0;
-
-          if (prev) {
-            const dtMs = videoTs - prev.videoTs;
-            if (dtMs > 200 && videoBytes >= prev.videoBytes && prev.videoTs > 0) {
-              bitrateKbps = Math.round(
-                ((videoBytes - prev.videoBytes) * 8) / dtMs
-              );
-            }
-            droppedDelta = Math.max(0, framesDropped - prev.framesDropped);
-            const deltaTotal = packetsTotal - prev.packetsTotal;
-            const deltaLost = Math.max(0, packetsLost - prev.packetsLost);
-            if (deltaTotal > 0) {
-              lossPct = Math.round((deltaLost / deltaTotal) * 1000) / 10;
-            }
-          }
-
-          const hasActiveVideoTrack = hasLiveOutboundVideo || hasLiveInboundVideo;
-          this.prevPcStats.set(pc, {
-            videoBytes: hasActiveVideoTrack ? videoBytes : 0,
-            videoTs: hasActiveVideoTrack ? videoTs : 0,
-            framesDropped: hasActiveVideoTrack ? framesDropped : 0,
-            packetsLost,
-            packetsTotal,
-            lastFps: hasActiveVideoTrack ? videoFps : 0,
-          });
-
-          const qualityReason = qualityReasonRef.value;
-          const hasVideo =
-            hasActiveVideoTrack &&
-            (videoWidth > 0 || videoFps > 0 || bitrateKbps > 0);
-          const snapshot: CompactRtcSnapshot = {
-            iceState: pc.iceConnectionState,
-            candidateType,
-            rttMs,
-            packetLossPct: lossPct,
-            ...(hasVideo
-              ? {
-                  video: {
-                    resolution: `${videoWidth}x${videoHeight}`,
-                    fps: videoFps,
-                    bitrateKbps,
-                    framesDropped,
-                    qualityLimitationReason: qualityReason,
-                  },
-                }
-              : {}),
-          };
-
-          const isConnectedIce =
-            pc.iceConnectionState === "connected" ||
-            pc.iceConnectionState === "completed";
-          const pcScore =
-            (hasVideo ? 1_000 : 0) +
-            (hasLiveAudio ? 400 : 0) +
-            (isConnectedIce ? 200 : 0) +
-            (candidateType !== "unknown" ? 50 : 0) +
-            (rttMs > 0 ? 20 : 0);
-
-          if (!bestSnapshot || pcScore > bestSnapshotScore) {
-            bestSnapshot = snapshot;
-            bestSnapshotScore = pcScore;
-          }
-
-          // Автоматическая фиксация реальной деградации стрима (STREAM_DEGRADED).
-          // Статичный рабочий стол WGC / переменный FPS с 0 потерь и qualityLimitation="none"
-          // является штатным энергосбережением кодировщика, а не деградацией потока.
-          if (hasVideo) {
-            const reasons: string[] = [];
-            const hasResourceLimitation =
-              qualityReason === "cpu" || qualityReason === "bandwidth";
-            if (
-              videoFps > 0 &&
-              videoFps < 22 &&
-              (hasResourceLimitation || droppedDelta >= 5 || lossPct > 2)
-            ) {
-              reasons.push(`low_fps_${videoFps}`);
-            }
-            if (droppedDelta >= 15) {
-              reasons.push(`frames_dropped_+${droppedDelta}`);
-            }
-            if (lossPct > 5) {
-              reasons.push(`packet_loss_${lossPct}pct`);
-            }
-            if (hasResourceLimitation) {
-              reasons.push(`quality_limit_${qualityReason}`);
-            }
-            if (
-              reasons.length > 0 &&
-              now - this.lastStreamDegradedAt >= STREAM_DEGRADED_COOLDOWN_MS
-            ) {
-              this.lastStreamDegradedAt = now;
-              this.latestRtcSnapshot = snapshot;
-              this.logEvent(
-                "STREAM_DEGRADED",
-                {
-                  reasons,
-                  droppedDelta,
-                },
-                true
-              );
-            }
-          }
-        } catch {
-          // Пропускаем отдельный peer
-        }
-      }
-
-      if (bestSnapshot) {
-        this.latestRtcSnapshot = bestSnapshot;
-      }
-    } catch {
-      // Игнорируем
-    }
-  }
-
-  private async emitHardwareProfile(appVersion: string): Promise<void> {
-    try {
-      const [rustHw, audioDevices, refreshHz] = await Promise.all([
-        getHardwareProfile(),
-        enumerateAudioDeviceSummary(),
-        estimateRefreshRateHz(),
-      ]);
-      const webgl = detectWebGlRenderer();
-      const dpr =
-        typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
-      const screenW =
-        typeof window !== "undefined" && window.screen
-          ? Math.round(window.screen.width * dpr)
-          : 0;
-      const screenH =
-        typeof window !== "undefined" && window.screen
-          ? Math.round(window.screen.height * dpr)
-          : 0;
-
-      const resolvedVersion = rustHw?.appVersion || appVersion;
-      if (resolvedVersion !== this.appVersion) {
-        this.appVersion = resolvedVersion;
-        this.syncLocalVersionIsolation(resolvedVersion);
-      } else {
-        this.appVersion = resolvedVersion;
-      }
-
-      const androidSnapshot =
-        this.osTag === "android" ? getAndroidDeviceDiagnosticsSnapshot() : null;
-      if (androidSnapshot) {
-        this.androidDeviceSnapshot = androidSnapshot;
-      }
-
-      const cores =
-        rustHw?.cpuCores ||
-        (typeof navigator !== "undefined" ? navigator.hardwareConcurrency : 0);
-      const ramGb =
-        rustHw?.ramTotalMb && rustHw.ramTotalMb > 0
-          ? `${Math.round(rustHw.ramTotalMb / 1024)}GB`
-          : "";
-      const gpuLabel =
-        rustHw?.gpuAdapters?.[0] ||
-        (webgl.renderer !== "unknown" ? webgl.renderer : "GPU?");
-      const cpuShort =
-        rustHw?.cpuModel && rustHw.cpuModel !== "unknown"
-          ? rustHw.cpuModel.replace(/\s+/g, " ").slice(0, 32)
-          : `${cores}c`;
-
-      if (androidSnapshot) {
-        const deviceLabel = [androidSnapshot.manufacturer, androidSnapshot.model]
-          .filter((part) => part && part !== "unknown")
-          .join(" ")
-          .slice(0, 36);
-        this.hwCompact = [
-          gpuLabel.slice(0, 28),
-          deviceLabel || cpuShort,
-          `Android ${androidSnapshot.androidVersion} (SDK ${androidSnapshot.sdkInt})`,
-        ]
-          .filter(Boolean)
-          .join(" / ");
-      } else {
-        this.hwCompact = [
-          gpuLabel.slice(0, 36),
-          cpuShort,
-          ramGb || `${cores}c`,
-        ]
-          .filter(Boolean)
-          .join(" / ");
-      }
-
-      const resolvedOsVersion = androidSnapshot
-        ? `Android ${androidSnapshot.androidVersion} (SDK ${androidSnapshot.sdkInt}, ${androidSnapshot.abi})`
-        : rustHw?.osVersion || navigator.userAgent;
-
-      this.logEvent("HARDWARE_PROFILE", {
-        appVersion: resolvedVersion,
-        os: rustHw?.os || this.osTag,
-        osVersion: resolvedOsVersion,
-        cpuModel: rustHw?.cpuModel || "unknown",
-        cpuCores: cores,
-        ramTotalMb: rustHw?.ramTotalMb || 0,
-        gpuAdapters: rustHw?.gpuAdapters ?? [],
-        webglRenderer: webgl.renderer,
-        webglVendor: webgl.vendor,
-        screen: {
-          width: screenW,
-          height: screenH,
-          dpr,
-          refreshRateHz: refreshHz,
-        },
-        audioDevices,
-        ...(androidSnapshot ? { androidDevice: androidSnapshot } : {}),
-      });
-    } catch {
-      // Игнорируем
-    }
-  }
-
-  private startUiLagMonitor(): void {
-    if (
-      typeof window === "undefined" ||
-      typeof requestAnimationFrame !== "function"
-    ) {
-      return;
-    }
-
-    let lastFrameTs = performance.now();
-    let fpsWindowStart = lastFrameTs;
-    let framesInWindow = 0;
-    let resumeGraceUntil = lastFrameTs + 600;
-    let consecutiveSlowFrames = 0;
-
-    const tick = (now: number) => {
-      if (document.hidden) {
-        this.rafId = null;
-        return;
-      }
-
-      this.rafId = requestAnimationFrame(tick);
-
-      const deltaMs = now - lastFrameTs;
-      lastFrameTs = now;
-      framesInWindow += 1;
-
-      // После выхода из фона / смены фокуса окна ОС не считаем первый скачок rAF зависанием UI
-      if (now < resumeGraceUntil || (typeof document.hasFocus === "function" && !document.hasFocus())) {
-        consecutiveSlowFrames = 0;
-        fpsWindowStart = now;
-        framesInWindow = 0;
-        return;
-      }
-
-      const windowMs = now - fpsWindowStart;
-      let measuredFps: number | null = null;
-      if (windowMs >= 1_000) {
-        measuredFps = Math.round((framesInWindow * 1_000) / windowMs);
-        fpsWindowStart = now;
-        framesInWindow = 0;
-      }
-
-      if (deltaMs > LAG_FRAME_THRESHOLD_MS) {
-        consecutiveSlowFrames += 1;
-      } else {
-        consecutiveSlowFrames = 0;
-      }
-
-      const isFreeze = deltaMs > 250 || consecutiveSlowFrames >= 2;
-      const isLowFps = measuredFps !== null && measuredFps < LOW_FPS_THRESHOLD;
-
-      if (
-        (isFreeze || isLowFps) &&
-        now - this.lastLagReportAt >= LAG_REPORT_COOLDOWN_MS
-      ) {
-        this.lastLagReportAt = now;
-        consecutiveSlowFrames = 0;
-        this.logEvent(
-          "UI_LAG",
-          {
-            frameMs: Math.round(deltaMs),
-            ...(measuredFps !== null ? { fps: measuredFps } : {}),
-            reason: isFreeze ? "frame_freeze_gt_120ms" : "fps_below_30",
-          },
-          true
-        );
-      }
-    };
-
-    const resumeMonitor = () => {
-      const now = performance.now();
-      lastFrameTs = now;
-      fpsWindowStart = now;
-      framesInWindow = 0;
-      consecutiveSlowFrames = 0;
-      resumeGraceUntil = now + 600;
-      if (this.rafId === null && !document.hidden) {
-        this.rafId = requestAnimationFrame(tick);
-      }
-    };
-
-    const pauseMonitor = () => {
-      if (this.rafId !== null) {
-        window.cancelAnimationFrame(this.rafId);
-        this.rafId = null;
-      }
-    };
-
-    const onVisibility = () => {
-      try {
-        if (document.hidden) {
-          this.addBreadcrumb("app: background");
-          pauseMonitor();
-        } else {
-          this.addBreadcrumb("app: foreground");
-          resumeMonitor();
-        }
-      } catch {
-        // Игнорируем
-      }
-    };
-
-    const onFocus = () => {
-      try {
-        resumeMonitor();
-      } catch {
-        // Игнорируем
-      }
-    };
-
-    document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("focus", onFocus);
-    this.cleanupHooks.push(
-      () => document.removeEventListener("visibilitychange", onVisibility),
-      () => window.removeEventListener("focus", onFocus)
-    );
-
-    if (!document.hidden) {
-      resumeMonitor();
-    }
-  }
-
-  private async collectAndWriteTelemetry(): Promise<void> {
-    if (!this.telemetryCollector) return;
-    try {
-      const snapshot = await this.telemetryCollector();
-      if (!snapshot || (!snapshot.inCall && !snapshot.screenSharing)) return;
-
-      const hasAnyActiveVideo =
-        snapshot.screenSharing ||
-        snapshot.peers.some((p) => Boolean(p.inboundVideo || p.outboundVideo));
-      if (!hasAnyActiveVideo) {
-        this.clearActiveVideoTelemetry();
-      }
-
-      // Если latestRtcSnapshot ещё не успел обновиться для активного голосового звонка —
-      // синхронизируем iceState, candidateType и rttMs прямо из свежих peers[]
-      const activePeer =
-        snapshot.peers.find(
-          (p) => p.iceState === "connected" || p.iceState === "completed"
-        ) ?? snapshot.peers[0];
-      if (activePeer) {
-        const peerCand = normalizeCandidateType(activePeer.transportType);
-        if (
-          !this.latestRtcSnapshot ||
-          this.latestRtcSnapshot.iceState === "new" ||
-          (this.latestRtcSnapshot.candidateType === "unknown" &&
-            peerCand !== "unknown")
-        ) {
-          this.latestRtcSnapshot = {
-            iceState: activePeer.iceState,
-            candidateType: peerCand,
-            rttMs: activePeer.rttMs,
-            packetLossPct: this.latestRtcSnapshot?.packetLossPct ?? 0,
-            ...(hasAnyActiveVideo && this.latestRtcSnapshot?.video
-              ? { video: this.latestRtcSnapshot.video }
-              : {}),
-          };
-        }
-      }
-
-      const anomalies: string[] = [];
-      if (snapshot.audioContextState !== "running") {
-        anomalies.push(`audio_ctx_${snapshot.audioContextState}`);
-      }
-      if (snapshot.inCall && snapshot.micTrackState !== "live") {
-        anomalies.push(`mic_${snapshot.micTrackState}`);
-      }
-
-      for (const peer of snapshot.peers) {
-        if (peer.iceState === "failed" || peer.iceState === "disconnected") {
-          anomalies.push(`ice_${peer.iceState}`);
-        }
-        if (peer.outboundVideo) {
-          const isQualityLimited =
-            Boolean(peer.outboundVideo.qualityLimitationReason) &&
-            peer.outboundVideo.qualityLimitationReason !== "none";
-          if (
-            isQualityLimited &&
-            peer.outboundVideo.fps > 0 &&
-            peer.outboundVideo.fps < 25
-          ) {
-            anomalies.push(`outbound_low_fps_${peer.outboundVideo.fps}`);
-          }
-          if (isQualityLimited) {
-            anomalies.push(
-              `quality_limit_${peer.outboundVideo.qualityLimitationReason}`
-            );
-          }
-          if (peer.outboundVideo.codec === "VP8") {
-            anomalies.push("outbound_codec_vp8_fallback");
-          }
-        }
-        if (peer.inboundVideo) {
-          const hasPacketLoss = (this.latestRtcSnapshot?.packetLossPct ?? 0) > 2;
-          if (
-            hasPacketLoss &&
-            peer.inboundVideo.fps > 0 &&
-            peer.inboundVideo.fps < 25
-          ) {
-            anomalies.push(`inbound_low_fps_${peer.inboundVideo.fps}`);
-          }
-        }
-      }
-
-      this.logEvent(
-        "CALL_TELEMETRY",
-        {
-          ...snapshot,
-          ...(anomalies.length > 0 ? { anomalies } : {}),
-        },
-        anomalies.length > 0
-      );
-    } catch (err) {
-      this.logError(
-        "TELEMETRY_ERROR",
-        err instanceof Error ? err.message : String(err)
-      );
-    }
-  }
 }
 
-export const blackBox = new BlackBoxDiagnostics();
+export const blackBox = new UniversalBlackBoxV2();

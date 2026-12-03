@@ -1,16 +1,8 @@
-import {
-  dismissAndroidIncomingCallNotification,
-  showAndroidIncomingCallNotification,
-} from "../../features/mobile/androidBridge";
-import { isAndroidPlatform } from "../../features/mobile/platform";
+import { blackBox } from "../../features/diagnostics/blackBox";
 import {
   mergeChatMessageChronologically,
   resolveCanonicalChannelKey,
 } from "../../features/nostr/historySync";
-import {
-  multiDeviceCallGuard,
-  type SelfDeviceSyncPayload,
-} from "../../features/nostr/multiDeviceSync";
 import { nostrSignaling } from "../../services/nostrSignaling";
 import {
   emitIncomingCallState,
@@ -71,28 +63,12 @@ interface ActiveCallTrackingMeta {
   pendingTargets: Map<string, { userId: string; nickname: string }>;
 }
 
-let pendingAndroidAutoAnswer: {
-  roomId?: string;
-  callerPubkey?: string;
-  expiresAt: number;
-} | null = null;
-
 let activeCallMeta: ActiveCallTrackingMeta | null = null;
 let lastIncomingCallWinVisible = false;
 let lastIncomingCallRoomId = "";
 const ringTimeouts = new Map<string, number>();
 const ringRepeatTimers = new Map<string, number>();
 let incomingExpireTimer: number | null = null;
-
-export function setPendingAndroidAutoAnswer(
-  pending: {
-    roomId?: string;
-    callerPubkey?: string;
-    expiresAt: number;
-  } | null
-): void {
-  pendingAndroidAutoAnswer = pending;
-}
 
 function clearRingTimeout(targetId: string): void {
   const key = targetId.trim().toLowerCase();
@@ -151,7 +127,6 @@ export function syncIncomingCallWindowNow(
   state: AppStoreState,
   force = false
 ): void {
-  if (isAndroidPlatform()) return;
   const shouldShow = state.incomingCall !== null && state.mainWindowObscured;
 
   if (!shouldShow) {
@@ -180,7 +155,6 @@ export function syncIncomingCallWindowNow(
 export function dismissIncomingCallArtifacts(): void {
   clearIncomingExpireTimer();
   soundFX.stopRingtone();
-  dismissAndroidIncomingCallNotification();
   if (lastIncomingCallWinVisible) {
     lastIncomingCallWinVisible = false;
     lastIncomingCallRoomId = "";
@@ -193,7 +167,6 @@ export function clearAllCallRuntimeOnLogout(): void {
   dismissIncomingCallArtifacts();
   soundFX.stopDialtone();
   activeCallMeta = null;
-  pendingAndroidAutoAnswer = null;
 }
 
 function scheduleOutgoingInviteRepeat(
@@ -218,8 +191,7 @@ function scheduleOutgoingInviteRepeat(
   }
 
   // Повторяем call_invite каждые 4 сек во время дозвона:
-  // клиенты дедуплицируют по roomId, а проснувшийся после смахивания Android-клиент
-  // мгновенно подхватывает приглашение и авто-соединяется без повторного звонка.
+  // клиенты дедуплицируют по roomId, а переподключившийся клиент сразу подхватит приглашение.
   const intervalId = window.setInterval(() => {
     const st = get();
     if (
@@ -315,60 +287,12 @@ function scheduleOutgoingRingTimeout(
   ringTimeouts.set(key, handle);
 }
 
-export function handleSelfDeviceSync(
-  sync: SelfDeviceSyncPayload,
-  get: StoreGet,
-  set: StoreSet
-): void {
-  multiDeviceCallGuard.recordRemoteDeviceAction(sync.action, sync.roomId);
-  const st = get();
-
-  if (sync.action === "call_answered" || sync.action === "call_started") {
-    if (st.incomingCall?.roomId === sync.roomId) {
-      dismissIncomingCallArtifacts();
-      set({ incomingCall: null });
-      st.pushToast("Звонок принят на другом вашем устройстве", "info");
-    }
-
-    // Если оба устройства успели принять вызов почти одновременно —
-    // мягко отключаем текущее локально БЕЗ отправки room_leave собеседникам
-    if (st.activeRoomId === sync.roomId) {
-      activeCallMeta = null;
-      clearAllRingTimeouts();
-      soundFX.stopDialtone();
-      meshManager.leaveCallRoom();
-      void updateCallRuntimeState(false, st.muted, st.deafened);
-      set({
-        activeRoomId: null,
-        callStartedAt: null,
-        participants: [],
-        pendingCallTargets: [],
-        peerMeta: {},
-        localScreenStream: null,
-        remoteScreens: {},
-        focusedStreamPeerId: null,
-        streamViewerVisible: true,
-        pttHeld: false,
-      });
-      st.pushToast("Звонок активен на другом вашем устройстве", "info");
-    }
-    return;
-  }
-
-  if (sync.action === "call_declined") {
-    if (st.incomingCall?.roomId === sync.roomId) {
-      dismissIncomingCallArtifacts();
-      set({ incomingCall: null });
-    }
-  }
-}
-
 export function handleIncomingSignal(
   signal: IncomingVerifiedSignal,
   get: StoreGet,
   set: StoreSet
 ): void {
-  const { fromId, fromPubkey, fromDeviceId, body } = signal;
+  const { fromId, fromPubkey, body } = signal;
   const st = get();
   const profile = st.profile;
   if (!profile) return;
@@ -441,7 +365,6 @@ export function handleIncomingSignal(
       if (Date.now() > body.expiresAt) return;
       if (st.activeRoomId === body.roomId) return;
       if (st.incomingCall?.roomId === body.roomId) return;
-      if (multiDeviceCallGuard.isRoomHandledByOtherDevice(body.roomId)) return;
 
       clearIncomingExpireTimer();
       const remainingMs = Math.min(
@@ -457,7 +380,6 @@ export function handleIncomingSignal(
         avatarUrl: body.from.avatarUrl ?? matchedFriend?.avatarUrl,
         nostrPubkey: fromPubkey,
       };
-      const extraCount = Math.max(0, body.participants.length - 1);
 
       set({
         incomingCall: {
@@ -468,52 +390,15 @@ export function handleIncomingSignal(
         },
       });
 
-      const isAndroid = isAndroidPlatform();
-      if (
-        isAndroid &&
-        pendingAndroidAutoAnswer &&
-        Date.now() <= pendingAndroidAutoAnswer.expiresAt &&
-        ((pendingAndroidAutoAnswer.roomId &&
-          pendingAndroidAutoAnswer.roomId === body.roomId) ||
-          (pendingAndroidAutoAnswer.callerPubkey &&
-            pendingAndroidAutoAnswer.callerPubkey.toLowerCase() ===
-              fromPubkey.toLowerCase()))
-      ) {
-        pendingAndroidAutoAnswer = null;
-        get().acceptIncomingCall();
-        return;
+      // На Windows в режиме «Не беспокоить» входящий звонок приходит без рингтона
+      if (st.selfStatus !== "dnd") {
+        soundFX.startRingtone();
       }
-
-      if (isAndroid) {
-        if (st.selfStatus !== "dnd") {
-          if (document.hidden) {
-            const shown = showAndroidIncomingCallNotification({
-              roomId: body.roomId,
-              callerName: callerWithAvatar.nickname,
-              subtitle:
-                extraCount > 0
-                  ? `Приглашает в групповой звонок (+${extraCount} уч.)`
-                  : "Входящий голосовой вызов Andromeda",
-              timeoutMs: remainingMs,
-            });
-            if (!shown) {
-              soundFX.startRingtone();
-            }
-          } else {
-            soundFX.startRingtone();
-          }
-        }
-      } else {
-        // На Windows в режиме «Не беспокоить» входящий звонок приходит без рингтона
-        if (st.selfStatus !== "dnd") {
-          soundFX.startRingtone();
-        }
-        // Если главное окно свёрнуто, в трее или не в фокусе — лениво открываем плавающее окно входящего вызова
-        void isMainWindowForeground().then((isFg) => {
-          set({ mainWindowObscured: !isFg });
-          syncIncomingCallWindowNow(get(), true);
-        });
-      }
+      // Если главное окно свёрнуто, в трее или не в фокусе — лениво открываем плавающее окно входящего вызова
+      void isMainWindowForeground().then((isFg) => {
+        set({ mainWindowObscured: !isFg });
+        syncIncomingCallWindowNow(get(), true);
+      });
 
       incomingExpireTimer = window.setTimeout(() => {
         incomingExpireTimer = null;
@@ -608,8 +493,7 @@ export function handleIncomingSignal(
 
       meshManager.addCallPeer(
         peerWithKey.userId,
-        peerWithKey.nickname,
-        fromDeviceId
+        peerWithKey.nickname
       );
 
       // Синхронизируем полный список участников на случай одновременного входа 2 друзей
@@ -693,6 +577,10 @@ export function handleIncomingSignal(
           : body.reason === "timeout"
             ? `${name} не ответил(а)`
             : `${name} отклонил(а) вызов`;
+      blackBox.logVoice(
+        "INFO",
+        `Call rejected/missed: room=${body.roomId} | peer=${fromId} | reason=${body.reason || "declined"}`
+      );
       st.pushToast(reasonText, "info");
 
       const after = get();
@@ -709,6 +597,10 @@ export function handleIncomingSignal(
     case "room_leave": {
       touchFriendHeartbeat(fromId, get, set, { roomId: null });
       if (st.activeRoomId !== body.roomId) return;
+      blackBox.logVoice(
+        "INFO",
+        `Peer left call: room=${body.roomId} | peer=${fromId}`
+      );
       soundFX.playPeerLeft();
       meshManager.removeCallPeer(fromId);
 
@@ -754,8 +646,7 @@ export function handleIncomingSignal(
         body.scope,
         fromId,
         body.roomId,
-        body.sdp,
-        fromDeviceId
+        body.sdp
       );
       return;
     }
@@ -766,8 +657,7 @@ export function handleIncomingSignal(
         body.scope,
         fromId,
         body.roomId,
-        body.sdp,
-        fromDeviceId
+        body.sdp
       );
       return;
     }
@@ -778,8 +668,7 @@ export function handleIncomingSignal(
         body.scope,
         fromId,
         body.roomId,
-        body.candidates,
-        fromDeviceId
+        body.candidates
       );
       return;
     }
@@ -801,8 +690,7 @@ export function handleIncomingSignal(
       meshManager.ensureDmConnection(
         body.from.userId,
         body.from.nickname,
-        false,
-        fromDeviceId
+        false
       );
       return;
     }
@@ -1197,12 +1085,15 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
       activeChatChannel: "call",
     });
 
-    nostrSignaling.publishSelfDeviceSync("call_started", roomId);
     nostrSignaling.setSelfPresence(
       resolvePublishedPresence(get().selfStatus, roomId),
       get().selfStatus === "invisible" ? null : roomId
     );
     void updateCallRuntimeState(true, get().muted, get().deafened);
+    blackBox.logVoice(
+      "INFO",
+      `Outgoing call initiated: room=${roomId} | targets=${targets.join(",")}`
+    );
 
     const expiresAt = now + CALL_INVITE_TTL_MS;
     // Отдаём первый кадр рендеру экрана звонка, затем асинхронно поднимаем аудио-тракт и шлём приглашения
@@ -1348,9 +1239,6 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
     dismissIncomingCallArtifacts();
     set({ incomingCall: null });
 
-    // Мгновенно уведомляем другие наши устройства (ПК / телефон), чтобы они остановили звонок
-    nostrSignaling.publishSelfDeviceSync("call_answered", incomingCall.roomId);
-
     if (st.activeRoomId && st.activeRoomId !== incomingCall.roomId) {
       st.leaveCall();
     }
@@ -1413,6 +1301,10 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
     );
     void updateCallRuntimeState(true, get().muted, get().deafened);
     soundFX.playPeerJoined();
+    blackBox.logVoice(
+      "INFO",
+      `Incoming call accepted: room=${incomingCall.roomId} | from=${incomingCall.from.userId} | peers=${allParticipants.length}`
+    );
 
     // Строго сначала захватываем микрофон и поднимаем локальные RTCPeerConnection,
     // отдавая первый кадр рендеру интерфейса (без UI_LAG фриза), и только затем отправляем call_accept
@@ -1443,6 +1335,10 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
 
     dismissIncomingCallArtifacts();
     set({ incomingCall: null });
+    blackBox.logVoice(
+      "INFO",
+      `Incoming call declined: room=${incomingCall.roomId} | from=${incomingCall.from.userId}`
+    );
 
     recordCallLogEntry(
       {
@@ -1458,8 +1354,6 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
       get,
       set
     );
-
-    nostrSignaling.publishSelfDeviceSync("call_declined", incomingCall.roomId);
 
     for (const peer of incomingCall.participants) {
       if (profile && sameId(peer.userId, profile.userId)) continue;
@@ -1542,6 +1436,13 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
     soundFX.playPeerLeft();
 
     if (activeRoomId) {
+      const durationSec = meta?.answeredAt
+        ? Math.max(1, Math.round((Date.now() - meta.answeredAt) / 1000))
+        : 0;
+      blackBox.logVoice(
+        "INFO",
+        `Call ended locally: room=${activeRoomId} | peers=${participants.length} | duration=${durationSec}s`
+      );
       if (meta) {
         const now = Date.now();
         if (meta.remotePeers.size > 0) {
@@ -1585,7 +1486,6 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
         }
       }
 
-      nostrSignaling.publishSelfDeviceSync("call_ended", activeRoomId);
       for (const peer of participants) {
         if (profile && sameId(peer.userId, profile.userId)) continue;
         nostrSignaling.sendDirect(

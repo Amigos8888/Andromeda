@@ -1,0 +1,1799 @@
+use serde::{Deserialize, Serialize};
+use tauri::ipc::{Channel, InvokeResponseBody};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeStreamConfig {
+    /// `"monitor"` или `"window"`
+    pub source_kind: String,
+    pub hwnd: Option<isize>,
+    pub hmonitor: Option<isize>,
+    pub monitor_id: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    /// `"auto"` | `"nvenc"` | `"amf"` | `"qsv"` | `"software"`
+    pub encoder_preference: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeStreamStartInfo {
+    pub capture_method: String,
+    pub encoder_name: String,
+    pub encoder_friendly_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoEncoderInfo {
+    pub id: String,
+    pub friendly_name: String,
+    pub hardware: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkFeedbackPayload {
+    pub rtt_ms: f64,
+    pub packet_loss_pct: f64,
+    pub buffered_bytes: u64,
+    pub is_relay: bool,
+}
+
+#[cfg(windows)]
+mod win_stream {
+    use super::{
+        NativeStreamConfig, NativeStreamStartInfo, NetworkFeedbackPayload, VideoEncoderInfo,
+    };
+    use std::ffi::c_void;
+    use std::mem::ManuallyDrop;
+    use std::ptr;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc::{self, SyncSender},
+        Arc, Mutex, OnceLock,
+    };
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+    use tauri::ipc::{Channel, InvokeResponseBody};
+    use windows::core::{Interface, PWSTR};
+    use windows::Graphics::Capture::{
+        Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    };
+    use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+    use windows::Graphics::DirectX::DirectXPixelFormat;
+    use windows::Graphics::SizeInt32;
+    use windows::Win32::Foundation::{HMODULE, HWND, POINT, VARIANT_BOOL};
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use windows::Win32::Graphics::Dxgi::{
+        IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, DXGI_ERROR_WAIT_TIMEOUT,
+        DXGI_OUTDUPL_FRAME_INFO,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTOPRIMARY,
+    };
+    use windows::Win32::Media::MediaFoundation::{
+        eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main, ICodecAPI, IMFActivate,
+        IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup, MFTEnumEx,
+        CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMaxBitRate,
+        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+        CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVGOPSize,
+        CODECAPI_AVEncVideoForceKeyFrame, METransformHaveOutput, METransformNeedInput,
+        MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_NV12,
+        MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
+        MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+        MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+        MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+        MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    };
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::Variant::{
+        VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4,
+    };
+    use windows::Win32::System::WinRT::Direct3D11::{
+        CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+    };
+    use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+    const PACKET_MAGIC: [u8; 4] = *b"ANDV";
+    const PACKET_VERSION: u8 = 1;
+    const PACKET_HEADER_LEN: usize = 32;
+    const MIN_BITRATE_KBPS: u32 = 2_000;
+    const MAX_P2P_BITRATE_KBPS: u32 = 20_000;
+    const MAX_RELAY_BITRATE_KBPS: u32 = 8_000;
+
+    struct SharedControl {
+        stop_flag: AtomicBool,
+        force_keyframe: AtomicBool,
+        user_max_bitrate_kbps: AtomicU32,
+        target_bitrate_kbps: AtomicU32,
+        target_fps: AtomicU32,
+        last_abr_adjust_ms: AtomicU32,
+        started_at: Instant,
+    }
+
+    struct ActiveStreamSession {
+        control: Arc<SharedControl>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    static ACTIVE_STREAM: OnceLock<Mutex<Option<ActiveStreamSession>>> = OnceLock::new();
+
+    fn stream_lock() -> &'static Mutex<Option<ActiveStreamSession>> {
+        ACTIVE_STREAM.get_or_init(|| Mutex::new(None))
+    }
+
+    struct ComMfGuard {
+        com_init: bool,
+        ro_init: bool,
+        mf_init: bool,
+    }
+
+    impl Drop for ComMfGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.mf_init {
+                    let _ = MFShutdown();
+                }
+                if self.ro_init {
+                    RoUninitialize();
+                }
+                if self.com_init {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum EncoderKind {
+        Software,
+        Nvenc,
+        Amf,
+        Qsv,
+    }
+
+    impl EncoderKind {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::Software => "Software",
+                Self::Nvenc => "NVENC",
+                Self::Amf => "AMF",
+                Self::Qsv => "QSV",
+            }
+        }
+
+        fn id_byte(self) -> u8 {
+            match self {
+                Self::Software => 0,
+                Self::Nvenc => 1,
+                Self::Amf => 2,
+                Self::Qsv => 3,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CaptureMethod {
+        WgcMonitor,
+        WgcWindow,
+        DxgiDuplication,
+    }
+
+    impl CaptureMethod {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::WgcMonitor => "WGC_MONITOR",
+                Self::WgcWindow => "WGC_WINDOW",
+                Self::DxgiDuplication => "DXGI_DD",
+            }
+        }
+
+        fn id_byte(self) -> u8 {
+            match self {
+                Self::WgcMonitor => 0,
+                Self::WgcWindow => 1,
+                Self::DxgiDuplication => 2,
+            }
+        }
+    }
+
+    fn pack_u64(hi: u32, lo: u32) -> u64 {
+        ((hi as u64) << 32) | (lo as u64)
+    }
+
+    fn make_variant_u32(val: u32) -> VARIANT {
+        VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_UI4,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { ulVal: val },
+                }),
+            },
+        }
+    }
+
+    fn make_variant_bool(val: bool) -> VARIANT {
+        VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_BOOL,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 {
+                        boolVal: VARIANT_BOOL::from(val),
+                    },
+                }),
+            },
+        }
+    }
+
+    fn read_activate_friendly_name(activate: &IMFActivate) -> String {
+        unsafe {
+            let mut pwstr = PWSTR::null();
+            let mut len = 0u32;
+            if activate
+                .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pwstr, &mut len)
+                .is_ok()
+                && !pwstr.is_null()
+            {
+                let text = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.0 as *const c_void));
+                return text;
+            }
+        }
+        "Unknown H.264 MFT".to_string()
+    }
+
+    fn classify_encoder(friendly_name: &str, gpu_vendor_id: u32, hardware: bool) -> EncoderKind {
+        if !hardware {
+            return EncoderKind::Software;
+        }
+        let lower = friendly_name.to_ascii_lowercase();
+        if lower.contains("nvidia") || lower.contains("nvenc") {
+            return EncoderKind::Nvenc;
+        }
+        if lower.contains("amd") || lower.contains("amf") || lower.contains("radeon") {
+            return EncoderKind::Amf;
+        }
+        if lower.contains("intel") || lower.contains("quick sync") || lower.contains("qsv") {
+            return EncoderKind::Qsv;
+        }
+        match gpu_vendor_id {
+            0x10DE => EncoderKind::Nvenc,
+            0x1002 => EncoderKind::Amf,
+            0x8086 => EncoderKind::Qsv,
+            _ => EncoderKind::Software,
+        }
+    }
+
+    fn query_gpu_vendor_id(d3d_device: &ID3D11Device) -> u32 {
+        let Ok(dxgi_dev) = d3d_device.cast::<IDXGIDevice>() else {
+            return 0;
+        };
+        let Ok(adapter) = (unsafe { dxgi_dev.GetAdapter() }) else {
+            return 0;
+        };
+        let Ok(desc) = (unsafe { adapter.GetDesc() }) else {
+            return 0;
+        };
+        desc.VendorId
+    }
+
+    fn enumerate_mft_activates(hardware: bool) -> Vec<(IMFActivate, String)> {
+        let out_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_H264,
+        };
+        let flags = if hardware {
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER
+        } else {
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
+        };
+
+        let mut raw_ptr: *mut Option<IMFActivate> = ptr::null_mut();
+        let mut count: u32 = 0;
+
+        let hr = unsafe {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                flags,
+                None,
+                Some(&out_info),
+                &mut raw_ptr,
+                &mut count,
+            )
+        };
+        if hr.is_err() || raw_ptr.is_null() || count == 0 {
+            return Vec::new();
+        }
+
+        let mut list = Vec::with_capacity(count as usize);
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(raw_ptr, count as usize);
+            for slot in slice.iter_mut() {
+                if let Some(act) = slot.take() {
+                    let name = read_activate_friendly_name(&act);
+                    list.push((act, name));
+                }
+            }
+            CoTaskMemFree(Some(raw_ptr as *const c_void));
+        }
+        list
+    }
+
+    pub fn list_available_video_encoders() -> Vec<VideoEncoderInfo> {
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let mf_ok = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.is_ok();
+        let _guard = ComMfGuard {
+            com_init: com_ok,
+            ro_init: false,
+            mf_init: mf_ok,
+        };
+
+        let mut result = Vec::new();
+        for (_act, name) in enumerate_mft_activates(true) {
+            let kind = classify_encoder(&name, 0, true);
+            result.push(VideoEncoderInfo {
+                id: kind.as_str().to_ascii_lowercase(),
+                friendly_name: name,
+                hardware: true,
+            });
+        }
+        for (_act, name) in enumerate_mft_activates(false) {
+            result.push(VideoEncoderInfo {
+                id: "software".to_string(),
+                friendly_name: name,
+                hardware: false,
+            });
+        }
+        result
+    }
+
+    enum CaptureSource {
+        Wgc {
+            _item: GraphicsCaptureItem,
+            pool: Direct3D11CaptureFramePool,
+            session: GraphicsCaptureSession,
+            d3d_rt_device: IDirect3DDevice,
+            last_size: SizeInt32,
+            method: CaptureMethod,
+        },
+        Dxgi {
+            duplication: IDXGIOutputDuplication,
+        },
+    }
+
+    impl CaptureSource {
+        fn method(&self) -> CaptureMethod {
+            match self {
+                Self::Wgc { method, .. } => *method,
+                Self::Dxgi { .. } => CaptureMethod::DxgiDuplication,
+            }
+        }
+
+        fn acquire_texture(&mut self) -> Result<Option<(ID3D11Texture2D, bool)>, String> {
+            match self {
+                Self::Wgc {
+                    pool,
+                    d3d_rt_device,
+                    last_size,
+                    ..
+                } => {
+                    // Сливаем накопленные кадры, чтобы брать самый свежий без задержки
+                    let mut latest_frame = None;
+                    while let Ok(frame) = pool.TryGetNextFrame() {
+                        latest_frame = Some(frame);
+                    }
+                    let Some(frame) = latest_frame else {
+                        return Ok(None);
+                    };
+
+                    if let Ok(content_size) = frame.ContentSize() {
+                        if content_size.Width > 0
+                            && content_size.Height > 0
+                            && (content_size.Width != last_size.Width
+                                || content_size.Height != last_size.Height)
+                        {
+                            *last_size = content_size;
+                            let _ = pool.Recreate(
+                                &*d3d_rt_device,
+                                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                2,
+                                content_size,
+                            );
+                        }
+                    }
+
+                    let surface = frame
+                        .Surface()
+                        .map_err(|e| format!("WGC Surface failed: {e}"))?;
+                    let access: IDirect3DDxgiInterfaceAccess = surface
+                        .cast()
+                        .map_err(|e| format!("IDirect3DDxgiInterfaceAccess cast failed: {e}"))?;
+                    let tex: ID3D11Texture2D = unsafe { access.GetInterface() }
+                        .map_err(|e| format!("WGC GetInterface<ID3D11Texture2D> failed: {e}"))?;
+                    Ok(Some((tex, false)))
+                }
+                Self::Dxgi { duplication } => {
+                    let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+                    let mut resource = None;
+                    let hr = unsafe {
+                        duplication.AcquireNextFrame(12, &mut frame_info, &mut resource)
+                    };
+                    match hr {
+                        Ok(()) => {
+                            let Some(res) = resource else {
+                                let _ = unsafe { duplication.ReleaseFrame() };
+                                return Ok(None);
+                            };
+                            match res.cast::<ID3D11Texture2D>() {
+                                Ok(tex) => Ok(Some((tex, true))),
+                                Err(e) => {
+                                    let _ = unsafe { duplication.ReleaseFrame() };
+                                    Err(format!("DXGI resource cast failed: {e}"))
+                                }
+                            }
+                        }
+                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(None),
+                        Err(e) => Err(format!("DXGI AcquireNextFrame failed: {e}")),
+                    }
+                }
+            }
+        }
+
+        fn release_if_dxgi(&mut self, needs_release: bool) {
+            if needs_release {
+                if let Self::Dxgi { duplication } = self {
+                    let _ = unsafe { duplication.ReleaseFrame() };
+                }
+            }
+        }
+    }
+
+    impl Drop for CaptureSource {
+        fn drop(&mut self) {
+            if let Self::Wgc { pool, session, .. } = self {
+                let _ = session.Close();
+                let _ = pool.Close();
+            }
+        }
+    }
+
+    fn resolve_target_hmonitor(config: &NativeStreamConfig) -> HMONITOR {
+        if let Some(raw) = config.hmonitor {
+            if raw != 0 {
+                return HMONITOR(raw as *mut c_void);
+            }
+        }
+        if let Some(ref mon_id) = config.monitor_id {
+            for mon in crate::capture::enumerate_capture_sources().monitors {
+                if mon.id.eq_ignore_ascii_case(mon_id) && mon.hmonitor != 0 {
+                    return HMONITOR(mon.hmonitor as *mut c_void);
+                }
+            }
+        }
+        unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+    }
+
+    fn init_wgc_capture(
+        d3d_device: &ID3D11Device,
+        config: &NativeStreamConfig,
+    ) -> Result<CaptureSource, String> {
+        let dxgi_dev: IDXGIDevice = d3d_device
+            .cast()
+            .map_err(|e| format!("D3D11 -> IDXGIDevice failed: {e}"))?;
+        let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_dev) }
+            .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice failed: {e}"))?;
+        let d3d_rt_device: IDirect3DDevice = inspectable
+            .cast()
+            .map_err(|e| format!("IDirect3DDevice cast failed: {e}"))?;
+
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| format!("IGraphicsCaptureItemInterop factory failed: {e}"))?;
+
+        let (item, method): (GraphicsCaptureItem, CaptureMethod) =
+            if config.source_kind == "window" {
+                let hwnd_raw = config.hwnd.unwrap_or(0);
+                if hwnd_raw == 0 {
+                    return Err("Не выбрано окно для захвата (HWND=0)".to_string());
+                }
+                let item = unsafe { interop.CreateForWindow(HWND(hwnd_raw as *mut c_void)) }
+                    .map_err(|e| format!("WGC CreateForWindow failed: {e}"))?;
+                (item, CaptureMethod::WgcWindow)
+            } else {
+                let hmon = resolve_target_hmonitor(config);
+                let item = unsafe { interop.CreateForMonitor(hmon) }
+                    .map_err(|e| format!("WGC CreateForMonitor failed: {e}"))?;
+                (item, CaptureMethod::WgcMonitor)
+            };
+
+        let size = item
+            .Size()
+            .map_err(|e| format!("WGC item.Size() failed: {e}"))?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return Err("Окно свёрнуто или имеет нулевой размер".to_string());
+        }
+
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &d3d_rt_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            size,
+        )
+        .map_err(|e| format!("WGC CreateFreeThreaded failed: {e}"))?;
+
+        let session = pool
+            .CreateCaptureSession(&item)
+            .map_err(|e| format!("WGC CreateCaptureSession failed: {e}"))?;
+
+        // Отключаем жёлтую системную рамку Windows 11, если ОС поддерживает API
+        let _ = session.SetIsBorderRequired(false);
+        session
+            .StartCapture()
+            .map_err(|e| format!("WGC StartCapture failed: {e}"))?;
+
+        Ok(CaptureSource::Wgc {
+            _item: item,
+            pool,
+            session,
+            d3d_rt_device,
+            last_size: size,
+            method,
+        })
+    }
+
+    fn init_dxgi_duplication_fallback(
+        d3d_device: &ID3D11Device,
+        target_hmon: HMONITOR,
+    ) -> Result<CaptureSource, String> {
+        let dxgi_dev: IDXGIDevice = d3d_device
+            .cast()
+            .map_err(|e| format!("DXGI device cast failed: {e}"))?;
+        let adapter: IDXGIAdapter = unsafe { dxgi_dev.GetAdapter() }
+            .map_err(|e| format!("DXGI GetAdapter failed: {e}"))?;
+
+        let mut chosen_output: Option<IDXGIOutput1> = None;
+        let mut fallback_output: Option<IDXGIOutput1> = None;
+        let mut idx = 0u32;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(idx) } {
+            idx += 1;
+            let Ok(out1) = output.cast::<IDXGIOutput1>() else {
+                continue;
+            };
+            if fallback_output.is_none() {
+                fallback_output = Some(out1.clone());
+            }
+            if let Ok(desc) = unsafe { output.GetDesc() } {
+                if desc.Monitor == target_hmon {
+                    chosen_output = Some(out1);
+                    break;
+                }
+            }
+        }
+
+        let output1 = chosen_output
+            .or(fallback_output)
+            .ok_or_else(|| "DXGI не нашёл монитор для Desktop Duplication".to_string())?;
+
+        let duplication = unsafe { output1.DuplicateOutput(d3d_device) }
+            .map_err(|e| format!("IDXGIOutput1::DuplicateOutput failed: {e}"))?;
+
+        Ok(CaptureSource::Dxgi { duplication })
+    }
+
+    struct H264Encoder {
+        mft: IMFTransform,
+        codec_api: Option<ICodecAPI>,
+        event_gen: Option<IMFMediaEventGenerator>,
+        is_async: bool,
+        mft_provides_samples: bool,
+        kind: EncoderKind,
+        friendly_name: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+        current_bitrate_kbps: u32,
+        cached_sps: Vec<u8>,
+        cached_pps: Vec<u8>,
+    }
+
+    impl H264Encoder {
+        fn create(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_kbps: u32,
+            preference: &str,
+            gpu_vendor_id: u32,
+        ) -> Result<Self, String> {
+            let pref = preference.trim().to_ascii_lowercase();
+            let try_hardware = pref != "software";
+
+            if try_hardware {
+                let mut hw_list = enumerate_mft_activates(true);
+                // Сортируем выбранный пользователем вендор наверх
+                if matches!(pref.as_str(), "nvenc" | "amf" | "qsv") {
+                    hw_list.sort_by_key(|(_, name)| {
+                        let k = classify_encoder(name, gpu_vendor_id, true);
+                        if k.as_str().eq_ignore_ascii_case(&pref) {
+                            0u8
+                        } else {
+                            1u8
+                        }
+                    });
+                }
+
+                for (act, name) in hw_list {
+                    let kind = classify_encoder(&name, gpu_vendor_id, true);
+                    match Self::activate_and_configure(
+                        &act,
+                        kind,
+                        name.clone(),
+                        width,
+                        height,
+                        fps,
+                        bitrate_kbps,
+                    ) {
+                        Ok(enc) => return Ok(enc),
+                        Err(err) => {
+                            crate::diagnostics::log_rust_event(
+                                "RUST-CAPTURE",
+                                "WARN",
+                                &format!(
+                                    "Hardware H.264 encoder '{}' failed ({err}), trying next candidate",
+                                    name
+                                ),
+                            );
+                        }
+                    }
+                }
+
+                crate::diagnostics::log_rust_event(
+                    "RUST-CAPTURE",
+                    "WARN",
+                    "No hardware GPU encoder (NVENC/AMF/QSV) accepted configuration; falling back to Software H.264 MFT",
+                );
+            }
+
+            let sw_list = enumerate_mft_activates(false);
+            let mut last_err = "Нет доступных H.264 Media Foundation энкодеров".to_string();
+            for (act, name) in sw_list {
+                match Self::activate_and_configure(
+                    &act,
+                    EncoderKind::Software,
+                    name.clone(),
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                ) {
+                    Ok(enc) => return Ok(enc),
+                    Err(err) => {
+                        last_err = format!("{name}: {err}");
+                    }
+                }
+            }
+
+            Err(format!("Не удалось запустить H.264 энкодер: {last_err}"))
+        }
+
+        fn activate_and_configure(
+            activate: &IMFActivate,
+            kind: EncoderKind,
+            friendly_name: String,
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_kbps: u32,
+        ) -> Result<Self, String> {
+            let mft: IMFTransform = unsafe { activate.ActivateObject() }
+                .map_err(|e| format!("ActivateObject failed: {e}"))?;
+
+            let mut is_async = false;
+            if let Ok(attrs) = unsafe { mft.GetAttributes() } {
+                if unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0 {
+                    is_async = true;
+                    unsafe {
+                        attrs
+                            .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+                            .map_err(|e| format!("MF_TRANSFORM_ASYNC_UNLOCK failed: {e}"))?;
+                    }
+                }
+            }
+
+            let event_gen = if is_async {
+                Some(
+                    mft.cast::<IMFMediaEventGenerator>()
+                        .map_err(|e| format!("Async MFT missing IMFMediaEventGenerator: {e}"))?,
+                )
+            } else {
+                None
+            };
+
+            let codec_api = mft.cast::<ICodecAPI>().ok();
+
+            // 1. Выходной формат: H.264 Main Profile, Progressive
+            let out_type: IMFMediaType = unsafe { MFCreateMediaType() }
+                .map_err(|e| format!("MFCreateMediaType(out) failed: {e}"))?;
+            unsafe {
+                out_type
+                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                    .map_err(|e| format!("out major type: {e}"))?;
+                out_type
+                    .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                    .map_err(|e| format!("out subtype H264: {e}"))?;
+                out_type
+                    .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))
+                    .map_err(|e| format!("out bitrate: {e}"))?;
+                out_type
+                    .SetUINT32(&MF_MT_INTERLACE_MODE, 2) // MFVideoInterlace_Progressive
+                    .map_err(|e| format!("out interlace: {e}"))?;
+                out_type
+                    .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
+                    .map_err(|e| format!("out frame size: {e}"))?;
+                out_type
+                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+                    .map_err(|e| format!("out frame rate: {e}"))?;
+                out_type
+                    .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
+                    .map_err(|e| format!("out PAR: {e}"))?;
+                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
+                mft.SetOutputType(0, &out_type, 0)
+                    .map_err(|e| format!("SetOutputType(H264) failed: {e}"))?;
+            }
+
+            // 2. Входной формат: NV12
+            let in_type: IMFMediaType = unsafe { MFCreateMediaType() }
+                .map_err(|e| format!("MFCreateMediaType(in) failed: {e}"))?;
+            unsafe {
+                in_type
+                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                    .map_err(|e| format!("in major type: {e}"))?;
+                in_type
+                    .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+                    .map_err(|e| format!("in subtype NV12: {e}"))?;
+                in_type
+                    .SetUINT32(&MF_MT_INTERLACE_MODE, 2)
+                    .map_err(|e| format!("in interlace: {e}"))?;
+                in_type
+                    .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
+                    .map_err(|e| format!("in frame size: {e}"))?;
+                in_type
+                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+                    .map_err(|e| format!("in frame rate: {e}"))?;
+                in_type
+                    .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
+                    .map_err(|e| format!("in PAR: {e}"))?;
+                mft.SetInputType(0, &in_type, 0)
+                    .map_err(|e| format!("SetInputType(NV12) failed: {e}"))?;
+            }
+
+            // 3. Низколатентные параметры ICodecAPI (CBR + LowLatency + GOP = 2 сек)
+            if let Some(ref api) = codec_api {
+                unsafe {
+                    let rc_mode = make_variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc_mode);
+
+                    let mean_br = make_variant_u32(bitrate_kbps.saturating_mul(1000));
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br);
+
+                    let max_br = make_variant_u32(bitrate_kbps.saturating_mul(1200));
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br);
+
+                    let low_lat = make_variant_bool(true);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonLowLatency, &low_lat);
+
+                    let gop = make_variant_u32(fps.saturating_mul(2).max(30));
+                    let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop);
+
+                    let cabac = make_variant_bool(true);
+                    let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &cabac);
+                }
+            }
+
+            let stream_info = unsafe { mft.GetOutputStreamInfo(0) }
+                .map_err(|e| format!("GetOutputStreamInfo failed: {e}"))?;
+            let mft_provides_samples =
+                (stream_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
+
+            unsafe {
+                mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                    .map_err(|e| format!("MFT BEGIN_STREAMING failed: {e}"))?;
+                mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                    .map_err(|e| format!("MFT START_OF_STREAM failed: {e}"))?;
+            }
+
+            Ok(Self {
+                mft,
+                codec_api,
+                event_gen,
+                is_async,
+                mft_provides_samples,
+                kind,
+                friendly_name,
+                width,
+                height,
+                fps,
+                current_bitrate_kbps: bitrate_kbps,
+                cached_sps: Vec::new(),
+                cached_pps: Vec::new(),
+            })
+        }
+
+        fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
+            if self.current_bitrate_kbps == bitrate_kbps {
+                return;
+            }
+            self.current_bitrate_kbps = bitrate_kbps;
+            if let Some(ref api) = self.codec_api {
+                unsafe {
+                    let mean_br = make_variant_u32(bitrate_kbps.saturating_mul(1000));
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br);
+                    let max_br = make_variant_u32(bitrate_kbps.saturating_mul(1200));
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br);
+                }
+            }
+        }
+
+        fn request_keyframe(&self) {
+            if let Some(ref api) = self.codec_api {
+                unsafe {
+                    let val = make_variant_u32(1);
+                    let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &val);
+                }
+            }
+        }
+
+        fn build_input_sample(&self, nv12: &[u8], sample_time_100ns: i64) -> Result<IMFSample, String> {
+            unsafe {
+                let sample = MFCreateSample().map_err(|e| format!("MFCreateSample: {e}"))?;
+                let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(nv12.len() as u32)
+                    .map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
+                let mut ptr_buf: *mut u8 = ptr::null_mut();
+                buffer
+                    .Lock(&mut ptr_buf, None, None)
+                    .map_err(|e| format!("Buffer Lock: {e}"))?;
+                if !ptr_buf.is_null() {
+                    ptr::copy_nonoverlapping(nv12.as_ptr(), ptr_buf, nv12.len());
+                }
+                let _ = buffer.Unlock();
+                buffer
+                    .SetCurrentLength(nv12.len() as u32)
+                    .map_err(|e| format!("SetCurrentLength: {e}"))?;
+                sample
+                    .AddBuffer(&buffer)
+                    .map_err(|e| format!("AddBuffer: {e}"))?;
+                sample
+                    .SetSampleTime(sample_time_100ns)
+                    .map_err(|e| format!("SetSampleTime: {e}"))?;
+                let dur = 10_000_000i64 / (self.fps.max(1) as i64);
+                sample
+                    .SetSampleDuration(dur)
+                    .map_err(|e| format!("SetSampleDuration: {e}"))?;
+                Ok(sample)
+            }
+        }
+
+        fn encode_frame(
+            &mut self,
+            nv12: &[u8],
+            sample_time_100ns: i64,
+            force_keyframe: bool,
+        ) -> Result<Vec<(Vec<u8>, bool)>, String> {
+            if force_keyframe {
+                self.request_keyframe();
+            }
+
+            let input_sample = self.build_input_sample(nv12, sample_time_100ns)?;
+            let mut outputs: Vec<(Vec<u8>, bool)> = Vec::new();
+
+            if self.is_async {
+                let Some(ev_gen) = self.event_gen.clone() else {
+                    return Err("Missing async MFT event generator".to_string());
+                };
+                let mut fed = false;
+                let deadline = Instant::now() + Duration::from_millis(25);
+                while Instant::now() < deadline {
+                    let ev = match unsafe {
+                        ev_gen.GetEvent(
+                            windows::Win32::Media::MediaFoundation::MF_EVENT_FLAG_NO_WAIT,
+                        )
+                    } {
+                        Ok(e) => e,
+                        Err(_) => {
+                            if fed {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                    };
+                    let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+                    if ev_type == METransformNeedInput.0 as u32 && !fed {
+                        unsafe {
+                            self.mft
+                                .ProcessInput(0, &input_sample, 0)
+                                .map_err(|e| format!("Async MFT ProcessInput failed: {e}"))?;
+                        }
+                        fed = true;
+                    } else if ev_type == METransformHaveOutput.0 as u32 {
+                        if let Some(pkt) = self.pull_single_output()? {
+                            outputs.push(pkt);
+                        }
+                        if fed {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                unsafe {
+                    if let Err(e) = self.mft.ProcessInput(0, &input_sample, 0) {
+                        // Если буфер энкодера заполнен — сначала забираем готовый кадр и повторяем
+                        if let Some(pkt) = self.pull_single_output()? {
+                            outputs.push(pkt);
+                        }
+                        self.mft
+                            .ProcessInput(0, &input_sample, 0)
+                            .map_err(|e2| format!("Sync MFT ProcessInput failed: {e} / {e2}"))?;
+                    }
+                }
+
+                for _ in 0..4 {
+                    match self.pull_single_output() {
+                        Ok(Some(pkt)) => outputs.push(pkt),
+                        Ok(None) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+
+            Ok(outputs)
+        }
+
+        fn pull_single_output(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+            let alloc_sample = if self.mft_provides_samples {
+                None
+            } else {
+                unsafe {
+                    let s = MFCreateSample().map_err(|e| format!("Out MFCreateSample: {e}"))?;
+                    let buf_len = (self.width * self.height).max(262_144);
+                    let b = MFCreateMemoryBuffer(buf_len)
+                        .map_err(|e| format!("Out MFCreateMemoryBuffer: {e}"))?;
+                    s.AddBuffer(&b).map_err(|e| format!("Out AddBuffer: {e}"))?;
+                    Some(s)
+                }
+            };
+
+            let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(alloc_sample),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            }];
+            let mut status = 0u32;
+
+            let hr = unsafe { self.mft.ProcessOutput(0, &mut out_buf, &mut status) };
+
+            let sample_opt = unsafe { ManuallyDrop::take(&mut out_buf[0].pSample) };
+            let _events_opt = unsafe { ManuallyDrop::take(&mut out_buf[0].pEvents) };
+
+            match hr {
+                Ok(()) => {}
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    if let Ok(next_type) = unsafe { self.mft.GetOutputAvailableType(0, 0) } {
+                        let _ = unsafe { self.mft.SetOutputType(0, &next_type, 0) };
+                    }
+                    return Ok(None);
+                }
+                Err(e) => return Err(format!("MFT ProcessOutput failed: {e}")),
+            }
+
+            let Some(sample) = sample_opt else {
+                return Ok(None);
+            };
+
+            let clean_point = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0)
+                != 0;
+            let buffer = unsafe { sample.ConvertToContiguousBuffer() }
+                .map_err(|e| format!("ConvertToContiguousBuffer failed: {e}"))?;
+
+            let mut data_ptr: *mut u8 = ptr::null_mut();
+            let mut cur_len = 0u32;
+            unsafe {
+                buffer
+                    .Lock(&mut data_ptr, None, Some(&mut cur_len))
+                    .map_err(|e| format!("Out buffer Lock: {e}"))?;
+            }
+            let raw_bytes = if !data_ptr.is_null() && cur_len > 0 {
+                unsafe { std::slice::from_raw_parts(data_ptr, cur_len as usize) }.to_vec()
+            } else {
+                Vec::new()
+            };
+            unsafe {
+                let _ = buffer.Unlock();
+            }
+
+            if raw_bytes.is_empty() {
+                return Ok(None);
+            }
+
+            let (normalized, is_keyframe) = self.normalize_annex_b(&raw_bytes, clean_point);
+            Ok(Some((normalized, is_keyframe)))
+        }
+
+        fn normalize_annex_b(&mut self, data: &[u8], clean_point: bool) -> (Vec<u8>, bool) {
+            let mut has_sps = false;
+            let mut has_pps = false;
+            let mut has_idr = false;
+
+            let nalus = split_annex_b_nalus(data);
+            for nalu in &nalus {
+                if nalu.is_empty() {
+                    continue;
+                }
+                let nal_type = nalu[0] & 0x1F;
+                match nal_type {
+                    7 => {
+                        has_sps = true;
+                        self.cached_sps.clear();
+                        self.cached_sps.extend_from_slice(&[0, 0, 0, 1]);
+                        self.cached_sps.extend_from_slice(nalu);
+                    }
+                    8 => {
+                        has_pps = true;
+                        self.cached_pps.clear();
+                        self.cached_pps.extend_from_slice(&[0, 0, 0, 1]);
+                        self.cached_pps.extend_from_slice(nalu);
+                    }
+                    5 => {
+                        has_idr = true;
+                    }
+                    _ => {}
+                }
+            }
+
+            let is_keyframe = clean_point || has_idr;
+            if is_keyframe
+                && (!has_sps || !has_pps)
+                && !self.cached_sps.is_empty()
+                && !self.cached_pps.is_empty()
+            {
+                let mut combined =
+                    Vec::with_capacity(self.cached_sps.len() + self.cached_pps.len() + data.len());
+                if !has_sps {
+                    combined.extend_from_slice(&self.cached_sps);
+                }
+                if !has_pps {
+                    combined.extend_from_slice(&self.cached_pps);
+                }
+                combined.extend_from_slice(data);
+                return (combined, true);
+            }
+
+            (data.to_vec(), is_keyframe)
+        }
+    }
+
+    impl Drop for H264Encoder {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            }
+        }
+    }
+
+    fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
+        let mut starts = Vec::new();
+        let mut i = 0usize;
+        while i + 3 < data.len() {
+            if data[i] == 0 && data[i + 1] == 0 {
+                if data[i + 2] == 1 {
+                    starts.push((i, i + 3));
+                    i += 3;
+                    continue;
+                } else if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                    starts.push((i, i + 4));
+                    i += 4;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        let mut out = Vec::with_capacity(starts.len());
+        for idx in 0..starts.len() {
+            let payload_start = starts[idx].1;
+            let payload_end = if idx + 1 < starts.len() {
+                starts[idx + 1].0
+            } else {
+                data.len()
+            };
+            if payload_start < payload_end {
+                out.push(&data[payload_start..payload_end]);
+            }
+        }
+        out
+    }
+
+    /// Быстрая конвертация BGRA -> NV12 с масштабированием (BT.709 целочисленная математика).
+    fn convert_bgra_to_nv12_scaled(
+        src: &[u8],
+        src_w: usize,
+        src_h: usize,
+        src_pitch: usize,
+        dst_w: usize,
+        dst_h: usize,
+        nv12_out: &mut Vec<u8>,
+    ) {
+        let y_size = dst_w * dst_h;
+        let uv_size = y_size / 2;
+        nv12_out.resize(y_size + uv_size, 128);
+        let (y_plane, uv_plane) = nv12_out.split_at_mut(y_size);
+
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+            return;
+        }
+
+        let x_step = ((src_w as u64) << 16) / (dst_w as u64);
+        let y_step = ((src_h as u64) << 16) / (dst_h as u64);
+
+        for dy in 0..dst_h {
+            let sy = (((dy as u64) * y_step) >> 16) as usize;
+            let sy_clamped = sy.min(src_h - 1);
+            let row_offset = sy_clamped * src_pitch;
+            let y_row = &mut y_plane[dy * dst_w..(dy + 1) * dst_w];
+
+            let write_uv = (dy & 1) == 0;
+            let uv_row_start = (dy / 2) * dst_w;
+
+            for (dx, y_slot) in y_row.iter_mut().enumerate().take(dst_w) {
+                let sx = (((dx as u64) * x_step) >> 16) as usize;
+                let sx_clamped = sx.min(src_w - 1);
+                let px = row_offset + sx_clamped * 4;
+                if px + 3 >= src.len() {
+                    continue;
+                }
+                let b = src[px] as i32;
+                let g = src[px + 1] as i32;
+                let r = src[px + 2] as i32;
+
+                // BT.709 limited-range Y = ((47*R + 157*G + 16*B + 128) >> 8) + 16
+                let y = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+                *y_slot = y;
+
+                if write_uv && (dx & 1) == 0 {
+                    // BT.709 limited-range U/V
+                    let u = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+                    let v = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+                    let uv_idx = uv_row_start + dx;
+                    if uv_idx + 1 < uv_plane.len() {
+                        uv_plane[uv_idx] = u;
+                        uv_plane[uv_idx + 1] = v;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_binary_frame_packet(
+        payload: &[u8],
+        is_keyframe: bool,
+        encoder: EncoderKind,
+        method: CaptureMethod,
+        frame_id: u32,
+        timestamp_ms: u32,
+        width: u16,
+        height: u16,
+        actual_fps_x10: u16,
+        bitrate_kbps: u16,
+        dropped_frames: u32,
+    ) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(PACKET_HEADER_LEN + payload.len());
+        pkt.extend_from_slice(&PACKET_MAGIC);
+        pkt.push(PACKET_VERSION);
+        pkt.push(if is_keyframe { 1 } else { 0 });
+        pkt.push(encoder.id_byte());
+        pkt.push(method.id_byte());
+        pkt.extend_from_slice(&frame_id.to_le_bytes());
+        pkt.extend_from_slice(&timestamp_ms.to_le_bytes());
+        pkt.extend_from_slice(&width.to_le_bytes());
+        pkt.extend_from_slice(&height.to_le_bytes());
+        pkt.extend_from_slice(&actual_fps_x10.to_le_bytes());
+        pkt.extend_from_slice(&bitrate_kbps.to_le_bytes());
+        pkt.extend_from_slice(&dropped_frames.to_le_bytes());
+        pkt.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        pkt.extend_from_slice(payload);
+        pkt
+    }
+
+    pub fn stop() -> bool {
+        let existing = stream_lock().lock().ok().and_then(|mut g| g.take());
+        if let Some(mut session) = existing {
+            session.control.stop_flag.store(true, Ordering::Release);
+            if let Some(handle) = session.join.take() {
+                let _ = handle.join();
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn force_keyframe() -> bool {
+        if let Ok(guard) = stream_lock().lock() {
+            if let Some(ref session) = *guard {
+                session
+                    .control
+                    .force_keyframe
+                    .store(true, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn update_network_feedback(fb: NetworkFeedbackPayload) -> u32 {
+        let Ok(guard) = stream_lock().lock() else {
+            return 0;
+        };
+        let Some(ref session) = *guard else {
+            return 0;
+        };
+
+        let ctrl = &session.control;
+        let now_ms = ctrl.started_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        let last_ms = ctrl.last_abr_adjust_ms.load(Ordering::Acquire);
+        let user_max = ctrl.user_max_bitrate_kbps.load(Ordering::Acquire);
+        let ceiling = if fb.is_relay {
+            user_max.min(MAX_RELAY_BITRATE_KBPS)
+        } else {
+            user_max.min(MAX_P2P_BITRATE_KBPS)
+        }
+        .max(MIN_BITRATE_KBPS);
+
+        let current = ctrl.target_bitrate_kbps.load(Ordering::Acquire);
+        let congested =
+            fb.packet_loss_pct >= 2.5 || fb.buffered_bytes >= 512_000 || fb.rtt_ms >= 180.0;
+        let healthy = fb.packet_loss_pct < 0.5 && fb.buffered_bytes < 64_000 && fb.rtt_ms < 85.0;
+
+        let next = if congested && now_ms.saturating_sub(last_ms) >= 1_500 {
+            let reduced = ((current as f64) * 0.82).round() as u32;
+            ctrl.last_abr_adjust_ms.store(now_ms, Ordering::Release);
+            reduced.clamp(MIN_BITRATE_KBPS, ceiling)
+        } else if current > ceiling {
+            ctrl.last_abr_adjust_ms.store(now_ms, Ordering::Release);
+            ceiling
+        } else if healthy && current < ceiling && now_ms.saturating_sub(last_ms) >= 3_000 {
+            let raised = ((current as f64) * 1.08).round() as u32;
+            ctrl.last_abr_adjust_ms.store(now_ms, Ordering::Release);
+            raised.clamp(MIN_BITRATE_KBPS, ceiling)
+        } else {
+            current
+        };
+
+        if next != current {
+            ctrl.target_bitrate_kbps.store(next, Ordering::Release);
+        }
+        next
+    }
+
+    pub fn update_stream_config(bitrate_kbps: Option<u32>, fps: Option<u32>) -> bool {
+        let Ok(guard) = stream_lock().lock() else {
+            return false;
+        };
+        let Some(ref session) = *guard else {
+            return false;
+        };
+        if let Some(br) = bitrate_kbps {
+            let clamped = br.clamp(MIN_BITRATE_KBPS, MAX_P2P_BITRATE_KBPS);
+            session
+                .control
+                .user_max_bitrate_kbps
+                .store(clamped, Ordering::Release);
+            session
+                .control
+                .target_bitrate_kbps
+                .store(clamped, Ordering::Release);
+        }
+        if let Some(next_fps) = fps {
+            let clamped = next_fps.clamp(15, 60);
+            session
+                .control
+                .target_fps
+                .store(clamped, Ordering::Release);
+        }
+        session
+            .control
+            .force_keyframe
+            .store(true, Ordering::Release);
+        true
+    }
+
+    pub fn start(
+        config: NativeStreamConfig,
+        on_frame: Channel<InvokeResponseBody>,
+    ) -> Result<NativeStreamStartInfo, String> {
+        stop();
+
+        let clamped_w = (config.width.clamp(640, 3840) & !1).max(640);
+        let clamped_h = (config.height.clamp(360, 2160) & !1).max(360);
+        let clamped_fps = config.fps.clamp(15, 60);
+        let clamped_br = config
+            .bitrate_kbps
+            .clamp(MIN_BITRATE_KBPS, MAX_P2P_BITRATE_KBPS);
+
+        let sanitized = NativeStreamConfig {
+            width: clamped_w,
+            height: clamped_h,
+            fps: clamped_fps,
+            bitrate_kbps: clamped_br,
+            ..config
+        };
+
+        let control = Arc::new(SharedControl {
+            stop_flag: AtomicBool::new(false),
+            force_keyframe: AtomicBool::new(true),
+            user_max_bitrate_kbps: AtomicU32::new(clamped_br),
+            target_bitrate_kbps: AtomicU32::new(clamped_br),
+            target_fps: AtomicU32::new(clamped_fps),
+            last_abr_adjust_ms: AtomicU32::new(0),
+            started_at: Instant::now(),
+        });
+
+        let thread_ctrl = Arc::clone(&control);
+        let (tx, rx) = mpsc::sync_channel::<Result<NativeStreamStartInfo, String>>(1);
+
+        let join = std::thread::Builder::new()
+            .name("andromeda-native-stream".to_string())
+            .spawn(move || {
+                run_capture_encode_loop(sanitized, thread_ctrl, on_frame, tx);
+            })
+            .map_err(|e| format!("Не удалось запустить поток нативного стрима: {e}"))?;
+
+        let start_res = rx
+            .recv_timeout(Duration::from_secs(6))
+            .map_err(|_| "Таймаут инициализации нативного Rust-стрима".to_string())?;
+
+        match start_res {
+            Ok(info) => {
+                if let Ok(mut guard) = stream_lock().lock() {
+                    *guard = Some(ActiveStreamSession {
+                        control,
+                        join: Some(join),
+                    });
+                }
+                Ok(info)
+            }
+            Err(err) => {
+                control.stop_flag.store(true, Ordering::Release);
+                let _ = join.join();
+                Err(err)
+            }
+        }
+    }
+
+    fn run_capture_encode_loop(
+        config: NativeStreamConfig,
+        control: Arc<SharedControl>,
+        on_frame: Channel<InvokeResponseBody>,
+        ready_tx: SyncSender<Result<NativeStreamStartInfo, String>>,
+    ) {
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+        let mf_ok = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.is_ok();
+        let _guard = ComMfGuard {
+            com_init: com_ok,
+            ro_init: ro_ok,
+            mf_init: mf_ok,
+        };
+
+        if !mf_ok {
+            let msg = "Media Foundation MFStartup failed".to_string();
+            crate::diagnostics::log_rust_event("RUST-CAPTURE", "ERROR", &msg);
+            let _ = ready_tx.send(Err(msg));
+            return;
+        }
+
+        // 1. Создаём D3D11 Device (BGRA support для WGC и DXGI Desktop Duplication)
+        let mut device_opt: Option<ID3D11Device> = None;
+        let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+        if let Err(e) = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                None,
+                Some(&mut ctx_opt),
+            )
+        } {
+            let msg = format!("D3D11CreateDevice failed: {e}");
+            crate::diagnostics::log_rust_event("RUST-CAPTURE", "ERROR", &msg);
+            let _ = ready_tx.send(Err(msg));
+            return;
+        }
+
+        let (Some(d3d_device), Some(d3d_ctx)) = (device_opt, ctx_opt) else {
+            let msg = "D3D11 device/context returned null".to_string();
+            let _ = ready_tx.send(Err(msg));
+            return;
+        };
+
+        let gpu_vendor_id = query_gpu_vendor_id(&d3d_device);
+
+        // 2. Инициализируем источник захвата: WGC (окно/монитор) + DXGI Desktop Duplication фолбэк для монитора
+        let mut capture = match init_wgc_capture(&d3d_device, &config) {
+            Ok(src) => src,
+            Err(wgc_err) => {
+                if config.source_kind == "window" {
+                    let msg = format!("Не удалось захватить выбранное окно через WGC: {wgc_err}");
+                    crate::diagnostics::log_rust_event("RUST-CAPTURE", "ERROR", &msg);
+                    let _ = ready_tx.send(Err(msg));
+                    return;
+                }
+                crate::diagnostics::log_rust_event(
+                    "RUST-CAPTURE",
+                    "WARN",
+                    &format!("WGC monitor capture unavailable ({wgc_err}), switching to DXGI Desktop Duplication"),
+                );
+                let hmon = resolve_target_hmonitor(&config);
+                match init_dxgi_duplication_fallback(&d3d_device, hmon) {
+                    Ok(dxgi) => dxgi,
+                    Err(dxgi_err) => {
+                        let msg = format!(
+                            "Захват монитора недоступен (WGC: {wgc_err}; DXGI: {dxgi_err})"
+                        );
+                        crate::diagnostics::log_rust_event("RUST-CAPTURE", "ERROR", &msg);
+                        let _ = ready_tx.send(Err(msg));
+                        return;
+                    }
+                }
+            }
+        };
+
+        // 3. Инициализируем H.264 энкодер (NVENC / AMF / QSV -> автофолбэк на Software)
+        let mut encoder = match H264Encoder::create(
+            config.width,
+            config.height,
+            config.fps,
+            config.bitrate_kbps,
+            &config.encoder_preference,
+            gpu_vendor_id,
+        ) {
+            Ok(enc) => enc,
+            Err(err) => {
+                crate::diagnostics::log_rust_event("RUST-CAPTURE", "ERROR", &err);
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
+        };
+
+        let method = capture.method();
+        let start_info = NativeStreamStartInfo {
+            capture_method: method.as_str().to_string(),
+            encoder_name: encoder.kind.as_str().to_string(),
+            encoder_friendly_name: encoder.friendly_name.clone(),
+            width: config.width,
+            height: config.height,
+            fps: config.fps,
+            bitrate_kbps: config.bitrate_kbps,
+        };
+
+        crate::diagnostics::log_rust_event(
+            "RUST-CAPTURE",
+            "INFO",
+            &format!(
+                "Native Rust stream started: method={} encoder={} ('{}') {}x{} @ {}fps target={}kbps",
+                start_info.capture_method,
+                start_info.encoder_name,
+                start_info.encoder_friendly_name,
+                start_info.width,
+                start_info.height,
+                start_info.fps,
+                start_info.bitrate_kbps
+            ),
+        );
+
+        let _ = ready_tx.send(Ok(start_info));
+
+        let mut staging: Option<(ID3D11Texture2D, u32, u32)> = None;
+        let mut nv12_buf: Vec<u8> =
+            Vec::with_capacity((config.width * config.height * 3 / 2) as usize);
+        let mut frame_id = 0u32;
+        let mut dropped_frames = 0u32;
+        let mut window_frames = 0u32;
+        let mut last_fps_x10 = (config.fps * 10) as u16;
+        let mut last_stats_at = Instant::now();
+        let stream_started = control.started_at;
+        let mut next_tick = Instant::now();
+
+        while !control.stop_flag.load(Ordering::Acquire) {
+            let active_fps = control.target_fps.load(Ordering::Acquire).clamp(15, 60);
+            let frame_interval = Duration::from_micros(1_000_000 / (active_fps as u64));
+
+            let now = Instant::now();
+            if now < next_tick {
+                std::thread::sleep(next_tick - now);
+            }
+            next_tick = Instant::now() + frame_interval;
+
+            let target_br = control.target_bitrate_kbps.load(Ordering::Acquire);
+            encoder.set_bitrate_kbps(target_br);
+
+            let acquired = match capture.acquire_texture() {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    // Если источник статичен и уже есть буфер NV12, кодируем keepalive при запросе keyframe
+                    if !nv12_buf.is_empty() && control.force_keyframe.load(Ordering::Acquire) {
+                        let ts_100ns = (stream_started.elapsed().as_nanos() / 100) as i64;
+                        let force_kf = control.force_keyframe.swap(false, Ordering::AcqRel);
+                        if let Ok(pkts) = encoder.encode_frame(&nv12_buf, ts_100ns, force_kf) {
+                            for (bytes, is_kf) in pkts {
+                                frame_id = frame_id.wrapping_add(1);
+                                window_frames += 1;
+                                let ts_ms = stream_started.elapsed().as_millis() as u32;
+                                let raw_pkt = build_binary_frame_packet(
+                                    &bytes,
+                                    is_kf,
+                                    encoder.kind,
+                                    method,
+                                    frame_id,
+                                    ts_ms,
+                                    config.width as u16,
+                                    config.height as u16,
+                                    last_fps_x10,
+                                    target_br.min(u16::MAX as u32) as u16,
+                                    dropped_frames,
+                                );
+                                if on_frame.send(InvokeResponseBody::Raw(raw_pkt)).is_err() {
+                                    control.stop_flag.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    dropped_frames = dropped_frames.saturating_add(1);
+                    crate::diagnostics::log_rust_event(
+                        "RUST-CAPTURE",
+                        "WARN",
+                        &format!("Capture frame error: {err}"),
+                    );
+                    std::thread::sleep(Duration::from_millis(16));
+                    continue;
+                }
+            };
+
+            let (gpu_tex, needs_dxgi_release) = acquired;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { gpu_tex.GetDesc(&mut desc) };
+
+            let need_recreate_staging = match staging {
+                Some((_, w, h)) => w != desc.Width || h != desc.Height,
+                None => true,
+            };
+            if need_recreate_staging {
+                let st_desc = D3D11_TEXTURE2D_DESC {
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: desc.SampleDesc,
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut new_st: Option<ID3D11Texture2D> = None;
+                if unsafe { d3d_device.CreateTexture2D(&st_desc, None, Some(&mut new_st)) }.is_ok()
+                {
+                    if let Some(t) = new_st {
+                        staging = Some((t, desc.Width, desc.Height));
+                    }
+                }
+            }
+
+            if let Some((ref st_tex, st_w, st_h)) = staging {
+                unsafe { d3d_ctx.CopyResource(st_tex, &gpu_tex) };
+                capture.release_if_dxgi(needs_dxgi_release);
+
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                let map_res =
+                    unsafe { d3d_ctx.Map(st_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) };
+                if map_res.is_ok() && !mapped.pData.is_null() {
+                    let total_bytes = (mapped.RowPitch as usize) * (st_h as usize);
+                    let src_slice =
+                        unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes) };
+                    convert_bgra_to_nv12_scaled(
+                        src_slice,
+                        st_w as usize,
+                        st_h as usize,
+                        mapped.RowPitch as usize,
+                        config.width as usize,
+                        config.height as usize,
+                        &mut nv12_buf,
+                    );
+                    unsafe { d3d_ctx.Unmap(st_tex, 0) };
+                } else {
+                    dropped_frames = dropped_frames.saturating_add(1);
+                    continue;
+                }
+            } else {
+                capture.release_if_dxgi(needs_dxgi_release);
+                dropped_frames = dropped_frames.saturating_add(1);
+                continue;
+            }
+
+            let ts_100ns = (stream_started.elapsed().as_nanos() / 100) as i64;
+            let force_kf = control.force_keyframe.swap(false, Ordering::AcqRel)
+                || frame_id.is_multiple_of(active_fps.saturating_mul(2).max(30));
+
+            match encoder.encode_frame(&nv12_buf, ts_100ns, force_kf) {
+                Ok(pkts) => {
+                    for (bytes, is_kf) in pkts {
+                        frame_id = frame_id.wrapping_add(1);
+                        window_frames += 1;
+                        let ts_ms = stream_started.elapsed().as_millis() as u32;
+                        let raw_pkt = build_binary_frame_packet(
+                            &bytes,
+                            is_kf,
+                            encoder.kind,
+                            method,
+                            frame_id,
+                            ts_ms,
+                            config.width as u16,
+                            config.height as u16,
+                            last_fps_x10,
+                            target_br.min(u16::MAX as u32) as u16,
+                            dropped_frames,
+                        );
+                        if on_frame.send(InvokeResponseBody::Raw(raw_pkt)).is_err() {
+                            control.stop_flag.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+                Err(enc_err) => {
+                    dropped_frames = dropped_frames.saturating_add(1);
+                    crate::diagnostics::log_rust_event(
+                        "RUST-CAPTURE",
+                        "WARN",
+                        &format!("Encode error (dropped_frames={dropped_frames}): {enc_err}"),
+                    );
+                }
+            }
+
+            // Каждые 5 секунд фиксируем срез метрик захвата/энкодера в Чёрный ящик v2
+            let stats_elapsed = last_stats_at.elapsed();
+            if stats_elapsed >= Duration::from_secs(5) {
+                let secs = stats_elapsed.as_secs_f64().max(0.1);
+                let measured_fps = (window_frames as f64) / secs;
+                last_fps_x10 = (measured_fps * 10.0).round().clamp(0.0, 2400.0) as u16;
+                crate::diagnostics::log_rust_event(
+                    "RUST-CAPTURE",
+                    "INFO",
+                    &format!(
+                        "method={} encoder={} capture_fps={:.1} dropped_frames={} bitrate={}kbps res={}x{}",
+                        method.as_str(),
+                        encoder.kind.as_str(),
+                        measured_fps,
+                        dropped_frames,
+                        target_br,
+                        config.width,
+                        config.height
+                    ),
+                );
+                window_frames = 0;
+                last_stats_at = Instant::now();
+            }
+        }
+
+        crate::diagnostics::log_rust_event(
+            "RUST-CAPTURE",
+            "INFO",
+            &format!(
+                "Native Rust stream stopped: method={} encoder={} total_frames={} dropped_frames={}",
+                method.as_str(),
+                encoder.kind.as_str(),
+                frame_id,
+                dropped_frames
+            ),
+        );
+    }
+}
+
+#[cfg(windows)]
+pub fn start_native_screen_stream(
+    config: NativeStreamConfig,
+    on_frame: Channel<InvokeResponseBody>,
+) -> Result<NativeStreamStartInfo, String> {
+    win_stream::start(config, on_frame)
+}
+
+#[cfg(windows)]
+pub fn stop_native_screen_stream() -> bool {
+    win_stream::stop()
+}
+
+#[cfg(windows)]
+pub fn update_native_stream_config(bitrate_kbps: Option<u32>, fps: Option<u32>) -> bool {
+    win_stream::update_stream_config(bitrate_kbps, fps)
+}
+
+#[cfg(windows)]
+pub fn update_native_stream_network_feedback(feedback: NetworkFeedbackPayload) -> u32 {
+    win_stream::update_network_feedback(feedback)
+}
+
+#[cfg(windows)]
+pub fn force_native_stream_keyframe() -> bool {
+    win_stream::force_keyframe()
+}
+
+#[cfg(windows)]
+pub fn list_available_video_encoders() -> Vec<VideoEncoderInfo> {
+    win_stream::list_available_video_encoders()
+}
+
+#[cfg(not(windows))]
+pub fn start_native_screen_stream(
+    _config: NativeStreamConfig,
+    _on_frame: Channel<InvokeResponseBody>,
+) -> Result<NativeStreamStartInfo, String> {
+    Err("Нативный Rust-стриминг доступен только на Windows Desktop".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn stop_native_screen_stream() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn update_native_stream_config(_bitrate_kbps: Option<u32>, _fps: Option<u32>) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn update_native_stream_network_feedback(_feedback: NetworkFeedbackPayload) -> u32 {
+    0
+}
+
+#[cfg(not(windows))]
+pub fn force_native_stream_keyframe() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn list_available_video_encoders() -> Vec<VideoEncoderInfo> {
+    Vec::new()
+}

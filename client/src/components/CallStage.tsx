@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import {
-  ArrowLeft,
   Check,
   Copy,
   Eye,
@@ -24,17 +23,7 @@ import { audioEngine } from "../webrtc/audioEngine";
 import { StreamPlayer } from "./StreamPlayer";
 import { UserAvatar } from "./UserAvatar";
 
-interface CallStageProps {
-  mobileMode?: boolean;
-  onMobileBack?: () => void;
-  onMobileOpenChat?: () => void;
-}
-
-export function CallStage({
-  mobileMode = false,
-  onMobileBack,
-  onMobileOpenChat,
-}: CallStageProps = {}) {
+export function CallStage() {
   const profile = useAppStore((s) => s.profile);
   const friends = useAppStore((s) => s.friends);
   const connectionState = useAppStore((s) => s.connectionState);
@@ -198,64 +187,42 @@ export function CallStage({
 
   const gridColsClass = showStreamStage
     ? "flex gap-2.5 overflow-x-auto pb-1"
-    : mobileMode
-      ? "grid grid-cols-1 sm:grid-cols-2 gap-3 w-full"
-      : participants.length + pendingCallTargets.length <= 2
-        ? "grid grid-cols-2 gap-4 max-w-3xl mx-auto w-full"
-        : "grid grid-cols-2 lg:grid-cols-3 gap-4 max-w-5xl mx-auto w-full";
+    : participants.length + pendingCallTargets.length <= 2
+      ? "grid grid-cols-2 gap-4 max-w-3xl mx-auto w-full"
+      : "grid grid-cols-2 lg:grid-cols-3 gap-4 max-w-5xl mx-auto w-full";
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header
-        className={`flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] ${
-          mobileMode ? "safe-area-top min-h-[56px] px-3 py-2" : "h-14 px-5"
-        }`}
-      >
-        <div className="flex min-w-0 items-center gap-2 md:gap-3">
-          {mobileMode && onMobileBack && (
-            <button
-              type="button"
-              onClick={onMobileBack}
-              className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-zinc-100 active:bg-white/[0.1]"
-            >
-              <ArrowLeft className="h-4 w-4" />
-              <span>Назад</span>
-            </button>
-          )}
+      <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] px-5">
+        <div className="flex min-w-0 items-center gap-3">
           <span className="flex shrink-0 items-center gap-1.5 rounded-full bg-[#10b981]/15 px-2.5 py-1 text-xs font-medium text-[#10b981]">
             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#10b981]" />
-            {mobileMode ? formatCallDuration(callStartedAt, now) : "В звонке"}
+            В звонке
           </span>
-          {!mobileMode && (
-            <>
-              <span className="font-mono text-xs text-zinc-400">
-                {formatCallDuration(callStartedAt, now)}
-              </span>
-              <span className="text-xs text-zinc-500">
-                • {participants.length} / 6 участников
-              </span>
-            </>
-          )}
+          <span className="font-mono text-xs text-zinc-400">
+            {formatCallDuration(callStartedAt, now)}
+          </span>
+          <span className="text-xs text-zinc-500">
+            • {participants.length} / 6 участников
+          </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5 md:gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           {hasAnyStream && (
             <button
               type="button"
               onClick={() => setStreamViewerVisible(!streamViewerVisible)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 font-medium text-emerald-300 transition hover:bg-emerald-500/25 ${
-                mobileMode ? "min-h-[44px] px-2.5 text-xs" : "px-3 py-1.5 text-xs"
-              }`}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/25"
             >
               {streamViewerVisible ? (
                 <>
                   <EyeOff className="h-3.5 w-3.5" />
-                  {!mobileMode && "Скрыть стрим"}
+                  Скрыть стрим
                 </>
               ) : (
                 <>
                   <Eye className="h-3.5 w-3.5" />
-                  {!mobileMode && "Показать стрим"}
+                  Показать стрим
                 </>
               )}
             </button>
@@ -266,36 +233,30 @@ export function CallStage({
             onClick={() => setInviteModalOpen(true)}
             disabled={participants.length >= 6}
             title="Пригласить в звонок"
-            className={`inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] text-xs font-medium text-zinc-200 transition hover:bg-white/[0.07] disabled:opacity-40 ${
-              mobileMode ? "h-11 w-11" : "px-3 py-1.5"
-            }`}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.07] disabled:opacity-40"
           >
-            <UserPlus className="h-4 w-4 text-[#3b82f6] md:h-3.5 md:w-3.5" />
-            {!mobileMode && "Пригласить"}
+            <UserPlus className="h-3.5 w-3.5 text-[#3b82f6]" />
+            Пригласить
           </button>
 
           <button
             type="button"
             onClick={() => {
-              if (mobileMode && onMobileOpenChat) {
-                onMobileOpenChat();
-              } else if (chatOpen && activeChatChannel === "call") {
+              if (chatOpen && activeChatChannel === "call") {
                 setChatOpen(false);
               } else {
                 openCallChat();
               }
             }}
             title="Чат звонка"
-            className={`relative inline-flex items-center justify-center gap-1.5 rounded-lg border text-xs font-medium transition ${
-              mobileMode ? "h-11 min-w-[44px] px-2.5" : "px-3 py-1.5"
-            } ${
+            className={`relative inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
               chatOpen && activeChatChannel === "call"
                 ? "border-[#3b82f6]/40 bg-[#3b82f6]/15 text-blue-300"
                 : "border-white/[0.08] bg-white/[0.03] text-zinc-200 hover:bg-white/[0.07]"
             }`}
           >
-            <MessageSquare className="h-4 w-4 md:h-3.5 md:w-3.5" />
-            {!mobileMode && "Чат"}
+            <MessageSquare className="h-3.5 w-3.5" />
+            Чат
             {callUnread > 0 && (
               <span className="rounded-full bg-[#3b82f6] px-1.5 text-[10px] font-semibold text-white">
                 {callUnread}
@@ -305,11 +266,7 @@ export function CallStage({
         </div>
       </header>
 
-      <div
-        className={`flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto ${
-          mobileMode ? "p-3" : "p-5"
-        }`}
-      >
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
         {showStreamStage && <StreamPlayer />}
 
         {hasAnyStream && !streamViewerVisible && (

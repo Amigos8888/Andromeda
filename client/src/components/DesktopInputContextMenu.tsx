@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ClipboardPaste, Copy, Scissors } from "lucide-react";
 import { blackBox } from "../features/diagnostics/blackBox";
-import { isAndroidPlatform } from "../features/mobile/platform";
 import {
   hasDesktopClipboardContent,
   readClipboardText,
@@ -85,10 +84,8 @@ export function DesktopInputContextMenu() {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const checkSeqRef = useRef(0);
 
-  const isDesktop = !isAndroidPlatform();
-
   useEffect(() => {
-    if (!isDesktop || typeof document === "undefined") return;
+    if (typeof document === "undefined") return;
 
     const handleContextMenu = (e: MouseEvent) => {
       // Если конкретный компонент (например, поле ввода чата или пузырь сообщения)
@@ -163,7 +160,7 @@ export function DesktopInputContextMenu() {
     return () => {
       document.removeEventListener("contextmenu", handleContextMenu);
     };
-  }, [isDesktop]);
+  }, []);
 
   useEffect(() => {
     if (!menu) return;
@@ -194,7 +191,7 @@ export function DesktopInputContextMenu() {
     };
   }, [menu]);
 
-  if (!isDesktop || !menu || typeof document === "undefined") {
+  if (!menu || typeof document === "undefined") {
     return null;
   }
 

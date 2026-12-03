@@ -23,7 +23,7 @@ const RNNOISE_FRAME_SIZE = 480;
 const RNNOISE_TARGET_RATE = 48_000;
 const PCM16_SCALE = 32768;
 const INV_PCM16_SCALE = 1 / 32768;
-const RING_CAPACITY = 16384; // ~340 мс при 48 кГц — хватает для мобильного джиттер-буфера без аллокаций
+const RING_CAPACITY = 16384; // ~340 мс при 48 кГц — кольцевой буфер без аллокаций
 const RING_MASK = RING_CAPACITY - 1;
 
 interface WorkletControlMessage {
@@ -63,13 +63,13 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
   private outWrite = 0;
   private outCount = 0;
 
-  // Плавный кольцевой джиттер-буфер (на Android 60–100 мс исключает микропаузы и щелчки)
+  // Плавный кольцевой джиттер-буфер для сглаживания микропауз при ресемплинге
   private readonly targetJitterSamples: number;
   private readonly maxRingFill: number;
   private primed = false;
   private lastOutSample = 0;
 
-  // Fractional resampling state for non-48kHz audio contexts (e.g. 44.1kHz Android/Bluetooth/USB)
+  // Fractional resampling state for non-48kHz audio contexts (e.g. 44.1kHz Bluetooth/USB headsets)
   private readonly needsResample: boolean;
   private readonly upStep: number;
   private readonly downStep: number;

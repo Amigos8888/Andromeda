@@ -11,12 +11,6 @@ import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { StreamConfigModal } from "./components/StreamConfigModal";
 import { TitleBar } from "./components/TitleBar";
-import { MobileShell } from "./features/mobile/MobileShell";
-import {
-  isAndroidPlatform,
-  useHideDesktopOnlyFeatures,
-  useIsMobileViewport,
-} from "./features/mobile/platform";
 import { FriendProfileModal } from "./features/profile/FriendProfileModal";
 import { WhatsNewModal } from "./features/updater/WhatsNewModal";
 import { useAppStore } from "./store/useAppStore";
@@ -39,12 +33,9 @@ export function App() {
   const updateDownloadedBytes = useAppStore((s) => s.updateDownloadedBytes);
   const updateTotalBytes = useAppStore((s) => s.updateTotalBytes);
   const updateError = useAppStore((s) => s.updateError);
-  const androidUpdateRelease = useAppStore((s) => s.androidUpdateRelease);
-  const androidUpdateProgress = useAppStore((s) => s.androidUpdateProgress);
   const updateModalOpen = useAppStore((s) => s.updateModalOpen);
   const dismissUpdateModal = useAppStore((s) => s.dismissUpdateModal);
   const installAvailableUpdate = useAppStore((s) => s.installAvailableUpdate);
-  const installAndroidUpdate = useAppStore((s) => s.installAndroidUpdate);
   const initializeApp = useAppStore((s) => s.initializeApp);
   const dismissToast = useAppStore((s) => s.dismissToast);
   const openFriendProfile = useAppStore((s) => s.openFriendProfile);
@@ -52,9 +43,6 @@ export function App() {
   const startCall = useAppStore((s) => s.startCall);
   const inviteToCall = useAppStore((s) => s.inviteToCall);
   const pushToast = useAppStore((s) => s.pushToast);
-  const isAndroid = isAndroidPlatform();
-  const isMobileViewport = useIsMobileViewport();
-  const hideDesktopOnly = useHideDesktopOnlyFeatures();
 
   const inspectedFriend = profileModalFriendId
     ? friends.find(
@@ -69,9 +57,9 @@ export function App() {
   }, [initializeApp]);
 
   return (
-    <div className="flex h-screen supports-[height:100dvh]:h-[100dvh] w-screen flex-col overflow-hidden bg-[#0d0f12] text-zinc-100">
-      {/* Верхняя кастомная шапка окна с _ □ × (только на ПК >= 768px) */}
-      {!isMobileViewport && <TitleBar />}
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0d0f12] text-zinc-100">
+      {/* Верхняя кастомная шапка окна с _ □ × */}
+      <TitleBar />
 
       {!profile ? (
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
@@ -83,28 +71,21 @@ export function App() {
         </div>
       ) : (
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
-          {isMobileViewport ? (
-            /* Мобильная раскладка (< 768px): нижние вкладки и полноэкранный чат/звонок */
-            <MobileShell />
-          ) : (
-            <>
-              {/* Левая панель 240px (неизменная десктопная вёрстка >= 768px) */}
-              <Sidebar />
+          {/* Левая панель 240px */}
+          <Sidebar />
 
-              {/* Центральная зона + сворачиваемый чат + нижний док (только в активном звонке) */}
-              <div className="flex min-w-0 flex-1 flex-col">
-                <div className="flex min-h-0 flex-1 overflow-hidden">
-                  <CallStage />
-                  <ChatPanel />
-                </div>
-                {activeRoomId && <ControlDock />}
-              </div>
-            </>
-          )}
+          {/* Центральная зона + сворачиваемый чат + нижний док (только в активном звонке) */}
+          <div className="flex min-w-0 flex-1 flex-col">
+            <div className="flex min-h-0 flex-1 overflow-hidden">
+              <CallStage />
+              <ChatPanel />
+            </div>
+            {activeRoomId && <ControlDock />}
+          </div>
 
           {/* Модальные окна */}
           <IncomingCallModal />
-          {!hideDesktopOnly && <StreamConfigModal />}
+          <StreamConfigModal />
           <InviteModal />
           <SettingsModal />
           <LogoutConfirmModal />
@@ -128,11 +109,7 @@ export function App() {
           {toasts.length > 0 && (
             <div
               className={`pointer-events-none fixed z-50 flex flex-col gap-2 ${
-                isMobileViewport
-                  ? "left-3 right-3 top-3 safe-area-top items-stretch"
-                  : activeRoomId
-                    ? "bottom-20 right-5"
-                    : "bottom-5 right-5"
+                activeRoomId ? "bottom-20 right-5" : "bottom-5 right-5"
               }`}
             >
               {toasts.map((t) => (
@@ -155,8 +132,9 @@ export function App() {
           )}
         </div>
       )}
-      {/* Глобальное модальное окно мгновенных обновлений (ПК и Android — открывается сразу при app:update_available) */}
-      {!isAndroid && (availableUpdate || updateDownloadUrl) && updateVersion && (
+
+      {/* Глобальное модальное окно обновлений Windows Desktop */}
+      {(availableUpdate || updateDownloadUrl) && updateVersion && (
         <WhatsNewModal
           open={updateModalOpen}
           currentVersion={appVersion}
@@ -177,36 +155,6 @@ export function App() {
           error={updateError}
           actionLabel={availableUpdate ? "Установить сейчас" : "Скачать обновление"}
           onInstallNow={() => void installAvailableUpdate()}
-          onClose={dismissUpdateModal}
-        />
-      )}
-
-      {isAndroid && androidUpdateRelease && (
-        <WhatsNewModal
-          open={updateModalOpen}
-          currentVersion={appVersion}
-          targetVersion={androidUpdateRelease.version}
-          notes={androidUpdateRelease.notes}
-          sizeBytes={androidUpdateRelease.apkSizeBytes}
-          phase={
-            androidUpdateProgress?.phase === "downloading"
-              ? "downloading"
-              : androidUpdateProgress?.phase === "installing"
-                ? "installing"
-                : androidUpdateProgress?.phase === "error" ||
-                    androidUpdateProgress?.phase === "permission_required"
-                  ? "error"
-                  : "idle"
-          }
-          progressPercent={androidUpdateProgress?.percent ?? 0}
-          downloadedBytes={androidUpdateProgress?.downloadedBytes ?? 0}
-          totalBytes={
-            androidUpdateProgress?.totalBytes ||
-            androidUpdateRelease.apkSizeBytes
-          }
-          error={androidUpdateProgress?.error ?? null}
-          actionLabel="Установить сейчас"
-          onInstallNow={installAndroidUpdate}
           onClose={dismissUpdateModal}
         />
       )}

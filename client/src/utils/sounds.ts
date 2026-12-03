@@ -1,22 +1,13 @@
 import { blackBox } from "../features/diagnostics/blackBox";
-import {
-  hasNativeAndroidBridge,
-  playAndroidNativeSound,
-  startAndroidNativeLoop,
-  stopAndroidNativeLoop,
-  type AndroidNativeSoundKind,
-} from "../features/mobile/androidBridge";
 
 interface SinkableAudioContext extends AudioContext {
   setSinkId?: (sinkId: string) => Promise<void>;
 }
 
 /**
- * Полномасштабный синтезатор звуковых уведомлений Andromeda (Full-Scale 0 dBFS + защитный лимитер).
- * - Windows: Web Audio API с мастер-лимитером DynamicsCompressorNode и привязкой setSinkId
- *   напрямую к системному микшеру Windows и выбранному устройству вывода без искусственного занижения.
- * - Android: нативный AudioTrack (AndromedaSoundPlayer.kt) с жёсткой привязкой каждого типа звука
- *   к аппаратному аудиопотоку (USAGE_MEDIA / USAGE_NOTIFICATION / USAGE_NOTIFICATION_RINGTONE / USAGE_VOICE_COMMUNICATION).
+ * Полномасштабный синтезатор звуковых уведомлений Andromeda для Windows (Full-Scale 0 dBFS + защитный лимитер).
+ * Web Audio API с мастер-лимитером DynamicsCompressorNode и привязкой setSinkId
+ * напрямую к системному микшеру Windows и выбранному устройству вывода без искусственного занижения.
  */
 class SoundSynthesizer {
   private ctx: SinkableAudioContext | null = null;
@@ -27,12 +18,11 @@ class SoundSynthesizer {
   private dialtoneTimer: number | null = null;
   private dialtoneMasterGain: GainNode | null = null;
   private deafened = false;
-  private inCall = false;
   private uiVolume = 100; // 0..100 (%)
   private uiMuted = false;
 
-  public setInCall(inCall: boolean): void {
-    this.inCall = inCall;
+  public setInCall(_inCall: boolean): void {
+    // Зарезервировано для состояния звонка на Windows Desktop
   }
 
   public setDeafened(deafened: boolean): void {
@@ -171,17 +161,10 @@ class SoundSynthesizer {
     return ctx.state === "running";
   }
 
-  private tryAndroidNativeOneShot(kind: AndroidNativeSoundKind): boolean {
-    if (!hasNativeAndroidBridge()) return false;
-    if (this.deafened || this.uiMuted || this.uiVolume <= 0) return true;
-    return playAndroidNativeSound(kind, this.uiVolume, this.inCall);
-  }
-
   /**
    * Двойной восходящий тон (в стиле Discord «Go Live») при запуске трансляции экрана.
    */
   public playStreamStarted(): void {
-    if (this.tryAndroidNativeOneShot("stream_started")) return;
     this.playTone(523.25, 0.13, {
       endFreq: 554.37,
       volume: 0.76,
@@ -207,33 +190,28 @@ class SoundSynthesizer {
     if (this.deafened || this.uiMuted || this.uiVolume <= 0) {
       return false;
     }
-    if (this.tryAndroidNativeOneShot("test")) return true;
     this.playStreamStarted();
     return true;
   }
 
   public playFriendOnline(): void {
-    if (this.tryAndroidNativeOneShot("friend_online")) return;
     this.playTone(587.33, 0.12, { volume: 0.62, type: "triangle" });
     this.playTone(880, 0.16, { delaySec: 0.09, volume: 0.64, type: "triangle" });
   }
 
   public playPeerJoined(): void {
-    if (this.tryAndroidNativeOneShot("peer_joined")) return;
     this.playTone(523.25, 0.11, { volume: 0.74, type: "sine" });
     this.playTone(659.25, 0.11, { delaySec: 0.08, volume: 0.76, type: "sine" });
     this.playTone(783.99, 0.16, { delaySec: 0.16, volume: 0.8, type: "sine" });
   }
 
   public playPeerLeft(): void {
-    if (this.tryAndroidNativeOneShot("peer_left")) return;
     this.playTone(659.25, 0.1, { volume: 0.72, type: "sine" });
     this.playTone(440, 0.16, { delaySec: 0.09, volume: 0.74, type: "sine" });
   }
 
   public playMessageReceived(): boolean {
     if (this.deafened || this.uiMuted || this.uiVolume <= 0) return false;
-    if (this.tryAndroidNativeOneShot("msg_received")) return true;
     const ok1 = this.playTone(740, 0.09, { volume: 0.82, type: "sine" });
     const ok2 = this.playTone(987.77, 0.11, {
       delaySec: 0.065,
@@ -244,7 +222,6 @@ class SoundSynthesizer {
   }
 
   public playMuteToggle(isMuted: boolean): void {
-    if (this.tryAndroidNativeOneShot(isMuted ? "mute_on" : "mute_off")) return;
     if (isMuted) {
       this.playTone(360, 0.08, { endFreq: 250, volume: 0.72, type: "triangle" });
     } else {
@@ -253,17 +230,12 @@ class SoundSynthesizer {
   }
 
   public playPttClick(pressed: boolean): void {
-    if (this.tryAndroidNativeOneShot(pressed ? "ptt_on" : "ptt_off")) return;
     this.playTone(pressed ? 620 : 410, 0.04, { volume: 0.56, type: "sine" });
   }
 
   public startRingtone(): void {
     this.stopRingtone();
     if (this.deafened || this.uiMuted || this.uiVolume <= 0) return;
-
-    if (hasNativeAndroidBridge() && startAndroidNativeLoop("ringtone", this.uiVolume)) {
-      return;
-    }
 
     const playPattern = () => {
       if (this.deafened || this.uiMuted || this.uiVolume <= 0) return;
@@ -286,9 +258,6 @@ class SoundSynthesizer {
   }
 
   public stopRingtone(): void {
-    if (hasNativeAndroidBridge()) {
-      stopAndroidNativeLoop("ringtone");
-    }
     if (this.ringtoneTimer !== null) {
       window.clearInterval(this.ringtoneTimer);
       this.ringtoneTimer = null;
@@ -310,10 +279,6 @@ class SoundSynthesizer {
     this.stopDialtone();
     if (this.deafened || this.uiMuted || this.uiVolume <= 0) return;
 
-    if (hasNativeAndroidBridge() && startAndroidNativeLoop("dialtone", this.uiVolume)) {
-      return;
-    }
-
     const playBeep = () => {
       if (this.deafened || this.uiMuted || this.uiVolume <= 0) return;
       const out = this.ensureOutputBus();
@@ -333,9 +298,6 @@ class SoundSynthesizer {
   }
 
   public stopDialtone(): void {
-    if (hasNativeAndroidBridge()) {
-      stopAndroidNativeLoop("dialtone");
-    }
     if (this.dialtoneTimer !== null) {
       window.clearInterval(this.dialtoneTimer);
       this.dialtoneTimer = null;

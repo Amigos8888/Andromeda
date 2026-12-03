@@ -7,11 +7,9 @@ build/
 .vite/
 *.local
 
-# Сборки Rust / Tauri / Android
+# Сборки Rust / Tauri
 target/
 client/src-tauri/gen/
-.gradle/
-.kotlin/
 *.pdb
 
 # Приватные ключи подписи OTA и локальные секреты (НИКОГДА не коммитить!)

@@ -1,34 +1,27 @@
-#[cfg(not(target_os = "android"))]
 use serde::Serialize;
-#[cfg(not(target_os = "android"))]
 use std::sync::{Mutex, OnceLock};
-#[cfg(not(target_os = "android"))]
 use tauri::{AppHandle, Emitter};
 
-#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GameActivityPayload {
     game: Option<String>,
 }
 
-#[cfg(not(target_os = "android"))]
 static CURRENT_GAME: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 static STICKY_FOREGROUND_GAME: OnceLock<Mutex<Option<(u32, String, String)>>> = OnceLock::new();
 
-#[cfg(not(target_os = "android"))]
 fn current_game_cell() -> &'static Mutex<Option<String>> {
     CURRENT_GAME.get_or_init(|| Mutex::new(None))
 }
 
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 fn sticky_foreground_cell() -> &'static Mutex<Option<(u32, String, String)>> {
     STICKY_FOREGROUND_GAME.get_or_init(|| Mutex::new(None))
 }
 
-/// Возвращает название текущей запущенной игры на Windows (на Android всегда None).
-#[cfg(not(target_os = "android"))]
+/// Возвращает название текущей запущенной игры на Windows.
 pub fn get_current_game() -> Option<String> {
     current_game_cell()
         .lock()
@@ -36,12 +29,7 @@ pub fn get_current_game() -> Option<String> {
         .and_then(|guard| guard.clone())
 }
 
-#[cfg(target_os = "android")]
-pub fn get_current_game() -> Option<String> {
-    None
-}
-
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 fn refresh_and_emit_now(app: &AppHandle) {
     let detected = win_detector::detect_running_game();
     let changed = if let Ok(mut guard) = current_game_cell().lock() {
@@ -62,8 +50,8 @@ fn refresh_and_emit_now(app: &AppHandle) {
     }
 }
 
-/// Запускает лёгкий фоновый мониторинг любых запущенных игр раз в 10 секунд (только Windows).
-#[cfg(all(windows, not(target_os = "android")))]
+/// Запускает лёгкий фоновый мониторинг любых запущенных игр раз в 10 секунд (Windows).
+#[cfg(windows)]
 pub fn start_game_activity_monitor(app_handle: AppHandle) {
     let spawn_res = std::thread::Builder::new()
         .name("andromeda-game-activity".into())
@@ -77,10 +65,10 @@ pub fn start_game_activity_monitor(app_handle: AppHandle) {
     }
 }
 
-#[cfg(all(not(windows), not(target_os = "android")))]
+#[cfg(not(windows))]
 pub fn start_game_activity_monitor(_app_handle: AppHandle) {}
 
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 mod win_detector {
     use super::sticky_foreground_cell;
     use std::collections::HashMap;

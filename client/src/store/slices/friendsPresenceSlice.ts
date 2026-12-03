@@ -16,8 +16,6 @@ import {
   type QueuedFriendAction,
   type ResolvedUserProfile,
 } from "../../features/friends/friendProtocol";
-import { showAndroidMessageNotification } from "../../features/mobile/androidBridge";
-import { isAndroidPlatform } from "../../features/mobile/platform";
 import { nostrSignaling } from "../../services/nostrSignaling";
 import { showSystemNotification } from "../../services/tauriBridge";
 import type { FriendEntry } from "../../types/app";
@@ -491,6 +489,11 @@ function dispatchLocalFriendAction(params: {
     nostrSignaling.publishContactsList(nextFriends);
   }
 
+  blackBox.logFriends(
+    sentNow ? "INFO" : "WARN",
+    `Friend action "${action}" -> ${cleanTarget.userId} (lamport=${nextLamport}, delivery=${sentNow ? "sent" : "queued_offline"})`
+  );
+
   return { ok: true, offlineQueued: !sentNow, payload };
 }
 
@@ -519,6 +522,10 @@ export function handleIncomingFriendRelationEdge(
     if (!shouldReplaceEdge(prevEdges.myEdge, edge)) return;
   } else {
     if (!shouldReplaceEdge(prevEdges.peerEdge, edge)) return;
+    blackBox.logFriends(
+      "INFO",
+      `Incoming friend action "${edge.action}" from ${edge.peer.userId} (lamport=${edge.lamport})`
+    );
   }
 
   const existingFriend = findFriendByPubkeyOrId(
@@ -629,17 +636,7 @@ export function handleIncomingFriendRelationEdge(
         `Новая заявка в друзья от ${peerSnap.nickname} (${peerSnap.userId})`,
         "info"
       );
-      if (isAndroidPlatform()) {
-        showAndroidMessageNotification({
-          peerId: peerSnap.userId,
-          senderName: peerSnap.nickname,
-          bodyText: "Хочет добавить вас в друзья",
-          playSound:
-            st.selfStatus !== "dnd" &&
-            !st.audioSettings.uiSoundsMuted &&
-            st.audioSettings.uiSoundsVolume > 0,
-        });
-      } else if (st.mainWindowObscured) {
+      if (st.mainWindowObscured) {
         void showSystemNotification({
           title: `Заявка в друзья · ${peerSnap.nickname}`,
           body: `${peerSnap.userId} хочет добавить вас в друзья`,
@@ -1171,6 +1168,12 @@ export const createFriendsPresenceSlice: AppSliceCreator<
     }
 
     const lookup = await nostrSignaling.lookupUserProfile(rawQuery);
+    blackBox.logFriends(
+      lookup.status === "offline" ? "WARN" : "INFO",
+      `Callsign search "${rawQuery.trim().slice(0, 48)}" -> status=${lookup.status}${
+        lookup.status === "found" ? ` (${lookup.profile.userId})` : ""
+      }`
+    );
 
     if (lookup.status === "offline") {
       // В офлайне проверяем только уже подтверждённые локальные записи (без создания призраков)

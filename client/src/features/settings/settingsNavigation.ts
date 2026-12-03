@@ -23,7 +23,6 @@ export interface SettingsNavItem {
   label: string;
   shortLabel: string;
   icon: LucideIcon;
-  desktopOnly?: boolean;
 }
 
 export interface SettingsNavCategory {
@@ -33,8 +32,7 @@ export interface SettingsNavCategory {
 }
 
 /**
- * Единая структура навигации настроек Andromeda в стиле Discord (4 категории).
- * Используется в десктопном окне `SettingsModal.tsx` и мобильном экране `MobileProfileView.tsx`.
+ * Единая структура навигации настроек Andromeda (4 категории, Windows Desktop).
  */
 export const SETTINGS_NAV_CATEGORIES: readonly SettingsNavCategory[] = [
   {
@@ -70,7 +68,6 @@ export const SETTINGS_NAV_CATEGORIES: readonly SettingsNavCategory[] = [
         label: "Игровой оверлей",
         shortLabel: "Оверлей",
         icon: Gamepad2,
-        desktopOnly: true,
       },
     ],
   },
@@ -106,13 +103,11 @@ export const SETTINGS_NAV_CATEGORIES: readonly SettingsNavCategory[] = [
   },
 ];
 
-export function getVisibleSettingsCategories(
-  hideDesktopOnly: boolean
-): SettingsNavCategory[] {
+export function getVisibleSettingsCategories(): SettingsNavCategory[] {
   return SETTINGS_NAV_CATEGORIES.map((category) => ({
     ...category,
-    items: category.items.filter((item) => !hideDesktopOnly || !item.desktopOnly),
-  })).filter((category) => category.items.length > 0);
+    items: [...category.items],
+  }));
 }
 
 export function findSettingsNavItem(

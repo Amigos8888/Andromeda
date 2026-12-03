@@ -74,7 +74,7 @@ export const createScreenStreamSlice: AppSliceCreator<ScreenStreamSlice> = (
     const safeConfig = sanitizeStreamConfig(config);
     get().setStreamConfig(safeConfig);
     try {
-      const { stream, audioFallback } =
+      const { stream, audioFallback, encoderName } =
         await meshManager.startScreenShare(safeConfig);
       void setScreenSharePriority(true);
       set({
@@ -88,28 +88,23 @@ export const createScreenStreamSlice: AppSliceCreator<ScreenStreamSlice> = (
 
       if (audioFallback) {
         get().pushToast(
-          "Системный звук недоступен для выбранного окна/устройства — стрим запущен без звука",
+          `Стрим запущен (${encoderName}), системный звук недоступен для выбранного источника`,
           "info"
         );
       } else {
         get().pushToast(
-          `Стрим запущен: ${getResolutionLabel(safeConfig.resolution)} @ ${safeConfig.fps} FPS (${safeConfig.bitrateMbps} Мбит/с)`,
+          `Стрим запущен (${encoderName}): ${getResolutionLabel(safeConfig.resolution)} @ ${safeConfig.fps} FPS (${safeConfig.bitrateMbps} Мбит/с)`,
           "success"
         );
       }
     } catch (err) {
       void setScreenSharePriority(false);
-      const msg =
-        err instanceof Error && err.name === "NotAllowedError"
-          ? "Выбор окна отменен"
-          : "Не удалось запустить захват экрана";
-      if (!(err instanceof Error && err.name === "NotAllowedError")) {
-        blackBox.logError(
-          "SCREEN_SHARE_START_ERROR",
-          err instanceof Error ? err.message : String(err)
-        );
-      }
-      get().pushToast(msg, "info");
+      const errText = err instanceof Error ? err.message : String(err);
+      blackBox.logRustCapture("ERROR", `Failed to start stream: ${errText}`);
+      get().pushToast(
+        errText || "Не удалось запустить нативный захват экрана",
+        "error"
+      );
     } finally {
       screenShareStartInFlight = false;
     }

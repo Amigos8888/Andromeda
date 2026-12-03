@@ -1,10 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
-import {
-  flushAndroidNativeDiagnostics,
-  openAndroidExternalUrl,
-} from "../features/mobile/androidBridge";
-import { isAndroidPlatform } from "../features/mobile/platform";
 import type {
   CaptureSourcesResponse,
   GameOverlayPayload,
@@ -460,12 +455,20 @@ export interface SystemAudioStartInfo {
   channels: number;
   sourceSampleRate: number;
   sourceChannels: number;
+  mode: string;
+  selfPid: number;
+  targetPid: number | null;
+  selfPidExcluded: boolean;
 }
 
-export async function startSystemAudioLoopback(): Promise<SystemAudioStartInfo | null> {
-  if (!isTauriRuntime() || isAndroidPlatform()) return null;
+export async function startSystemAudioLoopback(
+  targetPid?: number | null
+): Promise<SystemAudioStartInfo | null> {
+  if (!isTauriRuntime()) return null;
   try {
-    return await invoke<SystemAudioStartInfo>("start_system_audio_loopback");
+    return await invoke<SystemAudioStartInfo>("start_system_audio_loopback", {
+      targetPid: targetPid ?? null,
+    });
   } catch (err) {
     console.warn("[SystemAudio] WASAPI loopback start failed:", err);
     return null;
@@ -473,7 +476,7 @@ export async function startSystemAudioLoopback(): Promise<SystemAudioStartInfo |
 }
 
 export async function stopSystemAudioLoopback(): Promise<boolean> {
-  if (!isTauriRuntime() || isAndroidPlatform()) return false;
+  if (!isTauriRuntime()) return false;
   try {
     return await invoke<boolean>("stop_system_audio_loopback");
   } catch (err) {
@@ -485,7 +488,7 @@ export async function stopSystemAudioLoopback(): Promise<boolean> {
 export async function onSystemAudioPcm(
   handler: (payload: SystemAudioPcmEvent) => void
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime() || isAndroidPlatform()) return () => {};
+  if (!isTauriRuntime()) return () => {};
   return listen<SystemAudioPcmEvent>("system-audio-pcm", (event) =>
     handler(event.payload)
   );
@@ -505,29 +508,28 @@ export interface DesktopClipboardContent {
 }
 
 export async function checkDesktopClipboard(): Promise<ClipboardAvailability | null> {
-  if (!isTauriRuntime() || isAndroidPlatform()) return null;
+  if (!isTauriRuntime()) return null;
   return invoke<ClipboardAvailability>("check_desktop_clipboard");
 }
 
 export async function readDesktopClipboard(options?: {
   textOnly?: boolean;
 }): Promise<DesktopClipboardContent | null> {
-  if (!isTauriRuntime() || isAndroidPlatform()) return null;
+  if (!isTauriRuntime()) return null;
   return invoke<DesktopClipboardContent>("read_desktop_clipboard", {
     textOnly: Boolean(options?.textOnly),
   });
 }
 
 export async function writeDesktopClipboardText(text: string): Promise<void> {
-  if (!isTauriRuntime() || isAndroidPlatform()) {
-    throw new Error("Native desktop clipboard write is unavailable on this platform");
+  if (!isTauriRuntime()) {
+    throw new Error("Native desktop clipboard write is unavailable in browser mode");
   }
   await invoke("write_desktop_clipboard_text", { text });
 }
 
 /**
- * Открывает внешнюю HTTP(S)-ссылку в системном браузере по умолчанию
- * (Windows ShellExecuteW / Android ACTION_VIEW / web window.open).
+ * Открывает внешнюю HTTP(S)-ссылку в системном браузере Windows (ShellExecuteW / window.open).
  */
 export async function openExternalUrl(rawUrl: string): Promise<boolean> {
   const trimmed = rawUrl.trim();
@@ -538,10 +540,6 @@ export async function openExternalUrl(rawUrl: string): Promise<boolean> {
     !/^https?:\/\//i.test(trimmed)
   ) {
     return false;
-  }
-
-  if (isAndroidPlatform() && openAndroidExternalUrl(trimmed)) {
-    return true;
   }
 
   let nativeErr: unknown = null;
@@ -680,8 +678,6 @@ export interface NativeResolvedLatestRelease {
   version: string;
   notes?: string | null;
   desktopUrl: string;
-  apkUrl: string;
-  apkSizeBytes: number;
   releaseUrl: string;
   source: string;
 }
@@ -689,7 +685,7 @@ export interface NativeResolvedLatestRelease {
 export interface AppUpdateAvailableEvent {
   version: string;
   notes?: string | null;
-  source: "websocket" | "backend_poller" | "android_poller";
+  source: "websocket" | "backend_poller";
 }
 
 export async function getBuildRuntimeInfo(): Promise<BuildRuntimeInfo | null> {
@@ -704,19 +700,19 @@ export async function getBuildRuntimeInfo(): Promise<BuildRuntimeInfo | null> {
 }
 
 export async function checkUpdateNoCache(): Promise<NativeUpdateCheckMetadata | null> {
-  if (!isTauriRuntime() || isAndroidPlatform()) return null;
+  if (!isTauriRuntime()) return null;
   return invoke<NativeUpdateCheckMetadata | null>("check_update_nocache");
 }
 
 export async function resolveLatestGithubRelease(): Promise<NativeResolvedLatestRelease | null> {
-  if (!isTauriRuntime() || isAndroidPlatform()) return null;
+  if (!isTauriRuntime()) return null;
   return invoke<NativeResolvedLatestRelease>("resolve_latest_github_release");
 }
 
 export async function onAppUpdateAvailable(
   handler: (payload: AppUpdateAvailableEvent) => void
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime() || isAndroidPlatform()) return () => {};
+  if (!isTauriRuntime()) return () => {};
   return listen<AppUpdateAvailableEvent>("app:update_available", (event) =>
     handler(event.payload)
   );
@@ -733,14 +729,167 @@ export async function appendDiagnosticEvent(
   }
 }
 
-export async function exportBlackBoxZip(label?: string): Promise<string> {
+export async function appendBlackBoxLog(
+  tag: string,
+  level: "INFO" | "WARN" | "ERROR",
+  message: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("append_black_box_log", { tag, level, message });
+  } catch {
+    // Избегаем рекурсивного логирования ошибок самой диагностики
+  }
+}
+
+export async function getBlackBoxReport(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string>("get_black_box_report");
+  } catch {
+    return null;
+  }
+}
+
+export async function exportBlackBoxTxt(
+  frontendReport?: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      "Сохранение отчёта чёрного ящика (.txt) доступно в приложении Andromeda"
+    );
+  }
+  return invoke<string>("export_black_box_txt", {
+    frontendReport: frontendReport ?? null,
+  });
+}
+
+export async function exportBlackBoxZip(
+  label?: string,
+  frontendReport?: string
+): Promise<string> {
   if (!isTauriRuntime()) {
     throw new Error("Экспорт чёрного ящика доступен только в приложении Andromeda");
   }
-  if (isAndroidPlatform()) {
-    flushAndroidNativeDiagnostics();
-  }
   return invoke<string>("export_black_box_zip", {
     label: label ?? null,
+    frontendReport: frontendReport ?? null,
   });
+}
+
+export interface NativeStreamConfigPayload {
+  sourceKind: "monitor" | "window";
+  hwnd: number | null;
+  hmonitor: number | null;
+  monitorId: string | null;
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+  encoderPreference: string;
+}
+
+export interface NativeStreamStartInfo {
+  captureMethod: string;
+  encoderName: string;
+  encoderFriendlyName: string;
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+}
+
+export interface VideoEncoderInfo {
+  id: string;
+  friendlyName: string;
+  hardware: boolean;
+}
+
+export interface NativeNetworkFeedback {
+  rttMs: number;
+  packetLossPct: number;
+  bufferedBytes: number;
+  isRelay: boolean;
+}
+
+export async function startNativeScreenStream(
+  config: NativeStreamConfigPayload,
+  onBinaryPacket: (raw: ArrayBuffer) => void
+): Promise<NativeStreamStartInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("Нативный Rust-стриминг доступен только в Windows-приложении Andromeda");
+  }
+  const channel = new Channel<ArrayBuffer | number[]>();
+  channel.onmessage = (payload) => {
+    if (payload instanceof ArrayBuffer) {
+      onBinaryPacket(payload);
+    } else if (ArrayBuffer.isView(payload)) {
+      const view = payload as ArrayBufferView;
+      const copy = new Uint8Array(view.byteLength);
+      copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+      onBinaryPacket(copy.buffer);
+    } else if (Array.isArray(payload)) {
+      onBinaryPacket(new Uint8Array(payload).buffer);
+    }
+  };
+  return invoke<NativeStreamStartInfo>("start_native_screen_stream", {
+    config,
+    onFrame: channel,
+  });
+}
+
+export async function stopNativeScreenStream(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("stop_native_screen_stream");
+  } catch (err) {
+    reportBridgeError("tauri_stop_native_screen_stream", err);
+    return false;
+  }
+}
+
+export async function updateNativeStreamConfig(
+  bitrateKbps?: number,
+  fps?: number
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("update_native_stream_config", {
+      bitrateKbps: bitrateKbps ?? null,
+      fps: fps ?? null,
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function updateNativeStreamNetworkFeedback(
+  feedback: NativeNetworkFeedback
+): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  try {
+    return await invoke<number>("update_native_stream_network_feedback", {
+      feedback,
+    });
+  } catch {
+    return 0;
+  }
+}
+
+export async function forceNativeStreamKeyframe(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("force_native_stream_keyframe");
+  } catch {
+    return false;
+  }
+}
+
+export async function listAvailableVideoEncoders(): Promise<VideoEncoderInfo[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<VideoEncoderInfo[]>("list_available_video_encoders");
+  } catch {
+    return [];
+  }
 }

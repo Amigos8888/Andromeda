@@ -9,11 +9,6 @@ import {
   VolumeX,
 } from "lucide-react";
 import { blackBox } from "../features/diagnostics/blackBox";
-import { setAndroidScreenOrientation } from "../features/mobile/androidBridge";
-import {
-  isAndroidPlatform,
-  useIsMobileViewport,
-} from "../features/mobile/platform";
 import { useAppStore } from "../store/useAppStore";
 import type { StreamTelemetry } from "../types/app";
 import { audioEngine } from "../webrtc/audioEngine";
@@ -32,17 +27,9 @@ export function StreamPlayer() {
   const updateLiveStreamConfig = useAppStore((s) => s.updateLiveStreamConfig);
   const setStreamVolume = useAppStore((s) => s.setStreamVolume);
 
-  const isAndroid = isAndroidPlatform();
-  const isMobileViewport = useIsMobileViewport();
-  const isMobileDevice = isAndroid || isMobileViewport;
-
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
-  const [isMobileOverlayFullscreen, setIsMobileOverlayFullscreen] =
-    useState(false);
-  const [isPhoneLandscape, setIsPhoneLandscape] = useState(false);
-  const [controlsVisible, setControlsVisible] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPip, setIsPip] = useState(false);
   const [telemetry, setTelemetry] = useState<StreamTelemetry | null>(null);
 
@@ -60,37 +47,6 @@ export function StreamPlayer() {
   const activeStream = isLocal
     ? localScreenStream
     : activeRemote?.stream ?? null;
-
-  // Отслеживаем физический поворот телефона в горизонтальный режим:
-  // при повороте смартфона с активным стримом автоматически разворачиваем видео на весь экран (100dvh)
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const updateOrientation = () => {
-      const isShortLandscape =
-        (isAndroid || window.innerHeight < 560) &&
-        window.innerWidth > window.innerHeight;
-      setIsPhoneLandscape(isShortLandscape);
-    };
-    updateOrientation();
-    window.addEventListener("resize", updateOrientation);
-    window.addEventListener("orientationchange", updateOrientation);
-    return () => {
-      window.removeEventListener("resize", updateOrientation);
-      window.removeEventListener("orientationchange", updateOrientation);
-    };
-  }, [isAndroid]);
-
-  const isFullscreen =
-    isNativeFullscreen || isMobileOverlayFullscreen || isPhoneLandscape;
-
-  // При размонтировании плеера всегда возвращаем свободную ориентацию экрана на Android
-  useEffect(() => {
-    return () => {
-      if (isAndroid) {
-        setAndroidScreenOrientation("unspecified");
-      }
-    };
-  }, [isAndroid]);
 
   useEffect(() => {
     const videoEl = videoRef.current;
@@ -161,7 +117,7 @@ export function StreamPlayer() {
 
   useEffect(() => {
     const onFsChange = () => {
-      setIsNativeFullscreen(Boolean(document.fullscreenElement));
+      setIsFullscreen(Boolean(document.fullscreenElement));
       // Фикс зелёного кадра при входе/выходе из Fullscreen в WebView2
       const videoEl = videoRef.current;
       if (videoEl && videoEl.srcObject) {
@@ -188,21 +144,6 @@ export function StreamPlayer() {
   }
 
   const toggleFullscreen = async () => {
-    if (isMobileDevice) {
-      const nextFs = !(isMobileOverlayFullscreen || isPhoneLandscape);
-      setIsMobileOverlayFullscreen(nextFs);
-      setControlsVisible(true);
-      if (isAndroid) {
-        setAndroidScreenOrientation(nextFs ? "landscape" : "unspecified");
-      }
-      if (!nextFs && document.fullscreenElement) {
-        await document.exitFullscreen().catch((err) => {
-          blackBox.logUiActionError("stream_player_exit_fullscreen_mobile", err);
-        });
-      }
-      return;
-    }
-
     const el = containerRef.current;
     if (!el) return;
     try {
@@ -240,10 +181,6 @@ export function StreamPlayer() {
     ...(localScreenStream ? [{ id: "__self__", label: "Ваш экран" }] : []),
   ];
 
-  const useFixedViewportFullscreen =
-    isMobileOverlayFullscreen || isPhoneLandscape;
-  const showOverlayBars = !useFixedViewportFullscreen || controlsVisible;
-
   return (
     <div
       ref={containerRef}
@@ -252,20 +189,8 @@ export function StreamPlayer() {
         backfaceVisibility: "hidden",
         willChange: "transform",
         backgroundColor: "#000",
-        ...(useFixedViewportFullscreen
-          ? {
-              paddingLeft: "env(safe-area-inset-left, 0px)",
-              paddingRight: "env(safe-area-inset-right, 0px)",
-              paddingTop: "env(safe-area-inset-top, 0px)",
-              paddingBottom: "env(safe-area-inset-bottom, 0px)",
-            }
-          : {}),
       }}
-      className={
-        useFixedViewportFullscreen
-          ? "fixed inset-0 z-50 flex h-[100dvh] w-screen items-center justify-center overflow-hidden bg-black"
-          : "group relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.06] bg-black"
-      }
+      className="group relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.06] bg-black"
     >
       <video
         ref={videoRef}
@@ -273,11 +198,6 @@ export function StreamPlayer() {
         playsInline
         muted
         disablePictureInPicture={!isPip}
-        onClick={() => {
-          if (useFixedViewportFullscreen) {
-            setControlsVisible((v) => !v);
-          }
-        }}
         onDoubleClick={() => void toggleFullscreen()}
         style={{
           transform: "translateZ(0)",
@@ -289,25 +209,8 @@ export function StreamPlayer() {
       />
 
       {/* Верхняя панель: переключатель стримов, телеметрия и кнопка «Скрыть» */}
-      <div
-        style={
-          useFixedViewportFullscreen
-            ? {
-                paddingTop: "max(0.75rem, env(safe-area-inset-top, 0px))",
-                paddingLeft: "max(0.75rem, env(safe-area-inset-left, 0px))",
-                paddingRight: "max(0.75rem, env(safe-area-inset-right, 0px))",
-              }
-            : undefined
-        }
-        className={`pointer-events-none absolute inset-x-0 top-0 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/45 to-transparent p-3 transition-opacity duration-200 md:flex-nowrap ${
-          showOverlayBars ? "opacity-100" : "opacity-0"
-        }`}
-      >
-        <div
-          className={`flex flex-wrap items-center gap-1.5 ${
-            showOverlayBars ? "pointer-events-auto" : "pointer-events-none"
-          }`}
-        >
+      <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/45 to-transparent p-3 transition-opacity duration-200">
+        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
           {allStreamSources.map((src) => (
             <button
               key={src.id}
@@ -325,16 +228,12 @@ export function StreamPlayer() {
           ))}
         </div>
 
-        <div
-          className={`flex items-center gap-2 ${
-            showOverlayBars ? "pointer-events-auto" : "pointer-events-none"
-          }`}
-        >
+        <div className="pointer-events-auto flex items-center gap-2">
           {telemetry &&
             (telemetry.width > 0 ||
               telemetry.fps > 0 ||
               telemetry.bitrateMbps > 0) && (
-              <div className="hidden items-center gap-2 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 font-mono text-[11px] text-zinc-200 backdrop-blur-md md:flex">
+              <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 font-mono text-[11px] text-zinc-200 backdrop-blur-md">
                 {telemetry.width > 0 && telemetry.height > 0 && (
                   <>
                     <span>
@@ -356,7 +255,7 @@ export function StreamPlayer() {
                         : "bg-amber-500/20 text-amber-300"
                     }`}
                   >
-                    {telemetry.hardwareMode}
+                    {telemetry.implementation || telemetry.hardwareMode}
                   </span>
                 </span>
                 {telemetry.rttMs > 0 && (
@@ -373,13 +272,7 @@ export function StreamPlayer() {
 
           <button
             type="button"
-            onClick={() => {
-              if (isMobileOverlayFullscreen) {
-                setIsMobileOverlayFullscreen(false);
-                if (isAndroid) setAndroidScreenOrientation("unspecified");
-              }
-              setStreamViewerVisible(false);
-            }}
+            onClick={() => setStreamViewerVisible(false)}
             title="Скрыть окно просмотра стрима"
             className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 text-xs font-medium text-zinc-200 backdrop-blur-md transition hover:bg-black/90"
           >
@@ -390,28 +283,13 @@ export function StreamPlayer() {
       </div>
 
       {/* Нижняя панель управления стримом: отдельный ползунок громкости, PiP и Fullscreen */}
-      <div
-        style={
-          useFixedViewportFullscreen
-            ? {
-                paddingBottom: "max(0.75rem, env(safe-area-inset-bottom, 0px))",
-                paddingLeft: "max(0.75rem, env(safe-area-inset-left, 0px))",
-                paddingRight: "max(0.75rem, env(safe-area-inset-right, 0px))",
-              }
-            : undefined
-        }
-        className={`pointer-events-none absolute inset-x-0 bottom-0 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 transition-opacity duration-200 md:flex-nowrap ${
-          showOverlayBars ? "opacity-100" : "opacity-0"
-        }`}
-      >
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 transition-opacity duration-200">
         <div
           onPointerDown={(e) => {
             e.stopPropagation();
             void audioEngine.resumeContextIfNeeded();
           }}
-          className={`relative z-30 flex items-center gap-2.5 rounded-xl border border-white/10 bg-black/75 px-3 py-1.5 backdrop-blur-md ${
-            showOverlayBars ? "pointer-events-auto" : "pointer-events-none"
-          }`}
+          className="pointer-events-auto relative z-30 flex items-center gap-2.5 rounded-xl border border-white/10 bg-black/75 px-3 py-1.5 backdrop-blur-md"
         >
           {!isLocal ? (
             <>
@@ -497,25 +375,19 @@ export function StreamPlayer() {
           )}
         </div>
 
-        <div
-          className={`flex items-center gap-1.5 ${
-            showOverlayBars ? "pointer-events-auto" : "pointer-events-none"
-          }`}
-        >
-          {!isAndroid && (
-            <button
-              type="button"
-              onClick={() => void togglePip()}
-              title="Картинка в картинке (PiP)"
-              className={`flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 backdrop-blur-md transition ${
-                isPip
-                  ? "bg-[#3b82f6] text-white"
-                  : "bg-black/70 text-zinc-200 hover:bg-black/90"
-              }`}
-            >
-              <PictureInPicture2 className="h-4 w-4" />
-            </button>
-          )}
+        <div className="pointer-events-auto flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void togglePip()}
+            title="Картинка в картинке (PiP)"
+            className={`flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 backdrop-blur-md transition ${
+              isPip
+                ? "bg-[#3b82f6] text-white"
+                : "bg-black/70 text-zinc-200 hover:bg-black/90"
+            }`}
+          >
+            <PictureInPicture2 className="h-4 w-4" />
+          </button>
 
           <button
             type="button"

@@ -1,25 +1,16 @@
-use serde::Deserialize;
-#[cfg(not(target_os = "android"))]
-use serde::Serialize;
-use tauri::AppHandle;
-
-#[cfg(not(target_os = "android"))]
+use serde::{Deserialize, Serialize};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-#[cfg(not(target_os = "android"))]
 use tauri::{
-    Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, Position, Size,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
-#[cfg(not(target_os = "android"))]
 pub const OVERLAY_LABEL: &str = "game-overlay";
 
-#[cfg(not(target_os = "android"))]
 static OVERLAY_KEEPALIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
-#[cfg(not(target_os = "android"))]
 static OVERLAY_KEEPALIVE_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
 
 fn default_scale_percent() -> u32 {
@@ -28,7 +19,6 @@ fn default_scale_percent() -> u32 {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(target_os = "android", allow(dead_code))]
 pub struct OverlayWindowConfig {
     pub corner: String,
     pub offset_x: i32,
@@ -41,7 +31,6 @@ pub struct OverlayWindowConfig {
     pub has_test_banner: bool,
 }
 
-#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OverlayMonitorMetrics {
@@ -51,7 +40,6 @@ struct OverlayMonitorMetrics {
     resolution_factor: f64,
 }
 
-#[cfg(not(target_os = "android"))]
 fn resolve_active_monitor(app: &AppHandle, overlay: Option<&WebviewWindow>) -> Option<Monitor> {
     if let Some(main_win) = app.get_webview_window("main") {
         if let Ok(Some(mon)) = main_win.current_monitor() {
@@ -69,7 +57,6 @@ fn resolve_active_monitor(app: &AppHandle, overlay: Option<&WebviewWindow>) -> O
     app.primary_monitor().ok().flatten()
 }
 
-#[cfg(not(target_os = "android"))]
 fn compute_monitor_metrics(monitor: &Monitor) -> OverlayMonitorMetrics {
     let scale_factor = monitor.scale_factor().max(1.0);
     let physical_height = monitor.size().height;
@@ -83,7 +70,6 @@ fn compute_monitor_metrics(monitor: &Monitor) -> OverlayMonitorMetrics {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 fn compute_logical_dimensions(
     cfg: Option<&OverlayWindowConfig>,
     resolution_factor: f64,
@@ -118,7 +104,7 @@ fn compute_logical_dimensions(
     (logical_w, logical_h)
 }
 
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 fn apply_win32_overlay_styles(overlay: &WebviewWindow) {
     use windows_sys::Win32::{
         Foundation::HWND,
@@ -155,7 +141,6 @@ fn apply_win32_overlay_styles(overlay: &WebviewWindow) {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 fn enforce_click_through_flags(overlay: &WebviewWindow) {
     if let Err(err) = overlay.set_ignore_cursor_events(true) {
         crate::storage::append_crash_log(&format!("Overlay click-through warning: {err}"));
@@ -171,7 +156,6 @@ fn enforce_click_through_flags(overlay: &WebviewWindow) {
     apply_win32_overlay_styles(overlay);
 }
 
-#[cfg(not(target_os = "android"))]
 fn start_overlay_topmost_keepalive(app: &AppHandle) {
     OVERLAY_KEEPALIVE_ACTIVE.store(true, Ordering::Release);
     if OVERLAY_KEEPALIVE_THREAD_RUNNING.swap(true, Ordering::AcqRel) {
@@ -206,12 +190,10 @@ fn start_overlay_topmost_keepalive(app: &AppHandle) {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 fn stop_overlay_topmost_keepalive() {
     OVERLAY_KEEPALIVE_ACTIVE.store(false, Ordering::Release);
 }
 
-#[cfg(not(target_os = "android"))]
 fn apply_overlay_config(app: &AppHandle, overlay: &WebviewWindow, cfg: &OverlayWindowConfig) {
     enforce_click_through_flags(overlay);
 
@@ -278,7 +260,6 @@ fn apply_overlay_config(app: &AppHandle, overlay: &WebviewWindow, cfg: &OverlayW
  * Копирует точные additionalBrowserArgs главного окна, чтобы WebView2 на Windows
  * разделял общую среду без ошибки ERROR_INVALID_STATE (0x8007139F).
  */
-#[cfg(not(target_os = "android"))]
 fn ensure_overlay_window(
     app: &AppHandle,
     cfg: Option<&OverlayWindowConfig>,
@@ -328,7 +309,6 @@ fn ensure_overlay_window(
     Ok(overlay)
 }
 
-#[cfg(not(target_os = "android"))]
 pub fn configure_overlay(app: &AppHandle, cfg: &OverlayWindowConfig) -> Result<(), String> {
     if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
         apply_overlay_config(app, &overlay, cfg);
@@ -336,12 +316,6 @@ pub fn configure_overlay(app: &AppHandle, cfg: &OverlayWindowConfig) -> Result<(
     Ok(())
 }
 
-#[cfg(target_os = "android")]
-pub fn configure_overlay(_app: &AppHandle, _cfg: &OverlayWindowConfig) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(not(target_os = "android"))]
 pub fn set_overlay_visible(
     app: &AppHandle,
     visible: bool,
@@ -366,16 +340,6 @@ pub fn set_overlay_visible(
     Ok(())
 }
 
-#[cfg(target_os = "android")]
-pub fn set_overlay_visible(
-    _app: &AppHandle,
-    _visible: bool,
-    _cfg: Option<OverlayWindowConfig>,
-) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(not(target_os = "android"))]
 pub fn emit_overlay_state(app: &AppHandle, payload: serde_json::Value) {
     if app.get_webview_window(OVERLAY_LABEL).is_some() {
         if let Err(err) = app.emit_to(OVERLAY_LABEL, "game-overlay-state", payload) {
@@ -384,10 +348,6 @@ pub fn emit_overlay_state(app: &AppHandle, payload: serde_json::Value) {
     }
 }
 
-#[cfg(target_os = "android")]
-pub fn emit_overlay_state(_app: &AppHandle, _payload: serde_json::Value) {}
-
-#[cfg(not(target_os = "android"))]
 pub fn close_overlay_window(app: &AppHandle) {
     stop_overlay_topmost_keepalive();
     if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
@@ -397,7 +357,6 @@ pub fn close_overlay_window(app: &AppHandle) {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 pub fn is_main_window_foreground(app: &AppHandle) -> bool {
     let Some(main_win) = app.get_webview_window("main") else {
         return false;
@@ -406,9 +365,4 @@ pub fn is_main_window_foreground(app: &AppHandle) -> bool {
     let minimized = main_win.is_minimized().unwrap_or(false);
     let focused = main_win.is_focused().unwrap_or(false);
     visible && !minimized && focused
-}
-
-#[cfg(target_os = "android")]
-pub fn is_main_window_foreground(_app: &AppHandle) -> bool {
-    true
 }

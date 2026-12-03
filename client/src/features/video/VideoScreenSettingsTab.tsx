@@ -75,22 +75,18 @@ function detectWebGlRenderer(): string | null {
 }
 
 export interface VideoScreenSettingsTabProps {
-  hideDesktopOnly: boolean;
   cardSurfaceClass?: string;
 }
 
 /**
- * Вкладка настроек «Видео и экран»:
- * - На ПК: все параметры захвата экрана WGC (мониторы, разрешение с проверкой DPI,
- *   30/60 FPS, приоритет энкодера, CBR-Lock битрейт, GPU/CPU кодировщик и аппаратное
- *   ускорение, системный звук трансляции), громкость просмотра чужих стримов и тест веб-камеры.
- * - На Android / узких экранах: просмотр чужих стримов (громкость, аппаратное декодирование
- *   и автоповорот) и выбор/тест камеры устройства.
+ * Вкладка настроек «Видео и экран» (Windows Desktop):
+ * - Настройки нативного захвата экрана/окна игры на Rust (WGC/DXGI), разрешение с проверкой DPI,
+ *   30/60 FPS, приоритет энкодера, адаптивный битрейт, GPU/CPU кодировщик и изолированный WASAPI Process Loopback;
+ * - Громкость просмотра входящих трансляций друзей (0–200%) и проверка веб-камеры.
  */
 export function VideoScreenSettingsTab({
-  hideDesktopOnly,
   cardSurfaceClass = "rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4",
-}: VideoScreenSettingsTabProps) {
+}: VideoScreenSettingsTabProps = {}) {
   const streamConfig = useAppStore((s) => s.streamConfig);
   const localScreenStream = useAppStore((s) => s.localScreenStream);
   const streamVolume = useAppStore((s) => s.streamVolume);
@@ -152,7 +148,6 @@ export function VideoScreenSettingsTab({
 
   const refreshMonitors = async () => {
     setScreenSize(getPhysicalScreenResolution());
-    if (hideDesktopOnly) return;
     setLoadingSources(true);
     try {
       const res = await listCaptureSources();
@@ -167,17 +162,15 @@ export function VideoScreenSettingsTab({
   useEffect(() => {
     void refreshVideoDevices();
     setWebglGpu(detectWebGlRenderer());
-    if (!hideDesktopOnly) {
-      void refreshMonitors();
-      void getHardwareProfile().then((hw) => {
-        if (hw) setHwProfile(hw);
-      });
-    }
+    void refreshMonitors();
+    void getHardwareProfile().then((hw) => {
+      if (hw) setHwProfile(hw);
+    });
     return () => {
       stopCameraPreview();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hideDesktopOnly]);
+  }, []);
 
   const startCameraPreview = async (deviceIdOverride?: string) => {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -269,10 +262,8 @@ export function VideoScreenSettingsTab({
 
   return (
     <div className="space-y-4">
-      {/* 1. Настройки захвата экрана и трансляции (только ПК) */}
-      {!hideDesktopOnly && (
-        <>
-          <div className={`space-y-4 ${cardSurfaceClass}`}>
+      {/* 1. Настройки нативного захвата экрана и трансляции */}
+      <div className={`space-y-4 ${cardSurfaceClass}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
@@ -477,7 +468,9 @@ export function VideoScreenSettingsTab({
               </div>
               <span className="inline-flex items-center gap-1 rounded-md border border-[#10b981]/30 bg-[#10b981]/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
                 <Sparkles className="h-2.5 w-2.5" />
-                {streamConfig.encoder === "cpu_vp8" ? "CPU режим" : "GPU активно"}
+                {streamConfig.encoder === "software"
+                  ? "Software режим"
+                  : "GPU активно"}
               </span>
             </div>
 
@@ -513,10 +506,10 @@ export function VideoScreenSettingsTab({
               </div>
               <div className="mt-1.5 flex flex-wrap gap-1.5">
                 {[
-                  "GPU-композитинг",
-                  "Zero-Copy",
-                  "Аппаратное декодирование",
-                  "H.264 / HEVC / AV1",
+                  "WGC / DXGI",
+                  "NVENC / AMF / QSV",
+                  "WASAPI Process Loopback",
+                  "H.264 Adaptive",
                 ].map((badge) => (
                   <span
                     key={badge}
@@ -576,10 +569,8 @@ export function VideoScreenSettingsTab({
               </p>
             )}
           </div>
-        </>
-      )}
 
-      {/* 4. Просмотр трансляций (ПК и Android) */}
+      {/* 4. Просмотр трансляций друзей */}
       <div className={`space-y-3 ${cardSurfaceClass}`}>
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
@@ -620,17 +611,9 @@ export function VideoScreenSettingsTab({
             <span>200%</span>
           </div>
         </div>
-
-        {hideDesktopOnly && (
-          <div className="rounded-xl border border-white/[0.05] bg-[#0d0f12] px-3 py-2.5 text-[11px] text-zinc-400">
-            На Android включено аппаратное декодирование видеопотока и
-            автоматический поворот в альбомный режим при открытии трансляции на
-            весь экран.
-          </div>
-        )}
       </div>
 
-      {/* 5. Веб-камера и видеовход (ПК и Android) */}
+      {/* 5. Веб-камера и видеовход */}
       <div className={`space-y-3 ${cardSurfaceClass}`}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -639,8 +622,7 @@ export function VideoScreenSettingsTab({
               Веб-камера и видеовход
             </div>
             <p className="mt-0.5 text-[11px] text-zinc-500">
-              Выбор и локальная проверка камеры устройства (используется для
-              QR-сканера и видеозахвата)
+              Выбор и локальная проверка камеры устройства
             </p>
           </div>
           <button

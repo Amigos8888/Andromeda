@@ -1,22 +1,15 @@
-use tauri::AppHandle;
-
-#[cfg(not(target_os = "android"))]
 use tauri::{
-    Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder,
 };
 
-#[cfg(not(target_os = "android"))]
 pub const INCOMING_CALL_LABEL: &str = "incoming-call";
 
-#[cfg(not(target_os = "android"))]
 const LOGICAL_WIDTH: f64 = 368.0;
-#[cfg(not(target_os = "android"))]
 const LOGICAL_HEIGHT: f64 = 164.0;
-#[cfg(not(target_os = "android"))]
 const MARGIN_LOGICAL: f64 = 18.0;
 
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 fn apply_win32_floating_call_styles(win: &WebviewWindow) {
     use windows_sys::Win32::{
         Foundation::HWND,
@@ -51,7 +44,6 @@ fn apply_win32_floating_call_styles(win: &WebviewWindow) {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 fn position_floating_call_window(app: &AppHandle, win: &WebviewWindow) {
     let _ = win.set_always_on_top(true);
     let _ = win.set_skip_taskbar(true);
@@ -99,7 +91,6 @@ fn position_floating_call_window(app: &AppHandle, win: &WebviewWindow) {
  * (без добавления в статический "windows" в tauri.conf.json).
  * Копирует additionalBrowserArgs главного окна для разделения среды WebView2 на Windows.
  */
-#[cfg(not(target_os = "android"))]
 fn ensure_incoming_call_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(existing) = app.get_webview_window(INCOMING_CALL_LABEL) {
         return Ok(existing);
@@ -141,7 +132,6 @@ fn ensure_incoming_call_window(app: &AppHandle) -> Result<WebviewWindow, String>
     Ok(win)
 }
 
-#[cfg(not(target_os = "android"))]
 pub fn set_incoming_call_window_visible(app: &AppHandle, visible: bool) -> Result<(), String> {
     if visible {
         let win = ensure_incoming_call_window(app)?;
@@ -157,12 +147,6 @@ pub fn set_incoming_call_window_visible(app: &AppHandle, visible: bool) -> Resul
     Ok(())
 }
 
-#[cfg(target_os = "android")]
-pub fn set_incoming_call_window_visible(_app: &AppHandle, _visible: bool) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(not(target_os = "android"))]
 pub fn emit_incoming_call_state(app: &AppHandle, payload: serde_json::Value) {
     if app.get_webview_window(INCOMING_CALL_LABEL).is_some() {
         if let Err(err) = app.emit_to(INCOMING_CALL_LABEL, "incoming-call-state", payload) {
@@ -171,10 +155,6 @@ pub fn emit_incoming_call_state(app: &AppHandle, payload: serde_json::Value) {
     }
 }
 
-#[cfg(target_os = "android")]
-pub fn emit_incoming_call_state(_app: &AppHandle, _payload: serde_json::Value) {}
-
-#[cfg(not(target_os = "android"))]
 pub fn close_incoming_call_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(INCOMING_CALL_LABEL) {
         if win.close().is_err() {
@@ -182,7 +162,3 @@ pub fn close_incoming_call_window(app: &AppHandle) {
         }
     }
 }
-
-#[cfg(target_os = "android")]
-#[allow(dead_code)]
-pub fn close_incoming_call_window(_app: &AppHandle) {}

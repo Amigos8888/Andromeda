@@ -3,13 +3,6 @@ import {
   sanitizePersistedEdgesMap,
   sanitizePersistedQueuedActions,
 } from "../../features/friends/friendProtocol";
-import {
-  consumeAndroidPendingCallAction,
-  subscribeAndroidCallNotificationActions,
-  subscribeAndroidForegroundServiceEvents,
-} from "../../features/mobile/androidBridge";
-import { isAndroidPlatform } from "../../features/mobile/platform";
-import { multiDeviceCallGuard } from "../../features/nostr/multiDeviceSync";
 import { fetchImageForLocalCache } from "../../features/profile/avatarUploader";
 import {
   clearLocalAvatarCache,
@@ -66,8 +59,6 @@ import {
   clearAllCallRuntimeOnLogout,
   configureMeshForProfile,
   handleIncomingSignal,
-  handleSelfDeviceSync,
-  setPendingAndroidAutoAnswer,
   syncIncomingCallWindowNow,
 } from "./callWebRtcSlice";
 import {
@@ -105,7 +96,6 @@ import {
   initialProfile,
   initialSelfStatus,
   initialShowGameActivity,
-  resetAndroidSyncOnLogout,
   resolvePublishedPresence,
   sameId,
   sanitizeOverlaySettings,
@@ -113,8 +103,6 @@ import {
   setDiskConfigHydrated,
   STORAGE_KEYS,
   subscribeStore,
-  syncAndroidBackgroundRelayConfigIfNeeded,
-  syncAndroidForegroundServiceIfNeeded,
   writeStorage,
 } from "./storeShared";
 import type {
@@ -497,8 +485,6 @@ async function hydratePersistentAppConfigOnStart(
         resolvePublishedPresence(mergedSelfStatus, get().activeRoomId),
         { skipInitialProfilePublish: !restoredProfile.avatarUrl }
       );
-      syncAndroidForegroundServiceIfNeeded(get());
-      syncAndroidBackgroundRelayConfigIfNeeded(get());
       void hydratePersistentAvatarOnStart(restoredProfile, get, set);
     }
 
@@ -552,7 +538,6 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       blackBox.start(version);
     });
 
-    const isAndroid = isAndroidPlatform();
     startUpdateCheckTimers(get);
 
     audioEngine.hydratePeerVolumes(get().peerVolumes);
@@ -565,12 +550,10 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       get().audioSettings.uiSoundsMuted
     );
 
-    if (!isAndroid) {
-      void setPttConfig(
-        get().audioSettings.pttEnabled,
-        get().audioSettings.pttVkCode
-      );
-    }
+    void setPttConfig(
+      get().audioSettings.pttEnabled,
+      get().audioSettings.pttVkCode
+    );
 
     audioEngine.onSpeakingChange((speakingMap) => {
       set({ speakingPeers: speakingMap });
@@ -624,10 +607,6 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       handleSelfContactsRestore(backup, get, set);
     });
 
-    nostrSignaling.onSelfDeviceSync((sync) => {
-      handleSelfDeviceSync(sync, get, set);
-    });
-
     nostrSignaling.onHistorySync((syncEvent) => {
       handleIncomingHistorySync(syncEvent, get, set);
     });
@@ -654,12 +633,8 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
           }
         }
       }
-      // На Android при смахивании UI НЕ выключаем фоновый сервис и НЕ шлём offline:
-      // нативный NostrBackgroundWatcher продолжает ждать входящие звонки в фоне.
-      if (!isAndroidPlatform()) {
-        nostrSignaling.announceOfflineGracefully();
-        meshManager.destroy();
-      }
+      nostrSignaling.announceOfflineGracefully();
+      meshManager.destroy();
       void flushPersistentAppConfigNow(get());
     };
     window.addEventListener("beforeunload", onBeforeUnload);
@@ -691,32 +666,6 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       } else {
         markPresenceResumeGrace(15_000);
         nostrSignaling.reconnectDisconnectedRelaysImmediately();
-        if (isAndroid) {
-          const pending = consumeAndroidPendingCallAction();
-          if (pending?.action === "answer_incoming_call") {
-            const inc = get().incomingCall;
-            if (inc && (!pending.roomId || inc.roomId === pending.roomId)) {
-              get().acceptIncomingCall();
-            } else if (pending.roomId || pending.callerPubkey) {
-              setPendingAndroidAutoAnswer({
-                roomId: pending.roomId,
-                callerPubkey: pending.callerPubkey,
-                expiresAt: Date.now() + 35_000,
-              });
-            }
-          } else if (pending?.action === "reject_incoming_call") {
-            const inc = get().incomingCall;
-            if (inc && (!pending.roomId || inc.roomId === pending.roomId)) {
-              get().declineIncomingCall();
-            }
-          } else if (pending?.action === "open_dm_chat" && pending.peerId) {
-            if (pending.peerId === "call") {
-              get().openCallChat();
-            } else {
-              get().openDmChat(pending.peerId);
-            }
-          }
-        }
       }
     };
     window.addEventListener("blur", onWindowBlur);
@@ -727,150 +676,94 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       soundFX.setInCall(Boolean(nextState.activeRoomId));
       syncGameOverlayNow(nextState, false);
       syncIncomingCallWindowNow(nextState, false);
-      syncAndroidForegroundServiceIfNeeded(nextState);
-      syncAndroidBackgroundRelayConfigIfNeeded(nextState);
       schedulePersistAppConfig(nextState, false);
     });
 
-    const handleAndroidCallAction = (event: {
-      action:
-        | "toggle_mute"
-        | "leave_call"
-        | "answer_incoming_call"
-        | "reject_incoming_call"
-        | "open_dm_chat";
-      roomId?: string;
-      callerPubkey?: string;
-      peerId?: string;
-    }) => {
-      if (event.action === "toggle_mute") {
+    void isMainWindowForeground().then((isFg) => {
+      set({ mainWindowObscured: !isFg });
+    });
+
+    void onMainWindowVisibility(({ obscured }) => {
+      set({ mainWindowObscured: obscured });
+      if (!obscured) {
+        markPresenceResumeGrace(15_000);
+        nostrSignaling.broadcastPresencePing();
+        nostrSignaling.probeAllFriends();
+      }
+    });
+
+    void onGameOverlayReady(() => {
+      syncGameOverlayNow(get(), true);
+    });
+
+    void onIncomingCallReady(() => {
+      syncIncomingCallWindowNow(get(), true);
+    });
+
+    void onIncomingCallAction(({ action, roomId }) => {
+      const current = get().incomingCall;
+      if (!current || current.roomId !== roomId) return;
+      if (action === "accept") {
+        void focusMainWindow();
+        get().acceptIncomingCall();
+      } else {
+        get().declineIncomingCall();
+      }
+    });
+
+    void onPttState(({ active }) => {
+      const st = get();
+      if (!st.audioSettings.pttEnabled) return;
+      set({ pttHeld: active });
+      audioEngine.setPttActive(active);
+      if (st.activeRoomId) {
+        soundFX.playPttClick(active);
+      }
+    });
+
+    void onPttKeyCaptured(({ vkCode, label }) => {
+      set({ capturingPttKey: false });
+      void get().updateAudioSettings({
+        pttVkCode: vkCode,
+        pttKeyLabel: label,
+      });
+      get().pushToast(`Клавиша Push-to-Talk: ${label}`, "success");
+    });
+
+    void onTrayAction(({ action }) => {
+      if (action === "toggle_mute") {
         get().toggleMute();
-      } else if (event.action === "leave_call") {
-        get().leaveCall();
-      } else if (event.action === "open_dm_chat" && event.peerId) {
-        if (event.peerId === "call") {
-          get().openCallChat();
-        } else {
-          get().openDmChat(event.peerId);
-        }
-      } else if (event.action === "answer_incoming_call") {
-        const inc = get().incomingCall;
-        if (inc && (!event.roomId || inc.roomId === event.roomId)) {
-          setPendingAndroidAutoAnswer(null);
-          get().acceptIncomingCall();
-        } else if (event.roomId || event.callerPubkey) {
-          setPendingAndroidAutoAnswer({
-            roomId: event.roomId,
-            callerPubkey: event.callerPubkey,
-            expiresAt: Date.now() + 35_000,
-          });
-        }
-      } else if (event.action === "reject_incoming_call") {
-        setPendingAndroidAutoAnswer(null);
-        const inc = get().incomingCall;
-        if (inc && (!event.roomId || inc.roomId === event.roomId)) {
-          get().declineIncomingCall();
-        }
+      } else if (action === "toggle_deafen") {
+        get().toggleDeafen();
       }
-    };
+    });
 
-    subscribeAndroidCallNotificationActions(handleAndroidCallAction);
-    if (isAndroid) {
-      const initialPending = consumeAndroidPendingCallAction();
-      if (initialPending) {
-        handleAndroidCallAction(initialPending);
+    void onNotificationOpenChat(({ channelKey }) => {
+      if (!channelKey) return;
+      if (channelKey === "call") {
+        get().openCallChat();
+      } else {
+        get().openDmChat(channelKey);
       }
-    }
+    });
 
-    subscribeAndroidForegroundServiceEvents();
+    void getCurrentGame().then((game) => {
+      set({ selfCurrentGame: game });
+      nostrSignaling.setCurrentGame(get().showGameActivity ? game : null);
+    });
 
-    if (!isAndroid) {
-      void isMainWindowForeground().then((isFg) => {
-        set({ mainWindowObscured: !isFg });
+    void onGameActivityChanged(({ game }) => {
+      set({ selfCurrentGame: game });
+      nostrSignaling.setCurrentGame(get().showGameActivity ? game : null);
+    });
+
+    void onAppUpdateAvailable((payload) => {
+      void get().handleRealtimeUpdateAvailable({
+        version: payload.version,
+        notes: payload.notes,
+        source: payload.source ?? "backend_poller",
       });
-
-      void onMainWindowVisibility(({ obscured }) => {
-        set({ mainWindowObscured: obscured });
-        if (!obscured) {
-          markPresenceResumeGrace(15_000);
-          nostrSignaling.broadcastPresencePing();
-          nostrSignaling.probeAllFriends();
-        }
-      });
-
-      void onGameOverlayReady(() => {
-        syncGameOverlayNow(get(), true);
-      });
-
-      void onIncomingCallReady(() => {
-        syncIncomingCallWindowNow(get(), true);
-      });
-
-      void onIncomingCallAction(({ action, roomId }) => {
-        const current = get().incomingCall;
-        if (!current || current.roomId !== roomId) return;
-        if (action === "accept") {
-          void focusMainWindow();
-          get().acceptIncomingCall();
-        } else {
-          get().declineIncomingCall();
-        }
-      });
-
-      void onPttState(({ active }) => {
-        const st = get();
-        if (!st.audioSettings.pttEnabled) return;
-        set({ pttHeld: active });
-        audioEngine.setPttActive(active);
-        if (st.activeRoomId) {
-          soundFX.playPttClick(active);
-        }
-      });
-
-      void onPttKeyCaptured(({ vkCode, label }) => {
-        set({ capturingPttKey: false });
-        void get().updateAudioSettings({
-          pttVkCode: vkCode,
-          pttKeyLabel: label,
-        });
-        get().pushToast(`Клавиша Push-to-Talk: ${label}`, "success");
-      });
-
-      void onTrayAction(({ action }) => {
-        if (action === "toggle_mute") {
-          get().toggleMute();
-        } else if (action === "toggle_deafen") {
-          get().toggleDeafen();
-        }
-      });
-
-      void onNotificationOpenChat(({ channelKey }) => {
-        if (!channelKey) return;
-        if (channelKey === "call") {
-          get().openCallChat();
-        } else {
-          get().openDmChat(channelKey);
-        }
-      });
-
-      void getCurrentGame().then((game) => {
-        set({ selfCurrentGame: game });
-        nostrSignaling.setCurrentGame(get().showGameActivity ? game : null);
-      });
-
-      void onGameActivityChanged(({ game }) => {
-        set({ selfCurrentGame: game });
-        nostrSignaling.setCurrentGame(get().showGameActivity ? game : null);
-      });
-
-      void onAppUpdateAvailable((payload) => {
-        void get().handleRealtimeUpdateAvailable({
-          version: payload.version,
-          notes: payload.notes,
-          source: payload.source ?? "backend_poller",
-        });
-      });
-    }
+    });
 
     startPresenceSweepTimer(get, set);
 
@@ -888,8 +781,6 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
         resolvePublishedPresence(selfStatus, activeRoomId),
         { skipInitialProfilePublish: !profile.avatarUrl }
       );
-      syncAndroidForegroundServiceIfNeeded(get());
-      syncAndroidBackgroundRelayConfigIfNeeded(get());
       void hydratePersistentAvatarOnStart(profile, get, set);
     }
     void hydratePersistentAppConfigOnStart(get, set);
@@ -989,8 +880,6 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     nostrSignaling.stop();
     meshManager.destroy();
 
-    resetAndroidSyncOnLogout();
-
     try {
       localStorage.removeItem(STORAGE_KEYS.profile);
       localStorage.removeItem(STORAGE_KEYS.legacyProfile);
@@ -1003,7 +892,6 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     }
 
     clearLocalAvatarCache();
-    multiDeviceCallGuard.clear();
     await clearPersistentAvatar(currentProfile?.nostrPubkey);
     lastSelfProfileEventTs = 0;
 

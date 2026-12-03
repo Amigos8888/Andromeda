@@ -4,6 +4,7 @@ use serde::Serialize;
 #[serde(rename_all = "camelCase")]
 pub struct CaptureMonitor {
     pub id: String,
+    pub hmonitor: isize,
     pub name: String,
     pub width: i32,
     pub height: i32,
@@ -14,6 +15,7 @@ pub struct CaptureMonitor {
 #[serde(rename_all = "camelCase")]
 pub struct CaptureWindow {
     pub hwnd: isize,
+    pub pid: u32,
     pub title: String,
     pub process_name: String,
     pub width: i32,
@@ -27,8 +29,8 @@ pub struct CaptureSourcesResponse {
     pub windows: Vec<CaptureWindow>,
 }
 
-/// Возвращает список активных мониторов и видимых окон игр/приложений для панели выбора стрима.
-#[cfg(all(windows, not(target_os = "android")))]
+/// Возвращает список активных мониторов и видимых окон игр/приложений для нативного Rust-захвата.
+#[cfg(windows)]
 pub fn enumerate_capture_sources() -> CaptureSourcesResponse {
     CaptureSourcesResponse {
         monitors: enumerate_monitors(),
@@ -36,7 +38,7 @@ pub fn enumerate_capture_sources() -> CaptureSourcesResponse {
     }
 }
 
-#[cfg(not(all(windows, not(target_os = "android"))))]
+#[cfg(not(windows))]
 pub fn enumerate_capture_sources() -> CaptureSourcesResponse {
     CaptureSourcesResponse {
         monitors: Vec::new(),
@@ -44,7 +46,7 @@ pub fn enumerate_capture_sources() -> CaptureSourcesResponse {
     }
 }
 
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 fn enumerate_monitors() -> Vec<CaptureMonitor> {
     use windows_sys::Win32::{
         Foundation::{BOOL, LPARAM, RECT, TRUE},
@@ -86,6 +88,7 @@ fn enumerate_monitors() -> Vec<CaptureMonitor> {
 
             monitors.push(CaptureMonitor {
                 id: raw_name,
+                hmonitor: hmonitor as isize,
                 name: display_name,
                 width,
                 height,
@@ -107,14 +110,15 @@ fn enumerate_monitors() -> Vec<CaptureMonitor> {
     monitors
 }
 
-#[cfg(all(windows, not(target_os = "android")))]
+#[cfg(windows)]
 fn enumerate_windows() -> Vec<CaptureWindow> {
     use std::ffi::c_void;
     use windows_sys::Win32::{
         Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, TRUE},
         Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
         System::Threading::{
-            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+            GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW,
+            PROCESS_QUERY_LIMITED_INFORMATION,
         },
         UI::WindowsAndMessaging::{
             EnumWindows, GetShellWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
@@ -125,6 +129,7 @@ fn enumerate_windows() -> Vec<CaptureWindow> {
 
     struct EnumState {
         shell_hwnd: HWND,
+        self_pid: u32,
         windows: Vec<CaptureWindow>,
     }
 
@@ -167,6 +172,13 @@ fn enumerate_windows() -> Vec<CaptureWindow> {
             return TRUE;
         }
 
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        // Никогда не предлагаем окно самого процесса Andromeda для захвата
+        if pid == state.self_pid {
+            return TRUE;
+        }
+
         let title_len = GetWindowTextLengthW(hwnd);
         if title_len <= 0 {
             return TRUE;
@@ -194,8 +206,6 @@ fn enumerate_windows() -> Vec<CaptureWindow> {
             return TRUE;
         }
 
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
         let process_name = if pid != 0 {
             get_process_exe_name(pid)
         } else {
@@ -204,6 +214,7 @@ fn enumerate_windows() -> Vec<CaptureWindow> {
 
         state.windows.push(CaptureWindow {
             hwnd: hwnd as isize,
+            pid,
             title,
             process_name,
             width,
@@ -214,6 +225,7 @@ fn enumerate_windows() -> Vec<CaptureWindow> {
 
     let mut state = EnumState {
         shell_hwnd: unsafe { GetShellWindow() },
+        self_pid: unsafe { GetCurrentProcessId() },
         windows: Vec::new(),
     };
 
