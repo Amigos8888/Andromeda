@@ -23,7 +23,9 @@ use performance::ProcessMemoryInfo;
 use serde::Serialize;
 use state::AppRuntimeState;
 use std::sync::{atomic::Ordering, Arc};
-use storage::{PersistedAppConfig, PersistentAvatarRecord, PersistentAvatarSavePayload};
+use storage::{
+    PersistedAppConfig, PersistedChatHistory, PersistentAvatarRecord, PersistentAvatarSavePayload,
+};
 use system_audio::SystemAudioStartInfo;
 use tauri::{AppHandle, State};
 
@@ -205,6 +207,23 @@ fn load_persistent_app_config(app: AppHandle) -> Result<Option<PersistedAppConfi
 #[tauri::command]
 fn save_persistent_app_config(app: AppHandle, config: serde_json::Value) -> Result<(), String> {
     storage::save_persistent_app_config(&app, config)
+}
+
+#[tauri::command]
+fn load_persistent_history(
+    app: AppHandle,
+    pubkey: String,
+) -> Result<Option<PersistedChatHistory>, String> {
+    storage::load_persistent_history(&app, pubkey)
+}
+
+#[tauri::command]
+fn save_persistent_history(
+    app: AppHandle,
+    pubkey: String,
+    history: serde_json::Value,
+) -> Result<(), String> {
+    storage::save_persistent_history(&app, pubkey, history)
 }
 
 #[tauri::command]
@@ -406,6 +425,8 @@ pub fn run() {
             clear_persistent_avatar,
             load_persistent_app_config,
             save_persistent_app_config,
+            load_persistent_history,
+            save_persistent_history,
             get_current_game,
             get_hardware_profile,
             append_diagnostic_event,

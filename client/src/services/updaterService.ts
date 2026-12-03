@@ -6,17 +6,14 @@ import { isTauriRuntime } from "./tauriBridge";
 
 const UNIFIED_OTA_MANIFEST_URL =
   "https://github.com/Amigosnoir/sparta/releases/latest/download/latest.json";
+const GITHUB_RELEASES_API_BASE =
+  "https://api.github.com/repos/Amigosnoir/sparta/releases";
 
-export const FALLBACK_APP_VERSION = "1.3.7";
+export const FALLBACK_APP_VERSION = "1.3.8";
 
 export const DEFAULT_PATCH_NOTES_LINES: readonly string[] = [
-  "Что добавлено:",
-  "• Нативный резервный захват системного звука на Windows при демонстрации экрана: если стандартный аудиозахват окна или драйвера даёт сбой, звук подключается автоматически без перезапуска трансляции.",
-  "• Фоновая упаковка диагностического архива без подвисаний интерфейса.",
-  "Что исправлено:",
-  "• Стабилизирована демонстрация экрана: плавный разгон битрейта и защита минимальной чёткости убирают падение картинки в мыло и стартовые просадки частоты кадров.",
-  "• Устранены лишние разрывы и гонки переподключения во время звонка, а установка обновления во время разговора теперь корректно завершает звонок до перезапуска.",
-  "• Убран лаг при открытии «Чата звонка» и повышена точность диагностической статистики звонков и стримов.",
+  "Доступна новая версия Andromeda с улучшениями стабильности и удобства работы.",
+  "Не удалось загрузить подробный список изменений — проверьте подключение к интернету.",
 ];
 
 export interface UpdateDownloadProgress {
@@ -24,6 +21,16 @@ export interface UpdateDownloadProgress {
   downloadedBytes: number;
   totalBytes: number;
   phase: "downloading" | "installing";
+}
+
+interface GitHubReleaseNotesResponse {
+  tag_name?: unknown;
+  body?: unknown;
+}
+
+function normalizeVersionTag(raw: string): string {
+  const cleaned = raw.trim().replace(/^v/i, "");
+  return cleaned ? `v${cleaned}` : "";
 }
 
 /**
@@ -110,6 +117,72 @@ export async function fetchLatestManifestNotes(): Promise<string | null> {
   } finally {
     window.clearTimeout(timeout);
   }
+}
+
+async function fetchGitHubReleaseBody(
+  url: string,
+  signal: AbortSignal,
+  expectedTag?: string
+): Promise<string | null> {
+  try {
+    const res = await fetch(url, {
+      cache: "no-store",
+      headers: { Accept: "application/vnd.github+json" },
+      signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as GitHubReleaseNotesResponse;
+    if (expectedTag && typeof data.tag_name === "string") {
+      if (data.tag_name.trim().toLowerCase() !== expectedTag.toLowerCase()) {
+        return null;
+      }
+    }
+    return typeof data.body === "string" && data.body.trim()
+      ? data.body.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Динамически подтягивает описание изменений из поля `body` GitHub Releases API
+ * для целевой версии (убирает дублирование текста между release.yml и клиентом).
+ * При недоступности API или отсутствии сети аккуратно откатывается на `latest.json`
+ * и понятный офлайн-текст по умолчанию.
+ */
+export async function fetchReleaseNotesForVersion(
+  targetVersion?: string | null
+): Promise<string | null> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 8_000);
+  try {
+    const tag = targetVersion ? normalizeVersionTag(targetVersion) : "";
+    if (tag) {
+      const byTag = await fetchGitHubReleaseBody(
+        `${GITHUB_RELEASES_API_BASE}/tags/${encodeURIComponent(tag)}`,
+        controller.signal
+      );
+      if (byTag) return byTag;
+
+      const fromLatestMatching = await fetchGitHubReleaseBody(
+        `${GITHUB_RELEASES_API_BASE}/latest`,
+        controller.signal,
+        tag
+      );
+      if (fromLatestMatching) return fromLatestMatching;
+    } else {
+      const fromLatest = await fetchGitHubReleaseBody(
+        `${GITHUB_RELEASES_API_BASE}/latest`,
+        controller.signal
+      );
+      if (fromLatest) return fromLatest;
+    }
+  } finally {
+    window.clearTimeout(timeout);
+  }
+
+  return fetchLatestManifestNotes();
 }
 
 export async function checkForAppUpdate(): Promise<Update | null> {

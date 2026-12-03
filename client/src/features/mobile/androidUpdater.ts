@@ -1,3 +1,4 @@
+import { fetchReleaseNotesForVersion } from "../../services/updaterService";
 import {
   startNativeAndroidApkInstall,
   type AndroidUpdateProgressPayload,
@@ -94,11 +95,15 @@ async function checkViaUnifiedManifest(
     const fileName =
       urlParts[urlParts.length - 1] || `Andromeda-v${rawVersion}.apk`;
 
+    const dynamicNotes =
+      (await fetchReleaseNotesForVersion(rawVersion)) ??
+      (manifest.notes ?? "").trim();
+
     return {
       checked: true,
       release: {
         version: rawVersion,
-        notes: (manifest.notes ?? "").trim(),
+        notes: dynamicNotes,
         apkUrl: androidEntry.url,
         apkName: fileName,
         apkSizeBytes:

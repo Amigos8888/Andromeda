@@ -1,3 +1,8 @@
+import {
+  isTauriRuntime,
+  loadPersistentHistory,
+  savePersistentHistory,
+} from "../../services/tauriBridge";
 import type { ChatMessage, FriendEntry } from "../../types/app";
 
 /**
@@ -307,57 +312,193 @@ function stripTransientBlobUrls(
   return clean;
 }
 
-export function loadPersistedHistory(
-  pubkey: string | undefined | null
-): PersistedHistorySnapshot {
-  const empty: PersistedHistorySnapshot = {
+export function emptyPersistedHistorySnapshot(): PersistedHistorySnapshot {
+  return {
     messagesByChannel: {},
     callLogs: [],
     syncedEventIds: [],
     lastSyncedSec: 0,
   };
-  if (!pubkey || pubkey.length !== 64) return empty;
+}
 
+export function normalizePersistedHistorySnapshot(
+  raw: unknown
+): PersistedHistorySnapshot {
+  if (!raw || typeof raw !== "object") {
+    return emptyPersistedHistorySnapshot();
+  }
+  const parsed = raw as Partial<PersistedHistorySnapshot>;
+  const messagesByChannel =
+    parsed.messagesByChannel && typeof parsed.messagesByChannel === "object"
+      ? stripTransientBlobUrls(parsed.messagesByChannel)
+      : {};
+  const callLogs = Array.isArray(parsed.callLogs)
+    ? parsed.callLogs
+        .filter(
+          (c): c is CallLogEntry =>
+            Boolean(c) &&
+            typeof c.id === "string" &&
+            typeof c.peerId === "string" &&
+            typeof c.startedAt === "number"
+        )
+        .slice(0, MAX_PERSISTED_CALL_LOGS)
+    : [];
+  const syncedEventIds = Array.isArray(parsed.syncedEventIds)
+    ? parsed.syncedEventIds
+        .filter((id): id is string => typeof id === "string")
+        .slice(-MAX_SYNCED_EVENT_IDS)
+    : [];
+  const lastSyncedSec =
+    typeof parsed.lastSyncedSec === "number" &&
+    Number.isFinite(parsed.lastSyncedSec) &&
+    parsed.lastSyncedSec > 0
+      ? Math.floor(parsed.lastSyncedSec)
+      : 0;
+
+  return {
+    messagesByChannel,
+    callLogs,
+    syncedEventIds,
+    lastSyncedSec,
+  };
+}
+
+export function preparePersistedHistoryPayload(
+  snapshot: PersistedHistorySnapshot
+): PersistedHistorySnapshot {
+  return {
+    messagesByChannel: stripTransientBlobUrls(snapshot.messagesByChannel),
+    callLogs: snapshot.callLogs.slice(0, MAX_PERSISTED_CALL_LOGS),
+    syncedEventIds: snapshot.syncedEventIds.slice(-MAX_SYNCED_EVENT_IDS),
+    lastSyncedSec: Math.max(0, Math.floor(snapshot.lastSyncedSec)),
+  };
+}
+
+function readLegacyLocalStorageHistory(
+  pubkey: string
+): PersistedHistorySnapshot | null {
   try {
     const raw = localStorage.getItem(storageKeyForPubkey(pubkey));
-    if (!raw) return empty;
-    const parsed = JSON.parse(raw) as Partial<PersistedHistorySnapshot>;
-    const messagesByChannel =
-      parsed.messagesByChannel && typeof parsed.messagesByChannel === "object"
-        ? stripTransientBlobUrls(parsed.messagesByChannel)
-        : {};
-    const callLogs = Array.isArray(parsed.callLogs)
-      ? parsed.callLogs
-          .filter(
-            (c): c is CallLogEntry =>
-              Boolean(c) &&
-              typeof c.id === "string" &&
-              typeof c.peerId === "string" &&
-              typeof c.startedAt === "number"
-          )
-          .slice(0, MAX_PERSISTED_CALL_LOGS)
-      : [];
-    const syncedEventIds = Array.isArray(parsed.syncedEventIds)
-      ? parsed.syncedEventIds
-          .filter((id): id is string => typeof id === "string")
-          .slice(-MAX_SYNCED_EVENT_IDS)
-      : [];
-    const lastSyncedSec =
-      typeof parsed.lastSyncedSec === "number" &&
-      Number.isFinite(parsed.lastSyncedSec) &&
-      parsed.lastSyncedSec > 0
-        ? Math.floor(parsed.lastSyncedSec)
-        : 0;
-
-    return {
-      messagesByChannel,
-      callLogs,
-      syncedEventIds,
-      lastSyncedSec,
-    };
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    return normalizePersistedHistorySnapshot(parsed);
   } catch {
-    return empty;
+    return null;
   }
+}
+
+function clearLegacyLocalStorageHistory(pubkey: string): void {
+  try {
+    localStorage.removeItem(storageKeyForPubkey(pubkey));
+  } catch {
+    // Игнорируем
+  }
+}
+
+function writeLocalStorageHistoryFallback(
+  pubkey: string,
+  payload: PersistedHistorySnapshot
+): boolean {
+  try {
+    localStorage.setItem(storageKeyForPubkey(pubkey), JSON.stringify(payload));
+    return true;
+  } catch {
+    // При переполнении квоты localStorage пробуем урезанную версию (последние 80 сообщений на канал)
+    try {
+      const compactChannels: Record<string, ChatMessage[]> = {};
+      for (const [k, list] of Object.entries(payload.messagesByChannel)) {
+        compactChannels[k] = list.slice(-80);
+      }
+      localStorage.setItem(
+        storageKeyForPubkey(pubkey),
+        JSON.stringify({
+          messagesByChannel: stripTransientBlobUrls(compactChannels),
+          callLogs: payload.callLogs.slice(0, 80),
+          syncedEventIds: payload.syncedEventIds.slice(-600),
+          lastSyncedSec: Math.max(0, Math.floor(payload.lastSyncedSec)),
+        })
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+/**
+ * Загружает историю чатов и журнал звонков с диска (`app_data_dir()/history_<prefix>.json`).
+ * Выполняет одноразовую автоматическую миграцию: если файла истории на диске ещё нет,
+ * а в `localStorage` сохранился ключ `sparta:history:v1:<pubkey>`, переносит данные
+ * на диск атомарной записью и очищает устаревший ключ из `localStorage`.
+ */
+export async function loadPersistedHistoryAsync(
+  pubkey: string | undefined | null
+): Promise<PersistedHistorySnapshot> {
+  if (!pubkey || pubkey.length !== 64) {
+    return emptyPersistedHistorySnapshot();
+  }
+
+  if (isTauriRuntime()) {
+    const diskRecord = await loadPersistentHistory(pubkey);
+    if (diskRecord !== null) {
+      return normalizePersistedHistorySnapshot(diskRecord);
+    }
+
+    const legacy = readLegacyLocalStorageHistory(pubkey);
+    if (legacy !== null) {
+      const payload = preparePersistedHistoryPayload(legacy);
+      const migrated = await savePersistentHistory(pubkey, {
+        messagesByChannel: payload.messagesByChannel,
+        callLogs: payload.callLogs,
+        syncedEventIds: payload.syncedEventIds,
+        lastSyncedSec: payload.lastSyncedSec,
+      });
+      if (migrated) {
+        clearLegacyLocalStorageHistory(pubkey);
+      }
+      return payload;
+    }
+
+    return emptyPersistedHistorySnapshot();
+  }
+
+  return (
+    readLegacyLocalStorageHistory(pubkey) ?? emptyPersistedHistorySnapshot()
+  );
+}
+
+/**
+ * Атомарно сохраняет историю чатов и журнал звонков на диск (`app_data_dir()/history_<prefix>.json`).
+ * Вне среды Tauri (отладка в обычном браузере) использует резервный `localStorage`.
+ */
+export async function savePersistedHistoryAsync(
+  pubkey: string | undefined | null,
+  snapshot: PersistedHistorySnapshot
+): Promise<boolean> {
+  if (!pubkey || pubkey.length !== 64) return false;
+  const payload = preparePersistedHistoryPayload(snapshot);
+
+  if (isTauriRuntime()) {
+    return savePersistentHistory(pubkey, {
+      messagesByChannel: payload.messagesByChannel,
+      callLogs: payload.callLogs,
+      syncedEventIds: payload.syncedEventIds,
+      lastSyncedSec: payload.lastSyncedSec,
+    });
+  }
+
+  return writeLocalStorageHistoryFallback(pubkey, payload);
+}
+
+export function loadPersistedHistory(
+  pubkey: string | undefined | null
+): PersistedHistorySnapshot {
+  if (!pubkey || pubkey.length !== 64) {
+    return emptyPersistedHistorySnapshot();
+  }
+  return (
+    readLegacyLocalStorageHistory(pubkey) ?? emptyPersistedHistorySnapshot()
+  );
 }
 
 export function savePersistedHistory(
@@ -365,34 +506,7 @@ export function savePersistedHistory(
   snapshot: PersistedHistorySnapshot
 ): void {
   if (!pubkey || pubkey.length !== 64) return;
-  try {
-    const payload: PersistedHistorySnapshot = {
-      messagesByChannel: stripTransientBlobUrls(snapshot.messagesByChannel),
-      callLogs: snapshot.callLogs.slice(0, MAX_PERSISTED_CALL_LOGS),
-      syncedEventIds: snapshot.syncedEventIds.slice(-MAX_SYNCED_EVENT_IDS),
-      lastSyncedSec: Math.max(0, Math.floor(snapshot.lastSyncedSec)),
-    };
-    localStorage.setItem(storageKeyForPubkey(pubkey), JSON.stringify(payload));
-  } catch {
-    // При переполнении квоты localStorage пробуем урезанную версию (последние 80 сообщений на канал)
-    try {
-      const compactChannels: Record<string, ChatMessage[]> = {};
-      for (const [k, list] of Object.entries(snapshot.messagesByChannel)) {
-        compactChannels[k] = list.slice(-80);
-      }
-      localStorage.setItem(
-        storageKeyForPubkey(pubkey),
-        JSON.stringify({
-          messagesByChannel: stripTransientBlobUrls(compactChannels),
-          callLogs: snapshot.callLogs.slice(0, 80),
-          syncedEventIds: snapshot.syncedEventIds.slice(-600),
-          lastSyncedSec: Math.max(0, Math.floor(snapshot.lastSyncedSec)),
-        })
-      );
-    } catch {
-      // Игнорируем ошибку квоты
-    }
-  }
+  void savePersistedHistoryAsync(pubkey, snapshot);
 }
 
 export function isValidHistorySyncPayload(

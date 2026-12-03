@@ -10,6 +10,7 @@ use tauri::{AppHandle, Manager};
 
 static CRASH_LOG_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static CONFIG_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static HISTORY_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn crash_dir_cell() -> &'static Mutex<Option<PathBuf>> {
     CRASH_LOG_DIR.get_or_init(|| Mutex::new(None))
@@ -17,6 +18,10 @@ fn crash_dir_cell() -> &'static Mutex<Option<PathBuf>> {
 
 fn config_io_mutex() -> &'static Mutex<()> {
     CONFIG_IO_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn history_io_mutex() -> &'static Mutex<()> {
+    HISTORY_IO_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn fallback_appdata_dir() -> Option<PathBuf> {
@@ -353,6 +358,173 @@ pub fn save_persistent_app_config(
     let bytes = serde_json::to_vec_pretty(&final_cfg)
         .map_err(|e| format!("Failed to encode config.json: {e}"))?;
     atomic_write_bytes(&config_path, &bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Постоянная история чатов и журнал звонков в app_data_dir()/history_<prefix>.json
+// с атомарной записью (.tmp + sync_all + MoveFileExW / rename) и .bak резервом
+// ---------------------------------------------------------------------------
+
+const CURRENT_HISTORY_SCHEMA_VERSION: u32 = 1;
+const MAX_HISTORY_SYNCED_IDS: usize = 2_000;
+const MAX_HISTORY_CALL_LOGS: usize = 300;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PersistedChatHistory {
+    pub schema_version: u32,
+    pub updated_at: u64,
+    pub messages_by_channel: serde_json::Value,
+    pub call_logs: Vec<serde_json::Value>,
+    pub synced_event_ids: Vec<String>,
+    pub last_synced_sec: u64,
+}
+
+impl Default for PersistedChatHistory {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_HISTORY_SCHEMA_VERSION,
+            updated_at: 0,
+            messages_by_channel: serde_json::json!({}),
+            call_logs: Vec::new(),
+            synced_event_ids: Vec::new(),
+            last_synced_sec: 0,
+        }
+    }
+}
+
+fn resolve_history_pubkey_prefix(pubkey: &str) -> Result<String, String> {
+    let clean: String = pubkey
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(16)
+        .collect();
+    if clean.len() < 8 {
+        return Err("Invalid pubkey prefix for history storage".to_string());
+    }
+    Ok(clean.to_ascii_lowercase())
+}
+
+fn normalize_history_record(mut record: PersistedChatHistory) -> PersistedChatHistory {
+    if !record.messages_by_channel.is_object() {
+        record.messages_by_channel = serde_json::json!({});
+    }
+    if record.call_logs.len() > MAX_HISTORY_CALL_LOGS {
+        record.call_logs.truncate(MAX_HISTORY_CALL_LOGS);
+    }
+    if record.synced_event_ids.len() > MAX_HISTORY_SYNCED_IDS {
+        let drop_count = record.synced_event_ids.len() - MAX_HISTORY_SYNCED_IDS;
+        record.synced_event_ids.drain(0..drop_count);
+    }
+    record
+}
+
+fn parse_history_value_safely(incoming: serde_json::Value) -> PersistedChatHistory {
+    if let Ok(parsed) = serde_json::from_value::<PersistedChatHistory>(incoming.clone()) {
+        return normalize_history_record(parsed);
+    }
+
+    let mut out = PersistedChatHistory::default();
+    if let Some(map) = incoming.as_object() {
+        if let Some(msgs) = map.get("messagesByChannel") {
+            if msgs.is_object() {
+                out.messages_by_channel = msgs.clone();
+            }
+        }
+        if let Some(logs) = map.get("callLogs").and_then(|v| v.as_array()) {
+            out.call_logs = logs.iter().take(MAX_HISTORY_CALL_LOGS).cloned().collect();
+        }
+        if let Some(ids) = map.get("syncedEventIds").and_then(|v| v.as_array()) {
+            out.synced_event_ids = ids
+                .iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect();
+        }
+        if let Some(last_sec) = map.get("lastSyncedSec") {
+            if let Some(u) = last_sec.as_u64() {
+                out.last_synced_sec = u;
+            } else if let Some(f) = last_sec.as_f64() {
+                if f.is_finite() && f > 0.0 {
+                    out.last_synced_sec = f.floor() as u64;
+                }
+            }
+        }
+    }
+    normalize_history_record(out)
+}
+
+fn read_history_from_path(path: &Path) -> Option<PersistedChatHistory> {
+    if !path.exists() {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let parsed = serde_json::from_str::<PersistedChatHistory>(&raw).ok()?;
+    Some(normalize_history_record(parsed))
+}
+
+pub fn load_persistent_history(
+    app: &AppHandle,
+    pubkey: String,
+) -> Result<Option<PersistedChatHistory>, String> {
+    let _guard = history_io_mutex()
+        .lock()
+        .map_err(|_| "History lock poisoned".to_string())?;
+
+    let prefix = resolve_history_pubkey_prefix(&pubkey)?;
+    let primary_dir = resolve_persistent_dir(app)?;
+    let primary_path = primary_dir.join(format!("history_{prefix}.json"));
+
+    if let Some(history) = read_history_from_path(&primary_path) {
+        return Ok(Some(history));
+    }
+
+    let backup_path = primary_dir.join(format!("history_{prefix}.json.bak"));
+    if let Some(mut history) = read_history_from_path(&backup_path) {
+        history.schema_version = CURRENT_HISTORY_SCHEMA_VERSION;
+        if let Ok(bytes) = serde_json::to_vec(&history) {
+            let _ = atomic_write_bytes(&primary_path, &bytes);
+        }
+        return Ok(Some(history));
+    }
+
+    Ok(None)
+}
+
+pub fn save_persistent_history(
+    app: &AppHandle,
+    pubkey: String,
+    incoming: serde_json::Value,
+) -> Result<(), String> {
+    let _guard = history_io_mutex()
+        .lock()
+        .map_err(|_| "History lock poisoned".to_string())?;
+
+    let prefix = resolve_history_pubkey_prefix(&pubkey)?;
+    let primary_dir = resolve_persistent_dir(app)?;
+    let history_path = primary_dir.join(format!("history_{prefix}.json"));
+    let backup_path = primary_dir.join(format!("history_{prefix}.json.bak"));
+
+    if history_path.exists() {
+        if let Ok(prev_bytes) = fs::read(&history_path) {
+            if !prev_bytes.is_empty() {
+                let _ = atomic_write_bytes(&backup_path, &prev_bytes);
+            }
+        }
+    }
+
+    let mut final_history = parse_history_value_safely(incoming);
+    final_history.schema_version = CURRENT_HISTORY_SCHEMA_VERSION;
+    final_history.updated_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default();
+
+    let bytes = serde_json::to_vec(&final_history)
+        .map_err(|e| format!("Failed to encode history_{prefix}.json: {e}"))?;
+    atomic_write_bytes(&history_path, &bytes)
 }
 
 // ---------------------------------------------------------------------------

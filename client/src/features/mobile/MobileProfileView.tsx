@@ -722,7 +722,8 @@ export function MobileProfileView({
                       {sanitizeReleaseNotes(androidUpdateRelease.notes).map(
                         (line, idx) => {
                           const isHeading =
-                            line.endsWith(":") && !line.startsWith("•");
+                            !line.startsWith("•") &&
+                            (line.endsWith(":") || /^(?:✨|🛠|⚡)/.test(line));
                           return (
                             <p
                               key={idx}

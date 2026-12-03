@@ -67,6 +67,15 @@ export interface PersistedAppConfigSnapshot {
   explicitLogout?: boolean;
 }
 
+export interface PersistedHistoryRecord {
+  schemaVersion?: number;
+  updatedAt?: number;
+  messagesByChannel?: Record<string, unknown>;
+  callLogs?: unknown[];
+  syncedEventIds?: string[];
+  lastSyncedSec?: number;
+}
+
 export interface PttConfigResponse {
   enabled: boolean;
   vkCode: number;
@@ -328,6 +337,35 @@ export async function savePersistentAppConfig(
     await invoke("save_persistent_app_config", { config });
   } catch (err) {
     console.warn("[Storage] savePersistentAppConfig failed:", err);
+  }
+}
+
+export async function loadPersistentHistory(
+  pubkey: string
+): Promise<PersistedHistoryRecord | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<PersistedHistoryRecord | null>(
+      "load_persistent_history",
+      { pubkey }
+    );
+  } catch (err) {
+    console.warn("[Storage] loadPersistentHistory failed:", err);
+    return null;
+  }
+}
+
+export async function savePersistentHistory(
+  pubkey: string,
+  history: PersistedHistoryRecord
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    await invoke("save_persistent_history", { pubkey, history });
+    return true;
+  } catch (err) {
+    console.warn("[Storage] savePersistentHistory failed:", err);
+    return false;
   }
 }
 

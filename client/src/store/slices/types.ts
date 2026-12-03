@@ -1,0 +1,209 @@
+import type { Update } from "@tauri-apps/plugin-updater";
+import type { StateCreator } from "zustand";
+import type { AndroidUpdateProgressPayload } from "../../features/mobile/androidBridge";
+import type { AndroidReleaseInfo } from "../../features/mobile/androidUpdater";
+import type { CallLogEntry } from "../../features/nostr/historySync";
+import type { RelayConnectionState } from "../../services/nostrSignaling";
+import type {
+  AudioSettings,
+  ChatMessage,
+  FriendEntry,
+  IncomingCallState,
+  NetworkSettings,
+  OverlaySettings,
+  PeerConnectionMeta,
+  RelayHealth,
+  RemoteScreenStream,
+  StreamQualityConfig,
+  UserProfile,
+  UserSelfStatus,
+} from "../../types/app";
+import type { RoomParticipant } from "../../types/signaling";
+import type { DmConnectionState } from "../../webrtc/meshManager";
+
+export interface ToastNotice {
+  id: string;
+  text: string;
+  tone: "info" | "success" | "error";
+}
+
+export interface AuthProfileSlice {
+  profile: UserProfile | null;
+  selfStatus: UserSelfStatus;
+  selfCurrentGame: string | null;
+  showGameActivity: boolean;
+  initialized: boolean;
+  configHydrating: boolean;
+
+  initializeApp: () => void;
+  completeOnboarding: (nickname: string, avatarColor: string) => void;
+  loginWithSecretKey: (rawKey: string) => Promise<void>;
+  logoutProfile: () => Promise<void>;
+  updateProfile: (
+    nickname: string,
+    avatarColor: string,
+    status?: UserSelfStatus,
+    avatarUrl?: string | null,
+    about?: string
+  ) => void;
+  setSelfStatus: (status: UserSelfStatus) => void;
+  setShowGameActivity: (enabled: boolean) => void;
+  setProfileAvatar: (
+    avatarUrl: string | undefined,
+    persistMeta?: { dataUrl?: string | null; mimeType?: string | null }
+  ) => void;
+}
+
+export interface FriendsPresenceSlice {
+  friends: FriendEntry[];
+  connectionState: RelayConnectionState;
+  relays: RelayHealth[];
+  profileModalFriendId: string | null;
+
+  openFriendProfile: (userId: string | null) => void;
+  addFriend: (targetId: string) => void;
+  removeFriend: (targetId: string) => void;
+  refreshFriendsPresence: () => void;
+}
+
+export interface VoiceAudioSlice {
+  audioSettings: AudioSettings;
+  streamVolume: number;
+  muted: boolean;
+  deafened: boolean;
+  pttHeld: boolean;
+  speakingPeers: Record<string, boolean>;
+  peerVolumes: Record<string, number>;
+  capturingPttKey: boolean;
+
+  setFriendVolume: (userId: string, volume: number) => void;
+  updateAudioSettings: (
+    patch: Partial<AudioSettings>,
+    restartMic?: boolean
+  ) => Promise<void>;
+  setStreamVolume: (volume: number) => void;
+  toggleMute: () => void;
+  toggleDeafen: () => void;
+  setCapturingPttKey: (capturing: boolean) => void;
+}
+
+export interface CallWebRtcSlice {
+  activeRoomId: string | null;
+  callStartedAt: number | null;
+  participants: RoomParticipant[];
+  pendingCallTargets: string[];
+  incomingCall: IncomingCallState | null;
+  peerMeta: Record<string, PeerConnectionMeta>;
+
+  startCall: (targetIds: string[]) => void;
+  inviteToCall: (targetId: string) => void;
+  acceptIncomingCall: () => void;
+  declineIncomingCall: () => void;
+  cancelOutgoingTarget: (targetId: string) => void;
+  leaveCall: () => void;
+}
+
+export interface ScreenStreamSlice {
+  streamConfig: StreamQualityConfig;
+  localScreenStream: MediaStream | null;
+  remoteScreens: Record<string, RemoteScreenStream>;
+  focusedStreamPeerId: string | null;
+  streamViewerVisible: boolean;
+  streamConfigOpen: boolean;
+
+  setStreamConfig: (patch: Partial<StreamQualityConfig>) => void;
+  updateLiveStreamConfig: (patch: Partial<StreamQualityConfig>) => Promise<void>;
+  startScreenShare: (config: StreamQualityConfig) => Promise<void>;
+  stopScreenShare: () => void;
+  setFocusedStreamPeerId: (peerId: string | null) => void;
+  openStreamViewer: (peerId: string) => void;
+  setStreamViewerVisible: (visible: boolean) => void;
+  setStreamConfigOpen: (open: boolean) => void;
+}
+
+export interface ChatHistorySlice {
+  chatOpen: boolean;
+  activeChatChannel: string;
+  messagesByChannel: Record<string, ChatMessage[]>;
+  callLogs: CallLogEntry[];
+  unreadByChannel: Record<string, number>;
+  dmReadyPeers: Record<string, boolean>;
+  dmConnectionState: Record<string, DmConnectionState>;
+
+  setChatOpen: (open: boolean) => void;
+  openDmChat: (friendUserId: string) => void;
+  reconnectDmChat: (friendUserId: string) => void;
+  openCallChat: () => void;
+  sendChatText: (text: string) => void;
+  sendChatFile: (file: File) => Promise<void>;
+}
+
+export interface SettingsUiSlice {
+  networkSettings: NetworkSettings;
+  overlaySettings: OverlaySettings;
+  overlayTestSecondsLeft: number;
+  mainWindowObscured: boolean;
+
+  settingsOpen: boolean;
+  logoutConfirmOpen: boolean;
+  inviteModalOpen: boolean;
+  toasts: ToastNotice[];
+
+  appVersion: string;
+  updateStatus:
+    | "idle"
+    | "checking"
+    | "available"
+    | "downloading"
+    | "installing"
+    | "up_to_date"
+    | "error";
+  availableUpdate: Update | null;
+  updateVersion: string | null;
+  updateNotes: string | null;
+  updateProgress: number;
+  updateDownloadedBytes: number;
+  updateTotalBytes: number;
+  updateError: string | null;
+
+  androidUpdateRelease: AndroidReleaseInfo | null;
+  androidUpdateChecking: boolean;
+  androidUpdateProgress: AndroidUpdateProgressPayload | null;
+
+  updateNetworkSettings: (patch: Partial<NetworkSettings>) => void;
+  updateOverlaySettings: (patch: Partial<OverlaySettings>) => void;
+  triggerOverlayTest: () => void;
+  setSettingsOpen: (open: boolean) => void;
+  setLogoutConfirmOpen: (open: boolean) => void;
+  setInviteModalOpen: (open: boolean) => void;
+  pushToast: (text: string, tone?: ToastNotice["tone"]) => void;
+  dismissToast: (id: string) => void;
+
+  checkForUpdates: (silent?: boolean) => Promise<boolean>;
+  installAvailableUpdate: () => Promise<void>;
+  checkForAndroidUpdates: (silent?: boolean) => Promise<boolean>;
+  installAndroidUpdate: () => void;
+}
+
+export type AppStoreState = AuthProfileSlice &
+  FriendsPresenceSlice &
+  VoiceAudioSlice &
+  CallWebRtcSlice &
+  ScreenStreamSlice &
+  ChatHistorySlice &
+  SettingsUiSlice;
+
+export type AppSliceCreator<TSlice> = StateCreator<
+  AppStoreState,
+  [],
+  [],
+  TSlice
+>;
+
+export type StoreGet = () => AppStoreState;
+
+export type StoreSet = (
+  partial:
+    | Partial<AppStoreState>
+    | ((state: AppStoreState) => Partial<AppStoreState>)
+) => void;

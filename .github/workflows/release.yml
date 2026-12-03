@@ -7,9 +7,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  publish-windows:
-    permissions:
-      contents: write
+  build-windows:
     runs-on: windows-latest
 
     steps:
@@ -30,6 +28,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "client/src-tauri -> target"
+          key: windows-x64
 
       - name: Install frontend dependencies
         working-directory: client
@@ -42,14 +41,12 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npx tauri build
 
-      - name: Prepare clean release assets and unified latest.json
+      - name: Stage Windows installer and signature
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $pkg = Get-Content -Raw "client/package.json" | ConvertFrom-Json
           $version = $pkg.version
-          $tag = "v$version"
-          $repo = "${{ github.repository }}"
 
           $nsisDir = "client/src-tauri/target/release/bundle/nsis"
           $rawExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
@@ -60,100 +57,361 @@ jobs:
           if (-not (Test-Path $sigPath)) {
             throw "Updater signature not found at $sigPath"
           }
-
           $signature = (Get-Content -Raw $sigPath).Trim()
           if (-not $signature) {
             throw "Updater signature file is empty"
           }
 
-          $outDir = "release-assets"
+          $outDir = "windows-artifact"
           New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
           $cleanExeName = "Andromeda-v$version-setup.exe"
-          $cleanExePath = Join-Path $outDir $cleanExeName
-          Copy-Item -Path $rawExe.FullName -Destination $cleanExePath -Force
-
-          $notes = @(
-            "Что добавлено:"
-            "• Нативный резервный захват системного звука на Windows при демонстрации экрана: если стандартный аудиозахват окна или драйвера даёт сбой, звук подключается автоматически без перезапуска трансляции."
-            "• Фоновая упаковка диагностического архива без подвисаний интерфейса."
-            ""
-            "Что исправлено:"
-            "• Стабилизирована демонстрация экрана: плавный разгон битрейта и защита минимальной чёткости убирают падение картинки в мыло и стартовые просадки частоты кадров."
-            "• Устранены лишние разрывы и гонки переподключения во время звонка, а установка обновления во время разговора теперь корректно завершает звонок до перезапуска."
-            "• Убран лаг при открытии «Чата звонка» и повышена точность диагностической статистики звонков и стримов."
-          ) -join "`n"
-
-          $githubReleaseBody = @(
-            "### ✨ Что нового (Добавлено)"
-            "- **Нативный WASAPI Loopback fallback для системного звука на Windows (``system_audio.rs`` + ``systemAudioBridge.ts``):** убраны конфликтующие audio-ограничения из ``getDisplayMedia`` (причина ``Could not start audio source`` на 44.1/96 кГц и Spatial Audio драйверах); при отсутствии системного аудиотрека автоматически и прозрачно подключается нативный WASAPI Shared Loopback 48 кГц стерео без прерывания видеотрека."
-            "- **Асинхронная выгрузка «Чёрного ящика (.zip)»:** команда ``export_black_box_zip`` перенесена в ``async fn`` с ``tauri::async_runtime::spawn_blocking``, полностью убрав микрофризы 125–139 мс при сборке архива."
-            ""
-            "### 🛠 Исправлено"
-            "- **Стабилизация WebRTC Screen Share без деградации до ``320x200`` и 1 FPS:** внедрён плавный ramp-up битрейта (0–2с / 2–4.5с / 4.5с+), раздельные потолки для 30 и 60 FPS, мягкое ограничение при TURN ``relay``, корректный ``contentHint`` (``detail`` / ``motion``), жёсткий порог масштабирования ``scaleResolutionDownBy <= 2.0`` с автозащитой разрешения и пропись ``x-google-min/start/max-bitrate`` + ``b=AS``/``b=TIAS`` на все видеокодеки SDP (включая все профили H.264)."
-            "- **Исправление гонки таймеров ICE и обрывов во время звонка:** добавлен монотонный ``iceRestartGeneration`` и полная очистка всех таймеров рестарта при ``iceConnectionState === connected/completed`` (исключён ложный ``WEBRTC_ICE_RESTART_EXHAUSTED`` после ``RECOVERED``), внедрён 2.8-секундный debounce на кратковременный ``disconnected``, а при нажатии «Установить сейчас» в OTA-обновлении звонок сначала корректно завершается (``download`` -> ``leaveCall`` + 350 мс на отправку ``room_leave`` -> ``install``)."
-            "- **Устранение фриза UI (2249 мс) при открытии «Чата звонка»:** вынесен мемоизированный ``ChatMessageRow``, добавлены ``O(1)`` карта аватаров, точечный селектор активного канала, двухфазное прогрессивное монтирование (16 → 50 сообщений через ``rAF`` + ``startTransition``) и CSS ``contain: layout style``."
-            "- **Очистка и точность телеметрии чёрного ящика:** при остановке стрима ``rtc.video`` сбрасывается мгновенно (``clearActiveVideoTelemetry`` + игнорирование ``active: false``), а ``peers[].rttMs`` и ``peers[].transportType`` (``host`` / ``srflx`` / ``relay``) теперь заполняются из активной пары кандидатов ``RTCIceCandidatePairStats`` и в обычном голосовом звонке."
-            ""
-            "### ⚡ Улучшено и оптимизировано"
-            "- Улучшен выбор активной пары кандидатов через ``transport.selectedCandidatePairId`` в ``screenCapture.ts`` и ``blackBox.ts`` — исключено затирание ``rtc``-снимка звонка неактивным DM-соединением."
-            "- Актуализирована карта функций (``FEATURES.md``) и регламенты проекта (``AGENTS.md`` / ``.cursorrules``)."
-            ""
-            "### 📦 Состав релиза"
-            "- ``Andromeda-v$version-setup.exe`` — установщик для Windows (x64) с цифровой подписью автообновления."
-            "- ``Andromeda-v$version.apk`` — установочный пакет для Android (ARM64)."
-            "- ``latest.json`` — единый манифест автообновления по воздуху (OTA) для Windows и Android."
-          ) -join "`n"
-
-          $manifest = [ordered]@{
-            version   = $version
-            notes     = $notes.Trim()
-            pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            platforms = [ordered]@{
-              "windows-x86_64"  = [ordered]@{
-                signature = $signature
-                url       = "https://github.com/$repo/releases/download/$tag/$cleanExeName"
-              }
-              "android-aarch64" = [ordered]@{
-                version   = $version
-                url       = "https://github.com/$repo/releases/download/$tag/Andromeda-v$version.apk"
-                signature = "android-apk-v$version"
-              }
-            }
-          }
-
+          Copy-Item -Path $rawExe.FullName -Destination (Join-Path $outDir $cleanExeName) -Force
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          $manifestJson = $manifest | ConvertTo-Json -Depth 6
-          [System.IO.File]::WriteAllText((Join-Path $outDir "latest.json"), $manifestJson, $utf8NoBom)
-          [System.IO.File]::WriteAllText((Join-Path $outDir "release-notes.md"), $githubReleaseBody.Trim(), $utf8NoBom)
+          [System.IO.File]::WriteAllText((Join-Path $outDir "windows-signature.txt"), $signature, $utf8NoBom)
 
-          Write-Output "Prepared clean assets:"
           Get-ChildItem $outDir | Select-Object Name, Length
 
-      - name: Publish clean GitHub Release
-        shell: pwsh
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: windows-artifact
+          retention-days: 1
+
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+          cache-dependency-path: "client/package-lock.json"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Rust stable with Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust build cache (Android)
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "client/src-tauri -> target"
+          key: android-aarch64
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "ndk;27.2.12479018" "build-tools;36.0.0"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('client/package-lock.json', 'client/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            gradle-android-
+
+      - name: Install frontend dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: Initialize Android project and sync native Kotlin layer
+        shell: bash
+        working-directory: client
+        run: |
+          set -euo pipefail
+          npx tauri android init --ci --skip-targets-install --config '{"build":{"beforeBuildCommand":"npm run build"}}'
+
+          NATIVE_DIR="src-tauri/android-native"
+          ANDROID_MAIN="src-tauri/gen/android/app/src/main"
+          KOTLIN_DIR="$ANDROID_MAIN/java/app/sparta/messenger"
+          mkdir -p "$ANDROID_MAIN/res/xml" "$KOTLIN_DIR"
+
+          cp "$NATIVE_DIR/AndroidManifest.xml" "$ANDROID_MAIN/AndroidManifest.xml"
+          cp "$NATIVE_DIR/file_paths.xml" "$ANDROID_MAIN/res/xml/file_paths.xml"
+          cp "$NATIVE_DIR/"*.kt "$KOTLIN_DIR/"
+
+          cat <<'EOF' >> src-tauri/gen/android/app/proguard-rules.pro
+
+          # Keep WebView JavaScript bridge and native Andromeda Android classes under R8
+          -keepattributes *Annotation*
+          -keepclassmembers class * {
+              @android.webkit.JavascriptInterface <methods>;
+          }
+          -keep class app.sparta.messenger.** { *; }
+          EOF
+
+          chmod +x src-tauri/gen/android/gradlew
+
+      - name: Build Android ARM64 APK
+        shell: bash
+        working-directory: client
+        run: |
+          set -euo pipefail
+          npx tauri android build --apk --target aarch64 --ci --config '{"build":{"beforeBuildCommand":"npm run build"}}'
+
+      - name: Align, sign, and stage Android APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./client/package.json').version")
+          RAW_APK=$(find client/src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          if [ -z "$RAW_APK" ]; then
+            echo "Android APK output not found!" >&2
+            exit 1
+          fi
+          echo "Built raw APK: $RAW_APK"
+
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          mkdir -p android-artifact
+          ALIGNED_APK="android-artifact/aligned.apk"
+          SIGNED_APK="android-artifact/Andromeda-v${VERSION}.apk"
+
+          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+
+          KEYSTORE_PATH="/tmp/andromeda-signing.keystore"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+          else
+            KS_PASS="android"
+            KEY_ALIAS="andromeda"
+            KEY_PASS="android"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -storepass "$KS_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Andromeda,O=Andromeda,C=US"
+          fi
+
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$SIGNED_APK"
+          rm -f "$ALIGNED_APK" "$KEYSTORE_PATH"
+          ls -lh "$SIGNED_APK"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-assets
+          path: android-artifact
+          retention-days: 1
+
+  publish-release:
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-assets
+
+      - name: Download Android artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-assets
+          path: release-assets
+
+      - name: Prepare clean release notes and unified latest.json (UTF-8 without BOM)
+        id: prep
+        shell: bash
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require("fs");
+          const path = require("path");
+
+          const pkg = JSON.parse(fs.readFileSync("client/package.json", "utf8"));
+          const version = String(pkg.version || "").trim();
+          if (!version) throw new Error("Missing version in client/package.json");
+          const tag = `v${version}`;
+          const repo = process.env.GITHUB_REPOSITORY;
+
+          const outDir = "release-assets";
+          const exeName = `Andromeda-v${version}-setup.exe`;
+          const apkName = `Andromeda-v${version}.apk`;
+          const exePath = path.join(outDir, exeName);
+          const apkPath = path.join(outDir, apkName);
+          const sigPath = path.join(outDir, "windows-signature.txt");
+
+          if (!fs.existsSync(exePath)) throw new Error(`Missing ${exePath}`);
+          if (!fs.existsSync(apkPath)) throw new Error(`Missing ${apkPath}`);
+          if (!fs.existsSync(sigPath)) throw new Error(`Missing ${sigPath}`);
+
+          const signature = fs.readFileSync(sigPath, "utf8").trim();
+          if (!signature) throw new Error("Windows updater signature is empty");
+          const apkSize = fs.statSync(apkPath).size;
+
+          const releaseSections = [
+            {
+              heading: "✨ Что нового",
+              items: [
+                "История переписок и журнал звонков теперь хранятся в надёжной папке данных приложения, а не во временной памяти окна — сообщения и история звонков не пропадут при очистке временных файлов.",
+                "Существующие переписки и журнал звонков автоматически и незаметно переносятся в новое хранилище при первом запуске после обновления.",
+                "Описание изменений в новых версиях теперь загружается напрямую со страницы обновлений, поэтому в приложении всегда отображается актуальный список улучшений.",
+              ],
+            },
+            {
+              heading: "⚡ Улучшено",
+              items: [
+                "Обновлена внутренняя структура приложения: переключения между чатами, звонками, списком друзей и настройками стали работать плавнее и стабильнее.",
+                "Сборка новых версий для компьютеров и смартфонов полностью автоматизирована, чтобы обновления выходили быстрее и одновременно для обеих платформ.",
+              ],
+            },
+            {
+              heading: "🛠 Исправлено",
+              items: [
+                "Устранён риск потери накопленных переписок при заполнении ограниченной памяти окна.",
+                "В описании возможностей приложения исправлена информация о максимальном размере передаваемых файлов до 256 МБ.",
+              ],
+            },
+          ];
+
+          const githubReleaseBody = releaseSections
+            .map(
+              (sec) =>
+                `### ${sec.heading}\n${sec.items.map((item) => `- ${item}`).join("\n")}`
+            )
+            .join("\n\n");
+
+          const plainManifestNotes = releaseSections
+            .map(
+              (sec) =>
+                `${sec.heading}\n${sec.items.map((item) => `• ${item}`).join("\n")}`
+            )
+            .join("\n\n");
+
+          const manifest = {
+            version,
+            notes: plainManifestNotes,
+            pub_date: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+            platforms: {
+              "windows-x86_64": {
+                signature,
+                url: `https://github.com/${repo}/releases/download/${tag}/${exeName}`,
+              },
+              "android-aarch64": {
+                version,
+                url: `https://github.com/${repo}/releases/download/${tag}/${apkName}`,
+                signature: `android-apk-v${version}`,
+                size: apkSize,
+              },
+            },
+          };
+
+          fs.writeFileSync(
+            path.join(outDir, "latest.json"),
+            JSON.stringify(manifest, null, 2) + "\n",
+            "utf8"
+          );
+          fs.writeFileSync(
+            path.join(outDir, "release-notes.md"),
+            githubReleaseBody + "\n",
+            "utf8"
+          );
+          fs.unlinkSync(sigPath);
+
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `version=${version}\ntag=${tag}\n`,
+            "utf8"
+          );
+
+          console.log(`Prepared ${tag} assets: ${exeName}, ${apkName} (${apkSize} bytes), latest.json`);
+          NODE
+
+      - name: Publish clean GitHub Release (strictly 3 assets)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.prep.outputs.tag }}
+          name: Andromeda ${{ steps.prep.outputs.tag }}
+          body_path: release-assets/release-notes.md
+          draft: false
+          prerelease: false
+          generate_release_notes: false
+          files: |
+            release-assets/Andromeda-v${{ steps.prep.outputs.version }}-setup.exe
+            release-assets/Andromeda-v${{ steps.prep.outputs.version }}.apk
+            release-assets/latest.json
+
+      - name: Verify published release has strictly 3 assets and is not a draft
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.prep.outputs.tag }}
+          VERSION: ${{ steps.prep.outputs.version }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $pkg = Get-Content -Raw "client/package.json" | ConvertFrom-Json
-          $version = $pkg.version
-          $tag = "v$version"
-          $exeFile = "release-assets/Andromeda-v$version-setup.exe"
-          $manifestFile = "release-assets/latest.json"
-          $notesFile = "release-assets/release-notes.md"
+          set -euo pipefail
+          ALLOWED_EXE="Andromeda-v${VERSION}-setup.exe"
+          ALLOWED_APK="Andromeda-v${VERSION}.apk"
+          ALLOWED_JSON="latest.json"
 
-          $exists = $false
-          try {
-            gh release view $tag | Out-Null
-            if ($LASTEXITCODE -eq 0) { $exists = $true }
-          } catch {
-            $exists = $false
-          }
+          ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          while IFS= read -r asset; do
+            [ -z "$asset" ] && continue
+            if [ "$asset" != "$ALLOWED_EXE" ] && [ "$asset" != "$ALLOWED_APK" ] && [ "$asset" != "$ALLOWED_JSON" ]; then
+              echo "Removing unexpected extra release asset: $asset"
+              gh release delete-asset "$TAG" "$asset" --yes
+            fi
+          done <<< "$ASSETS"
 
-          if ($exists) {
-            gh release edit $tag --title "Andromeda $tag" --notes-file $notesFile --draft=false --prerelease=false
-            gh release upload $tag $exeFile $manifestFile --clobber
-          } else {
-            gh release create $tag $exeFile $manifestFile --title "Andromeda $tag" --notes-file $notesFile
-          }
+          IS_DRAFT=$(gh release view "$TAG" --json isDraft --jq '.isDraft')
+          ASSET_COUNT=$(gh release view "$TAG" --json assets --jq '.assets | length')
+          echo "Release $TAG status: isDraft=$IS_DRAFT, assetCount=$ASSET_COUNT"
+          if [ "$IS_DRAFT" != "false" ] || [ "$ASSET_COUNT" != "3" ]; then
+            echo "Release verification failed!" >&2
+            exit 1
+          fi

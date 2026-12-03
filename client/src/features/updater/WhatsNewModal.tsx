@@ -110,7 +110,8 @@ export function WhatsNewModal({
             <div className="space-y-1.5 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5 text-xs leading-relaxed text-zinc-300">
               {noteLines.map((line, idx) => {
                 const isSectionHeading =
-                  line.endsWith(":") && !line.startsWith("•");
+                  !line.startsWith("•") &&
+                  (line.endsWith(":") || /^(?:✨|🛠|⚡)/.test(line));
                 return (
                   <p
                     key={idx}
