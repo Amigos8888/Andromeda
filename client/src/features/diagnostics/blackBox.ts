@@ -2,6 +2,7 @@ import {
   appendDiagnosticEvent,
   getHardwareProfile,
   isTauriRuntime,
+  registerTauriBridgeErrorReporter,
 } from "../../services/tauriBridge";
 import {
   flushAndroidNativeDiagnostics,
@@ -249,6 +250,21 @@ function normalizeQualityReason(
 
 const LAST_LOGGED_VERSION_STORAGE_KEY = "sparta:diag:last_logged_version";
 
+export function formatDiagnosticError(err: unknown): string {
+  if (err instanceof Error) {
+    const name = err.name && err.name !== "Error" ? `${err.name}: ` : "";
+    return `${name}${err.message || "Unknown error"}`.slice(0, 320);
+  }
+  if (typeof err === "string") {
+    return err.trim().slice(0, 320) || "Unknown error";
+  }
+  try {
+    return JSON.stringify(err).slice(0, 320);
+  } catch {
+    return String(err).slice(0, 320);
+  }
+}
+
 class BlackBoxDiagnostics {
   private started = false;
   private interceptorsInstalled = false;
@@ -258,7 +274,7 @@ class BlackBoxDiagnostics {
   private lastLagReportAt = 0;
   private lastStreamDegradedAt = 0;
 
-  private appVersion = "1.4.3";
+  private appVersion = "1.4.4";
   private osTag: "windows" | "android" = "windows";
   private hwCompact = "initializing";
   private hardwareProfileEntry: Record<string, unknown> | null = null;
@@ -328,6 +344,9 @@ class BlackBoxDiagnostics {
       this.syncLocalVersionIsolation(this.appVersion);
       if (this.started) return;
       this.started = true;
+      registerTauriBridgeErrorReporter((action, err, details) => {
+        this.logUiActionError(action, err, details);
+      });
 
       const onWindowError = (event: ErrorEvent) => {
         try {
@@ -557,6 +576,56 @@ class BlackBoxDiagnostics {
       category,
       {
         message,
+        ...(details ?? {}),
+      },
+      true
+    );
+  }
+
+  /**
+   * Записывает технический отказ чтения/записи буфера обмена (`CLIPBOARD_ERROR`).
+   * Не вызывается, если буфер обмена просто пуст.
+   */
+  public logClipboardError(
+    operation: "read" | "write" | "read_paste" | "check",
+    context: string,
+    error: unknown,
+    details?: Record<string, unknown>
+  ): void {
+    const reason = formatDiagnosticError(error);
+    const stack =
+      error instanceof Error ? extractShortStack(error.stack) : undefined;
+    this.logEvent(
+      "CLIPBOARD_ERROR",
+      {
+        operation,
+        context,
+        message: reason,
+        ...(stack ? { stack } : {}),
+        ...(details ?? {}),
+      },
+      true
+    );
+  }
+
+  /**
+   * Записывает «тихий» или необработанный сбой пользовательского действия в UI (`UI_ACTION_ERROR`)
+   * с названием действия/элемента и причиной отказа, сохраняя версионную изоляцию логов.
+   */
+  public logUiActionError(
+    action: string,
+    error: unknown,
+    details?: Record<string, unknown>
+  ): void {
+    const reason = formatDiagnosticError(error);
+    const stack =
+      error instanceof Error ? extractShortStack(error.stack) : undefined;
+    this.logEvent(
+      "UI_ACTION_ERROR",
+      {
+        action,
+        message: reason,
+        ...(stack ? { stack } : {}),
         ...(details ?? {}),
       },
       true

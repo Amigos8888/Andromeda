@@ -99,6 +99,32 @@ export interface TrayActionEvent {
   action: "toggle_mute" | "toggle_deafen";
 }
 
+type BridgeErrorReporter = (
+  action: string,
+  error: unknown,
+  details?: Record<string, unknown>
+) => void;
+
+let bridgeErrorReporter: BridgeErrorReporter | null = null;
+
+export function registerTauriBridgeErrorReporter(
+  reporter: BridgeErrorReporter | null
+): void {
+  bridgeErrorReporter = reporter;
+}
+
+function reportBridgeError(
+  action: string,
+  error: unknown,
+  details?: Record<string, unknown>
+): void {
+  try {
+    bridgeErrorReporter?.(action, error, details);
+  } catch {
+    // Телеметрия не должна прерывать работу нативного моста
+  }
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -189,6 +215,7 @@ export async function configureGameOverlay(
     await invoke("configure_game_overlay", { config });
   } catch (err) {
     console.warn("[Overlay] configureGameOverlay skipped:", err);
+    reportBridgeError("tauri_configure_game_overlay", err);
   }
 }
 
@@ -204,6 +231,7 @@ export async function setGameOverlayVisible(
     });
   } catch (err) {
     console.warn("[Overlay] setGameOverlayVisible skipped:", err);
+    reportBridgeError("tauri_set_game_overlay_visible", err, { visible });
   }
 }
 
@@ -215,6 +243,7 @@ export async function emitGameOverlayState(
     await invoke("emit_game_overlay_state", { payload });
   } catch (err) {
     console.warn("[Overlay] emitGameOverlayState skipped:", err);
+    reportBridgeError("tauri_emit_game_overlay_state", err);
   }
 }
 
@@ -226,6 +255,9 @@ export async function setIncomingCallWindowVisible(
     await invoke("set_incoming_call_window_visible", { visible });
   } catch (err) {
     console.warn("[IncomingCall] setIncomingCallWindowVisible skipped:", err);
+    reportBridgeError("tauri_set_incoming_call_window_visible", err, {
+      visible,
+    });
   }
 }
 
@@ -237,6 +269,7 @@ export async function emitIncomingCallState(
     await invoke("emit_incoming_call_state", { payload });
   } catch (err) {
     console.warn("[IncomingCall] emitIncomingCallState skipped:", err);
+    reportBridgeError("tauri_emit_incoming_call_state", err);
   }
 }
 
@@ -293,6 +326,7 @@ export async function savePersistentAvatar(
     });
   } catch (err) {
     console.warn("[Storage] savePersistentAvatar failed:", err);
+    reportBridgeError("tauri_save_persistent_avatar", err);
     return null;
   }
 }
@@ -307,6 +341,7 @@ export async function loadPersistentAvatar(
     });
   } catch (err) {
     console.warn("[Storage] loadPersistentAvatar failed:", err);
+    reportBridgeError("tauri_load_persistent_avatar", err);
     return null;
   }
 }
@@ -317,6 +352,7 @@ export async function clearPersistentAvatar(pubkey?: string): Promise<void> {
     await invoke("clear_persistent_avatar", { pubkey: pubkey ?? null });
   } catch (err) {
     console.warn("[Storage] clearPersistentAvatar failed:", err);
+    reportBridgeError("tauri_clear_persistent_avatar", err);
   }
 }
 
@@ -328,6 +364,7 @@ export async function loadPersistentAppConfig(): Promise<PersistedAppConfigSnaps
     );
   } catch (err) {
     console.warn("[Storage] loadPersistentAppConfig failed:", err);
+    reportBridgeError("tauri_load_persistent_app_config", err);
     return null;
   }
 }
@@ -340,6 +377,7 @@ export async function savePersistentAppConfig(
     await invoke("save_persistent_app_config", { config });
   } catch (err) {
     console.warn("[Storage] savePersistentAppConfig failed:", err);
+    reportBridgeError("tauri_save_persistent_app_config", err);
   }
 }
 
@@ -354,6 +392,7 @@ export async function loadPersistentHistory(
     );
   } catch (err) {
     console.warn("[Storage] loadPersistentHistory failed:", err);
+    reportBridgeError("tauri_load_persistent_history", err);
     return null;
   }
 }
@@ -368,6 +407,7 @@ export async function savePersistentHistory(
     return true;
   } catch (err) {
     console.warn("[Storage] savePersistentHistory failed:", err);
+    reportBridgeError("tauri_save_persistent_history", err);
     return false;
   }
 }
@@ -392,6 +432,7 @@ export async function showSystemNotification(params: {
     });
   } catch (err) {
     console.warn("[Notification] showSystemNotification skipped:", err);
+    reportBridgeError("tauri_show_system_notification", err);
     return false;
   }
 }
@@ -433,7 +474,8 @@ export async function stopSystemAudioLoopback(): Promise<boolean> {
   if (!isTauriRuntime() || isAndroidPlatform()) return false;
   try {
     return await invoke<boolean>("stop_system_audio_loopback");
-  } catch {
+  } catch (err) {
+    reportBridgeError("tauri_stop_system_audio_loopback", err);
     return false;
   }
 }
@@ -462,20 +504,19 @@ export interface DesktopClipboardContent {
 
 export async function checkDesktopClipboard(): Promise<ClipboardAvailability | null> {
   if (!isTauriRuntime() || isAndroidPlatform()) return null;
-  try {
-    return await invoke<ClipboardAvailability>("check_desktop_clipboard");
-  } catch {
-    return null;
-  }
+  return invoke<ClipboardAvailability>("check_desktop_clipboard");
 }
 
 export async function readDesktopClipboard(): Promise<DesktopClipboardContent | null> {
   if (!isTauriRuntime() || isAndroidPlatform()) return null;
-  try {
-    return await invoke<DesktopClipboardContent>("read_desktop_clipboard");
-  } catch {
-    return null;
+  return invoke<DesktopClipboardContent>("read_desktop_clipboard");
+}
+
+export async function writeDesktopClipboardText(text: string): Promise<void> {
+  if (!isTauriRuntime() || isAndroidPlatform()) {
+    throw new Error("Native desktop clipboard write is unavailable on this platform");
   }
+  await invoke("write_desktop_clipboard_text", { text });
 }
 
 /**
@@ -497,19 +538,29 @@ export async function openExternalUrl(rawUrl: string): Promise<boolean> {
     return true;
   }
 
+  let nativeErr: unknown = null;
   if (isTauriRuntime()) {
     try {
       await invoke("open_external_url", { url: trimmed });
       return true;
     } catch (err) {
+      nativeErr = err;
       console.warn("[ExternalUrl] open_external_url failed:", err);
     }
   }
 
   try {
-    window.open(trimmed, "_blank", "noopener,noreferrer");
-    return true;
-  } catch {
+    const opened = window.open(trimmed, "_blank", "noopener,noreferrer");
+    if (opened) {
+      return true;
+    }
+    reportBridgeError(
+      "open_external_url",
+      nativeErr ?? new Error("window.open blocked or returned null")
+    );
+    return false;
+  } catch (err) {
+    reportBridgeError("open_external_url", nativeErr ?? err);
     return false;
   }
 }
@@ -566,6 +617,7 @@ export async function setScreenSharePriority(
     return await invoke<boolean>("set_screen_share_priority", { streaming });
   } catch (err) {
     console.warn("[Performance] setScreenSharePriority failed:", err);
+    reportBridgeError("tauri_set_screen_share_priority", err, { streaming });
     return false;
   }
 }
@@ -630,6 +682,7 @@ export async function getBuildRuntimeInfo(): Promise<BuildRuntimeInfo | null> {
     return await invoke<BuildRuntimeInfo>("get_build_runtime_info");
   } catch (err) {
     console.warn("[BuildInfo] getBuildRuntimeInfo failed:", err);
+    reportBridgeError("tauri_get_build_runtime_info", err);
     return null;
   }
 }

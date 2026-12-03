@@ -27,7 +27,7 @@ export interface WhatsNewModalProps {
 /**
  * Единое модальное окно «Что нового» (Windows + Android).
  * Открывается мгновенно при получении события `app:update_available`,
- * а также вручную из настроек (нижняя статус-панель и вкладка «О приложении»).
+ * а также вручную из вкладки «О приложении» в настройках.
  */
 export function WhatsNewModal({
   open,

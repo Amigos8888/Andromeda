@@ -9,7 +9,7 @@ export const UNIFIED_OTA_MANIFEST_URL =
 export const GITHUB_RELEASES_API_BASE =
   "https://api.github.com/repos/Amigos8888/Andromeda/releases";
 
-export const FALLBACK_APP_VERSION = "1.4.3";
+export const FALLBACK_APP_VERSION = "1.4.4";
 
 export const NO_CACHE_REQUEST_HEADERS: Record<string, string> = {
   "Cache-Control": "no-cache, no-store",

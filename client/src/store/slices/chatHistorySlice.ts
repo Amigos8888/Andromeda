@@ -1,3 +1,4 @@
+import { blackBox } from "../../features/diagnostics/blackBox";
 import { showAndroidMessageNotification } from "../../features/mobile/androidBridge";
 import { isAndroidPlatform } from "../../features/mobile/platform";
 import {
@@ -858,6 +859,10 @@ export const createChatHistorySlice: AppSliceCreator<ChatHistorySlice> = (
         publishAndPersistChatMessage(normalizedMsg, get);
       }
     } catch (err) {
+      blackBox.logUiActionError("chat_send_file", err, {
+        fileSize: file.size,
+        mimeType: file.type,
+      });
       get().pushToast(
         err instanceof Error ? err.message : "Ошибка отправки файла",
         "error"

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Check, Copy, Gamepad2, MessageSquare, Phone, X } from "lucide-react";
 import { UserAvatar } from "../../components/UserAvatar";
+import { writeClipboardText } from "../../services/clipboardService";
 import type { FriendEntry } from "../../types/app";
 import { formatLastSeen } from "../../utils/identity";
 import { CreatorBadge } from "./CreatorBadge";
@@ -80,12 +81,15 @@ export function FriendProfileModal({
   const hasSaoBadge = Boolean(getSaoRoleBadge(friend.nostrPubkey));
 
   const handleCopyId = async () => {
-    try {
-      await navigator.clipboard.writeText(friend.userId);
+    const res = await writeClipboardText(
+      friend.userId,
+      "friend_profile_copy_id"
+    );
+    if (res.ok) {
       setCopiedId(true);
       onCopied?.(`ID ${friend.userId} скопирован`);
       window.setTimeout(() => setCopiedId(false), 1_600);
-    } catch {
+    } else {
       onCopied?.("Не удалось скопировать ID");
     }
   };

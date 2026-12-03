@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
-  ArrowDownToLine,
   BatteryCharging,
   Bell,
   Camera,
@@ -24,6 +23,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { UserAvatar } from "../../components/UserAvatar";
+import { writeClipboardText } from "../../services/clipboardService";
 import { exportBlackBoxZip } from "../../services/tauriBridge";
 import { useAppStore } from "../../store/useAppStore";
 import {
@@ -87,7 +87,6 @@ export function MobileProfileView({
   const networkSettings = useAppStore((s) => s.networkSettings);
   const relays = useAppStore((s) => s.relays);
   const androidUpdateRelease = useAppStore((s) => s.androidUpdateRelease);
-  const androidUpdateChecking = useAppStore((s) => s.androidUpdateChecking);
 
   const setSelfStatus = useAppStore((s) => s.setSelfStatus);
   const updateProfile = useAppStore((s) => s.updateProfile);
@@ -95,8 +94,6 @@ export function MobileProfileView({
   const updateAudioSettings = useAppStore((s) => s.updateAudioSettings);
   const updateNetworkSettings = useAppStore((s) => s.updateNetworkSettings);
   const setLogoutConfirmOpen = useAppStore((s) => s.setLogoutConfirmOpen);
-  const checkForAndroidUpdates = useAppStore((s) => s.checkForAndroidUpdates);
-  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [section, setSection] = useState<MobileProfileSection>(initialSection);
@@ -186,6 +183,7 @@ export function MobileProfileView({
       setInputs(devices.filter((d) => d.kind === "audioinput"));
     } catch (err) {
       console.warn("[MobileProfile] enumerateDevices warning:", err);
+      blackBox.logUiActionError("mobile_settings_load_audio_devices", err);
     }
   };
 
@@ -211,12 +209,15 @@ export function MobileProfileView({
   };
 
   const handleCopyId = async () => {
-    try {
-      await navigator.clipboard.writeText(profile.userId);
+    const res = await writeClipboardText(
+      profile.userId,
+      "mobile_settings_copy_user_id"
+    );
+    if (res.ok) {
       setCopiedId(true);
       pushToast(`ID ${profile.userId} скопирован`, "success");
       window.setTimeout(() => setCopiedId(false), 1_600);
-    } catch {
+    } else {
       pushToast("Не удалось скопировать ID", "error");
     }
   };
@@ -256,6 +257,7 @@ export function MobileProfileView({
         "success"
       );
     } catch (err) {
+      blackBox.logUiActionError("mobile_settings_upload_avatar", err);
       pushToast(
         err instanceof Error ? err.message : "Не удалось загрузить аватар",
         "error"
@@ -660,10 +662,18 @@ export function MobileProfileView({
                 <button
                   type="button"
                   onClick={() => {
-                    void navigator.clipboard.writeText(nsec);
-                    setCopiedKey(true);
-                    pushToast("Секретный ключ nsec скопирован", "success");
-                    window.setTimeout(() => setCopiedKey(false), 2_000);
+                    void writeClipboardText(
+                      nsec,
+                      "mobile_settings_copy_nsec"
+                    ).then((res) => {
+                      if (res.ok) {
+                        setCopiedKey(true);
+                        pushToast("Секретный ключ nsec скопирован", "success");
+                        window.setTimeout(() => setCopiedKey(false), 2_000);
+                      } else {
+                        pushToast("Не удалось скопировать ключ nsec", "error");
+                      }
+                    });
                   }}
                   className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] text-xs font-medium text-zinc-200"
                 >
@@ -764,6 +774,10 @@ export function MobileProfileView({
                       pushToast("Вход на ПК выполнен", "success");
                     })
                     .catch((err) => {
+                      blackBox.logUiActionError(
+                        "mobile_settings_qr_link_pc",
+                        err
+                      );
                       pushToast(
                         err instanceof Error
                           ? err.message
@@ -1236,20 +1250,22 @@ export function MobileProfileView({
                   type="button"
                   onClick={() => {
                     const summary = blackBox.buildAiDiagnosticLog();
-                    void navigator.clipboard
-                      .writeText(summary)
-                      .then(() =>
+                    void writeClipboardText(
+                      summary,
+                      "mobile_settings_copy_ai_log"
+                    ).then((res) => {
+                      if (res.ok) {
                         pushToast(
                           "Лог для ИИ скопирован в буфер обмена",
                           "success"
-                        )
-                      )
-                      .catch(() =>
+                        );
+                      } else {
                         pushToast(
                           "Не удалось скопировать лог в буфер обмена",
                           "error"
-                        )
-                      );
+                        );
+                      }
+                    });
                   }}
                   className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 text-xs font-semibold text-emerald-200 active:bg-[#10b981]/25"
                 >
@@ -1274,6 +1290,10 @@ export function MobileProfileView({
                         );
                       })
                       .catch((err) => {
+                        blackBox.logUiActionError(
+                          "mobile_settings_export_black_box",
+                          err
+                        );
                         pushToast(
                           err instanceof Error
                             ? err.message
@@ -1306,70 +1326,6 @@ export function MobileProfileView({
         {section === "about" && (
           <AboutAppTab cardSurfaceClass="rounded-2xl border border-white/[0.06] bg-[#14171c] p-4" />
         )}
-      </div>
-
-      {/* Нижняя компактная статус-панель обновлений в настройках Android */}
-      <div className="shrink-0 border-t border-white/[0.06] bg-[#101318] px-3.5 py-2.5">
-        <div className="flex items-center justify-between gap-2.5">
-          <div className="flex min-w-0 items-center gap-2">
-            {androidUpdateChecking ? (
-              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#3b82f6]" />
-            ) : androidUpdateRelease ? (
-              <ArrowDownToLine className="h-4 w-4 shrink-0 text-[#10b981]" />
-            ) : (
-              <RefreshCw className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-            )}
-            <div className="min-w-0">
-              <div className="truncate text-xs font-medium text-zinc-200">
-                {androidUpdateRelease
-                  ? `Доступна v${androidUpdateRelease.version}`
-                  : `Andromeda v${appVersion}`}
-              </div>
-              <div
-                className={`truncate text-[10px] ${
-                  androidUpdateRelease ? "text-[#10b981]" : "text-zinc-500"
-                }`}
-              >
-                {androidUpdateChecking
-                  ? "Проверка обновлений..."
-                  : androidUpdateRelease
-                    ? "Нажмите, чтобы посмотреть изменения и скачать"
-                    : "Мгновенная доставка обновлений активна"}
-              </div>
-            </div>
-          </div>
-
-          {androidUpdateRelease ? (
-            <button
-              type="button"
-              onClick={() => setUpdateModalOpen(true)}
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl bg-[#10b981] px-3 text-xs font-semibold text-[#051811] active:bg-emerald-400"
-            >
-              <ArrowDownToLine className="h-3.5 w-3.5" />
-              Обновить
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={androidUpdateChecking}
-              onClick={() => {
-                void checkForAndroidUpdates(false, { autoOpenModal: true }).then(
-                  (found) => {
-                    if (found) setUpdateModalOpen(true);
-                  }
-                );
-              }}
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-medium text-zinc-200 active:bg-white/[0.08] disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${
-                  androidUpdateChecking ? "animate-spin" : ""
-                }`}
-              />
-              Проверить
-            </button>
-          )}
-        </div>
       </div>
     </div>
   );

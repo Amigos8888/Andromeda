@@ -9,6 +9,7 @@ import {
   Sparkles,
   Volume2,
 } from "lucide-react";
+import { blackBox } from "../diagnostics/blackBox";
 import {
   getHardwareProfile,
   listCaptureSources,
@@ -144,6 +145,7 @@ export function VideoScreenSettingsTab({
       setCameras(devices.filter((d) => d.kind === "videoinput"));
     } catch (err) {
       console.warn("[VideoSettings] enumerateDevices warning:", err);
+      blackBox.logUiActionError("video_settings_enumerate_cameras", err);
     }
   };
 
@@ -154,6 +156,8 @@ export function VideoScreenSettingsTab({
     try {
       const res = await listCaptureSources();
       setSources(res);
+    } catch (err) {
+      blackBox.logUiActionError("video_settings_list_capture_sources", err);
     } finally {
       setLoadingSources(false);
     }
@@ -207,11 +211,16 @@ export function VideoScreenSettingsTab({
       window.requestAnimationFrame(() => {
         if (cameraVideoRef.current && cameraStreamRef.current) {
           cameraVideoRef.current.srcObject = cameraStreamRef.current;
-          void cameraVideoRef.current.play().catch(() => {});
+          void cameraVideoRef.current.play().catch((playErr) => {
+            if (!(playErr instanceof DOMException && playErr.name === "AbortError")) {
+              blackBox.logUiActionError("video_settings_camera_play", playErr);
+            }
+          });
         }
       });
     } catch (err) {
       stopCameraPreview();
+      blackBox.logUiActionError("video_settings_camera_preview", err);
       const msg =
         err instanceof Error && err.name === "NotAllowedError"
           ? "Доступ к камере отклонён в настройках системы"

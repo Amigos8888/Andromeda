@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   UserPlus,
 } from "lucide-react";
+import { blackBox } from "../features/diagnostics/blackBox";
 import {
   isAndroidPlatform,
   useIsMobileViewport,
@@ -17,6 +18,7 @@ import {
 import { parsePcAuthQrUri } from "../features/nostr/qrAuthProtocol";
 import { PcQrLoginModal } from "../features/profile/PcQrLoginModal";
 import { QrCameraScannerModal } from "../features/profile/QrCameraScannerModal";
+import { readClipboardText } from "../services/clipboardService";
 import { useAppStore } from "../store/useAppStore";
 import { AVATAR_PALETTE, getInitials } from "../utils/identity";
 
@@ -55,6 +57,7 @@ export function OnboardingModal() {
     try {
       await loginWithSecretKey(secretKeyInput);
     } catch (err) {
+      blackBox.logUiActionError("onboarding_login_with_key", err);
       setLoginError(
         err instanceof Error
           ? err.message
@@ -67,20 +70,24 @@ export function OnboardingModal() {
 
   const handlePasteKey = async () => {
     setLoginError(null);
-    try {
-      const text = await navigator.clipboard.readText();
-      const cleaned = text.trim();
+    const res = await readClipboardText("onboarding_paste_nsec");
+    if (res.kind === "text") {
+      const cleaned = res.text.trim();
       if (!cleaned) {
         pushToast("Буфер обмена пуст", "info");
         return;
       }
       setSecretKeyInput(cleaned);
       pushToast("Ключ вставлен из буфера обмена", "success");
-    } catch {
-      setLoginError(
-        "Нет доступа к буферу обмена — вставьте ключ вручную в поле выше"
-      );
+      return;
     }
+    if (res.kind === "empty") {
+      pushToast("Буфер обмена пуст", "info");
+      return;
+    }
+    setLoginError(
+      "Нет доступа к буферу обмена — вставьте ключ вручную в поле выше"
+    );
   };
 
   const handleScannedAccountQr = async (rawText: string) => {
@@ -96,6 +103,7 @@ export function OnboardingModal() {
     try {
       await loginWithSecretKey(rawText);
     } catch (err) {
+      blackBox.logUiActionError("onboarding_login_qr_camera", err);
       setLoginError(
         err instanceof Error
           ? err.message

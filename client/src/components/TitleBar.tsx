@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Copy, Minus, Square, X } from "lucide-react";
+import { blackBox } from "../features/diagnostics/blackBox";
 import { isAndroidPlatform } from "../features/mobile/platform";
 import { isTauriRuntime } from "../services/tauriBridge";
 
@@ -18,8 +19,8 @@ export function TitleBar() {
       try {
         const next = await win.isMaximized();
         if (active) setMaximized(next);
-      } catch {
-        // Игнорируем вне десктопного контекста
+      } catch (err) {
+        blackBox.logUiActionError("titlebar_sync_maximized", err);
       }
     };
 
@@ -35,7 +36,9 @@ export function TitleBar() {
           fn();
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        blackBox.logUiActionError("titlebar_resize_listener", err);
+      });
 
     return () => {
       active = false;
@@ -49,7 +52,11 @@ export function TitleBar() {
 
   const handleMinimize = () => {
     if (!isTauriRuntime()) return;
-    void getCurrentWindow().minimize().catch(() => {});
+    void getCurrentWindow()
+      .minimize()
+      .catch((err) => {
+        blackBox.logUiActionError("titlebar_window_minimize", err);
+      });
   };
 
   const handleToggleMaximize = () => {
@@ -58,12 +65,18 @@ export function TitleBar() {
       .toggleMaximize()
       .then(() => getCurrentWindow().isMaximized())
       .then((next) => setMaximized(next))
-      .catch(() => {});
+      .catch((err) => {
+        blackBox.logUiActionError("titlebar_window_toggle_maximize", err);
+      });
   };
 
   const handleClose = () => {
     if (!isTauriRuntime()) return;
-    void getCurrentWindow().close().catch(() => {});
+    void getCurrentWindow()
+      .close()
+      .catch((err) => {
+        blackBox.logUiActionError("titlebar_window_close", err);
+      });
   };
 
   return (

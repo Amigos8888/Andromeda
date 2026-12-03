@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import jsQR from "jsqr";
 import { AlertCircle, Camera, Loader2, QrCode, X } from "lucide-react";
+import { blackBox } from "../diagnostics/blackBox";
 
 interface BarcodeDetectorLike {
   detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>;
@@ -111,7 +112,11 @@ export function QrCameraScannerModal({
         video.srcObject = stream;
         video.setAttribute("playsinline", "true");
         video.muted = true;
-        await video.play().catch(() => {});
+        await video.play().catch((err) => {
+          if (!(err instanceof DOMException && err.name === "AbortError")) {
+            blackBox.logUiActionError("qr_scanner_video_play", err);
+          }
+        });
         setStarting(false);
 
         let detector: BarcodeDetectorLike | null = null;
@@ -183,6 +188,7 @@ export function QrCameraScannerModal({
         }, SCAN_INTERVAL_MS);
       } catch (err) {
         if (cancelled) return;
+        blackBox.logUiActionError("qr_scanner_camera_start", err);
         setStarting(false);
         const msg =
           err instanceof Error &&

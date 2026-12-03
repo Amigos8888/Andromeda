@@ -203,7 +203,7 @@ export function App() {
             androidUpdateRelease.apkSizeBytes
           }
           error={androidUpdateProgress?.error ?? null}
-          actionLabel="Скачать обновление"
+          actionLabel="Установить сейчас"
           onInstallNow={installAndroidUpdate}
           onClose={dismissUpdateModal}
         />

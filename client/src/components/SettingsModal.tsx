@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
-  ArrowDownToLine,
   Bell,
   Camera,
   Check,
@@ -57,6 +56,7 @@ import {
 } from "../features/settings/settingsNavigation";
 import { VideoScreenSettingsTab } from "../features/video/VideoScreenSettingsTab";
 import { MicTestCard } from "../features/voice/MicTestCard";
+import { writeClipboardText } from "../services/clipboardService";
 import {
   cancelPttKeyCapture,
   exportBlackBoxZip,
@@ -76,7 +76,7 @@ import {
   processAvatarFile,
   uploadAvatarWithFallback,
 } from "../utils/avatar";
-import { AVATAR_PALETTE, encodeNsec, formatBytes } from "../utils/identity";
+import { AVATAR_PALETTE, encodeNsec } from "../utils/identity";
 import { soundFX } from "../utils/sounds";
 import { audioEngine } from "../webrtc/audioEngine";
 import { UserAvatar } from "./UserAvatar";
@@ -123,21 +123,12 @@ export function SettingsModal() {
   const updateProfile = useAppStore((s) => s.updateProfile);
   const setProfileAvatar = useAppStore((s) => s.setProfileAvatar);
   const setCapturingPttKey = useAppStore((s) => s.setCapturingPttKey);
-  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const appVersion = useAppStore((s) => s.appVersion);
   const availableUpdate = useAppStore((s) => s.availableUpdate);
-  const updateStatus = useAppStore((s) => s.updateStatus);
   const updateVersion = useAppStore((s) => s.updateVersion);
-  const updateProgress = useAppStore((s) => s.updateProgress);
-  const updateDownloadedBytes = useAppStore((s) => s.updateDownloadedBytes);
-  const updateTotalBytes = useAppStore((s) => s.updateTotalBytes);
-  const updateError = useAppStore((s) => s.updateError);
   const androidUpdateRelease = useAppStore((s) => s.androidUpdateRelease);
-  const androidUpdateChecking = useAppStore((s) => s.androidUpdateChecking);
-  const checkForUpdates = useAppStore((s) => s.checkForUpdates);
-  const checkForAndroidUpdates = useAppStore((s) => s.checkForAndroidUpdates);
 
   const [tab, setTab] = useState<SettingsTabId>("profile");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -194,12 +185,17 @@ export function SettingsModal() {
       setOutputs(devices.filter((d) => d.kind === "audiooutput"));
     } catch (err) {
       console.warn("[Settings] enumerateDevices warning:", err);
+      blackBox.logUiActionError("settings_load_audio_devices", err);
     }
   };
 
   const refreshMemory = async () => {
-    const info = await getProcessMemoryMb();
-    setMemoryInfo(info);
+    try {
+      const info = await getProcessMemoryMb();
+      setMemoryInfo(info);
+    } catch (err) {
+      blackBox.logUiActionError("settings_refresh_memory", err);
+    }
   };
 
   useEffect(() => {
@@ -344,6 +340,7 @@ export function SettingsModal() {
         pushToast(`Чёрный ящик сохранён на Рабочий стол: ${fileName}`, "success");
       }
     } catch (err) {
+      blackBox.logUiActionError("settings_export_black_box", err);
       pushToast(
         err instanceof Error
           ? err.message
@@ -381,6 +378,7 @@ export function SettingsModal() {
         "success"
       );
     } catch (err) {
+      blackBox.logUiActionError("settings_upload_avatar", err);
       pushToast(
         err instanceof Error ? err.message : "Не удалось загрузить аватар",
         "error"
@@ -391,19 +389,30 @@ export function SettingsModal() {
   };
 
   const handleTogglePttCapture = async () => {
-    if (capturingPttKey) {
+    try {
+      if (capturingPttKey) {
+        setCapturingPttKey(false);
+        await cancelPttKeyCapture();
+      } else {
+        setCapturingPttKey(true);
+        await startPttKeyCapture();
+      }
+    } catch (err) {
       setCapturingPttKey(false);
-      await cancelPttKeyCapture();
-    } else {
-      setCapturingPttKey(true);
-      await startPttKeyCapture();
+      blackBox.logUiActionError("settings_toggle_ptt_capture", err);
+      pushToast("Не удалось переключить захват клавиши PTT", "error");
     }
   };
 
   const handleOptimizeRam = async () => {
-    await optimizeMemory();
-    await refreshMemory();
-    pushToast("Рабочий набор ОЗУ оптимизирован", "success");
+    try {
+      await optimizeMemory();
+      await refreshMemory();
+      pushToast("Рабочий набор ОЗУ оптимизирован", "success");
+    } catch (err) {
+      blackBox.logUiActionError("settings_optimize_ram", err);
+      pushToast("Не удалось выполнить оптимизацию ОЗУ", "error");
+    }
   };
 
   const micPercent = Math.max(
@@ -622,9 +631,17 @@ export function SettingsModal() {
                     <button
                       type="button"
                       onClick={() => {
-                        void navigator.clipboard.writeText(profile.userId);
-                        setCopiedId(true);
-                        window.setTimeout(() => setCopiedId(false), 1_500);
+                        void writeClipboardText(
+                          profile.userId,
+                          "settings_copy_user_id"
+                        ).then((res) => {
+                          if (res.ok) {
+                            setCopiedId(true);
+                            window.setTimeout(() => setCopiedId(false), 1_500);
+                          } else {
+                            pushToast("Не удалось скопировать ID", "error");
+                          }
+                        });
                       }}
                       className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs text-zinc-200 transition hover:bg-white/[0.08]"
                     >
@@ -838,16 +855,27 @@ export function SettingsModal() {
                             <button
                               type="button"
                               onClick={() => {
-                                void navigator.clipboard.writeText(nsec);
-                                setCopiedRecoveryKey(true);
-                                pushToast(
-                                  "Секретный ключ nsec скопирован",
-                                  "success"
-                                );
-                                window.setTimeout(
-                                  () => setCopiedRecoveryKey(false),
-                                  2_000
-                                );
+                                void writeClipboardText(
+                                  nsec,
+                                  "settings_copy_nsec"
+                                ).then((res) => {
+                                  if (res.ok) {
+                                    setCopiedRecoveryKey(true);
+                                    pushToast(
+                                      "Секретный ключ nsec скопирован",
+                                      "success"
+                                    );
+                                    window.setTimeout(
+                                      () => setCopiedRecoveryKey(false),
+                                      2_000
+                                    );
+                                  } else {
+                                    pushToast(
+                                      "Не удалось скопировать секретный ключ",
+                                      "error"
+                                    );
+                                  }
+                                });
                               }}
                               className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] sm:flex-none"
                             >
@@ -970,6 +998,10 @@ export function SettingsModal() {
                                 pushToast("Вход на ПК выполнен", "success");
                               })
                               .catch((err) => {
+                                blackBox.logUiActionError(
+                                  "settings_qr_link_pc",
+                                  err
+                                );
                                 pushToast(
                                   err instanceof Error
                                     ? err.message
@@ -1994,20 +2026,22 @@ export function SettingsModal() {
                       type="button"
                       onClick={() => {
                         const summary = blackBox.buildAiDiagnosticLog();
-                        void navigator.clipboard
-                          .writeText(summary)
-                          .then(() =>
+                        void writeClipboardText(
+                          summary,
+                          "settings_copy_ai_log"
+                        ).then((res) => {
+                          if (res.ok) {
                             pushToast(
                               "Лог для ИИ скопирован в буфер обмена",
                               "success"
-                            )
-                          )
-                          .catch(() =>
+                            );
+                          } else {
                             pushToast(
                               "Не удалось скопировать лог в буфер обмена",
                               "error"
-                            )
-                          );
+                            );
+                          }
+                        });
                       }}
                       className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition hover:bg-[#10b981]/25"
                     >
@@ -2041,145 +2075,6 @@ export function SettingsModal() {
             {/* 7. О ПРИЛОЖЕНИИ */}
             {tab === "about" && <AboutAppTab />}
           </div>
-        </div>
-
-        {/* Нижняя статус-панель обновлений внутри окна настроек (сохранена) */}
-        <div className="shrink-0 border-t border-white/[0.06] bg-[#0d0f12]/90 px-4 py-3 sm:px-5">
-          <div className="flex flex-wrap items-center justify-between gap-2.5 sm:flex-nowrap sm:gap-3">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white/[0.04] text-zinc-300">
-                {(isAndroid && androidUpdateChecking) ||
-                (!isAndroid &&
-                  (updateStatus === "checking" ||
-                    updateStatus === "downloading" ||
-                    updateStatus === "installing")) ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3b82f6]" />
-                ) : hasAnyUpdate ? (
-                  <ArrowDownToLine className="h-3.5 w-3.5 text-[#10b981]" />
-                ) : (
-                  <RefreshCw className="h-3.5 w-3.5 text-zinc-400" />
-                )}
-              </div>
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-zinc-200">
-                  <span>Обновление приложения</span>
-                  <span className="font-mono text-[11px] font-normal text-zinc-400">
-                    v{appVersion}
-                  </span>
-                  {hasAnyUpdate && (
-                    <span className="rounded-md border border-[#10b981]/35 bg-[#10b981]/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
-                      Доступна v
-                      {isAndroid ? androidUpdateRelease?.version : updateVersion}
-                    </span>
-                  )}
-                </div>
-                <div
-                  title={updateError ?? undefined}
-                  className={`truncate text-[11px] ${
-                    hasAnyUpdate || (!isAndroid && updateStatus === "up_to_date")
-                      ? "text-[#10b981]"
-                      : !isAndroid && updateStatus === "error"
-                        ? "text-amber-400"
-                        : "text-zinc-500"
-                  }`}
-                >
-                  {isAndroid
-                    ? androidUpdateChecking
-                      ? "Проверка обновлений..."
-                      : androidUpdateRelease
-                        ? `Готово к загрузке: Andromeda v${androidUpdateRelease.version}`
-                        : "Мгновенная доставка обновлений активна"
-                    : updateStatus === "checking"
-                      ? "Проверка обновлений..."
-                      : updateStatus === "up_to_date"
-                        ? "Установлена последняя версия"
-                        : updateStatus === "downloading"
-                          ? updateTotalBytes > 0
-                            ? `Загрузка обновления... ${updateProgress}% (${formatBytes(updateDownloadedBytes)} / ${formatBytes(updateTotalBytes)})`
-                            : `Загрузка обновления... ${updateProgress}%`
-                          : updateStatus === "installing"
-                            ? "Установка обновления и перезапуск Andromeda..."
-                            : updateStatus === "error" && updateError
-                              ? updateError
-                              : availableUpdate && updateVersion
-                                ? `Готово к установке: Andromeda v${updateVersion}`
-                                : "Мгновенная доставка уведомлений об обновлениях активна"}
-                </div>
-              </div>
-            </div>
-
-            {hasAnyUpdate &&
-            (isAndroid ||
-              (updateStatus !== "downloading" &&
-                updateStatus !== "installing")) ? (
-              <button
-                type="button"
-                onClick={() => setUpdateModalOpen(true)}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#10b981] px-3.5 py-2 text-xs font-semibold text-[#06150f] shadow-[0_0_12px_rgba(16,185,129,0.3)] transition hover:bg-emerald-400"
-              >
-                <ArrowDownToLine className="h-3.5 w-3.5" />
-                Обновить до v
-                {isAndroid ? androidUpdateRelease?.version : updateVersion}
-              </button>
-            ) : !isAndroid &&
-              (updateStatus === "downloading" ||
-                updateStatus === "installing") ? (
-              <button
-                type="button"
-                onClick={() => setUpdateModalOpen(true)}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-2 font-mono text-xs text-zinc-300 transition hover:bg-white/[0.08]"
-              >
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3b82f6]" />
-                {updateStatus === "installing"
-                  ? "Установка..."
-                  : `${updateProgress}%`}
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={
-                  isAndroid ? androidUpdateChecking : updateStatus === "checking"
-                }
-                onClick={() => {
-                  if (isAndroid) {
-                    void checkForAndroidUpdates(false, {
-                      autoOpenModal: true,
-                    }).then((found) => {
-                      if (found) setUpdateModalOpen(true);
-                    });
-                  } else {
-                    void checkForUpdates(false, { autoOpenModal: true }).then(
-                      (found) => {
-                        if (found) setUpdateModalOpen(true);
-                      }
-                    );
-                  }
-                }}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${
-                    (isAndroid && androidUpdateChecking) ||
-                    (!isAndroid && updateStatus === "checking")
-                      ? "animate-spin"
-                      : ""
-                  }`}
-                />
-                Проверить обновления
-              </button>
-            )}
-          </div>
-
-          {!isAndroid &&
-            (updateStatus === "downloading" ||
-              updateStatus === "installing") && (
-              <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-[#3b82f6] to-[#10b981] transition-all duration-150"
-                  style={{ width: `${Math.max(4, updateProgress)}%` }}
-                />
-              </div>
-            )}
         </div>
       </div>
     </div>

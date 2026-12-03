@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { AlertTriangle, Check, Copy, KeyRound, LogOut, X } from "lucide-react";
+import { blackBox } from "../features/diagnostics/blackBox";
+import { writeClipboardText } from "../services/clipboardService";
 import { useAppStore } from "../store/useAppStore";
 import { encodeNsec } from "../utils/identity";
 
@@ -19,12 +21,12 @@ export function LogoutConfirmModal() {
   const maskedNsec = `${nsec.slice(0, 10)}${"•".repeat(26)}${nsec.slice(-6)}`;
 
   const handleCopyKey = async () => {
-    try {
-      await navigator.clipboard.writeText(nsec);
+    const res = await writeClipboardText(nsec, "logout_modal_copy_nsec");
+    if (res.ok) {
       setCopied(true);
       pushToast("Секретный ключ nsec скопирован в буфер обмена", "success");
       window.setTimeout(() => setCopied(false), 2_000);
-    } catch {
+    } else {
       pushToast("Не удалось скопировать ключ", "error");
     }
   };
@@ -33,6 +35,9 @@ export function LogoutConfirmModal() {
     setBusy(true);
     try {
       await logoutProfile();
+    } catch (err) {
+      blackBox.logUiActionError("logout_modal_confirm_logout", err);
+      pushToast("Не удалось завершить выход из профиля", "error");
     } finally {
       setBusy(false);
     }

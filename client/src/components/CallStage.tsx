@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { CreatorBadge } from "../features/profile/CreatorBadge";
+import { writeClipboardText } from "../services/clipboardService";
 import { useAppStore } from "../store/useAppStore";
 import { formatCallDuration, getInitials } from "../utils/identity";
 import { audioEngine } from "../webrtc/audioEngine";
@@ -86,12 +87,15 @@ export function CallStage({
 
     const handleCopy = async () => {
       if (!profile) return;
-      try {
-        await navigator.clipboard.writeText(profile.userId);
+      const res = await writeClipboardText(
+        profile.userId,
+        "call_stage_copy_user_id"
+      );
+      if (res.ok) {
         setCopiedId(true);
         pushToast(`ID ${profile.userId} скопирован`, "success");
         window.setTimeout(() => setCopiedId(false), 1_600);
-      } catch {
+      } else {
         pushToast("Не удалось скопировать ID", "error");
       }
     };

@@ -8,6 +8,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
+import { blackBox } from "../features/diagnostics/blackBox";
 import { setAndroidScreenOrientation } from "../features/mobile/androidBridge";
 import {
   isAndroidPlatform,
@@ -183,7 +184,9 @@ export function StreamPlayer() {
         setAndroidScreenOrientation(nextFs ? "landscape" : "unspecified");
       }
       if (!nextFs && document.fullscreenElement) {
-        await document.exitFullscreen().catch(() => {});
+        await document.exitFullscreen().catch((err) => {
+          blackBox.logUiActionError("stream_player_exit_fullscreen_mobile", err);
+        });
       }
       return;
     }
@@ -198,6 +201,7 @@ export function StreamPlayer() {
       }
     } catch (err) {
       console.warn("[StreamPlayer] Fullscreen toggle warning:", err);
+      blackBox.logUiActionError("stream_player_toggle_fullscreen", err);
     }
   };
 
@@ -215,6 +219,7 @@ export function StreamPlayer() {
       }
     } catch (err) {
       console.warn("[StreamPlayer] Picture-in-Picture toggle warning:", err);
+      blackBox.logUiActionError("stream_player_toggle_pip", err);
     }
   };
 

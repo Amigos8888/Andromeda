@@ -123,12 +123,17 @@ interface NativeAndroidBridge {
   getDeviceDiagnosticsSnapshot?: () => string;
   flushNativeDiagnostics?: () => boolean;
   readRecentNativeDiagnostics?: (maxLines: number) => string;
+  canRequestPackageInstalls?: () => boolean;
+  downloadAndInstallApk?: (apkUrl: string, versionName: string) => boolean;
   openExternalUrl?: (url: string) => boolean;
 }
 
 declare global {
   interface Window {
     __ANDROMEDA_ANDROID__?: NativeAndroidBridge;
+    __ANDROMEDA_ANDROID_UPDATE_PROGRESS__?: (
+      payload: AndroidUpdateProgressPayload
+    ) => void;
     __ANDROMEDA_ANDROID_FILE_SAVE__?: (
       payload: AndroidFileSaveResultPayload
     ) => void;
@@ -301,6 +306,7 @@ export function setAndroidScreenOrientation(
     bridge.setScreenOrientation?.(mode);
   } catch (err) {
     console.warn("[AndroidBridge] Orientation switch warning:", err);
+    blackBox.logUiActionError("android_set_screen_orientation", err, { mode });
   }
 }
 
@@ -312,6 +318,7 @@ export function shareAndroidDiagnosticFile(filePath: string): boolean {
     return true;
   } catch (err) {
     console.warn("[AndroidBridge] shareDiagnosticFile failed:", err);
+    blackBox.logUiActionError("android_share_diagnostic_file", err);
     return false;
   }
 }
@@ -427,6 +434,7 @@ export function saveAndroidBackgroundRelayConfig(params: {
     );
   } catch (err) {
     console.warn("[AndroidBridge] saveBackgroundRelayConfig failed:", err);
+    blackBox.logUiActionError("android_save_bg_relay_config", err);
   }
 }
 
@@ -445,7 +453,8 @@ export function showAndroidMessageNotification(params: {
       params.bodyText,
       params.playSound
     );
-  } catch {
+  } catch (err) {
+    blackBox.logUiActionError("android_show_message_notification", err);
     return false;
   }
 }
@@ -815,12 +824,68 @@ export function subscribeAndroidForegroundServiceEvents(): () => void {
     window.removeEventListener("andromeda-android-fg-service-event", listener);
 }
 
+export function startAndroidApkUpdate(
+  apkUrl: string,
+  versionName: string,
+  onProgress?: (payload: AndroidUpdateProgressPayload) => void
+): boolean {
+  const bridge = getNativeBridge();
+  if (!bridge?.downloadAndInstallApk) {
+    const errMsg = "Нативный установщик APK недоступен в текущей среде";
+    blackBox.logUiActionError("android_apk_update_start", errMsg, {
+      versionName,
+    });
+    onProgress?.({
+      phase: "error",
+      percent: 0,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      error: errMsg,
+    });
+    return false;
+  }
+
+  if (typeof window !== "undefined") {
+    window.__ANDROMEDA_ANDROID_UPDATE_PROGRESS__ = (
+      payload: AndroidUpdateProgressPayload
+    ) => {
+      try {
+        onProgress?.(payload);
+      } catch (err) {
+        blackBox.logUiActionError("android_apk_update_progress_callback", err);
+      }
+    };
+  }
+
+  try {
+    blackBox.addBreadcrumb(`android ota: download v${versionName}`);
+    return Boolean(bridge.downloadAndInstallApk(apkUrl, versionName));
+  } catch (err) {
+    const msg =
+      err instanceof Error
+        ? err.message
+        : "Не удалось запустить загрузку APK-обновления";
+    blackBox.logUiActionError("android_apk_update_invoke", err, {
+      versionName,
+    });
+    onProgress?.({
+      phase: "error",
+      percent: 0,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      error: msg,
+    });
+    return false;
+  }
+}
+
 export function openAndroidExternalUrl(url: string): boolean {
   const bridge = getNativeBridge();
   if (!bridge?.openExternalUrl) return false;
   try {
     return Boolean(bridge.openExternalUrl(url));
-  } catch {
+  } catch (err) {
+    blackBox.logUiActionError("android_open_external_url", err);
     return false;
   }
 }

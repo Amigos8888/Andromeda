@@ -170,6 +170,7 @@ class MainActivity : TauriActivity() {
         super.onResume()
         AndromedaCallService.setUiAttached(this, true)
         activeWebView?.resumeTimers()
+        AndromedaUpdater.resumePendingInstallIfPermitted(this)
     }
 
     override fun onDestroy() {
@@ -222,6 +223,28 @@ class MainActivity : TauriActivity() {
         }
         val js = "window.dispatchEvent(new CustomEvent('andromeda-android-fg-service-event',{detail:$payload}));"
         activeWebView?.evaluateJavascript(js, null)
+    }
+
+    private fun emitUpdateProgressToWebView(
+        phase: String,
+        percent: Int,
+        downloadedBytes: Long,
+        totalBytes: Long,
+        error: String?,
+    ) {
+        val payload = JSONObject().apply {
+            put("phase", phase)
+            put("percent", percent)
+            put("downloadedBytes", downloadedBytes)
+            put("totalBytes", totalBytes)
+            if (!error.isNullOrBlank()) {
+                put("error", error)
+            }
+        }
+        val js = "window.__ANDROMEDA_ANDROID_UPDATE_PROGRESS__ && window.__ANDROMEDA_ANDROID_UPDATE_PROGRESS__($payload);"
+        runOnUiThread {
+            activeWebView?.evaluateJavascript(js, null)
+        }
     }
 
     private fun emitFileSaveResultToWebView(
@@ -655,6 +678,29 @@ class MainActivity : TauriActivity() {
             } catch (_: Throwable) {
                 ""
             }
+        }
+
+        @JavascriptInterface
+        fun canRequestPackageInstalls(): Boolean {
+            return AndromedaUpdater.canRequestPackageInstalls(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun downloadAndInstallApk(apkUrl: String, versionName: String): Boolean {
+            AndromedaUpdater.downloadAndInstall(
+                this@MainActivity,
+                apkUrl,
+                versionName
+            ) { phase, percent, downloadedBytes, totalBytes, error ->
+                emitUpdateProgressToWebView(
+                    phase,
+                    percent,
+                    downloadedBytes,
+                    totalBytes,
+                    error
+                )
+            }
+            return true
         }
 
         @JavascriptInterface

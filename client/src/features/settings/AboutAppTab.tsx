@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
+import { writeClipboardText } from "../../services/clipboardService";
 import {
   getBuildRuntimeInfo,
   openExternalUrl,
@@ -17,6 +18,7 @@ import {
 } from "../../services/tauriBridge";
 import { useAppStore } from "../../store/useAppStore";
 import { formatBytes } from "../../utils/identity";
+import { blackBox } from "../diagnostics/blackBox";
 import {
   getAndroidDeviceDiagnosticsSnapshot,
   type AndroidDeviceDiagnosticsSnapshot,
@@ -90,6 +92,7 @@ export function AboutAppTab({
   const updateError = useAppStore((s) => s.updateError);
   const androidUpdateRelease = useAppStore((s) => s.androidUpdateRelease);
   const androidUpdateChecking = useAppStore((s) => s.androidUpdateChecking);
+  const androidUpdateProgress = useAppStore((s) => s.androidUpdateProgress);
   const checkForUpdates = useAppStore((s) => s.checkForUpdates);
   const checkForAndroidUpdates = useAppStore((s) => s.checkForAndroidUpdates);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
@@ -155,12 +158,15 @@ export function AboutAppTab({
   ].join("\n");
 
   const handleCopyBuildInfo = async () => {
-    try {
-      await navigator.clipboard.writeText(buildSummaryText);
+    const res = await writeClipboardText(
+      buildSummaryText,
+      "about_copy_build_info"
+    );
+    if (res.ok) {
       setCopiedBuildInfo(true);
       pushToast("Информация о сборке скопирована в буфер обмена", "success");
       window.setTimeout(() => setCopiedBuildInfo(false), 1_800);
-    } catch {
+    } else {
       pushToast("Не удалось скопировать информацию о сборке", "error");
     }
   };
@@ -174,20 +180,37 @@ export function AboutAppTab({
   const isChecking = isAndroid
     ? androidUpdateChecking
     : updateStatus === "checking";
-  const isBusyInstall =
-    !isAndroid &&
-    (updateStatus === "downloading" || updateStatus === "installing");
+  const isAndroidBusyInstall =
+    isAndroid &&
+    (androidUpdateProgress?.phase === "downloading" ||
+      androidUpdateProgress?.phase === "installing");
+  const isBusyInstall = isAndroid
+    ? isAndroidBusyInstall
+    : updateStatus === "downloading" || updateStatus === "installing";
+  const activeProgressPercent = isAndroid
+    ? androidUpdateProgress?.percent ?? 0
+    : updateProgress;
 
   const statusLine = isAndroid
     ? androidUpdateChecking
       ? "Проверка релизов GitHub..."
-      : androidUpdateRelease
-        ? `Доступна новая версия Andromeda v${androidUpdateRelease.version}${
-            androidUpdateRelease.apkSizeBytes > 0
-              ? ` (${formatBytes(androidUpdateRelease.apkSizeBytes)})`
-              : ""
-          }`
-        : "Мгновенная доставка уведомлений об обновлениях активна"
+      : androidUpdateProgress?.phase === "downloading"
+        ? androidUpdateProgress.totalBytes > 0
+          ? `Загрузка APK... ${androidUpdateProgress.percent}% (${formatBytes(androidUpdateProgress.downloadedBytes)} / ${formatBytes(androidUpdateProgress.totalBytes)})`
+          : `Загрузка APK... ${androidUpdateProgress.percent}%`
+        : androidUpdateProgress?.phase === "installing"
+          ? "Запуск системного установщика Android..."
+          : (androidUpdateProgress?.phase === "error" ||
+                androidUpdateProgress?.phase === "permission_required") &&
+              androidUpdateProgress.error
+            ? androidUpdateProgress.error
+            : androidUpdateRelease
+              ? `Доступна новая версия Andromeda v${androidUpdateRelease.version}${
+                  androidUpdateRelease.apkSizeBytes > 0
+                    ? ` (${formatBytes(androidUpdateRelease.apkSizeBytes)})`
+                    : ""
+                }`
+              : "Мгновенная доставка уведомлений об обновлениях активна"
     : updateStatus === "checking"
       ? "Проверка релизов GitHub без кэша..."
       : updateStatus === "downloading"
@@ -206,13 +229,21 @@ export function AboutAppTab({
 
   const handleCheckUpdatesClick = () => {
     if (isAndroid) {
-      void checkForAndroidUpdates(false, { autoOpenModal: true }).then((found) => {
-        if (found) setUpdateModalOpen(true);
-      });
+      void checkForAndroidUpdates(false, { autoOpenModal: true })
+        .then((found) => {
+          if (found) setUpdateModalOpen(true);
+        })
+        .catch((err) => {
+          blackBox.logUiActionError("about_check_android_updates", err);
+        });
     } else {
-      void checkForUpdates(false, { autoOpenModal: true }).then((found) => {
-        if (found) setUpdateModalOpen(true);
-      });
+      void checkForUpdates(false, { autoOpenModal: true })
+        .then((found) => {
+          if (found) setUpdateModalOpen(true);
+        })
+        .catch((err) => {
+          blackBox.logUiActionError("about_check_desktop_updates", err);
+        });
     }
   };
 
@@ -373,7 +404,11 @@ export function AboutAppTab({
                 className={`mt-0.5 text-[11px] ${
                   hasReadyUpdate || (!isAndroid && updateStatus === "up_to_date")
                     ? "text-[#10b981]"
-                    : !isAndroid && updateStatus === "error"
+                    : (!isAndroid && updateStatus === "error") ||
+                        (isAndroid &&
+                          (androidUpdateProgress?.phase === "error" ||
+                            androidUpdateProgress?.phase ===
+                              "permission_required"))
                       ? "text-amber-400"
                       : "text-zinc-400"
                 }`}
@@ -413,7 +448,7 @@ export function AboutAppTab({
           <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
             <div
               className="h-full rounded-full bg-gradient-to-r from-[#3b82f6] to-[#10b981] transition-all duration-150"
-              style={{ width: `${Math.max(4, updateProgress)}%` }}
+              style={{ width: `${Math.max(4, activeProgressPercent)}%` }}
             />
           </div>
         )}

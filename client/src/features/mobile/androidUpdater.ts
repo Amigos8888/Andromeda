@@ -5,7 +5,7 @@ import {
   UNIFIED_OTA_MANIFEST_URL,
 } from "../../services/updaterService";
 import {
-  openAndroidExternalUrl,
+  startAndroidApkUpdate,
   type AndroidUpdateProgressPayload,
 } from "./androidBridge";
 
@@ -83,7 +83,12 @@ async function checkViaUnifiedManifest(
       .trim()
       .replace(/^v/i, "");
 
-    if (!rawVersion || !androidEntry?.url || !/^https:\/\//i.test(androidEntry.url)) {
+    if (
+      !rawVersion ||
+      !androidEntry?.url ||
+      !/^https:\/\//i.test(androidEntry.url) ||
+      !/\.apk(?:$|\?)/i.test(androidEntry.url)
+    ) {
       return { checked: false, release: null };
     }
 
@@ -189,35 +194,28 @@ export async function checkAndroidReleaseUpdate(
 }
 
 /**
- * Открывает официальную страницу релиза Andromeda на GitHub в системном браузере.
- * Встроенная установка APK внутри приложения отключена во избежание блокировок Google Play Protect.
+ * Скачивает прямой `.apk`-файл обновления (`browser_download_url`) во внутренний кэш
+ * приложения с живым прогрессом загрузки и сразу открывает системный установщик Android
+ * через `FileProvider` (без перехода на страницу GitHub в браузере).
  */
 export function downloadAndInstallAndroidApk(
   release: AndroidReleaseInfo,
   onProgress?: (payload: AndroidUpdateProgressPayload) => void
 ): boolean {
-  const targetUrl = /^https:\/\//i.test(release.releaseUrl)
-    ? release.releaseUrl
-    : `https://github.com/Amigos8888/Andromeda/releases/tag/v${release.version}`;
-
-  const opened = openAndroidExternalUrl(targetUrl);
-  if (opened) {
-    return true;
+  const directApkUrl = release.apkUrl.trim();
+  if (
+    !/^https:\/\//i.test(directApkUrl) ||
+    !/\.apk(?:$|\?)/i.test(directApkUrl)
+  ) {
+    onProgress?.({
+      phase: "error",
+      percent: 0,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      error: "В релизе не найдена прямая ссылка на APK-файл",
+    });
+    return false;
   }
 
-  if (typeof window !== "undefined") {
-    const popup = window.open(targetUrl, "_blank", "noopener,noreferrer");
-    if (popup) {
-      return true;
-    }
-  }
-
-  onProgress?.({
-    phase: "error",
-    percent: 0,
-    downloadedBytes: 0,
-    totalBytes: 0,
-    error: "Не удалось открыть страницу релиза в браузере",
-  });
-  return false;
+  return startAndroidApkUpdate(directApkUrl, release.version, onProgress);
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, QrCode, RefreshCw, ShieldCheck, Smartphone, X } from "lucide-react";
+import { blackBox } from "../diagnostics/blackBox";
 import {
   createEphemeralQrAuthSession,
   type EphemeralQrAuthSession,
@@ -51,6 +52,7 @@ export function PcQrLoginModal({
       onAuthorized: (nsec) => {
         setLoggingIn(true);
         void onAuthorizedRef.current(nsec).catch((err) => {
+          blackBox.logUiActionError("pc_qr_login_authorize", err);
           setLoggingIn(false);
           setErrorText(
             err instanceof Error
@@ -119,7 +121,8 @@ export function PcQrLoginModal({
         viewBoxSize: matrix.size + QUIET_ZONE * 2,
         path: parts.join(""),
       };
-    } catch {
+    } catch (err) {
+      blackBox.logUiActionError("pc_qr_login_encode", err);
       return null;
     }
   }, [open, qrUri]);

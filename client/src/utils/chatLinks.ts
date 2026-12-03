@@ -87,40 +87,17 @@ export function parseMessageTextSegments(text: string): MessageTextSegment[] {
   return segments;
 }
 
-/**
- * Кроссплатформенное копирование текста в буфер обмена (WebView2 / Android WebView / браузер).
- */
-export async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (!text) return false;
-  try {
-    if (
-      typeof navigator !== "undefined" &&
-      navigator.clipboard &&
-      typeof navigator.clipboard.writeText === "function"
-    ) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Переходим на резервный способ через скрытый textarea
-  }
+import { writeClipboardText } from "../services/clipboardService";
 
-  if (typeof document === "undefined") return false;
-  try {
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.setAttribute("readonly", "true");
-    textarea.style.position = "fixed";
-    textarea.style.top = "-9999px";
-    textarea.style.left = "-9999px";
-    textarea.style.opacity = "0";
-    document.body.appendChild(textarea);
-    textarea.focus();
-    textarea.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(textarea);
-    return ok;
-  } catch {
-    return false;
-  }
+/**
+ * Кроссплатформенное копирование текста в буфер обмена через единый сервис
+ * (`native Win32` → `navigator.clipboard.writeText` → `execCommand("copy")`)
+ * с автоматической записью `CLIPBOARD_ERROR` в «Чёрный ящик» при техническом отказе.
+ */
+export async function copyTextToClipboard(
+  text: string,
+  context = "copy_text"
+): Promise<boolean> {
+  const res = await writeClipboardText(text, context);
+  return res.ok;
 }

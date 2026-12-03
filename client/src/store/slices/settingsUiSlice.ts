@@ -1,3 +1,4 @@
+import { blackBox } from "../../features/diagnostics/blackBox";
 import {
   checkAndroidReleaseUpdate,
   downloadAndInstallAndroidApk,
@@ -429,6 +430,7 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
     } catch (err) {
       set({ androidUpdateChecking: false });
       if (!silent) {
+        blackBox.logUiActionError("check_android_updates", err);
         get().pushToast(
           err instanceof Error
             ? `Ошибка проверки обновлений: ${err.message}`
@@ -443,20 +445,60 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
   installAndroidUpdate: () => {
     const release = get().androidUpdateRelease;
     if (!release) return;
+    const currentPhase = get().androidUpdateProgress?.phase;
+    if (currentPhase === "downloading") {
+      return;
+    }
     schedulePersistHistory(get, true);
     void flushPersistentAppConfigNow(get());
-    set({ androidUpdateProgress: null });
-    const opened = downloadAndInstallAndroidApk(release, (progress) => {
+    set({
+      androidUpdateProgress: {
+        phase: "downloading",
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: release.apkSizeBytes,
+      },
+    });
+    const started = downloadAndInstallAndroidApk(release, (progress) => {
       set({ androidUpdateProgress: progress });
       if (progress.phase === "error" && progress.error) {
+        blackBox.logUiActionError("install_android_apk_update", progress.error, {
+          targetVersion: release.version,
+        });
         get().pushToast(progress.error, "error");
+      } else if (progress.phase === "permission_required") {
+        get().pushToast(
+          "Разрешите установку обновлений из этого источника в настройках Android",
+          "info"
+        );
+      } else if (progress.phase === "installing") {
+        // Если пользователь отменит системный установщик Android и вернётся в приложение,
+        // разблокируем модальное окно, чтобы можно было повторить или закрыть его.
+        if (typeof window !== "undefined") {
+          const resetIfReturned = () => {
+            if (get().androidUpdateProgress?.phase === "installing") {
+              set({ androidUpdateProgress: null });
+            }
+          };
+          window.addEventListener("focus", resetIfReturned, { once: true });
+        }
       }
     });
-    if (opened) {
-      get().pushToast(
-        `Открыта страница релиза v${release.version} в браузере`,
-        "info"
-      );
+    if (!started && get().androidUpdateProgress?.phase === "downloading") {
+      const errMsg = "Не удалось запустить загрузку APK-обновления";
+      blackBox.logUiActionError("install_android_apk_update", errMsg, {
+        targetVersion: release.version,
+      });
+      set({
+        androidUpdateProgress: {
+          phase: "error",
+          percent: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          error: errMsg,
+        },
+      });
+      get().pushToast(errMsg, "error");
     }
   },
 
@@ -531,6 +573,7 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
           set({ updateStatus: "idle", updateError: null });
         }
       } else {
+        blackBox.logUiActionError("check_desktop_updates", err);
         set({
           updateStatus: "error",
           updateError: message,
@@ -621,6 +664,9 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Ошибка установки обновления";
+      blackBox.logUiActionError("install_desktop_update", err, {
+        targetVersion: update.version,
+      });
       set({
         updateStatus: "error",
         updateError: message,

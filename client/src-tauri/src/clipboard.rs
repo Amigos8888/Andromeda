@@ -37,18 +37,23 @@ mod win_clipboard {
     use std::sync::OnceLock;
     use std::thread;
     use std::time::Duration;
+    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-        RegisterClipboardFormatW,
+        CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+        OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+    };
 
+    const CF_TEXT: u32 = 1;
     const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
     const CF_DIBV5: u32 = 17;
     const BI_BITFIELDS: u32 = 3;
     const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
     const MAX_CLIPBOARD_TEXT_UTF16_UNITS: usize = 512 * 1024;
+    const MAX_CLIPBOARD_WRITE_UTF16_UNITS: usize = 2 * 1024 * 1024;
 
     static PNG_FORMAT_ID: OnceLock<u32> = OnceLock::new();
 
@@ -72,37 +77,50 @@ mod win_clipboard {
         }
     }
 
-    fn open_clipboard_with_retry() -> Option<ClipboardGuard> {
-        for attempt in 0..4 {
+    fn open_clipboard_with_retry() -> Result<ClipboardGuard, String> {
+        let mut last_err = 0u32;
+        for attempt in 0..8 {
             let ok = unsafe { OpenClipboard(std::ptr::null_mut()) != 0 };
             if ok {
-                return Some(ClipboardGuard);
+                return Ok(ClipboardGuard);
             }
-            if attempt < 3 {
-                thread::sleep(Duration::from_millis(8));
+            last_err = unsafe { GetLastError() };
+            if attempt < 7 {
+                thread::sleep(Duration::from_millis(15));
             }
         }
-        None
+        Err(format!("Win32 OpenClipboard failed (code={last_err})"))
     }
 
-    fn read_clipboard_bytes(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
+    fn read_clipboard_bytes(format: u32, max_bytes: usize) -> Result<Vec<u8>, String> {
         let handle = unsafe { GetClipboardData(format) };
         if handle.is_null() {
-            return None;
+            let code = unsafe { GetLastError() };
+            return Err(format!(
+                "Win32 GetClipboardData(format={format}) failed (code={code})"
+            ));
         }
         let size = unsafe { GlobalSize(handle) };
-        if size == 0 || size > max_bytes {
-            return None;
+        if size == 0 {
+            return Err(format!("Win32 clipboard payload empty (format={format})"));
+        }
+        if size > max_bytes {
+            return Err(format!(
+                "Win32 clipboard payload exceeds limit ({size} > {max_bytes} bytes)"
+            ));
         }
         let ptr = unsafe { GlobalLock(handle) };
         if ptr.is_null() {
-            return None;
+            let code = unsafe { GetLastError() };
+            return Err(format!(
+                "Win32 GlobalLock(format={format}) failed (code={code})"
+            ));
         }
         let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size).to_vec() };
         unsafe {
             let _ = GlobalUnlock(handle);
         }
-        Some(bytes)
+        Ok(bytes)
     }
 
     fn read_u16_le(buf: &[u8], offset: usize) -> Option<u16> {
@@ -144,7 +162,9 @@ mod win_clipboard {
             clr_used.saturating_mul(4)
         };
 
-        let pixel_offset = 14usize.checked_add(header_size)?.checked_add(color_table_bytes)?;
+        let pixel_offset = 14usize
+            .checked_add(header_size)?
+            .checked_add(color_table_bytes)?;
         let total_size = 14usize.checked_add(dib.len())?;
         if pixel_offset > total_size || total_size > u32::MAX as usize {
             return None;
@@ -193,7 +213,10 @@ mod win_clipboard {
 
     pub fn check_clipboard_availability() -> ClipboardAvailability {
         let png_fmt = png_clipboard_format();
-        let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 };
+        let has_text = unsafe {
+            IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
+                || IsClipboardFormatAvailable(CF_TEXT) != 0
+        };
         let has_image = unsafe {
             (png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0)
                 || IsClipboardFormatAvailable(CF_DIB) != 0
@@ -205,23 +228,26 @@ mod win_clipboard {
         }
     }
 
-    pub fn read_desktop_clipboard() -> DesktopClipboardContent {
-        let Some(_guard) = open_clipboard_with_retry() else {
-            return DesktopClipboardContent::empty();
-        };
+    pub fn read_desktop_clipboard() -> Result<DesktopClipboardContent, String> {
+        let _guard = open_clipboard_with_retry()?;
+        let mut last_read_error: Option<String> = None;
 
         // 1. Оригинальный PNG (браузеры, Discord, Telegram, графические редакторы)
         let png_fmt = png_clipboard_format();
         if png_fmt != 0 && unsafe { IsClipboardFormatAvailable(png_fmt) != 0 } {
-            if let Some(png_bytes) = read_clipboard_bytes(png_fmt, MAX_CLIPBOARD_IMAGE_BYTES) {
-                if png_bytes.len() >= 8 && &png_bytes[..4] == b"\x89PNG" {
-                    return DesktopClipboardContent {
+            match read_clipboard_bytes(png_fmt, MAX_CLIPBOARD_IMAGE_BYTES) {
+                Ok(png_bytes) if png_bytes.len() >= 8 && &png_bytes[..4] == b"\x89PNG" => {
+                    return Ok(DesktopClipboardContent {
                         kind: "image".to_string(),
                         text: None,
                         image_base64: Some(base64_encode(&png_bytes)),
                         mime_type: Some("image/png".to_string()),
                         file_name: Some("screenshot.png".to_string()),
-                    };
+                    });
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    last_read_error = Some(err);
                 }
             }
         }
@@ -229,29 +255,51 @@ mod win_clipboard {
         // 2. Скриншоты Windows (Win+Shift+S, PrintScreen, Ножницы -> CF_DIB / CF_DIBV5)
         for dib_fmt in [CF_DIB, CF_DIBV5] {
             if unsafe { IsClipboardFormatAvailable(dib_fmt) != 0 } {
-                if let Some(dib_bytes) = read_clipboard_bytes(dib_fmt, MAX_CLIPBOARD_IMAGE_BYTES) {
-                    if let Some(bmp_bytes) = wrap_dib_as_bmp(&dib_bytes) {
-                        return DesktopClipboardContent {
-                            kind: "image".to_string(),
-                            text: None,
-                            image_base64: Some(base64_encode(&bmp_bytes)),
-                            mime_type: Some("image/bmp".to_string()),
-                            file_name: Some("screenshot.bmp".to_string()),
-                        };
+                match read_clipboard_bytes(dib_fmt, MAX_CLIPBOARD_IMAGE_BYTES) {
+                    Ok(dib_bytes) => {
+                        if let Some(bmp_bytes) = wrap_dib_as_bmp(&dib_bytes) {
+                            return Ok(DesktopClipboardContent {
+                                kind: "image".to_string(),
+                                text: None,
+                                image_base64: Some(base64_encode(&bmp_bytes)),
+                                mime_type: Some("image/bmp".to_string()),
+                                file_name: Some("screenshot.bmp".to_string()),
+                            });
+                        }
+                        last_read_error = Some(format!(
+                            "Win32 DIB header invalid (format={dib_fmt}, bytes={})",
+                            dib_bytes.len()
+                        ));
+                    }
+                    Err(err) => {
+                        last_read_error = Some(err);
                     }
                 }
             }
         }
 
-        // 3. Обычный текст UTF-16LE (CF_UNICODETEXT)
-        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 } {
+        // 3. Обычный текст UTF-16LE (CF_UNICODETEXT; Windows автоматически синтезирует из CF_TEXT)
+        if unsafe {
+            IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
+                || IsClipboardFormatAvailable(CF_TEXT) != 0
+        } {
             let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
-            if !handle.is_null() {
+            if handle.is_null() {
+                let code = unsafe { GetLastError() };
+                last_read_error = Some(format!(
+                    "Win32 GetClipboardData(CF_UNICODETEXT) failed (code={code})"
+                ));
+            } else {
                 let size_bytes = unsafe { GlobalSize(handle) };
                 let max_units = (size_bytes / 2).min(MAX_CLIPBOARD_TEXT_UTF16_UNITS);
                 if max_units > 0 {
                     let ptr = unsafe { GlobalLock(handle) };
-                    if !ptr.is_null() {
+                    if ptr.is_null() {
+                        let code = unsafe { GetLastError() };
+                        last_read_error = Some(format!(
+                            "Win32 GlobalLock(CF_UNICODETEXT) failed (code={code})"
+                        ));
+                    } else {
                         let units =
                             unsafe { std::slice::from_raw_parts(ptr as *const u16, max_units) };
                         let nul_pos = units.iter().position(|&u| u == 0).unwrap_or(units.len());
@@ -260,20 +308,77 @@ mod win_clipboard {
                             let _ = GlobalUnlock(handle);
                         }
                         if !text.is_empty() {
-                            return DesktopClipboardContent {
+                            return Ok(DesktopClipboardContent {
                                 kind: "text".to_string(),
                                 text: Some(text),
                                 image_base64: None,
                                 mime_type: None,
                                 file_name: None,
-                            };
+                            });
                         }
+                        return Ok(DesktopClipboardContent::empty());
                     }
                 }
             }
         }
 
-        DesktopClipboardContent::empty()
+        if let Some(err) = last_read_error {
+            return Err(err);
+        }
+        Ok(DesktopClipboardContent::empty())
+    }
+
+    pub fn write_desktop_clipboard_text(text: &str) -> Result<(), String> {
+        let mut utf16: Vec<u16> = text.encode_utf16().collect();
+        if utf16.len() > MAX_CLIPBOARD_WRITE_UTF16_UNITS {
+            return Err("Clipboard text exceeds maximum supported size".to_string());
+        }
+        utf16.push(0);
+        let byte_len = utf16
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or_else(|| "Clipboard buffer size overflow".to_string())?;
+
+        let _guard = open_clipboard_with_retry()?;
+
+        if unsafe { EmptyClipboard() == 0 } {
+            let code = unsafe { GetLastError() };
+            return Err(format!("Win32 EmptyClipboard failed (code={code})"));
+        }
+
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
+        if hmem.is_null() {
+            let code = unsafe { GetLastError() };
+            return Err(format!("Win32 GlobalAlloc failed (code={code})"));
+        }
+
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            let code = unsafe { GetLastError() };
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+            return Err(format!("Win32 GlobalLock failed (code={code})"));
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr as *mut u16, utf16.len());
+            let _ = GlobalUnlock(hmem);
+        }
+
+        let set_res = unsafe { SetClipboardData(CF_UNICODETEXT, hmem) };
+        if set_res.is_null() {
+            let code = unsafe { GetLastError() };
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+            return Err(format!(
+                "Win32 SetClipboardData(CF_UNICODETEXT) failed (code={code})"
+            ));
+        }
+
+        // После успешного SetClipboardData памятью владеет система — GlobalFree вызывать нельзя.
+        Ok(())
     }
 }
 
@@ -292,7 +397,7 @@ pub fn check_clipboard_availability() -> ClipboardAvailability {
     }
 }
 
-pub fn read_desktop_clipboard() -> DesktopClipboardContent {
+pub fn read_desktop_clipboard() -> Result<DesktopClipboardContent, String> {
     #[cfg(all(windows, not(target_os = "android")))]
     {
         win_clipboard::read_desktop_clipboard()
@@ -300,6 +405,19 @@ pub fn read_desktop_clipboard() -> DesktopClipboardContent {
 
     #[cfg(not(all(windows, not(target_os = "android"))))]
     {
-        DesktopClipboardContent::empty()
+        Ok(DesktopClipboardContent::empty())
+    }
+}
+
+pub fn write_desktop_clipboard_text(text: &str) -> Result<(), String> {
+    #[cfg(all(windows, not(target_os = "android")))]
+    {
+        win_clipboard::write_desktop_clipboard_text(text)
+    }
+
+    #[cfg(not(all(windows, not(target_os = "android"))))]
+    {
+        let _ = text;
+        Err("Native desktop clipboard write is only supported on Windows".to_string())
     }
 }

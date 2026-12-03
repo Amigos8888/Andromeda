@@ -15,6 +15,7 @@ import {
   computeRms,
   rmsToDb,
 } from "../../webrtc/audioEngine";
+import { blackBox } from "../diagnostics/blackBox";
 import { isAndroidPlatform } from "../mobile/platform";
 import {
   createRnnoiseSuppressor,
@@ -214,6 +215,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
         await audioEl.play();
       } catch (err) {
         console.warn("[MicTest] Playback warning:", err);
+        blackBox.logUiActionError("mic_test_playback", err);
         setPlayingSample(false);
         onNotify?.("Нажмите «Повторить», чтобы прослушать запись", "info");
       }
@@ -511,6 +513,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       }, 1_000);
     } catch (err) {
       stopAll();
+      blackBox.logUiActionError("mic_test_start_recording", err);
       const msg =
         err instanceof Error
           ? err.message

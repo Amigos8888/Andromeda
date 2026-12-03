@@ -21,6 +21,7 @@ import {
   statusLabel,
   statusRank,
 } from "../features/profile/presenceStatus";
+import { writeClipboardText } from "../services/clipboardService";
 import { useAppStore } from "../store/useAppStore";
 import type { UserSelfStatus } from "../types/app";
 import { USER_ID_REGEX } from "../types/signaling";
@@ -103,12 +104,15 @@ export function Sidebar() {
 
   const handleCopySelfId = async () => {
     if (!profile) return;
-    try {
-      await navigator.clipboard.writeText(profile.userId);
+    const res = await writeClipboardText(
+      profile.userId,
+      "sidebar_copy_user_id"
+    );
+    if (res.ok) {
       setCopiedId(true);
       pushToast(`ID ${profile.userId} скопирован`, "success");
       window.setTimeout(() => setCopiedId(false), 1_600);
-    } catch {
+    } else {
       pushToast("Не удалось скопировать ID", "error");
     }
   };

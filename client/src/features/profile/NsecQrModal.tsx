@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Check, Copy, QrCode, ShieldAlert, X } from "lucide-react";
+import { writeClipboardText } from "../../services/clipboardService";
+import { blackBox } from "../diagnostics/blackBox";
 import { encodeQrMatrix } from "./qrCodeEncoder";
 
 interface NsecQrModalProps {
@@ -73,7 +75,8 @@ export function NsecQrModal({
         viewBoxSize: matrix.size + QUIET_ZONE * 2,
         path: pathParts.join(""),
       };
-    } catch {
+    } catch (err) {
+      blackBox.logUiActionError("nsec_qr_modal_encode", err);
       return null;
     }
   }, [open, nsec]);
@@ -81,13 +84,11 @@ export function NsecQrModal({
   if (!open) return null;
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(nsec);
+    const res = await writeClipboardText(nsec, "nsec_qr_modal_copy_nsec");
+    if (res.ok) {
       setCopied(true);
       onCopySuccess?.();
       window.setTimeout(() => setCopied(false), 2_000);
-    } catch {
-      // Игнорируем отказ буфера
     }
   };
 

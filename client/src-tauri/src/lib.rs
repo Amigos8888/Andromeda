@@ -280,8 +280,13 @@ fn check_desktop_clipboard() -> clipboard::ClipboardAvailability {
 }
 
 #[tauri::command]
-fn read_desktop_clipboard() -> clipboard::DesktopClipboardContent {
+fn read_desktop_clipboard() -> Result<clipboard::DesktopClipboardContent, String> {
     clipboard::read_desktop_clipboard()
+}
+
+#[tauri::command]
+fn write_desktop_clipboard_text(text: String) -> Result<(), String> {
+    clipboard::write_desktop_clipboard_text(&text)
 }
 
 #[tauri::command]
@@ -461,6 +466,7 @@ pub fn run() {
             stop_system_audio_loopback,
             check_desktop_clipboard,
             read_desktop_clipboard,
+            write_desktop_clipboard_text,
             open_external_url,
         ])
         .run(tauri::generate_context!());

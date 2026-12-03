@@ -1,3 +1,4 @@
+import { blackBox } from "../../features/diagnostics/blackBox";
 import { setPttConfig, updateCallRuntimeState } from "../../services/tauriBridge";
 import type { AudioSettings, FriendEntry } from "../../types/app";
 import { soundFX } from "../../utils/sounds";
@@ -105,7 +106,8 @@ export const createVoiceAudioSlice: AppSliceCreator<VoiceAudioSlice> = (
     if (restartMic && get().activeRoomId) {
       try {
         await meshManager.restartMicrophoneWithSettings(next);
-      } catch {
+      } catch (err) {
+        blackBox.logUiActionError("voice_apply_mic_settings", err);
         get().pushToast("Не удалось применить настройки микрофона", "error");
       }
     } else {
