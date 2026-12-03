@@ -2,7 +2,7 @@
 
 > **ОБЯЗАТЕЛЬНО К ПРОЧТЕНИЮ ПЕРЕД КАЖДЫМ ЗАДАНИЕМ.**
 > Этот документ (и его точная копия `.cursorrules`) является единым источником правил для всех будущих сессий ИИ и разработчиков в репозитории `d:\sparta\`.
-> Актуальная версия реестра: **`v1.4.6`**.
+> Актуальная версия реестра: **`v1.5.0`**.
 
 ---
 
@@ -64,6 +64,7 @@
 ## 2. Правило модульной архитектуры («код по полочкам»)
 
 - Каждая функциональная область должна быть логически и физически изолирована в своей профильной папке `client/src/features/<module>/` и не смешиваться в одном файле с другими доменами:
+  - `client/src/features/friends/` — система взаимных заявок в друзья (Lamport CRDT `friendProtocol.ts`, умный поиск без регистра и призраков `FriendSearchBox.tsx`, вкладки «Друзья» / «Входящие» / «Исходящие» `FriendRequestsPanel.tsx`);
   - `client/src/features/voice/` — голосовой чат, микрофон, нейросетевое шумоподавление RNNoise AI (`rnnoiseWorklet.ts`, `noiseSuppressor.ts`), проверка микрофона (`MicTestCard.tsx`), DSP-фильтры, Noise Gate, Push-to-Talk;
   - `client/src/features/video/` — демонстрация экрана, захват видео и системного звука, плеер, телеметрия и вкладка настроек «Видео и экран» (`VideoScreenSettingsTab.tsx`);
   - `client/src/features/settings/` — общая Discord-навигация настроек (`settingsNavigation.ts`) и вкладка «О приложении» (`AboutAppTab.tsx`) с динамическими данными сборки;
@@ -133,7 +134,7 @@
   - **ОБЯЗАТЕЛЬНОЕ ПРАВИЛО АППАРАТНОЙ АДАПТИВНОСТИ ПРИ РАЗБОРЕ ЛОГОВ:** при анализе «чёрных ящиков» из `d:\sparta\diagnostics\` и `d:\sparta\diagnostics\friends\` всегда сопоставляй аномалии (`"ANOMALY": true`, падения FPS, задержки энкодера, обрывы WebRTC/ICE, глюки `AudioWorklet`) с паспортом железа `"HARDWARE_PROFILE"` (слабый CPU, встроенная графика iGPU vs дискретная dGPU, малый объём ОЗУ, 44.1 кГц аудиоустройства, частота монитора). Внедряй целевые адаптивные фолбэки для слабого железа так, чтобы **НИКОГДА не ухудшать качество, битрейт и производительность на мощных ПК**.
 - **OTA-автообновления, анти-кэш, нативный APK-установщик Android и мгновенная доставка (`updaterService.ts`, `androidUpdater.ts`, `AndromedaUpdater.kt`, `updater_watch.rs`, `nostrSignaling.ts`):**
   - НЕ менять `identifier` (`app.sparta.messenger`) и URL обновлений (`https://github.com/Amigos8888/Andromeda/releases/latest/download/latest.json`) в `tauri.conf.json`.
-  - **Отключение кэша GitHub API и `latest.json`:** все запросы к GitHub Releases (`Amigos8888/Andromeda`) и манифесту выполняются с заголовками `Cache-Control: no-cache, no-store`, `Pragma: no-cache` и динамическим query-параметром `?t=<timestamp>` (на ПК через нативный Rust `check_update_nocache` без CORS, в WebView с прозрачным CORS-фолбэком).
+  - **Устранение `GitHub API HTTP 403` и отключение кэша:** убрана жёсткая зависимость от лимитированного `api.github.com/repos/Amigos8888/Andromeda/releases/latest`. Последняя версия определяется без лимитов API через прямой редирект `https://github.com/Amigos8888/Andromeda/releases/latest` → `/releases/tag/vX.Y.Z` и статический манифест `latest.json` с обязательным заголовком `User-Agent: Andromeda-Updater` и `?t=<timestamp>` (на ПК через нативный Rust `resolve_latest_github_release` / `check_update_nocache` в `updater_watch.rs`, на Android через нативный Kotlin `AndromedaUpdater.checkLatestRelease` без CORS; `api.github.com` оставлен только как последний резервный fallback).
   - **Мгновенный пуш `app:update_available` и прямая установка APK на Android:** клиенты подписаны на постоянный канал WebSocket релеев Nostr (`andromeda-app-update`, куда CI `release.yml` и клиенты пушат анонс сразу после публикации), а также работают лёгкие фоновые наблюдатели каждые 25 сек (в Rust-ядре `updater_watch.rs` на ПК и в активной вкладке на Android) + стартовая проверка через 3 сек и резервный интервал 15 мин. При получении `app:update_available` клиент на ПК и Android сразу верифицирует официальный релиз на GitHub без кэша и мгновенно показывает глобальное модальное окно `WhatsNewModal` (в `App.tsx`) без перезагрузки и ручных кликов (с запоминанием отложенной версии по кнопке «Позже»). На Android кнопка «Установить сейчас» скачивает прямой `.apk` (`browser_download_url`) во внутренний кэш `cacheDir/updates/` с потоковым прогрессом в UI (без перехода в браузер), проверяет `PK\x03\x04` и `REQUEST_INSTALL_PACKAGES` (`Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES` с автодоустановкой в `MainActivity.onResume()`) и сразу запускает системный установщик Android через `FileProvider` (`Intent.ACTION_VIEW` / `Intent.ACTION_INSTALL_PACKAGE` с `FLAG_GRANT_READ_URI_PERMISSION`).
   - **Чистый 3-файловый релиз на GitHub Releases:** каждый релиз `vX.X.X` автоматически собирается и публикуется в CI (`.github/workflows/release.yml` с `generate_release_notes: false`) со строго 3 файлами — `Andromeda-vX.X.X-setup.exe`, `Andromeda-vX.X.X.apk` и единый `latest.json` (UTF-8 без BOM, с `platforms["windows-x86_64"]` + minisign `signature` и `platforms["android-aarch64"]` с `version`, `url`, строковым `signature` для совместимости с `tauri-plugin-updater` и `size`), после чего CI отправляет `app:update_available` в 6 Nostr-релеев. `updaterService.ts` и `androidUpdater.ts` динамически подтягивают описание изменений из поля `body` GitHub Releases API для целевой версии (с фолбэком на `latest.json` и понятный офлайн-текст).
 - **Безопасный код в Rust (`client/src-tauri/src/`):**
@@ -146,7 +147,7 @@
 
 ---
 
-## 5. Реестр уже реализованных функций и их расположения (на момент `v1.4.4`)
+## 5. Реестр уже реализованных функций и их расположения (на момент `v1.5.0`)
 
 ### 5.1. Верхняя системная панель окна (`TitleBar.tsx`)
 - **Слева:** логотип `Λ` и заголовок `Andromeda` (область перетаскивания окна `data-tauri-drag-region`).
@@ -155,10 +156,11 @@
 
 ### 5.2. Левая боковая панель (`Sidebar.tsx`, фиксированная ширина `240px`)
 - **Шапка слева:** логотип `Λ`, название `ANDROMEDA`, текущая версия `vX.X.X`, индикатор подключения к релеям Nostr (`N/6`, клик открывает настройки).
-- **Блок «Друзья — онлайн/всего»:**
+- **Блок «Друзья — онлайн/всего» и система заявок в друзья (`features/friends/*`):**
   - Кнопка обновления статусов друзей (`RefreshCw`).
-  - Кнопка `+` («Добавить друга по ID» в формате `Никнейм#0000`, синхронизация `kind: 3`).
-  - Список друзей (сортировка: `в звонке` → `в сети` → `не беспокоить` → `не в сети`): клик по аватару/нику открывает карточку профиля друга (`FriendProfileModal.tsx`); живой GIF/фото аватар (`UserAvatar.tsx`), SAO-бейдж (`CreatorBadge.tsx`), точка статуса, подпись игровой активности (`Играет в <Game>`), счётчик непрочитанных ЛС, кнопки «Позвонить / Пригласить в звонок», «Личный P2P-чат», «Удалить из списка».
+  - Кнопка `+` (открывает `FriendSearchBox.tsx`: умный поиск по позывному `Ник#цифры` без учёта регистра с автоочисткой пробелов и поддержкой прямого `npub1...`/64-hex ключа, проверка существования профиля на релеях Nostr, полная блокировка контактов-«призраков» с сообщением «Такого пользователя не существует», мини-карточка предпросмотра с аватаром и кнопкой «Добавить в друзья», защита от самозаявок и дабл-клика).
+  - Компактные вкладки `FriendRequestsPanel.tsx`: **«Друзья»**, **«Входящие»** (с бейджем-счётчиком, уведомлением и кнопками «Принять» / «Отклонить») и **«Исходящие»** («Запрос отправлен» + «Отменить заявку»); взаимное добавление при принятии, автоподтверждение встречных заявок без дублей, взаимное удаление из друзей (Unfriend), офлайн-очередь, кросс-девайсная синхронизация ПК ↔ Android в реальном времени (`kind: 30078` + `self_friend_sync`) и 100% обратная совместимость с друзьями `v1.4.6`.
+  - Список друзей (сортировка: `в звонке` → `в сети` → `не беспокоить` → `не в сети`): клик по аватару/нику открывает карточку профиля друга (`FriendProfileModal.tsx`); живой GIF/фото аватар (`UserAvatar.tsx`), SAO-бейдж (`CreatorBadge.tsx`), точка статуса, подпись игровой активности (`Играет в <Game>`), счётчик непрочитанных ЛС, кнопки «Позвонить / Пригласить в звонок», «Личный P2P-чат», «Удалить из друзей».
 - **Нижняя панель собственного профиля (слева снизу):**
   - Клик по аватару или имени открывает всплывающее меню:
     - 3 статуса: **«В сети»** (зелёный), **«Не беспокоить»** (красный, тихий режим без звуков), **«Невидимый / Офлайн»** (серый).
@@ -219,7 +221,7 @@
 ### 5.7. Системный трей Windows и ядро Rust (`client/src-tauri/src/`)
 - **Меню трея (`tray.rs`):** ровно 4 пункта — **«Открыть Andromeda»**, **«Микрофон (Вкл / Выкл)»**, **«Наушники (Вкл / Выкл)»**, **«Выход»** (пункт «Оптимизировать ОЗУ» удалён по требованию пользователя и не должен возвращаться).
 - **Модули Rust:**
-  - `lib.rs` / `main.rs` — инициализация Tauri v2, `single-instance`, `updater`, `process`, фоновый сканер игр, регистрация всех 35 IPC-команд и событий фокуса главного окна.
+  - `lib.rs` / `main.rs` — инициализация Tauri v2, `single-instance`, `updater`, `process`, фоновый сканер игр, регистрация всех 36 IPC-команд и событий фокуса главного окна.
   - `clipboard.rs` — полностью асинхронный (`spawn_blocking` в `lib.rs`, без блокировки UI) нативный Win32 буфер обмена (`text_only` быстрый путь без чтения многомегабайтных картинок при текстовой вставке, `PNG`, `CF_DIB`/`CF_DIBV5` → BMP, `CF_UNICODETEXT`/`CF_TEXT` с диагностикой `GetLastError` и UTF-16 запись `write_desktop_clipboard_text` с 8 ретраями `OpenClipboard`, безопасная no-op заглушка на Android).
   - `overlay.rs` — ленивое создание/позиционирование/Win32 topmost+click-through+keepalive/расчёт высоты без обрезки/закрытие окна `game-overlay`.
   - `incoming_call.rs` — ленивое создание/позиционирование поверх всех окон и закрытие компактного плавающего окна входящего вызова `incoming-call` (Windows, изолировано под `#[cfg(not(target_os = "android"))]`).
@@ -231,7 +233,7 @@
   - `performance.rs` — повышение приоритета `sparta.exe` и всего дочернего дерева `msedgewebview2.exe` (`HIGH_PRIORITY_CLASS` + 1 мс таймер `timeBeginPeriod(1)` + `SetThreadExecutionState` + отключение EcoQoS и `IGNORE_TIMER_RESOLUTION` во время стрима и работы в трее, `ABOVE_NORMAL` в звонке) и оптимизация рабочего набора ОЗУ (`trim_working_set`).
   - `game_activity.rs` — полностью автоматический 3-уровневый детектор любых игр Windows раз в `10` сек: (1) Steam (`HKCU\Software\Valve\Steam\RunningAppID` + `libraryfolders.vdf` + `appmanifest_<AppID>.acf`), (2) сканирование игровых папок/лаунчеров с чтением PE-метаданных (`ProductName`/`FileDescription`) и фильтрацией античитов/хелперов + Minecraft Java, (3) детектор полноэкранных окон и DX11/DX12/Vulkan/OpenGL процессов (инди-игры/репаки со строгим белым списком исключений, включая `wallpaper32.exe`/`wallpaper64.exe`/Wallpaper Engine AppID `431960` + Alt+Tab sticky PID), событие `"game-activity-changed"`, Android-заглушка возвращает `None`.
   - `diagnostics.rs` — кроссплатформенный автономный «Чёрный ящик» (JSONL с `HARDWARE_PROFILE`, ротация `session-*` 5 файлов / 15 МБ без удаления нативных `android-native-*.jsonl`, скраббинг секретов, чистый Rust ZIP-экспортер `export_black_box_zip` в асинхронном `tauri::async_runtime::spawn_blocking`: на Windows на Рабочий стол + открытие в Проводнике, на Android объединяет WebView и нативные Kotlin-логи из `filesDir/diagnostics/` в `app_cache_dir()/diagnostics/` для Share Sheet).
-  - `updater_watch.rs` — динамическая рантайм-сводка сборки `get_build_runtime_info` (версия клиента, Tauri, Rust, WebView2, ОС и архитектура), анти-кэш проверка `check_update_nocache` (`latest.json?t=...` + `Cache-Control: no-cache, no-store` + `Pragma: no-cache`) и 25-сек фоновый наблюдатель, отправляющий `app:update_available` в окно приложения (no-op на Android).
+  - `updater_watch.rs` — динамическая рантайм-сводка сборки `get_build_runtime_info` (версия клиента, Tauri, Rust, WebView2, ОС и архитектура), безлимитная проверка `resolve_latest_github_release` (`User-Agent: Andromeda-Updater`, прямой редирект `/releases/latest` → `latest.json` → резервный API без HTTP 403), анти-кэш проверка `check_update_nocache` и 25-сек фоновый наблюдатель, отправляющий `app:update_available` в окно приложения (no-op на Android).
   - `state.rs` — потокобезопасное состояние рантайма звонка, стрима и PTT.
   - `android-native/` — Git-зеркало нативного Android-слоя (**11** файлов: `AndroidManifest.xml`, `file_paths.xml`, `MainActivity.kt`, `AndromedaNativeLogger.kt`, `AndromedaCallService.kt`, `AndromedaUpdater.kt`, `NostrBackgroundWatcher.kt`, `IncomingCallActivity.kt`, `AndromedaFileSaver.kt`, `Nip44Decryptor.kt`, `AndromedaSoundPlayer.kt`).
 
@@ -241,6 +243,7 @@
 - **WebRTC (голос, видео, P2P чат):** `webrtc/meshManager.ts`, `webrtc/audioEngine.ts`, `webrtc/screenCapture.ts`, `webrtc/sdpUtils.ts`, `webrtc/dataChannel.ts`
 - **Сервисы:** `services/nostrSignaling.ts`, `services/tauriBridge.ts`, `services/updaterService.ts`, `services/clipboardService.ts`
 - **Модули `features/`:**
+  - `features/friends/friendProtocol.ts`, `features/friends/FriendSearchBox.tsx`, `features/friends/FriendRequestsPanel.tsx`
   - `features/voice/rnnoiseWorklet.ts`, `features/voice/noiseSuppressor.ts`, `features/voice/MicTestCard.tsx`, `features/voice/IncomingCallWindow.tsx`
   - `features/video/systemAudioBridge.ts`, `features/video/VideoScreenSettingsTab.tsx`
   - `features/settings/settingsNavigation.ts`, `features/settings/AboutAppTab.tsx`

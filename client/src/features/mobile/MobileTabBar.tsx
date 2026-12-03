@@ -8,6 +8,7 @@ interface MobileTabBarProps {
   unreadTotal: number;
   inActiveCall: boolean;
   onlineFriendsCount: number;
+  incomingRequestsCount?: number;
   hasUpdate?: boolean;
 }
 
@@ -21,6 +22,7 @@ export function MobileTabBar({
   unreadTotal,
   inActiveCall,
   onlineFriendsCount,
+  incomingRequestsCount = 0,
   hasUpdate = false,
 }: MobileTabBarProps) {
   const tabs: Array<{
@@ -36,7 +38,11 @@ export function MobileTabBar({
       id: "friends",
       label: "Друзья",
       icon: Users,
-      subtleCount: onlineFriendsCount > 0 ? onlineFriendsCount : undefined,
+      badge: incomingRequestsCount > 0 ? incomingRequestsCount : undefined,
+      subtleCount:
+        incomingRequestsCount === 0 && onlineFriendsCount > 0
+          ? onlineFriendsCount
+          : undefined,
     },
     {
       id: "comms",

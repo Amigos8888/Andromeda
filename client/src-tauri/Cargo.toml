@@ -1,6 +1,6 @@
 [package]
 name = "sparta"
-version = "1.4.6"
+version = "1.5.0"
 description = "Andromeda — Ultra-lightweight P2P Voice, 4K120 Screen Share & Chat Desktop Messenger"
 authors = ["Andromeda Team"]
 edition = "2021"
@@ -26,6 +26,7 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

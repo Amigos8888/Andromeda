@@ -59,6 +59,8 @@ export interface PersistedAppConfigSnapshot {
   updatedAt?: number;
   profile?: Record<string, unknown> | null;
   friends?: Array<Record<string, unknown>>;
+  friendEdges?: Record<string, unknown>;
+  pendingFriendActions?: Array<Record<string, unknown>>;
   audioSettings?: Record<string, unknown>;
   networkSettings?: Record<string, unknown>;
   streamConfig?: Record<string, unknown>;
@@ -674,6 +676,16 @@ export interface NativeUpdateCheckMetadata {
   rawJson: Record<string, unknown>;
 }
 
+export interface NativeResolvedLatestRelease {
+  version: string;
+  notes?: string | null;
+  desktopUrl: string;
+  apkUrl: string;
+  apkSizeBytes: number;
+  releaseUrl: string;
+  source: string;
+}
+
 export interface AppUpdateAvailableEvent {
   version: string;
   notes?: string | null;
@@ -694,6 +706,11 @@ export async function getBuildRuntimeInfo(): Promise<BuildRuntimeInfo | null> {
 export async function checkUpdateNoCache(): Promise<NativeUpdateCheckMetadata | null> {
   if (!isTauriRuntime() || isAndroidPlatform()) return null;
   return invoke<NativeUpdateCheckMetadata | null>("check_update_nocache");
+}
+
+export async function resolveLatestGithubRelease(): Promise<NativeResolvedLatestRelease | null> {
+  if (!isTauriRuntime() || isAndroidPlatform()) return null;
+  return invoke<NativeResolvedLatestRelease>("resolve_latest_github_release");
 }
 
 export async function onAppUpdateAvailable(

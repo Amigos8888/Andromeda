@@ -86,6 +86,7 @@ export function AboutAppTab({
   const availableUpdate = useAppStore((s) => s.availableUpdate);
   const updateStatus = useAppStore((s) => s.updateStatus);
   const updateVersion = useAppStore((s) => s.updateVersion);
+  const updateDownloadUrl = useAppStore((s) => s.updateDownloadUrl);
   const updateProgress = useAppStore((s) => s.updateProgress);
   const updateDownloadedBytes = useAppStore((s) => s.updateDownloadedBytes);
   const updateTotalBytes = useAppStore((s) => s.updateTotalBytes);
@@ -173,7 +174,7 @@ export function AboutAppTab({
 
   const hasReadyUpdate = isAndroid
     ? Boolean(androidUpdateRelease)
-    : Boolean(availableUpdate && updateVersion);
+    : Boolean((availableUpdate || updateDownloadUrl) && updateVersion);
   const readyUpdateVersion = isAndroid
     ? androidUpdateRelease?.version ?? null
     : updateVersion;
@@ -223,7 +224,7 @@ export function AboutAppTab({
             ? "Установлена самая свежая версия Andromeda"
             : updateStatus === "error" && updateError
               ? updateError
-              : availableUpdate && updateVersion
+              : (availableUpdate || updateDownloadUrl) && updateVersion
                 ? `Готово к установке: Andromeda v${updateVersion}`
                 : "Мгновенная доставка уведомлений об обновлениях активна";
 

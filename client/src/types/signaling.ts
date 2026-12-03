@@ -1,3 +1,5 @@
+import type { FriendActionPayload } from "../features/friends/friendProtocol";
+
 export const MAX_ROOM_PARTICIPANTS = 6;
 export const CALL_INVITE_TTL_MS = 30_000;
 export const USER_ID_REGEX = /^[\p{L}\p{N}_-]{2,24}#\d{4}$/u;
@@ -162,6 +164,10 @@ export type DirectSignalBody =
       avatarColor: string;
       avatarUrl: string | null;
       about?: string;
+    }
+  | {
+      type: "friend_action";
+      payload: FriendActionPayload;
     };
 
 export interface DirectSignalEnvelope {

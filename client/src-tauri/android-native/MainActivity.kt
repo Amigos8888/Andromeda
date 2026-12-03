@@ -247,6 +247,17 @@ class MainActivity : TauriActivity() {
         }
     }
 
+    private fun emitReleaseCheckResultToWebView(
+        requestId: String,
+        result: JSONObject,
+    ) {
+        result.put("requestId", requestId)
+        val js = "window.__ANDROMEDA_ANDROID_RELEASE_CHECK__ && window.__ANDROMEDA_ANDROID_RELEASE_CHECK__($result);"
+        runOnUiThread {
+            activeWebView?.evaluateJavascript(js, null)
+        }
+    }
+
     private fun emitFileSaveResultToWebView(
         transferId: String,
         ok: Boolean,
@@ -688,6 +699,14 @@ class MainActivity : TauriActivity() {
         @JavascriptInterface
         fun canRequestPackageInstalls(): Boolean {
             return AndromedaUpdater.canRequestPackageInstalls(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun checkLatestReleaseAsync(requestId: String): Boolean {
+            AndromedaUpdater.checkLatestRelease(this@MainActivity) { result ->
+                emitReleaseCheckResultToWebView(requestId, result)
+            }
+            return true
         }
 
         @JavascriptInterface

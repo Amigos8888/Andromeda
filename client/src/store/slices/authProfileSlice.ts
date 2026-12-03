@@ -1,5 +1,9 @@
 import { blackBox } from "../../features/diagnostics/blackBox";
 import {
+  sanitizePersistedEdgesMap,
+  sanitizePersistedQueuedActions,
+} from "../../features/friends/friendProtocol";
+import {
   consumeAndroidPendingCallAction,
   subscribeAndroidCallNotificationActions,
   subscribeAndroidForegroundServiceEvents,
@@ -77,13 +81,17 @@ import {
   schedulePersistHistory,
 } from "./chatHistorySlice";
 import {
+  buildDerivedFriendRequests,
   clearFriendHeartbeatsOnly,
   clearPresenceRuntimeOnLogout,
+  flushPendingFriendActions,
   flushPresenceLastSeenCache,
+  handleIncomingFriendRelationEdge,
   handleIncomingProfileMetadata,
   handleIncomingStatusBeacon,
   handleSelfContactsRestore,
   markPresenceResumeGrace,
+  mergeFriendEdgesMaps,
   resolveStartupFriendPresence,
   startPresenceSweepTimer,
 } from "./friendsPresenceSlice";
@@ -425,11 +433,35 @@ async function hydratePersistentAppConfigOnStart(
       writeStorage(STORAGE_KEYS.friends, mergedFriends);
     }
 
+    const diskEdges = sanitizePersistedEdgesMap(diskCfg.friendEdges);
+    const mergedFriendEdges = mergeFriendEdgesMaps(current.friendEdges, diskEdges);
+    const diskPending = sanitizePersistedQueuedActions(
+      diskCfg.pendingFriendActions
+    );
+    const mergedPendingMap = new Map(
+      diskPending.map((q) => [q.peerPubkey.toLowerCase(), q] as const)
+    );
+    for (const q of current.pendingFriendActions) {
+      mergedPendingMap.set(q.peerPubkey.toLowerCase(), q);
+    }
+    const mergedPendingActions = Array.from(mergedPendingMap.values());
+    const derivedRequests = buildDerivedFriendRequests(
+      mergedFriendEdges,
+      mergedFriends,
+      mergedPendingActions
+    );
+    writeStorage(STORAGE_KEYS.friendEdges, mergedFriendEdges);
+    writeStorage(STORAGE_KEYS.pendingFriendActions, mergedPendingActions);
+
     setDiskConfigHydrated(true);
     set({
       configHydrating: false,
       profile: restoredProfile,
       friends: mergedFriends,
+      friendEdges: mergedFriendEdges,
+      incomingFriendRequests: derivedRequests.incoming,
+      outgoingFriendRequests: derivedRequests.outgoing,
+      pendingFriendActions: mergedPendingActions,
       audioSettings: mergedAudio,
       networkSettings: mergedNetwork,
       streamConfig: mergedStream,
@@ -549,8 +581,10 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       set({ connectionState: state, relays });
       if (state === "connected") {
         flushPendingNostrDmQueue();
+        flushPendingFriendActions(get, set);
         if (prevState !== "connected") {
           markPresenceResumeGrace(15_000);
+          nostrSignaling.requestFriendRelationsSyncNow();
           for (const f of get().friends) {
             if (f.status !== "offline") {
               scheduleDmPrewarm(f.userId, f.nickname, get);
@@ -568,6 +602,10 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
 
     nostrSignaling.onSignal((signal) => {
       handleIncomingSignal(signal, get, set);
+    });
+
+    nostrSignaling.onFriendRelationEdge((edge, meta) => {
+      handleIncomingFriendRelationEdge(edge, meta, get, set);
     });
 
     nostrSignaling.onStatusBeacon((beacon) => {
@@ -895,12 +933,19 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     setDiskConfigHydrated(true);
     writeStorage(STORAGE_KEYS.profile, profile);
     writeStorage(STORAGE_KEYS.friends, []);
+    writeStorage(STORAGE_KEYS.friendEdges, {});
+    writeStorage(STORAGE_KEYS.pendingFriendActions, []);
     clearFriendHeartbeatsOnly();
 
     set({
       profile,
       configHydrating: false,
       friends: [],
+      friendEdges: {},
+      incomingFriendRequests: [],
+      outgoingFriendRequests: [],
+      pendingFriendActions: [],
+      friendActionInFlight: {},
       messagesByChannel: {},
       callLogs: [],
       unreadByChannel: {},
@@ -913,13 +958,13 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     });
 
     configureMeshForProfile(profile, get, set);
-    // НЕ перезаписываем существующий kind: 0 пустым профилем — сперва подтягиваем данные с релеев
+    // НЕ перезаписываем существующий kind: 0 и справочник пустым профилем — сперва подтягиваем данные с релеев
     nostrSignaling.start(
       profile,
       get().networkSettings.relays,
       [],
       resolvePublishedPresence(get().selfStatus, get().activeRoomId),
-      { skipInitialProfilePublish: true }
+      { skipInitialProfilePublish: true, skipDirectoryPublishUntilRestore: true }
     );
 
     schedulePersistAppConfig(get(), true);
@@ -951,6 +996,8 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       localStorage.removeItem(STORAGE_KEYS.legacyProfile);
       localStorage.removeItem(STORAGE_KEYS.friends);
       localStorage.removeItem(STORAGE_KEYS.legacyFriends);
+      localStorage.removeItem(STORAGE_KEYS.friendEdges);
+      localStorage.removeItem(STORAGE_KEYS.pendingFriendActions);
     } catch {
       // Игнорируем
     }
@@ -963,6 +1010,11 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     set({
       profile: null,
       friends: [],
+      friendEdges: {},
+      incomingFriendRequests: [],
+      outgoingFriendRequests: [],
+      pendingFriendActions: [],
+      friendActionInFlight: {},
       connectionState: "disconnected",
       activeRoomId: null,
       callStartedAt: null,

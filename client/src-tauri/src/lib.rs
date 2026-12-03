@@ -30,7 +30,7 @@ use storage::{
 };
 use system_audio::SystemAudioStartInfo;
 use tauri::{AppHandle, State, Webview};
-use updater_watch::{BuildRuntimeInfo, UpdateCheckMetadata};
+use updater_watch::{BuildRuntimeInfo, ResolvedLatestRelease, UpdateCheckMetadata};
 
 #[cfg(not(target_os = "android"))]
 use tauri::{Emitter, Manager, WindowEvent};
@@ -247,6 +247,11 @@ fn get_build_runtime_info() -> BuildRuntimeInfo {
 #[tauri::command]
 async fn check_update_nocache(webview: Webview) -> Result<Option<UpdateCheckMetadata>, String> {
     updater_watch::check_update_nocache(webview).await
+}
+
+#[tauri::command]
+async fn resolve_latest_github_release() -> Result<ResolvedLatestRelease, String> {
+    updater_watch::resolve_latest_github_release().await
 }
 
 #[tauri::command]
@@ -496,6 +501,7 @@ pub fn run() {
             get_hardware_profile,
             get_build_runtime_info,
             check_update_nocache,
+            resolve_latest_github_release,
             append_diagnostic_event,
             export_black_box_zip,
             start_system_audio_loopback,

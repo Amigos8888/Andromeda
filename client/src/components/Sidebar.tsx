@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -14,6 +14,12 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
+import {
+  FriendRequestsList,
+  FriendsSectionTabs,
+  type FriendsSectionTab,
+} from "../features/friends/FriendRequestsPanel";
+import { FriendSearchBox } from "../features/friends/FriendSearchBox";
 import { CreatorBadge } from "../features/profile/CreatorBadge";
 import {
   SELF_STATUS_OPTIONS,
@@ -24,7 +30,6 @@ import {
 import { writeClipboardText } from "../services/clipboardService";
 import { useAppStore } from "../store/useAppStore";
 import type { UserSelfStatus } from "../types/app";
-import { USER_ID_REGEX } from "../types/signaling";
 import { UserAvatar } from "./UserAvatar";
 
 export function Sidebar() {
@@ -32,6 +37,8 @@ export function Sidebar() {
   const appVersion = useAppStore((s) => s.appVersion);
   const selfStatus = useAppStore((s) => s.selfStatus);
   const friends = useAppStore((s) => s.friends);
+  const incomingFriendRequests = useAppStore((s) => s.incomingFriendRequests);
+  const outgoingFriendRequests = useAppStore((s) => s.outgoingFriendRequests);
   const connectionState = useAppStore((s) => s.connectionState);
   const relays = useAppStore((s) => s.relays);
   const activeRoomId = useAppStore((s) => s.activeRoomId);
@@ -41,8 +48,8 @@ export function Sidebar() {
   const chatOpen = useAppStore((s) => s.chatOpen);
   const availableUpdate = useAppStore((s) => s.availableUpdate);
   const updateVersion = useAppStore((s) => s.updateVersion);
+  const updateDownloadUrl = useAppStore((s) => s.updateDownloadUrl);
 
-  const addFriend = useAppStore((s) => s.addFriend);
   const removeFriend = useAppStore((s) => s.removeFriend);
   const refreshFriendsPresence = useAppStore((s) => s.refreshFriendsPresence);
   const startCall = useAppStore((s) => s.startCall);
@@ -55,7 +62,7 @@ export function Sidebar() {
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [addOpen, setAddOpen] = useState(false);
-  const [friendIdInput, setFriendIdInput] = useState("");
+  const [friendsTab, setFriendsTab] = useState<FriendsSectionTab>("friends");
   const [copiedId, setCopiedId] = useState(false);
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
   const statusMenuRef = useRef<HTMLDivElement | null>(null);
@@ -89,18 +96,6 @@ export function Sidebar() {
     if (diff !== 0) return diff;
     return a.nickname.localeCompare(b.nickname, "ru");
   });
-
-  const handleAddSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    const cleaned = friendIdInput.trim();
-    if (!USER_ID_REGEX.test(cleaned)) {
-      pushToast("Введите ID в формате Ник#1234", "error");
-      return;
-    }
-    addFriend(cleaned);
-    setFriendIdInput("");
-    setAddOpen(false);
-  };
 
   const handleCopySelfId = async () => {
     if (!profile) return;
@@ -210,27 +205,31 @@ export function Sidebar() {
         </div>
 
         {addOpen && (
-          <form onSubmit={handleAddSubmit} className="mt-2 flex gap-1.5">
-            <input
-              type="text"
-              value={friendIdInput}
-              onChange={(e) => setFriendIdInput(e.target.value)}
-              placeholder="Никнейм#0000"
-              autoFocus
-              className="w-full min-w-0 rounded-lg border border-white/[0.08] bg-[#0d0f12] px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6]"
-            />
-            <button
-              type="submit"
-              className="flex shrink-0 items-center justify-center rounded-lg bg-[#3b82f6] px-2.5 text-white transition hover:bg-blue-500"
-            >
-              <Plus className="h-3.5 w-3.5" />
-            </button>
-          </form>
+          <FriendSearchBox
+            onRequestSent={(outcome) => {
+              if (outcome === "accepted_mutual") {
+                setFriendsTab("friends");
+              }
+            }}
+            onClose={() => setAddOpen(false)}
+          />
         )}
+
+        <FriendsSectionTabs
+          activeTab={friendsTab}
+          onSelectTab={setFriendsTab}
+          friendsCount={friends.length}
+          incomingCount={incomingFriendRequests.length}
+          outgoingCount={outgoingFriendRequests.length}
+        />
       </div>
 
       <div className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-2">
-        {sortedFriends.length === 0 ? (
+        {friendsTab === "incoming" ? (
+          <FriendRequestsList mode="incoming" />
+        ) : friendsTab === "outgoing" ? (
+          <FriendRequestsList mode="outgoing" />
+        ) : sortedFriends.length === 0 ? (
           <div className="mt-8 px-3 text-center">
             <p className="text-xs text-zinc-500">Список друзей пуст</p>
             <button
@@ -473,14 +472,14 @@ export function Sidebar() {
               type="button"
               onClick={() => setSettingsOpen(true)}
               title={
-                availableUpdate && updateVersion
+                (availableUpdate || updateDownloadUrl) && updateVersion
                   ? `Настройки · Доступно обновление v${updateVersion}`
                   : "Настройки"
               }
               className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100"
             >
               <Settings className="h-4 w-4" />
-              {availableUpdate && updateVersion && (
+              {(availableUpdate || updateDownloadUrl) && updateVersion && (
                 <span className="pointer-events-none absolute right-1 top-1 flex h-2.5 w-2.5">
                   <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#10b981] opacity-75" />
                   <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#10b981] ring-2 ring-[#101318]" />

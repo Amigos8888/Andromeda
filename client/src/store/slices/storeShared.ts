@@ -1,4 +1,8 @@
 import { blackBox } from "../../features/diagnostics/blackBox";
+import type {
+  PeerRelationEdges,
+  QueuedFriendAction,
+} from "../../features/friends/friendProtocol";
 import {
   clearAndroidBackgroundRelayConfig,
   saveAndroidBackgroundRelayConfig,
@@ -41,6 +45,8 @@ export const STORAGE_KEYS = {
   legacyProfile: "sparta:profile:v1",
   friends: "sparta:friends:v2",
   legacyFriends: "sparta:friends:v1",
+  friendEdges: "sparta:friendEdges:v1",
+  pendingFriendActions: "sparta:pendingFriendActions:v1",
   audio: "sparta:audio:v1",
   network: "sparta:network:v2",
   stream: "sparta:stream:v2",
@@ -326,6 +332,8 @@ let diskConfigHydrated = !isTauriRuntime();
 let lastPersistedConfigRefs: {
   profile: UserProfile | null;
   friends: FriendEntry[];
+  friendEdges: Record<string, PeerRelationEdges>;
+  pendingFriendActions: QueuedFriendAction[];
   audioSettings: AudioSettings;
   networkSettings: NetworkSettings;
   streamConfig: StreamQualityConfig;
@@ -359,6 +367,10 @@ export function buildPersistedConfigSnapshot(
       lastSeenAt: f.lastSeenAt,
       volume: f.volume,
     })),
+    friendEdges: state.friendEdges as unknown as Record<string, unknown>,
+    pendingFriendActions: state.pendingFriendActions as unknown as Array<
+      Record<string, unknown>
+    >,
     audioSettings: state.audioSettings as unknown as Record<string, unknown>,
     networkSettings: state.networkSettings as unknown as Record<
       string,
@@ -391,6 +403,8 @@ export function flushPersistentAppConfigNow(
   lastPersistedConfigRefs = {
     profile: state.profile,
     friends: state.friends,
+    friendEdges: state.friendEdges,
+    pendingFriendActions: state.pendingFriendActions,
     audioSettings: state.audioSettings,
     networkSettings: state.networkSettings,
     streamConfig: state.streamConfig,
@@ -421,6 +435,8 @@ export function schedulePersistAppConfig(
     prev &&
     prev.profile === state.profile &&
     prev.friends === state.friends &&
+    prev.friendEdges === state.friendEdges &&
+    prev.pendingFriendActions === state.pendingFriendActions &&
     prev.audioSettings === state.audioSettings &&
     prev.networkSettings === state.networkSettings &&
     prev.streamConfig === state.streamConfig &&
@@ -436,6 +452,8 @@ export function schedulePersistAppConfig(
   lastPersistedConfigRefs = {
     profile: state.profile,
     friends: state.friends,
+    friendEdges: state.friendEdges,
+    pendingFriendActions: state.pendingFriendActions,
     audioSettings: state.audioSettings,
     networkSettings: state.networkSettings,
     streamConfig: state.streamConfig,

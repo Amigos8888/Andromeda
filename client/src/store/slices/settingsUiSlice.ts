@@ -1,4 +1,5 @@
 import { blackBox } from "../../features/diagnostics/blackBox";
+import { hasNativeAndroidBridge } from "../../features/mobile/androidBridge";
 import {
   checkAndroidReleaseUpdate,
   downloadAndInstallAndroidApk,
@@ -9,15 +10,19 @@ import { nostrSignaling } from "../../services/nostrSignaling";
 import {
   configureGameOverlay,
   emitGameOverlayState,
+  isTauriRuntime,
+  openExternalUrl,
   setGameOverlayVisible,
   type OverlayWindowConfig,
 } from "../../services/tauriBridge";
 import {
+  buildDirectDesktopSetupDownloadUrl,
   FALLBACK_APP_VERSION,
   checkForAppUpdate,
   downloadAndInstallUpdate,
   fetchReleaseNotesForVersion,
   getCurrentAppVersion,
+  resolveLatestReleaseWithoutApiLimits,
 } from "../../services/updaterService";
 import {
   DEFAULT_NOSTR_RELAYS,
@@ -230,6 +235,12 @@ export function clearOverlayRuntimeOnLogout(): void {
 }
 
 export function startUpdateCheckTimers(get: StoreGet): void {
+  // В чистом браузере (вне Tauri Desktop и Android APK) фоновые автопроверки
+  // не запускаем, чтобы не создавать фоновые CORS-запросы к github.com;
+  // ручная кнопка «Проверить обновления» в «О приложении» работает везде.
+  if (!isTauriRuntime() && !hasNativeAndroidBridge()) {
+    return;
+  }
   const isAndroid = isAndroidPlatform();
   if (!isAndroid) {
     if (startupUpdateTimer !== null) {
@@ -287,6 +298,7 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
   availableUpdate: null,
   updateVersion: null,
   updateNotes: null,
+  updateDownloadUrl: null,
   updateProgress: 0,
   updateDownloadedBytes: 0,
   updateTotalBytes: 0,
@@ -512,7 +524,7 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
       current === "downloading" ||
       current === "installing"
     ) {
-      return Boolean(get().availableUpdate);
+      return Boolean(get().availableUpdate || get().updateDownloadUrl);
     }
 
     if (!silent) {
@@ -521,7 +533,21 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
 
     try {
       const prevUpdate = get().availableUpdate;
-      const update = await checkForAppUpdate();
+      const currentVersion = await getCurrentAppVersion();
+      let update: Awaited<ReturnType<typeof checkForAppUpdate>> = null;
+      let tauriCheckAttempted = false;
+      let tauriCheckSucceeded = false;
+
+      if (isTauriRuntime() && !isAndroidPlatform()) {
+        tauriCheckAttempted = true;
+        try {
+          update = await checkForAppUpdate();
+          tauriCheckSucceeded = true;
+        } catch {
+          // Фолбэк ниже проверит прямой редирект /releases/latest и latest.json без лимитов GitHub API
+          update = null;
+        }
+      }
 
       if (update) {
         if (prevUpdate && prevUpdate !== update) {
@@ -530,7 +556,7 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
           });
         }
         const resolvedNotes =
-          (await fetchReleaseNotesForVersion(update.version)) ??
+          (await fetchReleaseNotesForVersion(update.version, update.body)) ??
           (update.body && update.body.trim() ? update.body.trim() : null);
         const prevDismissed = get().dismissedUpdateModalVersion;
         const shouldAutoOpen =
@@ -542,6 +568,7 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
           availableUpdate: update,
           updateVersion: update.version,
           updateNotes: resolvedNotes,
+          updateDownloadUrl: buildDirectDesktopSetupDownloadUrl(update.version),
           updateProgress: 0,
           updateDownloadedBytes: 0,
           updateTotalBytes: 0,
@@ -553,28 +580,74 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
           get().pushToast(`Найдена новая версия v${update.version}`, "success");
         }
         return true;
-      } else {
-        set({
-          updateStatus: "up_to_date",
-          availableUpdate: null,
-          updateVersion: null,
-          updateNotes: null,
-          updateError: null,
-        });
-        if (!silent) {
-          get().pushToast(
-            `Установлена последняя версия v${get().appVersion}`,
-            "success"
-          );
-        }
-        return false;
       }
+
+      // Если Tauri-апдейтер не запускался (веб/E2E) или не смог прочитать подпись —
+      // проверяем актуальную версию без лимитов GitHub API (редирект /releases/latest + latest.json).
+      if (!tauriCheckAttempted || !tauriCheckSucceeded) {
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 12_000);
+        try {
+          const resolved = await resolveLatestReleaseWithoutApiLimits(
+            controller.signal
+          );
+          if (isNewerVersion(resolved.version, currentVersion)) {
+            const prevDismissed = get().dismissedUpdateModalVersion;
+            const shouldAutoOpen =
+              !silent ||
+              (Boolean(options?.autoOpenModal) &&
+                prevDismissed !== resolved.version) ||
+              prevDismissed !== resolved.version;
+            set({
+              updateStatus: "available",
+              availableUpdate: null,
+              updateVersion: resolved.version,
+              updateNotes: resolved.notes || null,
+              updateDownloadUrl: resolved.desktopUrl,
+              updateProgress: 0,
+              updateDownloadedBytes: 0,
+              updateTotalBytes: 0,
+              updateError: null,
+              ...(shouldAutoOpen ? { updateModalOpen: true } : {}),
+            });
+            nostrSignaling.publishAppUpdateAvailable(
+              resolved.version,
+              resolved.notes
+            );
+            if (!silent) {
+              get().pushToast(
+                `Найдена новая версия v${resolved.version}`,
+                "success"
+              );
+            }
+            return true;
+          }
+        } finally {
+          window.clearTimeout(timeoutId);
+        }
+      }
+
+      set({
+        updateStatus: "up_to_date",
+        availableUpdate: null,
+        updateVersion: null,
+        updateNotes: null,
+        updateDownloadUrl: null,
+        updateError: null,
+      });
+      if (!silent) {
+        get().pushToast(
+          `Установлена последняя версия v${currentVersion}`,
+          "success"
+        );
+      }
+      return false;
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Не удалось проверить обновления";
       if (silent) {
         // При тихой фоновой проверке не сбрасываем уже найденное обновление
-        if (!get().availableUpdate) {
+        if (!get().availableUpdate && !get().updateDownloadUrl) {
           set({ updateStatus: "idle", updateError: null });
         }
       } else {
@@ -629,7 +702,13 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
 
   installAvailableUpdate: async () => {
     const update = get().availableUpdate;
-    if (!update) return;
+    const directUrl = get().updateDownloadUrl;
+    if (!update) {
+      if (directUrl) {
+        await openExternalUrl(directUrl);
+      }
+      return;
+    }
 
     set({
       updateStatus: "downloading",

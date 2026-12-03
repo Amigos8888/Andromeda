@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -23,8 +23,13 @@ import { ControlDock } from "../../components/ControlDock";
 import { UserAvatar } from "../../components/UserAvatar";
 import { writeClipboardText } from "../../services/clipboardService";
 import { useAppStore } from "../../store/useAppStore";
-import { USER_ID_REGEX } from "../../types/signaling";
 import { formatTimeShort } from "../../utils/identity";
+import {
+  FriendRequestsList,
+  FriendsSectionTabs,
+  type FriendsSectionTab,
+} from "../friends/FriendRequestsPanel";
+import { FriendSearchBox } from "../friends/FriendSearchBox";
 import { formatCallLogSummary } from "../nostr/historySync";
 import { CreatorBadge } from "../profile/CreatorBadge";
 import {
@@ -50,6 +55,8 @@ export function MobileShell() {
   const profile = useAppStore((s) => s.profile);
   const appVersion = useAppStore((s) => s.appVersion);
   const friends = useAppStore((s) => s.friends);
+  const incomingFriendRequests = useAppStore((s) => s.incomingFriendRequests);
+  const outgoingFriendRequests = useAppStore((s) => s.outgoingFriendRequests);
   const connectionState = useAppStore((s) => s.connectionState);
   const relays = useAppStore((s) => s.relays);
   const activeRoomId = useAppStore((s) => s.activeRoomId);
@@ -61,7 +68,6 @@ export function MobileShell() {
   const activeChatChannel = useAppStore((s) => s.activeChatChannel);
   const androidUpdateRelease = useAppStore((s) => s.androidUpdateRelease);
 
-  const addFriend = useAppStore((s) => s.addFriend);
   const removeFriend = useAppStore((s) => s.removeFriend);
   const refreshFriendsPresence = useAppStore((s) => s.refreshFriendsPresence);
   const startCall = useAppStore((s) => s.startCall);
@@ -73,11 +79,12 @@ export function MobileShell() {
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [activeTab, setActiveTab] = useState<MobileTabId>("friends");
+  const [friendsSubTab, setFriendsSubTab] =
+    useState<FriendsSectionTab>("friends");
   const [profileInitialSection, setProfileInitialSection] =
     useState<MobileProfileSection>("profile");
   const [screenMode, setScreenMode] = useState<MobileScreenMode>("tabs");
   const [addOpen, setAddOpen] = useState(false);
-  const [friendIdInput, setFriendIdInput] = useState("");
   const [copiedId, setCopiedId] = useState(false);
   const prevRoomRef = useRef<string | null>(activeRoomId);
 
@@ -126,18 +133,6 @@ export function MobileShell() {
       startCall([friendUserId]);
     }
     setScreenMode("call");
-  };
-
-  const handleAddSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    const cleaned = friendIdInput.trim();
-    if (!USER_ID_REGEX.test(cleaned)) {
-      pushToast("Введите ID в формате Ник#1234", "error");
-      return;
-    }
-    addFriend(cleaned);
-    setFriendIdInput("");
-    setAddOpen(false);
   };
 
   const handleCopySelfId = async () => {
@@ -308,30 +303,33 @@ export function MobileShell() {
             </div>
 
             {addOpen && (
-              <form
-                onSubmit={handleAddSubmit}
-                className="flex gap-2 border-t border-white/[0.06] px-4 py-3"
-              >
-                <input
-                  type="text"
-                  value={friendIdInput}
-                  onChange={(e) => setFriendIdInput(e.target.value)}
-                  placeholder="Ник#1234"
-                  autoFocus
-                  className="min-h-[44px] min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-[#3b82f6]"
-                />
-                <button
-                  type="submit"
-                  className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl bg-[#3b82f6] px-4 text-xs font-semibold text-white"
-                >
-                  <Plus className="h-4 w-4" />
-                </button>
-              </form>
+              <FriendSearchBox
+                mobileMode
+                onRequestSent={(outcome) => {
+                  if (outcome === "accepted_mutual") {
+                    setFriendsSubTab("friends");
+                  }
+                }}
+                onClose={() => setAddOpen(false)}
+              />
             )}
+
+            <FriendsSectionTabs
+              mobileMode
+              activeTab={friendsSubTab}
+              onSelectTab={setFriendsSubTab}
+              friendsCount={friends.length}
+              incomingCount={incomingFriendRequests.length}
+              outgoingCount={outgoingFriendRequests.length}
+            />
           </header>
 
           <div className="flex-1 space-y-2 overflow-y-auto p-3">
-            {sortedFriends.length === 0 ? (
+            {friendsSubTab === "incoming" ? (
+              <FriendRequestsList mode="incoming" mobileMode />
+            ) : friendsSubTab === "outgoing" ? (
+              <FriendRequestsList mode="outgoing" mobileMode />
+            ) : sortedFriends.length === 0 ? (
               <div className="mt-10 rounded-2xl border border-white/[0.06] bg-[#14171c] p-6 text-center">
                 <p className="text-sm font-medium text-zinc-200">
                   Список друзей пока пуст
@@ -706,6 +704,7 @@ export function MobileShell() {
         unreadTotal={unreadTotal}
         inActiveCall={Boolean(activeRoomId)}
         onlineFriendsCount={onlineFriends.length}
+        incomingRequestsCount={incomingFriendRequests.length}
         hasUpdate={Boolean(androidUpdateRelease)}
       />
     </div>

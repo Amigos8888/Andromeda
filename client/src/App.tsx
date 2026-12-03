@@ -34,6 +34,7 @@ export function App() {
   const updateStatus = useAppStore((s) => s.updateStatus);
   const updateVersion = useAppStore((s) => s.updateVersion);
   const updateNotes = useAppStore((s) => s.updateNotes);
+  const updateDownloadUrl = useAppStore((s) => s.updateDownloadUrl);
   const updateProgress = useAppStore((s) => s.updateProgress);
   const updateDownloadedBytes = useAppStore((s) => s.updateDownloadedBytes);
   const updateTotalBytes = useAppStore((s) => s.updateTotalBytes);
@@ -155,7 +156,7 @@ export function App() {
         </div>
       )}
       {/* Глобальное модальное окно мгновенных обновлений (ПК и Android — открывается сразу при app:update_available) */}
-      {!isAndroid && availableUpdate && updateVersion && (
+      {!isAndroid && (availableUpdate || updateDownloadUrl) && updateVersion && (
         <WhatsNewModal
           open={updateModalOpen}
           currentVersion={appVersion}
@@ -174,7 +175,7 @@ export function App() {
           downloadedBytes={updateDownloadedBytes}
           totalBytes={updateTotalBytes}
           error={updateError}
-          actionLabel="Установить сейчас"
+          actionLabel={availableUpdate ? "Установить сейчас" : "Скачать обновление"}
           onInstallNow={() => void installAvailableUpdate()}
           onClose={dismissUpdateModal}
         />

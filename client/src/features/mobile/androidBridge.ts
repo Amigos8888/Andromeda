@@ -16,6 +16,20 @@ export interface AndroidUpdateProgressPayload {
   error?: string;
 }
 
+export interface AndroidNativeReleaseCheckResult {
+  requestId?: string;
+  ok: boolean;
+  source?: string;
+  version?: string;
+  notes?: string;
+  apkUrl?: string;
+  apkName?: string;
+  apkSizeBytes?: number;
+  desktopUrl?: string;
+  releaseUrl?: string;
+  error?: string;
+}
+
 export interface AndroidForegroundServiceEventPayload {
   event:
     | "started"
@@ -124,6 +138,7 @@ interface NativeAndroidBridge {
   flushNativeDiagnostics?: () => boolean;
   readRecentNativeDiagnostics?: (maxLines: number) => string;
   canRequestPackageInstalls?: () => boolean;
+  checkLatestReleaseAsync?: (requestId: string) => boolean;
   downloadAndInstallApk?: (apkUrl: string, versionName: string) => boolean;
   openExternalUrl?: (url: string) => boolean;
 }
@@ -133,6 +148,9 @@ declare global {
     __ANDROMEDA_ANDROID__?: NativeAndroidBridge;
     __ANDROMEDA_ANDROID_UPDATE_PROGRESS__?: (
       payload: AndroidUpdateProgressPayload
+    ) => void;
+    __ANDROMEDA_ANDROID_RELEASE_CHECK__?: (
+      payload: AndroidNativeReleaseCheckResult
     ) => void;
     __ANDROMEDA_ANDROID_FILE_SAVE__?: (
       payload: AndroidFileSaveResultPayload
@@ -825,6 +843,72 @@ export function subscribeAndroidForegroundServiceEvents(): () => void {
   window.addEventListener("andromeda-android-fg-service-event", listener);
   return () =>
     window.removeEventListener("andromeda-android-fg-service-event", listener);
+}
+
+const pendingReleaseCheckResolvers = new Map<
+  string,
+  (payload: AndroidNativeReleaseCheckResult) => void
+>();
+
+export function checkAndroidLatestReleaseNative(
+  timeoutMs = 15_000
+): Promise<AndroidNativeReleaseCheckResult | null> {
+  const bridge = getNativeBridge();
+  if (!bridge?.checkLatestReleaseAsync) {
+    return Promise.resolve(null);
+  }
+  if (typeof window === "undefined") {
+    return Promise.resolve(null);
+  }
+
+  if (!window.__ANDROMEDA_ANDROID_RELEASE_CHECK__) {
+    window.__ANDROMEDA_ANDROID_RELEASE_CHECK__ = (
+      payload: AndroidNativeReleaseCheckResult
+    ) => {
+      const reqId = payload.requestId;
+      if (!reqId) return;
+      const resolver = pendingReleaseCheckResolvers.get(reqId);
+      if (resolver) {
+        pendingReleaseCheckResolvers.delete(reqId);
+        resolver(payload);
+      }
+    };
+  }
+
+  const requestId = `ota_${Date.now().toString(36)}_${Math.random()
+    .toString(36)
+    .slice(2, 8)}`;
+
+  return new Promise<AndroidNativeReleaseCheckResult | null>((resolve) => {
+    const timer = window.setTimeout(() => {
+      if (pendingReleaseCheckResolvers.delete(requestId)) {
+        resolve({
+          requestId,
+          ok: false,
+          error: "Превышено время ожидания проверки обновлений",
+        });
+      }
+    }, timeoutMs);
+
+    pendingReleaseCheckResolvers.set(requestId, (payload) => {
+      window.clearTimeout(timer);
+      resolve(payload);
+    });
+
+    try {
+      const started = bridge.checkLatestReleaseAsync?.(requestId);
+      if (!started) {
+        window.clearTimeout(timer);
+        pendingReleaseCheckResolvers.delete(requestId);
+        resolve(null);
+      }
+    } catch (err) {
+      window.clearTimeout(timer);
+      pendingReleaseCheckResolvers.delete(requestId);
+      blackBox.logUiActionError("android_check_latest_release_native", err);
+      resolve(null);
+    }
+  });
 }
 
 export function startAndroidApkUpdate(

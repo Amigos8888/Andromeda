@@ -301,11 +301,30 @@ async function startLocalNostrRelay(name, controlState) {
             for (let i = storedEvents.length - 1; i >= 0; i -= 1) {
               if (
                 storedEvents[i].kind === ev.kind &&
-                storedEvents[i].pubkey === ev.pubkey
+                storedEvents[i].pubkey === ev.pubkey &&
+                ev.created_at >= storedEvents[i].created_at
               ) {
                 storedEvents.splice(i, 1);
               }
             }
+          }
+          if (ev.kind >= 30000 && ev.kind < 40000) {
+            const dTag = (ev.tags || []).find((t) => t[0] === "d")?.[1] ?? "";
+            let dominated = false;
+            for (let i = storedEvents.length - 1; i >= 0; i -= 1) {
+              const old = storedEvents[i];
+              if (old.kind === ev.kind && old.pubkey === ev.pubkey) {
+                const oldD = (old.tags || []).find((t) => t[0] === "d")?.[1] ?? "";
+                if (oldD === dTag) {
+                  if (ev.created_at >= old.created_at) {
+                    storedEvents.splice(i, 1);
+                  } else {
+                    dominated = true;
+                  }
+                }
+              }
+            }
+            if (dominated) return;
           }
           storedEvents.push(ev);
           if (storedEvents.length > MAX_STORED) {
@@ -1277,7 +1296,8 @@ async function main() {
     );
     await takeShot(pageB, "02-auth-login-complete.png");
 
-    // Exchange permanent IDs and add each other as friends
+    // Exchange permanent IDs via v1.5.0 smart search + friend request & accept flow
+    await sleep(500);
     await pageA.locator('aside button[title="Добавить друга по ID"]').click();
     const addInputA = pageA.locator('aside input[placeholder="Никнейм#0000"]');
     await setVirtualClipboardText(pageA, profileB.userId);
@@ -1298,15 +1318,28 @@ async function main() {
       await addInputA.fill(profileB.userId);
     }
     await addInputA.press("Enter");
+    await pageA
+      .locator('[data-testid="friend-preview-add-btn"]')
+      .waitFor({ state: "visible", timeout: 10000 });
+    await pageA.locator('[data-testid="friend-preview-add-btn"]').click();
 
-    await pageB.locator('aside button[title="Добавить друга по ID"]').click();
-    const addInputB = pageB.locator('aside input[placeholder="Никнейм#0000"]');
-    await addInputB.fill(profileA.userId);
-    await addInputB.press("Enter");
+    // Client B receives incoming request and accepts -> mutual friends!
+    await pageB
+      .locator('[data-testid="friends-tab-badge-incoming"]')
+      .waitFor({ state: "visible", timeout: 12000 });
+    await pageB.locator('[data-testid="friends-tab-incoming"]').click();
+    await pageB
+      .locator('[data-testid="friend-request-accept-btn"]')
+      .first()
+      .click();
+    await pageB.locator('[data-testid="friends-tab-friends"]').click();
+
+    // Close search box on A
+    await pageA.locator('aside button[title="Добавить друга по ID"]').click();
 
     await pageA.waitForSelector('aside:has-text("Друзья — 1/1")', { timeout: 15000 });
     await pageB.waitForSelector('aside:has-text("Друзья — 1/1")', { timeout: 15000 });
-    recordCheck("1a", "Mutual friend add & instant 'В сети' discovery (1/1)", true);
+    recordCheck("1a", "Mutual friend request + accept & instant 'В сети' discovery (1/1)", true);
     await takeShot(pageA, "03-friends-online-synced.png");
 
     // ------------------------------------------------------------------------
@@ -2400,12 +2433,31 @@ async function main() {
       timeout: 15000,
     });
 
-    // Add AlphaTester on Mobile and verify zero horizontal overflow across all 3 tabs
+    // Send friend request to AlphaTester on Mobile, accept on A, and verify zero horizontal overflow across all tabs
+    await sleep(500);
     await pageM.locator('header button[title="Добавить друга по ID"]').click();
-    const mobileAddInput = pageM.locator('input[placeholder="Ник#1234"]');
-    await mobileAddInput.fill(profileA.userId);
+    const mobileAddInput = pageM.locator('[data-testid="friend-search-input"]');
+    await mobileAddInput.fill(profileA.userId.toLowerCase());
     await mobileAddInput.press("Enter");
-    await sleep(1200);
+    await pageM
+      .locator('[data-testid="friend-preview-add-btn"]')
+      .waitFor({ state: "visible", timeout: 10000 });
+    await pageM.locator('[data-testid="friend-preview-add-btn"]').click();
+
+    // Accept MobileTester on Client A so mutual friendship is confirmed
+    await pageA
+      .locator('[data-testid="friends-tab-badge-incoming"]')
+      .waitFor({ state: "visible", timeout: 12000 });
+    await pageA.locator('[data-testid="friends-tab-incoming"]').click();
+    await pageA
+      .locator('[data-testid="friend-request-accept-btn"]')
+      .first()
+      .click();
+    await pageA.locator('[data-testid="friends-tab-friends"]').click();
+    await pageM
+      .locator('button:has-text("AlphaTester")')
+      .first()
+      .waitFor({ state: "visible", timeout: 12000 });
 
     const mobileTabs = ["Друзья", "Чаты / Звонок", "Профиль / Настройки"];
     let mobileOverflowFound = false;

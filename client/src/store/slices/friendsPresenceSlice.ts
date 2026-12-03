@@ -1,5 +1,25 @@
 import { blackBox } from "../../features/diagnostics/blackBox";
+import {
+  deriveRelationState,
+  extractLatestPeerSnapshot,
+  isValidHexPubkey,
+  parseFriendSearchInput,
+  sanitizePersistedEdgesMap,
+  sanitizePersistedQueuedActions,
+  shouldReplaceEdge,
+  type FriendActionEdge,
+  type FriendActionPayload,
+  type FriendPeerSnapshot,
+  type FriendRelationAction,
+  type FriendRequestEntry,
+  type PeerRelationEdges,
+  type QueuedFriendAction,
+  type ResolvedUserProfile,
+} from "../../features/friends/friendProtocol";
+import { showAndroidMessageNotification } from "../../features/mobile/androidBridge";
+import { isAndroidPlatform } from "../../features/mobile/platform";
 import { nostrSignaling } from "../../services/nostrSignaling";
+import { showSystemNotification } from "../../services/tauriBridge";
 import type { FriendEntry } from "../../types/app";
 import type {
   IncomingProfileMetadata,
@@ -20,7 +40,9 @@ import {
 } from "./storeShared";
 import type {
   AppSliceCreator,
+  FriendSearchOutcome,
   FriendsPresenceSlice,
+  SendFriendRequestResult,
   StoreGet,
   StoreSet,
 } from "./types";
@@ -33,6 +55,7 @@ const DEFAULT_RESUME_GRACE_MS = 15_000;
 
 let presenceResumeGraceUntil = 0;
 let ownRelaysDisconnectedSince: number | null = null;
+const notifiedFriendActionIds = new Set<string>();
 
 /**
  * Продлевает защитное окно после восстановления сети/выхода из трея или фона,
@@ -114,6 +137,96 @@ export function resolveStartupFriendPresence(
   return { status: "offline", lastSeenAt: effectiveTs };
 }
 
+export function buildDerivedFriendRequests(
+  friendEdges: Record<string, PeerRelationEdges>,
+  friends: FriendEntry[],
+  pendingActions: QueuedFriendAction[]
+): {
+  incoming: FriendRequestEntry[];
+  outgoing: FriendRequestEntry[];
+} {
+  const incoming: FriendRequestEntry[] = [];
+  const outgoing: FriendRequestEntry[] = [];
+  const friendPubkeys = new Set(
+    friends
+      .map((f) => f.nostrPubkey?.toLowerCase() ?? "")
+      .filter((pk) => pk.length === 64)
+  );
+  const queuedPubkeys = new Set(
+    pendingActions.map((q) => q.peerPubkey.toLowerCase())
+  );
+
+  for (const [peerPk, edges] of Object.entries(friendEdges)) {
+    const normPk = peerPk.toLowerCase();
+    const state = deriveRelationState(edges, friendPubkeys.has(normPk));
+    if (state === "incoming_pending" && edges.peerEdge) {
+      const snap = extractLatestPeerSnapshot(edges) ?? edges.peerEdge.peer;
+      incoming.push({
+        peerPubkey: normPk,
+        userId: snap.userId,
+        nickname: snap.nickname,
+        avatarColor: snap.avatarColor,
+        avatarUrl: snap.avatarUrl,
+        about: snap.about,
+        direction: "incoming",
+        status: "pending",
+        actionId: edges.peerEdge.actionId,
+        lamport: edges.peerEdge.lamport,
+        ts: edges.peerEdge.ts,
+      });
+    } else if (state === "outgoing_pending" && edges.myEdge) {
+      const snap = extractLatestPeerSnapshot(edges) ?? edges.myEdge.peer;
+      outgoing.push({
+        peerPubkey: normPk,
+        userId: snap.userId,
+        nickname: snap.nickname,
+        avatarColor: snap.avatarColor,
+        avatarUrl: snap.avatarUrl,
+        about: snap.about,
+        direction: "outgoing",
+        status: "pending",
+        actionId: edges.myEdge.actionId,
+        lamport: edges.myEdge.lamport,
+        ts: edges.myEdge.ts,
+        queuedOffline: queuedPubkeys.has(normPk),
+      });
+    }
+  }
+
+  incoming.sort((a, b) => b.ts - a.ts);
+  outgoing.sort((a, b) => b.ts - a.ts);
+  return { incoming, outgoing };
+}
+
+export function mergeFriendEdgesMaps(
+  base: Record<string, PeerRelationEdges>,
+  incoming: Record<string, PeerRelationEdges>
+): Record<string, PeerRelationEdges> {
+  const merged: Record<string, PeerRelationEdges> = { ...base };
+  for (const [pk, entry] of Object.entries(incoming)) {
+    const normPk = pk.toLowerCase();
+    const cur = merged[normPk];
+    if (!cur) {
+      merged[normPk] = entry;
+      continue;
+    }
+    const nextMy =
+      entry.myEdge && shouldReplaceEdge(cur.myEdge, entry.myEdge)
+        ? entry.myEdge
+        : cur.myEdge;
+    const nextPeer =
+      entry.peerEdge && shouldReplaceEdge(cur.peerEdge, entry.peerEdge)
+        ? entry.peerEdge
+        : cur.peerEdge;
+    merged[normPk] = {
+      peerPubkey: normPk,
+      myEdge: nextMy,
+      peerEdge: nextPeer,
+    };
+  }
+  return merged;
+}
+
 const rawInitialFriends = readStorage<FriendEntry[]>(
   STORAGE_KEYS.friends,
   readStorage<FriendEntry[]>(STORAGE_KEYS.legacyFriends, [])
@@ -129,6 +242,501 @@ const initialFriends: FriendEntry[] = rawInitialFriends.map((f) => {
     volume: typeof f.volume === "number" ? f.volume : 100,
   };
 });
+
+const initialFriendEdges: Record<string, PeerRelationEdges> =
+  sanitizePersistedEdgesMap(readStorage<unknown>(STORAGE_KEYS.friendEdges, {}));
+
+for (const edges of Object.values(initialFriendEdges)) {
+  if (edges.peerEdge?.actionId) {
+    notifiedFriendActionIds.add(edges.peerEdge.actionId);
+  }
+  if (edges.myEdge?.actionId) {
+    notifiedFriendActionIds.add(edges.myEdge.actionId);
+  }
+}
+
+const initialPendingFriendActions: QueuedFriendAction[] =
+  sanitizePersistedQueuedActions(
+    readStorage<unknown>(STORAGE_KEYS.pendingFriendActions, [])
+  );
+
+const initialDerivedRequests = buildDerivedFriendRequests(
+  initialFriendEdges,
+  initialFriends,
+  initialPendingFriendActions
+);
+
+function createFriendEntryFromSnapshot(
+  peer: FriendPeerSnapshot,
+  existing?: FriendEntry
+): FriendEntry {
+  const startupPresence = resolveStartupFriendPresence(
+    peer.userId,
+    existing?.lastSeenAt ?? null
+  );
+  return {
+    userId: peer.userId,
+    nickname: peer.nickname || (peer.userId.split("#")[0] ?? peer.userId),
+    avatarColor: peer.avatarColor || existing?.avatarColor || "#3b82f6",
+    avatarUrl: peer.avatarUrl ?? existing?.avatarUrl,
+    about: peer.about !== undefined ? peer.about : existing?.about,
+    currentGame: existing?.currentGame ?? null,
+    nostrPubkey: peer.nostrPubkey.toLowerCase(),
+    status: existing ? existing.status : startupPresence.status,
+    roomId: existing?.roomId ?? null,
+    known: true,
+    lastSeenAt: existing?.lastSeenAt ?? startupPresence.lastSeenAt,
+    volume: existing?.volume ?? 100,
+  };
+}
+
+function findFriendByPubkeyOrId(
+  friends: FriendEntry[],
+  peerPubkey: string,
+  userId?: string
+): FriendEntry | undefined {
+  const normPk = peerPubkey.toLowerCase();
+  return friends.find(
+    (f) =>
+      (f.nostrPubkey && f.nostrPubkey.toLowerCase() === normPk) ||
+      (userId ? sameId(f.userId, userId) : false)
+  );
+}
+
+function persistFriendState(
+  friends: FriendEntry[],
+  friendEdges: Record<string, PeerRelationEdges>,
+  pendingFriendActions: QueuedFriendAction[]
+): void {
+  writeStorage(STORAGE_KEYS.friends, friends);
+  writeStorage(STORAGE_KEYS.friendEdges, friendEdges);
+  writeStorage(STORAGE_KEYS.pendingFriendActions, pendingFriendActions);
+}
+
+function createActionId(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+  } catch {
+    // Fallback ниже
+  }
+  return `fr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function dispatchLocalFriendAction(params: {
+  action: FriendRelationAction;
+  target: FriendPeerSnapshot;
+  get: StoreGet;
+  set: StoreSet;
+}): { ok: boolean; offlineQueued: boolean; payload: FriendActionPayload | null } {
+  const { action, target, get, set } = params;
+  const st = get();
+  const profile = st.profile;
+  if (!profile) {
+    return { ok: false, offlineQueued: false, payload: null };
+  }
+
+  const peerPk = target.nostrPubkey.trim().toLowerCase();
+  const myPk = profile.nostrPubkey.toLowerCase();
+  if (!isValidHexPubkey(peerPk) || peerPk === myPk) {
+    return { ok: false, offlineQueued: false, payload: null };
+  }
+
+  const prevEdges = st.friendEdges[peerPk] ?? {
+    peerPubkey: peerPk,
+    myEdge: null,
+    peerEdge: null,
+  };
+  const nextLamport =
+    Math.max(prevEdges.myEdge?.lamport ?? 0, prevEdges.peerEdge?.lamport ?? 0) + 1;
+  const seenPeerLamport = prevEdges.peerEdge?.lamport ?? 0;
+  const nowMs = Math.max(
+    Date.now(),
+    (prevEdges.myEdge?.ts ?? 0) + 1,
+    (prevEdges.peerEdge?.ts ?? 0) + 1
+  );
+  const actionId = createActionId();
+  notifiedFriendActionIds.add(actionId);
+
+  const cleanTarget: FriendPeerSnapshot = {
+    userId: target.userId.trim(),
+    nickname:
+      target.nickname?.trim() || (target.userId.split("#")[0] ?? target.userId),
+    avatarColor: target.avatarColor || "#3b82f6",
+    avatarUrl: target.avatarUrl,
+    about: target.about,
+    nostrPubkey: peerPk,
+  };
+
+  const payload: FriendActionPayload = {
+    v: 1,
+    action,
+    actionId,
+    lamport: nextLamport,
+    seenPeerLamport,
+    ts: nowMs,
+    from: {
+      userId: profile.userId,
+      nickname: profile.nickname,
+      avatarColor: profile.avatarColor,
+      avatarUrl: profile.avatarUrl,
+      about: profile.about,
+      nostrPubkey: myPk,
+    },
+    to: cleanTarget,
+  };
+
+  const myEdge: FriendActionEdge = {
+    action,
+    actionId,
+    lamport: nextLamport,
+    seenPeerLamport,
+    ts: nowMs,
+    createdAtSec: Math.floor(nowMs / 1000),
+    authorPubkey: myPk,
+    peerPubkey: peerPk,
+    peer: cleanTarget,
+  };
+
+  const nextEdgesMap: Record<string, PeerRelationEdges> = {
+    ...st.friendEdges,
+    [peerPk]: {
+      peerPubkey: peerPk,
+      myEdge,
+      peerEdge: prevEdges.peerEdge,
+    },
+  };
+
+  let nextFriends = st.friends;
+  let friendsChanged = false;
+  let clearChatForUserId: string | null = null;
+
+  if (action === "accept") {
+    const existing = findFriendByPubkeyOrId(
+      st.friends,
+      peerPk,
+      cleanTarget.userId
+    );
+    const entry = createFriendEntryFromSnapshot(cleanTarget, existing);
+    if (existing) {
+      nextFriends = st.friends.map((f) =>
+        f === existing ? entry : f
+      );
+    } else {
+      nextFriends = [...st.friends, entry];
+    }
+    friendsChanged = true;
+  } else if (action === "unfriend") {
+    const existing = findFriendByPubkeyOrId(
+      st.friends,
+      peerPk,
+      cleanTarget.userId
+    );
+    if (existing) {
+      clearChatForUserId = existing.userId;
+      friendLastHeartbeatAt.delete(normKey(existing.userId));
+      updatePresenceLastSeenCache(existing.userId, null);
+      meshManager.closeDmPeersForUser(existing.userId);
+      nextFriends = st.friends.filter((f) => f !== existing);
+      friendsChanged = true;
+    }
+  }
+
+  const sentNow = nostrSignaling.publishFriendAction(payload);
+  let nextPending = st.pendingFriendActions.filter(
+    (q) => q.peerPubkey.toLowerCase() !== peerPk
+  );
+  if (!sentNow) {
+    nextPending = [
+      ...nextPending,
+      {
+        peerPubkey: peerPk,
+        action,
+        actionId,
+        lamport: nextLamport,
+        seenPeerLamport,
+        ts: nowMs,
+        target: cleanTarget,
+      },
+    ];
+  }
+
+  const derived = buildDerivedFriendRequests(
+    nextEdgesMap,
+    nextFriends,
+    nextPending
+  );
+
+  persistFriendState(nextFriends, nextEdgesMap, nextPending);
+
+  set((prev) => ({
+    friends: nextFriends,
+    friendEdges: nextEdgesMap,
+    incomingFriendRequests: derived.incoming,
+    outgoingFriendRequests: derived.outgoing,
+    pendingFriendActions: nextPending,
+    ...(clearChatForUserId && sameId(prev.activeChatChannel, clearChatForUserId)
+      ? { activeChatChannel: "call" }
+      : {}),
+    ...(clearChatForUserId &&
+    prev.profileModalFriendId &&
+    sameId(prev.profileModalFriendId, clearChatForUserId)
+      ? { profileModalFriendId: null }
+      : {}),
+  }));
+
+  if (friendsChanged) {
+    nostrSignaling.syncFriends(nextFriends, action === "accept");
+    nostrSignaling.publishContactsList(nextFriends);
+  }
+
+  return { ok: true, offlineQueued: !sentNow, payload };
+}
+
+export function handleIncomingFriendRelationEdge(
+  edge: FriendActionEdge,
+  meta: { isEphemeral: boolean },
+  get: StoreGet,
+  set: StoreSet
+): void {
+  const st = get();
+  const profile = st.profile;
+  if (!profile) return;
+
+  const myPk = profile.nostrPubkey.toLowerCase();
+  const peerPk = edge.peerPubkey.toLowerCase();
+  if (!isValidHexPubkey(peerPk) || peerPk === myPk) return;
+
+  const isMine = edge.authorPubkey.toLowerCase() === myPk;
+  const prevEdges = st.friendEdges[peerPk] ?? {
+    peerPubkey: peerPk,
+    myEdge: null,
+    peerEdge: null,
+  };
+
+  if (isMine) {
+    if (!shouldReplaceEdge(prevEdges.myEdge, edge)) return;
+  } else {
+    if (!shouldReplaceEdge(prevEdges.peerEdge, edge)) return;
+  }
+
+  const existingFriend = findFriendByPubkeyOrId(
+    st.friends,
+    peerPk,
+    edge.peer.userId
+  );
+  const prevState = deriveRelationState(prevEdges, Boolean(existingFriend));
+
+  const nextPeerEdges: PeerRelationEdges = {
+    peerPubkey: peerPk,
+    myEdge: isMine ? edge : prevEdges.myEdge,
+    peerEdge: isMine ? prevEdges.peerEdge : edge,
+  };
+  const nextEdgesMap: Record<string, PeerRelationEdges> = {
+    ...st.friendEdges,
+    [peerPk]: nextPeerEdges,
+  };
+
+  // Если пришло более свежее подтверждённое ребро с другого нашего устройства, убираем устаревший элемент очереди
+  const nextPending = isMine
+    ? st.pendingFriendActions.filter((q) => {
+        if (q.peerPubkey.toLowerCase() !== peerPk) return true;
+        return q.lamport > edge.lamport;
+      })
+    : st.pendingFriendActions;
+
+  const nextState = deriveRelationState(nextPeerEdges, Boolean(existingFriend));
+  const peerSnap = extractLatestPeerSnapshot(nextPeerEdges) ?? edge.peer;
+
+  let nextFriends = st.friends;
+  let friendsChanged = false;
+  let probeNewFriend = false;
+  let clearChatForUserId: string | null = null;
+
+  if (nextState === "friends") {
+    const updatedEntry = createFriendEntryFromSnapshot(peerSnap, existingFriend);
+    if (!existingFriend) {
+      nextFriends = [...st.friends, updatedEntry];
+      friendsChanged = true;
+      probeNewFriend = true;
+    } else if (
+      existingFriend.userId !== updatedEntry.userId ||
+      existingFriend.nickname !== updatedEntry.nickname ||
+      existingFriend.nostrPubkey !== updatedEntry.nostrPubkey ||
+      (updatedEntry.avatarUrl && !existingFriend.avatarUrl)
+    ) {
+      nextFriends = st.friends.map((f) =>
+        f === existingFriend ? updatedEntry : f
+      );
+      friendsChanged = true;
+    }
+  } else if (
+    existingFriend &&
+    nextState === "none" &&
+    edge.action === "unfriend"
+  ) {
+    clearChatForUserId = existingFriend.userId;
+    friendLastHeartbeatAt.delete(normKey(existingFriend.userId));
+    updatePresenceLastSeenCache(existingFriend.userId, null);
+    meshManager.closeDmPeersForUser(existingFriend.userId);
+    nextFriends = st.friends.filter((f) => f !== existingFriend);
+    friendsChanged = true;
+  }
+
+  const derived = buildDerivedFriendRequests(
+    nextEdgesMap,
+    nextFriends,
+    nextPending
+  );
+
+  persistFriendState(nextFriends, nextEdgesMap, nextPending);
+
+  set((prev) => ({
+    friends: nextFriends,
+    friendEdges: nextEdgesMap,
+    incomingFriendRequests: derived.incoming,
+    outgoingFriendRequests: derived.outgoing,
+    pendingFriendActions: nextPending,
+    ...(clearChatForUserId && sameId(prev.activeChatChannel, clearChatForUserId)
+      ? { activeChatChannel: "call" }
+      : {}),
+    ...(clearChatForUserId &&
+    prev.profileModalFriendId &&
+    sameId(prev.profileModalFriendId, clearChatForUserId)
+      ? { profileModalFriendId: null }
+      : {}),
+  }));
+
+  if (friendsChanged) {
+    nostrSignaling.syncFriends(nextFriends, probeNewFriend);
+    nostrSignaling.publishContactsList(nextFriends);
+  }
+
+  // Реактивные уведомления (без дублей при перезапуске/реконнекте)
+  const isFreshAction = !notifiedFriendActionIds.has(edge.actionId);
+  if (isFreshAction) {
+    notifiedFriendActionIds.add(edge.actionId);
+  }
+
+  const isRecentOrLive = meta.isEphemeral || Date.now() - edge.ts < 90_000;
+  if (!isMine && isFreshAction && isRecentOrLive) {
+    if (nextState === "incoming_pending" && prevState !== "incoming_pending") {
+      if (st.selfStatus !== "dnd") {
+        soundFX.playMessageReceived();
+      }
+      st.pushToast(
+        `Новая заявка в друзья от ${peerSnap.nickname} (${peerSnap.userId})`,
+        "info"
+      );
+      if (isAndroidPlatform()) {
+        showAndroidMessageNotification({
+          peerId: peerSnap.userId,
+          senderName: peerSnap.nickname,
+          bodyText: "Хочет добавить вас в друзья",
+          playSound:
+            st.selfStatus !== "dnd" &&
+            !st.audioSettings.uiSoundsMuted &&
+            st.audioSettings.uiSoundsVolume > 0,
+        });
+      } else if (st.mainWindowObscured) {
+        void showSystemNotification({
+          title: `Заявка в друзья · ${peerSnap.nickname}`,
+          body: `${peerSnap.userId} хочет добавить вас в друзья`,
+          channelKey: "call",
+          silent: st.selfStatus === "dnd" || st.audioSettings.uiSoundsMuted,
+        });
+      }
+    } else if (nextState === "friends" && prevState !== "friends") {
+      if (st.selfStatus !== "dnd") {
+        soundFX.playFriendOnline();
+      }
+      if (edge.action === "request" && prevState === "outgoing_pending") {
+        st.pushToast(
+          `Встречная заявка! ${peerSnap.nickname} теперь у вас в друзьях`,
+          "success"
+        );
+      } else {
+        st.pushToast(
+          `${peerSnap.nickname} принял(а) заявку в друзья`,
+          "success"
+        );
+      }
+    } else if (
+      prevState === "outgoing_pending" &&
+      nextState === "none" &&
+      edge.action === "reject"
+    ) {
+      st.pushToast(
+        `${peerSnap.nickname} отклонил(а) заявку в друзья`,
+        "info"
+      );
+    } else if (
+      prevState === "friends" &&
+      nextState === "none" &&
+      edge.action === "unfriend"
+    ) {
+      st.pushToast(`${peerSnap.nickname} удалил(а) вас из друзей`, "info");
+    }
+  }
+}
+
+export function flushPendingFriendActions(
+  get: StoreGet,
+  set: StoreSet
+): void {
+  const st = get();
+  const profile = st.profile;
+  if (!profile || st.pendingFriendActions.length === 0) return;
+  if (nostrSignaling.getConnectedCount() === 0) return;
+
+  const myPk = profile.nostrPubkey.toLowerCase();
+  const remaining: QueuedFriendAction[] = [];
+  let flushedCount = 0;
+
+  for (const item of st.pendingFriendActions) {
+    const payload: FriendActionPayload = {
+      v: 1,
+      action: item.action,
+      actionId: item.actionId,
+      lamport: item.lamport,
+      seenPeerLamport: item.seenPeerLamport,
+      ts: item.ts,
+      from: {
+        userId: profile.userId,
+        nickname: profile.nickname,
+        avatarColor: profile.avatarColor,
+        avatarUrl: profile.avatarUrl,
+        about: profile.about,
+        nostrPubkey: myPk,
+      },
+      to: item.target,
+    };
+
+    const sent = nostrSignaling.publishFriendAction(payload);
+    if (sent) {
+      flushedCount += 1;
+    } else {
+      remaining.push(item);
+    }
+  }
+
+  if (flushedCount > 0) {
+    const derived = buildDerivedFriendRequests(
+      st.friendEdges,
+      st.friends,
+      remaining
+    );
+    writeStorage(STORAGE_KEYS.pendingFriendActions, remaining);
+    set({
+      pendingFriendActions: remaining,
+      incomingFriendRequests: derived.incoming,
+      outgoingFriendRequests: derived.outgoing,
+    });
+    nostrSignaling.publishContactsList(get().friends);
+    blackBox.addBreadcrumb(`friends: flushed ${flushedCount} offline actions`);
+  }
+}
 
 export function sendPresencePongIfNeeded(
   targetId: string,
@@ -459,16 +1067,33 @@ export function handleSelfContactsRestore(
   get: StoreGet,
   set: StoreSet
 ): void {
-  const current = get().profile;
+  const st = get();
+  const current = st.profile;
   if (!current || current.nostrPubkey !== backup.pubkey) return;
 
-  const existing = get().friends;
+  const existing = st.friends;
   const merged = [...existing];
   let addedAny = false;
 
   for (const contact of backup.contacts) {
     if (sameId(contact.userId, current.userId)) continue;
+    if (
+      contact.nostrPubkey &&
+      contact.nostrPubkey.toLowerCase() === current.nostrPubkey.toLowerCase()
+    ) {
+      continue;
+    }
     if (merged.some((f) => sameId(f.userId, contact.userId))) continue;
+
+    // Не воскрешаем удалённого друга, если по нему уже зафиксировано более новое действие unfriend
+    if (isValidHexPubkey(contact.nostrPubkey)) {
+      const pk = contact.nostrPubkey.toLowerCase();
+      const edges = st.friendEdges[pk];
+      if (edges && deriveRelationState(edges, true) === "none") {
+        continue;
+      }
+    }
+
     addedAny = true;
     merged.push({
       userId: contact.userId,
@@ -506,12 +1131,18 @@ export function clearFriendHeartbeatsOnly(): void {
 export function clearPresenceRuntimeOnLogout(): void {
   friendLastHeartbeatAt.clear();
   lastPresencePongSentAt.clear();
+  notifiedFriendActionIds.clear();
 }
 
 export const createFriendsPresenceSlice: AppSliceCreator<
   FriendsPresenceSlice
 > = (set, get) => ({
   friends: initialFriends,
+  friendEdges: initialFriendEdges,
+  incomingFriendRequests: initialDerivedRequests.incoming,
+  outgoingFriendRequests: initialDerivedRequests.outgoing,
+  pendingFriendActions: initialPendingFriendActions,
+  friendActionInFlight: {},
   connectionState: "disconnected",
   relays: initialNetwork.relays.map((url) => ({
     url,
@@ -522,59 +1153,404 @@ export const createFriendsPresenceSlice: AppSliceCreator<
 
   openFriendProfile: (userId) => set({ profileModalFriendId: userId }),
 
-  addFriend: (rawTargetId) => {
-    const targetId = rawTargetId.trim();
-    const selfId = get().profile?.userId;
-    if (!targetId) return;
-    if (selfId && sameId(targetId, selfId)) {
-      get().pushToast("Нельзя добавить самого себя", "error");
-      return;
+  searchUserForFriend: async (rawQuery): Promise<FriendSearchOutcome> => {
+    const profile = get().profile;
+    if (!profile) return { status: "not_found" };
+
+    const parsed = parseFriendSearchInput(rawQuery);
+    if (parsed.kind === "empty" || parsed.kind === "invalid") {
+      return { status: "not_found" };
     }
 
-    const exists = get().friends.some((f) => sameId(f.userId, targetId));
-    if (exists) {
-      get().pushToast(`${targetId} уже в списке друзей`, "info");
-      nostrSignaling.probeFriend(targetId);
-      return;
+    const myPk = profile.nostrPubkey.toLowerCase();
+    if (
+      (parsed.kind === "callsign" && sameId(parsed.normalized, profile.userId)) ||
+      (parsed.kind === "pubkey" && parsed.pubkey === myPk)
+    ) {
+      return { status: "self" };
     }
 
-    const optimistic: FriendEntry = {
-      userId: targetId,
-      nickname: targetId.split("#")[0] ?? targetId,
-      avatarColor: "#64748b",
-      status: "offline",
-      roomId: null,
-      known: false,
-      lastSeenAt: null,
-      volume: 100,
+    const lookup = await nostrSignaling.lookupUserProfile(rawQuery);
+
+    if (lookup.status === "offline") {
+      // В офлайне проверяем только уже подтверждённые локальные записи (без создания призраков)
+      const st = get();
+      const localFriend = st.friends.find((f) => {
+        if (!isValidHexPubkey(f.nostrPubkey)) return false;
+        return parsed.kind === "callsign"
+          ? sameId(f.userId, parsed.normalized)
+          : f.nostrPubkey.toLowerCase() === parsed.pubkey;
+      });
+      if (localFriend && isValidHexPubkey(localFriend.nostrPubkey)) {
+        const pk = localFriend.nostrPubkey.toLowerCase();
+        return {
+          status: "found",
+          profile: {
+            userId: localFriend.userId,
+            nickname: localFriend.nickname,
+            avatarColor: localFriend.avatarColor,
+            avatarUrl: localFriend.avatarUrl,
+            about: localFriend.about,
+            nostrPubkey: pk,
+            source: "local",
+          },
+          relationState: "friends",
+        };
+      }
+      for (const [pk, edges] of Object.entries(st.friendEdges)) {
+        const snap = extractLatestPeerSnapshot(edges);
+        if (!snap) continue;
+        const matched =
+          parsed.kind === "callsign"
+            ? sameId(snap.userId, parsed.normalized)
+            : pk.toLowerCase() === parsed.pubkey;
+        if (matched) {
+          return {
+            status: "found",
+            profile: { ...snap, source: "local" },
+            relationState: deriveRelationState(edges, false),
+          };
+        }
+      }
+      return { status: "offline" };
+    }
+
+    if (lookup.status !== "found") {
+      return { status: "not_found" };
+    }
+
+    const found = lookup.profile;
+    const foundPk = found.nostrPubkey.toLowerCase();
+    if (foundPk === myPk || sameId(found.userId, profile.userId)) {
+      return { status: "self" };
+    }
+
+    const st = get();
+    const isFriend = Boolean(findFriendByPubkeyOrId(st.friends, foundPk, found.userId));
+    const relationState = deriveRelationState(st.friendEdges[foundPk], isFriend);
+
+    return {
+      status: "found",
+      profile: found,
+      relationState,
     };
+  },
 
-    const nextFriends = [...get().friends, optimistic];
-    writeStorage(STORAGE_KEYS.friends, nextFriends);
-    set({ friends: nextFriends });
+  sendFriendRequest: async (
+    target: ResolvedUserProfile
+  ): Promise<SendFriendRequestResult> => {
+    const st = get();
+    const profile = st.profile;
+    if (!profile) {
+      return { ok: false, outcome: "error" };
+    }
 
-    // Подписываемся на статус, обновляем резервный список контактов (kind: 3) и опрашиваем друга
-    nostrSignaling.syncFriends(nextFriends, true);
-    nostrSignaling.publishContactsList(nextFriends);
-    get().pushToast(`Поиск ${targetId} в сети...`, "info");
+    const peerPk = target.nostrPubkey.trim().toLowerCase();
+    const myPk = profile.nostrPubkey.toLowerCase();
+    if (!isValidHexPubkey(peerPk)) {
+      get().pushToast("Такого пользователя не существует", "error");
+      return { ok: false, outcome: "error" };
+    }
+    if (peerPk === myPk || sameId(target.userId, profile.userId)) {
+      get().pushToast("Нельзя отправить заявку самому себе", "error");
+      return { ok: false, outcome: "self" };
+    }
+
+    // Защита от двойного клика и дублей
+    if (st.friendActionInFlight[peerPk]) {
+      return { ok: false, outcome: "busy" };
+    }
+
+    const existingFriend = findFriendByPubkeyOrId(
+      st.friends,
+      peerPk,
+      target.userId
+    );
+    const currentRelation = deriveRelationState(
+      st.friendEdges[peerPk],
+      Boolean(existingFriend)
+    );
+
+    if (currentRelation === "friends") {
+      get().pushToast(`${target.userId} уже в списке друзей`, "info");
+      nostrSignaling.probeFriend(target.userId);
+      return { ok: false, outcome: "already_friends" };
+    }
+    if (currentRelation === "outgoing_pending") {
+      get().pushToast("Запрос уже отправлен", "info");
+      return { ok: false, outcome: "already_sent" };
+    }
+
+    set((prev) => ({
+      friendActionInFlight: { ...prev.friendActionInFlight, [peerPk]: true },
+    }));
+
+    try {
+      // Встречная заявка: если Б уже отправил заявку А, а А отправляет заявку Б — подтверждаем автоматически
+      const isCounterRequest = currentRelation === "incoming_pending";
+      const action: FriendRelationAction = isCounterRequest
+        ? "accept"
+        : "request";
+
+      const result = dispatchLocalFriendAction({
+        action,
+        target: {
+          userId: target.userId,
+          nickname: target.nickname,
+          avatarColor: target.avatarColor,
+          avatarUrl: target.avatarUrl,
+          about: target.about,
+          nostrPubkey: peerPk,
+        },
+        get,
+        set,
+      });
+
+      if (!result.ok) {
+        return { ok: false, outcome: "error" };
+      }
+
+      if (isCounterRequest) {
+        get().pushToast(
+          result.offlineQueued
+            ? `Встречная заявка принята офлайн — синхронизируется при подключении`
+            : `Встречная заявка! ${target.nickname} теперь у вас в друзьях`,
+          "success"
+        );
+        return {
+          ok: true,
+          outcome: "accepted_mutual",
+          offlineQueued: result.offlineQueued,
+        };
+      }
+
+      get().pushToast(
+        result.offlineQueued
+          ? "Нет сети — заявка сохранена и отправится при подключении"
+          : `Заявка в друзья отправлена: ${target.nickname}`,
+        result.offlineQueued ? "info" : "success"
+      );
+      return {
+        ok: true,
+        outcome: "sent",
+        offlineQueued: result.offlineQueued,
+      };
+    } finally {
+      set((prev) => {
+        const next = { ...prev.friendActionInFlight };
+        delete next[peerPk];
+        return { friendActionInFlight: next };
+      });
+    }
+  },
+
+  acceptFriendRequest: async (rawPeerPubkey: string): Promise<boolean> => {
+    const peerPk = rawPeerPubkey.trim().toLowerCase();
+    const st = get();
+    if (!isValidHexPubkey(peerPk) || st.friendActionInFlight[peerPk]) {
+      return false;
+    }
+
+    const req = st.incomingFriendRequests.find(
+      (r) => r.peerPubkey.toLowerCase() === peerPk
+    );
+    const snap =
+      req ??
+      extractLatestPeerSnapshot(st.friendEdges[peerPk]);
+    if (!snap) return false;
+
+    set((prev) => ({
+      friendActionInFlight: { ...prev.friendActionInFlight, [peerPk]: true },
+    }));
+
+    try {
+      const result = dispatchLocalFriendAction({
+        action: "accept",
+        target: {
+          userId: snap.userId,
+          nickname: snap.nickname,
+          avatarColor: snap.avatarColor,
+          avatarUrl: snap.avatarUrl,
+          about: snap.about,
+          nostrPubkey: peerPk,
+        },
+        get,
+        set,
+      });
+      if (result.ok) {
+        get().pushToast(
+          result.offlineQueued
+            ? `${snap.nickname} добавлен(а) в друзья (синхронизируется при подключении)`
+            : `${snap.nickname} теперь у вас в друзьях`,
+          "success"
+        );
+      }
+      return result.ok;
+    } finally {
+      set((prev) => {
+        const next = { ...prev.friendActionInFlight };
+        delete next[peerPk];
+        return { friendActionInFlight: next };
+      });
+    }
+  },
+
+  rejectFriendRequest: async (rawPeerPubkey: string): Promise<boolean> => {
+    const peerPk = rawPeerPubkey.trim().toLowerCase();
+    const st = get();
+    if (!isValidHexPubkey(peerPk) || st.friendActionInFlight[peerPk]) {
+      return false;
+    }
+
+    const req = st.incomingFriendRequests.find(
+      (r) => r.peerPubkey.toLowerCase() === peerPk
+    );
+    const snap =
+      req ??
+      extractLatestPeerSnapshot(st.friendEdges[peerPk]);
+    if (!snap) return false;
+
+    set((prev) => ({
+      friendActionInFlight: { ...prev.friendActionInFlight, [peerPk]: true },
+    }));
+
+    try {
+      const result = dispatchLocalFriendAction({
+        action: "reject",
+        target: {
+          userId: snap.userId,
+          nickname: snap.nickname,
+          avatarColor: snap.avatarColor,
+          avatarUrl: snap.avatarUrl,
+          about: snap.about,
+          nostrPubkey: peerPk,
+        },
+        get,
+        set,
+      });
+      if (result.ok) {
+        get().pushToast(
+          result.offlineQueued
+            ? "Заявка отклонена (синхронизируется при подключении)"
+            : `Заявка от ${snap.nickname} отклонена`,
+          "info"
+        );
+      }
+      return result.ok;
+    } finally {
+      set((prev) => {
+        const next = { ...prev.friendActionInFlight };
+        delete next[peerPk];
+        return { friendActionInFlight: next };
+      });
+    }
+  },
+
+  cancelOutgoingFriendRequest: async (
+    rawPeerPubkey: string
+  ): Promise<boolean> => {
+    const peerPk = rawPeerPubkey.trim().toLowerCase();
+    const st = get();
+    if (!isValidHexPubkey(peerPk) || st.friendActionInFlight[peerPk]) {
+      return false;
+    }
+
+    const req = st.outgoingFriendRequests.find(
+      (r) => r.peerPubkey.toLowerCase() === peerPk
+    );
+    const snap =
+      req ??
+      extractLatestPeerSnapshot(st.friendEdges[peerPk]);
+    if (!snap) return false;
+
+    set((prev) => ({
+      friendActionInFlight: { ...prev.friendActionInFlight, [peerPk]: true },
+    }));
+
+    try {
+      const result = dispatchLocalFriendAction({
+        action: "cancel",
+        target: {
+          userId: snap.userId,
+          nickname: snap.nickname,
+          avatarColor: snap.avatarColor,
+          avatarUrl: snap.avatarUrl,
+          about: snap.about,
+          nostrPubkey: peerPk,
+        },
+        get,
+        set,
+      });
+      if (result.ok) {
+        get().pushToast(
+          result.offlineQueued
+            ? "Заявка отменена (синхронизируется при подключении)"
+            : `Заявка для ${snap.nickname} отменена`,
+          "info"
+        );
+      }
+      return result.ok;
+    } finally {
+      set((prev) => {
+        const next = { ...prev.friendActionInFlight };
+        delete next[peerPk];
+        return { friendActionInFlight: next };
+      });
+    }
   },
 
   removeFriend: (targetId) => {
-    const nextFriends = get().friends.filter(
-      (f) => !sameId(f.userId, targetId)
-    );
+    const st = get();
+    const existing = st.friends.find((f) => sameId(f.userId, targetId));
+    if (!existing) return;
+
+    if (isValidHexPubkey(existing.nostrPubkey)) {
+      const result = dispatchLocalFriendAction({
+        action: "unfriend",
+        target: {
+          userId: existing.userId,
+          nickname: existing.nickname,
+          avatarColor: existing.avatarColor,
+          avatarUrl: existing.avatarUrl,
+          about: existing.about,
+          nostrPubkey: existing.nostrPubkey.toLowerCase(),
+        },
+        get,
+        set,
+      });
+      if (result.ok) {
+        get().pushToast(
+          result.offlineQueued
+            ? `${existing.nickname} удалён(а) из друзей (синхронизируется при подключении)`
+            : `${existing.nickname} удалён(а) из друзей`,
+          "info"
+        );
+      }
+      return;
+    }
+
+    // Обратная совместимость для legacy-контакта v1.4.6 без известного pubkey
+    friendLastHeartbeatAt.delete(normKey(existing.userId));
+    updatePresenceLastSeenCache(existing.userId, null);
+    meshManager.closeDmPeersForUser(existing.userId);
+    const nextFriends = st.friends.filter((f) => !sameId(f.userId, targetId));
     writeStorage(STORAGE_KEYS.friends, nextFriends);
     set((prev) => ({
       friends: nextFriends,
       activeChatChannel: sameId(prev.activeChatChannel, targetId)
         ? "call"
         : prev.activeChatChannel,
+      profileModalFriendId:
+        prev.profileModalFriendId && sameId(prev.profileModalFriendId, targetId)
+          ? null
+          : prev.profileModalFriendId,
     }));
     nostrSignaling.syncFriends(nextFriends, false);
     nostrSignaling.publishContactsList(nextFriends);
   },
 
   refreshFriendsPresence: () => {
+    nostrSignaling.requestFriendRelationsSyncNow();
     nostrSignaling.broadcastPresencePing();
     nostrSignaling.probeAllFriends();
   },

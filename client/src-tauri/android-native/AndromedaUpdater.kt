@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -15,6 +16,9 @@ import java.net.URL
 
 /**
  * Нативный OTA-загрузчик и установщик APK для Android:
+ * - Проверяет актуальный релиз без лимитов GitHub API (через прямой редирект
+ *   `/releases/latest` и статический `latest.json` с `User-Agent: Andromeda-Updater`,
+ *   оставляя `api.github.com` только как резервный fallback).
  * - Скачивает прямой `.apk`-файл (`browser_download_url`) во внутренний кэш `cacheDir/updates/`
  *   с потоковым отображением прогресса загрузки в UI.
  * - Проверяет целостность файла (минимальный размер и ZIP/APK-сигнатуру `PK\x03\x04`).
@@ -28,6 +32,14 @@ object AndromedaUpdater {
 
     private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
     private const val MIN_VALID_APK_BYTES = 500_000L
+    private const val UPDATER_USER_AGENT = "Andromeda-Updater"
+    private const val GITHUB_REPO_URL = "https://github.com/Amigos8888/Andromeda"
+    private const val GITHUB_LATEST_REDIRECT_URL =
+        "https://github.com/Amigos8888/Andromeda/releases/latest"
+    private const val UNIFIED_OTA_MANIFEST_URL =
+        "https://github.com/Amigos8888/Andromeda/releases/latest/download/latest.json"
+    private const val GITHUB_RELEASES_API_LATEST =
+        "https://api.github.com/repos/Amigos8888/Andromeda/releases/latest"
 
     @Volatile
     private var downloading: Boolean = false
@@ -286,6 +298,267 @@ object AndromedaUpdater {
         }
     }
 
+    fun checkLatestRelease(
+        context: Context,
+        onResult: (JSONObject) -> Unit,
+    ) {
+        AndromedaNativeLogger.init(context)
+        Thread {
+            try {
+                val resolved = resolveLatestReleaseWithoutApiLimits()
+                onResult(resolved)
+            } catch (err: Throwable) {
+                AndromedaNativeLogger.logWarn(
+                    type = "ANDROID_OTA_CHECK_ERROR",
+                    module = "AndromedaUpdater",
+                    anomaly = false,
+                    fields = mapOf(
+                        "error" to (err.message ?: err.javaClass.simpleName),
+                    )
+                )
+                val out = JSONObject().apply {
+                    put("ok", false)
+                    put("error", err.message ?: "Не удалось проверить обновления")
+                }
+                onResult(out)
+            }
+        }.apply {
+            name = "andromeda-ota-check"
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun normalizeSemver(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = raw.trim().removePrefix("v").removePrefix("V")
+            .substringBefore('?').substringBefore('#').substringBefore('/').trim()
+        val match = Regex("^(\\d+\\.\\d+\\.\\d+)").find(cleaned) ?: return null
+        return match.groupValues[1]
+    }
+
+    private fun extractVersionFromReleaseUrl(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val idx = url.indexOf("/releases/tag/")
+        if (idx < 0) return null
+        return normalizeSemver(url.substring(idx + "/releases/tag/".length))
+    }
+
+    private fun buildDirectApkUrl(version: String): String =
+        "$GITHUB_REPO_URL/releases/download/v$version/Andromeda-v$version.apk"
+
+    private fun buildDirectDesktopUrl(version: String): String =
+        "$GITHUB_REPO_URL/releases/download/v$version/Andromeda-v$version-setup.exe"
+
+    private fun buildTagManifestUrl(version: String): String =
+        "$GITHUB_REPO_URL/releases/download/v$version/latest.json"
+
+    private fun resolveTagViaRedirect(): String? {
+        val ts = System.currentTimeMillis()
+        val startUrl = "$GITHUB_LATEST_REDIRECT_URL?t=$ts"
+        for (method in listOf("HEAD", "GET")) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(startUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 10_000
+                    readTimeout = 10_000
+                    requestMethod = method
+                    useCaches = false
+                    setRequestProperty("User-Agent", UPDATER_USER_AGENT)
+                    setRequestProperty("Cache-Control", "no-cache, no-store")
+                    setRequestProperty("Pragma", "no-cache")
+                }
+                val code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = conn.getHeaderField("Location")
+                    val ver = extractVersionFromReleaseUrl(loc)
+                    if (ver != null) return ver
+                } else if (code in 200..299) {
+                    val ver = extractVersionFromReleaseUrl(conn.url?.toString())
+                    if (ver != null) return ver
+                }
+            } catch (_: Throwable) {
+                // Попробуем следующий метод / шаг
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return null
+    }
+
+    private fun fetchJsonFollowingRedirects(
+        startUrl: String,
+        acceptHeader: String,
+    ): Pair<Int, String?> {
+        var currentUrl = startUrl
+        for (hop in 0 until 8) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 12_000
+                readTimeout = 12_000
+                requestMethod = "GET"
+                useCaches = false
+                setRequestProperty("User-Agent", UPDATER_USER_AGENT)
+                setRequestProperty("Cache-Control", "no-cache, no-store")
+                setRequestProperty("Pragma", "no-cache")
+                setRequestProperty("Accept", acceptHeader)
+            }
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank()) {
+                    return Pair(code, null)
+                }
+                currentUrl = URL(URL(currentUrl), location).toString()
+                continue
+            }
+            val body = try {
+                if (code in 200..299) {
+                    conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                } else {
+                    null
+                }
+            } finally {
+                conn.disconnect()
+            }
+            return Pair(code, body)
+        }
+        return Pair(0, null)
+    }
+
+    private fun parseManifestJson(rawJson: String, source: String): JSONObject? {
+        return try {
+            val manifest = JSONObject(rawJson)
+            val platforms = manifest.optJSONObject("platforms")
+            val androidEntry = platforms?.optJSONObject("android-aarch64")
+            val windowsEntry = platforms?.optJSONObject("windows-x86_64")
+            val version = normalizeSemver(
+                androidEntry?.optString("version")?.takeIf { it.isNotBlank() }
+                    ?: manifest.optString("version")
+            ) ?: return null
+            val notes = manifest.optString("notes", "").trim()
+            val apkUrl = androidEntry?.optString("url", "")
+                ?.trim()
+                ?.takeIf { it.startsWith("https://", ignoreCase = true) && it.contains(".apk", ignoreCase = true) }
+                ?: buildDirectApkUrl(version)
+            val apkSizeBytes = androidEntry?.optLong("size", 0L)?.coerceAtLeast(0L) ?: 0L
+            val desktopUrl = windowsEntry?.optString("url", "")
+                ?.trim()
+                ?.takeIf { it.startsWith("https://", ignoreCase = true) }
+                ?: buildDirectDesktopUrl(version)
+            val apkName = apkUrl.substringAfterLast('/').substringBefore('?')
+                .ifBlank { "Andromeda-v$version.apk" }
+            JSONObject().apply {
+                put("ok", true)
+                put("source", source)
+                put("version", version)
+                put("notes", notes)
+                put("apkUrl", apkUrl)
+                put("apkName", apkName)
+                put("apkSizeBytes", apkSizeBytes)
+                put("desktopUrl", desktopUrl)
+                put("releaseUrl", "$GITHUB_REPO_URL/releases/tag/v$version")
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun resolveLatestReleaseWithoutApiLimits(): JSONObject {
+        val ts = System.currentTimeMillis()
+
+        // 1) Прямой редирект `/releases/latest` (0 лимитов GitHub API) -> `latest.json` этого тега
+        val redirectVersion = resolveTagViaRedirect()
+        if (redirectVersion != null) {
+            val (_, tagManifestBody) = fetchJsonFollowingRedirects(
+                "${buildTagManifestUrl(redirectVersion)}?t=$ts",
+                "application/json"
+            )
+            if (!tagManifestBody.isNullOrBlank()) {
+                val parsed = parseManifestJson(tagManifestBody, "redirect_manifest")
+                if (parsed != null) return parsed
+            }
+            return JSONObject().apply {
+                put("ok", true)
+                put("source", "redirect")
+                put("version", redirectVersion)
+                put("notes", "")
+                put("apkUrl", buildDirectApkUrl(redirectVersion))
+                put("apkName", "Andromeda-v$redirectVersion.apk")
+                put("apkSizeBytes", 0L)
+                put("desktopUrl", buildDirectDesktopUrl(redirectVersion))
+                put("releaseUrl", "$GITHUB_REPO_URL/releases/tag/v$redirectVersion")
+            }
+        }
+
+        // 2) Прямой статический манифест `/releases/latest/download/latest.json` (0 лимитов API)
+        val (_, latestManifestBody) = fetchJsonFollowingRedirects(
+            "$UNIFIED_OTA_MANIFEST_URL?t=$ts",
+            "application/json"
+        )
+        if (!latestManifestBody.isNullOrBlank()) {
+            val parsed = parseManifestJson(latestManifestBody, "manifest")
+            if (parsed != null) return parsed
+        }
+
+        // 3) Резервный fallback на GitHub API с корректным `User-Agent: Andromeda-Updater`
+        val (apiCode, apiBody) = fetchJsonFollowingRedirects(
+            "$GITHUB_RELEASES_API_LATEST?t=$ts",
+            "application/vnd.github+json"
+        )
+        if (apiCode in 200..299 && !apiBody.isNullOrBlank()) {
+            val data = JSONObject(apiBody)
+            val ver = normalizeSemver(data.optString("tag_name"))
+            if (ver != null) {
+                var apkUrl = buildDirectApkUrl(ver)
+                var apkName = "Andromeda-v$ver.apk"
+                var apkSize = 0L
+                var desktopUrl = buildDirectDesktopUrl(ver)
+                val assets = data.optJSONArray("assets")
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val a = assets.optJSONObject(i) ?: continue
+                        val name = a.optString("name", "")
+                        val dl = a.optString("browser_download_url", "")
+                        if (!dl.startsWith("https://", ignoreCase = true)) continue
+                        if (name.endsWith(".apk", ignoreCase = true)) {
+                            apkUrl = dl
+                            apkName = name
+                            apkSize = a.optLong("size", 0L).coerceAtLeast(0L)
+                        } else if (name.endsWith(".exe", ignoreCase = true)) {
+                            desktopUrl = dl
+                        }
+                    }
+                }
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("source", "github_api_fallback")
+                    put("version", ver)
+                    put("notes", data.optString("body", "").trim())
+                    put("apkUrl", apkUrl)
+                    put("apkName", apkName)
+                    put("apkSizeBytes", apkSize)
+                    put("desktopUrl", desktopUrl)
+                    put(
+                        "releaseUrl",
+                        data.optString("html_url", "")
+                            .ifBlank { "$GITHUB_REPO_URL/releases/tag/v$ver" }
+                    )
+                }
+            }
+        }
+
+        throw IllegalStateException(
+            if (apiCode == 403 || apiCode == 429) {
+                "Сервер обновлений временно недоступен, повторите попытку чуть позже"
+            } else {
+                "Не удалось связаться с GitHub для проверки обновлений"
+            }
+        )
+    }
+
     private fun openFollowingRedirects(startUrl: String): HttpURLConnection {
         var currentUrl = startUrl
         for (hop in 0 until 8) {
@@ -295,7 +568,7 @@ object AndromedaUpdater {
                 readTimeout = 30_000
                 requestMethod = "GET"
                 useCaches = false
-                setRequestProperty("User-Agent", "Andromeda-Android-Updater")
+                setRequestProperty("User-Agent", UPDATER_USER_AGENT)
                 setRequestProperty("Cache-Control", "no-cache, no-store")
                 setRequestProperty("Pragma", "no-cache")
                 setRequestProperty(

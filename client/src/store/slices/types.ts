@@ -1,5 +1,12 @@
 import type { Update } from "@tauri-apps/plugin-updater";
 import type { StateCreator } from "zustand";
+import type {
+  DerivedFriendRelationState,
+  FriendRequestEntry,
+  PeerRelationEdges,
+  QueuedFriendAction,
+  ResolvedUserProfile,
+} from "../../features/friends/friendProtocol";
 import type { AndroidUpdateProgressPayload } from "../../features/mobile/androidBridge";
 import type { AndroidReleaseInfo } from "../../features/mobile/androidUpdater";
 import type { CallLogEntry } from "../../features/nostr/historySync";
@@ -54,14 +61,48 @@ export interface AuthProfileSlice {
   ) => void;
 }
 
+export type FriendSearchOutcome =
+  | {
+      status: "found";
+      profile: ResolvedUserProfile;
+      relationState: DerivedFriendRelationState;
+    }
+  | { status: "self" }
+  | { status: "not_found" }
+  | { status: "offline" };
+
+export interface SendFriendRequestResult {
+  ok: boolean;
+  outcome:
+    | "sent"
+    | "accepted_mutual"
+    | "already_friends"
+    | "already_sent"
+    | "self"
+    | "busy"
+    | "error";
+  offlineQueued?: boolean;
+}
+
 export interface FriendsPresenceSlice {
   friends: FriendEntry[];
+  friendEdges: Record<string, PeerRelationEdges>;
+  incomingFriendRequests: FriendRequestEntry[];
+  outgoingFriendRequests: FriendRequestEntry[];
+  pendingFriendActions: QueuedFriendAction[];
+  friendActionInFlight: Record<string, boolean>;
   connectionState: RelayConnectionState;
   relays: RelayHealth[];
   profileModalFriendId: string | null;
 
   openFriendProfile: (userId: string | null) => void;
-  addFriend: (targetId: string) => void;
+  searchUserForFriend: (rawQuery: string) => Promise<FriendSearchOutcome>;
+  sendFriendRequest: (
+    target: ResolvedUserProfile
+  ) => Promise<SendFriendRequestResult>;
+  acceptFriendRequest: (peerPubkey: string) => Promise<boolean>;
+  rejectFriendRequest: (peerPubkey: string) => Promise<boolean>;
+  cancelOutgoingFriendRequest: (peerPubkey: string) => Promise<boolean>;
   removeFriend: (targetId: string) => void;
   refreshFriendsPresence: () => void;
 }
@@ -161,6 +202,7 @@ export interface SettingsUiSlice {
   availableUpdate: Update | null;
   updateVersion: string | null;
   updateNotes: string | null;
+  updateDownloadUrl: string | null;
   updateProgress: number;
   updateDownloadedBytes: number;
   updateTotalBytes: number;

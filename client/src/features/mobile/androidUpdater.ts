@@ -1,15 +1,15 @@
 import {
-  fetchJsonNoCache,
-  fetchReleaseNotesForVersion,
-  GITHUB_RELEASES_API_BASE,
-  UNIFIED_OTA_MANIFEST_URL,
+  buildDirectApkDownloadUrl,
+  GITHUB_REPO_URL,
+  isNewerSemver,
+  normalizeSemverString,
+  resolveLatestReleaseWithoutApiLimits,
 } from "../../services/updaterService";
 import {
+  checkAndroidLatestReleaseNative,
   startAndroidApkUpdate,
   type AndroidUpdateProgressPayload,
 } from "./androidBridge";
-
-const GITHUB_LATEST_RELEASE_API = `${GITHUB_RELEASES_API_BASE}/latest`;
 
 export interface AndroidReleaseInfo {
   version: string;
@@ -20,174 +20,74 @@ export interface AndroidReleaseInfo {
   releaseUrl: string;
 }
 
-interface UnifiedOtaPlatform {
-  url?: string;
-  signature?: string;
-  version?: string;
-  size?: number;
-}
-
-interface UnifiedOtaManifest {
-  version?: string;
-  notes?: string;
-  pub_date?: string;
-  platforms?: Record<string, UnifiedOtaPlatform>;
-}
-
-interface GitHubReleaseAsset {
-  name?: string;
-  browser_download_url?: string;
-  size?: number;
-}
-
-interface GitHubReleaseResponse {
-  tag_name?: string;
-  body?: string;
-  html_url?: string;
-  assets?: GitHubReleaseAsset[];
-}
-
-function parseSemver(raw: string): [number, number, number] {
-  const cleaned = raw.trim().replace(/^v/i, "").split("-")[0] ?? "0.0.0";
-  const parts = cleaned.split(".").map((n) => {
-    const parsed = Number.parseInt(n, 10);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-  });
-  return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0];
-}
-
 export function isNewerVersion(candidate: string, current: string): boolean {
-  const [cMaj, cMin, cPat] = parseSemver(candidate);
-  const [curMaj, curMin, curPat] = parseSemver(current);
-  if (cMaj !== curMaj) return cMaj > curMaj;
-  if (cMin !== curMin) return cMin > curMin;
-  return cPat > curPat;
-}
-
-async function checkViaUnifiedManifest(
-  currentVersion: string,
-  signal: AbortSignal
-): Promise<{ checked: boolean; release: AndroidReleaseInfo | null }> {
-  try {
-    const res = await fetchJsonNoCache<UnifiedOtaManifest>(
-      UNIFIED_OTA_MANIFEST_URL,
-      "application/json",
-      signal
-    );
-    if (!res.ok || !res.data) {
-      return { checked: false, release: null };
-    }
-    const manifest = res.data;
-    const androidEntry = manifest.platforms?.["android-aarch64"];
-    const rawVersion = (androidEntry?.version || manifest.version || "")
-      .trim()
-      .replace(/^v/i, "");
-
-    if (
-      !rawVersion ||
-      !androidEntry?.url ||
-      !/^https:\/\//i.test(androidEntry.url) ||
-      !/\.apk(?:$|\?)/i.test(androidEntry.url)
-    ) {
-      return { checked: false, release: null };
-    }
-
-    if (!isNewerVersion(rawVersion, currentVersion)) {
-      return { checked: true, release: null };
-    }
-
-    const urlParts = androidEntry.url.split("/");
-    const fileName =
-      urlParts[urlParts.length - 1] || `Andromeda-v${rawVersion}.apk`;
-
-    const dynamicNotes =
-      (await fetchReleaseNotesForVersion(rawVersion)) ??
-      (manifest.notes ?? "").trim();
-
-    return {
-      checked: true,
-      release: {
-        version: rawVersion,
-        notes: dynamicNotes,
-        apkUrl: androidEntry.url,
-        apkName: fileName,
-        apkSizeBytes:
-          typeof androidEntry.size === "number" && androidEntry.size > 0
-            ? androidEntry.size
-            : 0,
-        releaseUrl: `https://github.com/Amigos8888/Andromeda/releases/tag/v${rawVersion}`,
-      },
-    };
-  } catch {
-    return { checked: false, release: null };
-  }
-}
-
-async function checkViaGitHubApiFallback(
-  currentVersion: string,
-  signal: AbortSignal
-): Promise<AndroidReleaseInfo | null> {
-  const res = await fetchJsonNoCache<GitHubReleaseResponse>(
-    GITHUB_LATEST_RELEASE_API,
-    "application/vnd.github+json",
-    signal
-  );
-  if (!res.ok || !res.data) {
-    throw new Error(`GitHub API HTTP ${res.status}`);
-  }
-  const data = res.data;
-  const latestVersion = (data.tag_name ?? "").trim().replace(/^v/i, "");
-  if (!latestVersion || !isNewerVersion(latestVersion, currentVersion)) {
-    return null;
-  }
-
-  const assets = Array.isArray(data.assets) ? data.assets : [];
-  const apkAsset =
-    assets.find(
-      (a) =>
-        typeof a.name === "string" &&
-        a.name.toLowerCase().endsWith(".apk") &&
-        a.name.toLowerCase().includes("andromeda")
-    ) ??
-    assets.find(
-      (a) => typeof a.name === "string" && a.name.toLowerCase().endsWith(".apk")
-    );
-
-  if (!apkAsset?.browser_download_url) {
-    return null;
-  }
-
-  return {
-    version: latestVersion,
-    notes: (data.body ?? "").trim(),
-    apkUrl: apkAsset.browser_download_url,
-    apkName: apkAsset.name || `Andromeda-v${latestVersion}.apk`,
-    apkSizeBytes: typeof apkAsset.size === "number" ? apkAsset.size : 0,
-    releaseUrl:
-      data.html_url ||
-      `https://github.com/Amigos8888/Andromeda/releases/tag/v${latestVersion}`,
-  };
+  return isNewerSemver(candidate, current);
 }
 
 /**
- * Проверяет последний релиз Andromeda на GitHub Releases:
- * 1) Основной путь — единый OTA-манифест `latest.json` (`platforms["android-aarch64"]`), без лимитов GitHub API.
- * 2) Резервный путь — GitHub Releases API `/releases/latest` с поиском `.apk`.
+ * Проверяет последний релиз Andromeda для Android БЕЗ лимитов GitHub API (и без HTTP 403):
+ * 1) Нативный Android Kotlin-запрос (`AndromedaUpdater.checkLatestRelease`):
+ *    без CORS и квот API — прямой редирект `github.com/.../releases/latest` -> `latest.json`
+ *    с заголовком `User-Agent: Andromeda-Updater` (`api.github.com` только как последний резерв).
+ * 2) Кросс-платформенный fallback (для мобильного браузера / E2E):
+ *    статический `latest.json` -> прямой редирект `/releases/latest` -> резервный API.
  */
 export async function checkAndroidReleaseUpdate(
   currentVersion: string
 ): Promise<AndroidReleaseInfo | null> {
+  // Приоритет 1: нативный Kotlin-клиент Android (0 CORS, 0 лимитов GitHub API)
+  const nativeResult = await checkAndroidLatestReleaseNative(14_000);
+  if (nativeResult) {
+    if (nativeResult.ok && nativeResult.version) {
+      const version =
+        normalizeSemverString(nativeResult.version) ?? nativeResult.version;
+      if (!isNewerVersion(version, currentVersion)) {
+        return null;
+      }
+      const apkUrl =
+        nativeResult.apkUrl &&
+        /^https:\/\//i.test(nativeResult.apkUrl) &&
+        /\.apk(?:$|\?)/i.test(nativeResult.apkUrl)
+          ? nativeResult.apkUrl.trim()
+          : buildDirectApkDownloadUrl(version);
+      return {
+        version,
+        notes: (nativeResult.notes ?? "").trim(),
+        apkUrl,
+        apkName: nativeResult.apkName || `Andromeda-v${version}.apk`,
+        apkSizeBytes:
+          typeof nativeResult.apkSizeBytes === "number" &&
+          nativeResult.apkSizeBytes > 0
+            ? nativeResult.apkSizeBytes
+            : 0,
+        releaseUrl:
+          nativeResult.releaseUrl ||
+          `${GITHUB_REPO_URL}/releases/tag/v${version}`,
+      };
+    }
+    if (!nativeResult.ok && nativeResult.error) {
+      throw new Error(nativeResult.error);
+    }
+  }
+
+  // Приоритет 2: безлимитная проверка через latest.json -> редирект /releases/latest -> резервный API
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 12_000);
   try {
-    const manifestResult = await checkViaUnifiedManifest(
-      currentVersion,
+    const resolved = await resolveLatestReleaseWithoutApiLimits(
       controller.signal
     );
-    if (manifestResult.checked) {
-      return manifestResult.release;
+    if (!isNewerVersion(resolved.version, currentVersion)) {
+      return null;
     }
-    return await checkViaGitHubApiFallback(currentVersion, controller.signal);
+    return {
+      version: resolved.version,
+      notes: resolved.notes,
+      apkUrl: resolved.apkUrl,
+      apkName: resolved.apkName,
+      apkSizeBytes: resolved.apkSizeBytes,
+      releaseUrl: resolved.releaseUrl,
+    };
   } finally {
     window.clearTimeout(timer);
   }
