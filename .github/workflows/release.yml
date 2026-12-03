@@ -157,18 +157,82 @@ jobs:
           cp "$NATIVE_DIR/file_paths.xml" "$ANDROID_MAIN/res/xml/file_paths.xml"
           cp "$NATIVE_DIR/"*.kt "$KOTLIN_DIR/"
 
-          node -e '
-            const fs = require("fs");
-            const p = "src-tauri/gen/android/app/build.gradle.kts";
-            let src = fs.readFileSync(p, "utf8");
-            if (!src.includes("isDebuggable = false")) {
-              src = src.replace(
-                /getByName\("release"\)\s*\{/,
-                `getByName("release") {\n            manifestPlaceholders["usesCleartextTraffic"] = "false"\n            isDebuggable = false\n            isJniDebuggable = false`
-              );
-              fs.writeFileSync(p, src, "utf8");
+          cat <<'EOF' > src-tauri/gen/android/buildSrc/settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  maven {
+                      name = "GoogleMavenCentralUS"
+                      url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+                  }
+                  maven {
+                      name = "GoogleMavenCentralEU"
+                      url = uri("https://maven-central-eu.storage-download.googleapis.com/maven2/")
+                  }
+                  google()
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+          EOF
+
+          node <<'NODE'
+          const fs = require("fs");
+
+          const appGradlePath = "src-tauri/gen/android/app/build.gradle.kts";
+          let appGradle = fs.readFileSync(appGradlePath, "utf8");
+          if (!appGradle.includes("isDebuggable = false")) {
+            appGradle = appGradle.replace(
+              /getByName\("release"\)\s*\{/,
+              `getByName("release") {\n            manifestPlaceholders["usesCleartextTraffic"] = "false"\n            isDebuggable = false\n            isJniDebuggable = false`
+            );
+            fs.writeFileSync(appGradlePath, appGradle, "utf8");
+          }
+
+          // Prepend Google Maven Central mirrors ahead of mavenCentral() to avoid HTTP 429 on shared CI runners
+          const mirrorKts = [
+            'maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }',
+            'maven { url = uri("https://maven-central-eu.storage-download.googleapis.com/maven2/") }',
+            'mavenCentral()',
+          ].join("\n        ");
+
+          for (const gradleFile of [
+            "src-tauri/gen/android/build.gradle.kts",
+            "src-tauri/gen/android/buildSrc/build.gradle.kts",
+          ]) {
+            let content = fs.readFileSync(gradleFile, "utf8");
+            if (!content.includes("maven-central.storage-download.googleapis.com")) {
+              content = content.replace(/mavenCentral\(\)/g, mirrorKts);
+              fs.writeFileSync(gradleFile, content, "utf8");
             }
-          '
+          }
+
+          const settingsPath = "src-tauri/gen/android/settings.gradle";
+          let settingsSrc = fs.readFileSync(settingsPath, "utf8");
+          if (!settingsSrc.includes("pluginManagement")) {
+            const pluginMgmt = [
+              "pluginManagement {",
+              "    repositories {",
+              '        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }',
+              '        maven { url = uri("https://maven-central-eu.storage-download.googleapis.com/maven2/") }',
+              "        google()",
+              "        gradlePluginPortal()",
+              "        mavenCentral()",
+              "    }",
+              "}",
+              "",
+              "",
+            ].join("\n");
+            fs.writeFileSync(settingsPath, pluginMgmt + settingsSrc, "utf8");
+          }
+          NODE
+
+          cat <<'EOF' >> src-tauri/gen/android/gradle.properties
+
+          # CI resilience: prevent Maven Central 429 bursts and extend HTTP timeouts
+          systemProp.org.gradle.internal.http.connectionTimeout=60000
+          systemProp.org.gradle.internal.http.socketTimeout=60000
+          org.gradle.workers.max=2
+          EOF
 
           cat <<'EOF' >> src-tauri/gen/android/app/proguard-rules.pro
 
@@ -187,7 +251,20 @@ jobs:
         working-directory: client
         run: |
           set -euo pipefail
-          npx tauri android build --apk --target aarch64 --ci --config '{"build":{"beforeBuildCommand":"npm run build"}}'
+          MAX_ATTEMPTS=3
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            echo "=== Android ARM64 APK build attempt ${attempt}/${MAX_ATTEMPTS} ==="
+            if npx tauri android build --apk --target aarch64 --ci --config '{"build":{"beforeBuildCommand":"npm run build"}}'; then
+              exit 0
+            fi
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+              echo "Android APK build failed on attempt ${attempt}; clearing Gradle configuration cache and retrying in 20s..."
+              rm -rf src-tauri/gen/android/.gradle/configuration-cache
+              sleep 20
+            fi
+          done
+          echo "Android APK build failed after ${MAX_ATTEMPTS} attempts." >&2
+          exit 1
 
       - name: Align, sign, and stage Android APK
         shell: bash
