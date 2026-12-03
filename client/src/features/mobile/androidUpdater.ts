@@ -1,6 +1,6 @@
 import { fetchReleaseNotesForVersion } from "../../services/updaterService";
 import {
-  startNativeAndroidApkInstall,
+  openAndroidExternalUrl,
   type AndroidUpdateProgressPayload,
 } from "./androidBridge";
 
@@ -191,21 +191,35 @@ export async function checkAndroidReleaseUpdate(
 }
 
 /**
- * Запускает скачивание `.apk` через нативный Android-мост с индикатором прогресса
- * и открытием системного установщика FileProvider.
+ * Открывает официальную страницу релиза Andromeda на GitHub в системном браузере.
+ * Встроенная установка APK внутри приложения отключена во избежание блокировок Google Play Protect.
  */
 export function downloadAndInstallAndroidApk(
   release: AndroidReleaseInfo,
-  onProgress: (payload: AndroidUpdateProgressPayload) => void
+  onProgress?: (payload: AndroidUpdateProgressPayload) => void
 ): boolean {
-  const started = startNativeAndroidApkInstall(
-    release.apkUrl,
-    release.version,
-    onProgress
-  );
-  if (!started && typeof window !== "undefined") {
-    // Резерв для обычного мобильного браузера (не APK)
-    window.open(release.apkUrl, "_blank", "noopener,noreferrer");
+  const targetUrl = /^https:\/\//i.test(release.releaseUrl)
+    ? release.releaseUrl
+    : `https://github.com/Amigosnoir/sparta/releases/tag/v${release.version}`;
+
+  const opened = openAndroidExternalUrl(targetUrl);
+  if (opened) {
+    return true;
   }
-  return started;
+
+  if (typeof window !== "undefined") {
+    const popup = window.open(targetUrl, "_blank", "noopener,noreferrer");
+    if (popup) {
+      return true;
+    }
+  }
+
+  onProgress?.({
+    phase: "error",
+    percent: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    error: "Не удалось открыть страницу релиза в браузере",
+  });
+  return false;
 }

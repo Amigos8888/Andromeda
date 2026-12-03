@@ -157,6 +157,19 @@ jobs:
           cp "$NATIVE_DIR/file_paths.xml" "$ANDROID_MAIN/res/xml/file_paths.xml"
           cp "$NATIVE_DIR/"*.kt "$KOTLIN_DIR/"
 
+          node -e '
+            const fs = require("fs");
+            const p = "src-tauri/gen/android/app/build.gradle.kts";
+            let src = fs.readFileSync(p, "utf8");
+            if (!src.includes("isDebuggable = false")) {
+              src = src.replace(
+                /getByName\("release"\)\s*\{/,
+                `getByName("release") {\n            manifestPlaceholders["usesCleartextTraffic"] = "false"\n            isDebuggable = false\n            isJniDebuggable = false`
+              );
+              fs.writeFileSync(p, src, "utf8");
+            }
+          '
+
           cat <<'EOF' >> src-tauri/gen/android/app/proguard-rules.pro
 
           # Keep WebView JavaScript bridge and native Andromeda Android classes under R8
@@ -186,12 +199,17 @@ jobs:
         run: |
           set -euo pipefail
           VERSION=$(node -p "require('./client/package.json').version")
-          RAW_APK=$(find client/src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          RAW_APK=$(find client/src-tauri/gen/android/app/build/outputs/apk -path "*/release/*" -type f -name "*.apk" | head -n 1)
           if [ -z "$RAW_APK" ]; then
-            echo "Android APK output not found!" >&2
+            echo "Android release APK output not found!" >&2
             exit 1
           fi
-          echo "Built raw APK: $RAW_APK"
+          echo "Built raw release APK: $RAW_APK"
+
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ]; then
+            echo "Missing required Android release signing secrets (ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS)!" >&2
+            exit 1
+          fi
 
           BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           mkdir -p android-artifact
@@ -201,28 +219,15 @@ jobs:
           "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
 
           KEYSTORE_PATH="/tmp/andromeda-signing.keystore"
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-            KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
-            KEY_ALIAS="${ANDROID_KEY_ALIAS}"
-            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
-          else
-            KS_PASS="android"
-            KEY_ALIAS="andromeda"
-            KEY_PASS="android"
-            keytool -genkeypair -v \
-              -keystore "$KEYSTORE_PATH" \
-              -storetype PKCS12 \
-              -storepass "$KS_PASS" \
-              -alias "$KEY_ALIAS" \
-              -keypass "$KEY_PASS" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Andromeda,O=Andromeda,C=US"
-          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+          KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
+          KEY_ALIAS="${ANDROID_KEY_ALIAS}"
+          KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
 
           "$BUILD_TOOLS_DIR/apksigner" sign \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
             --ks "$KEYSTORE_PATH" \
             --ks-pass "pass:$KS_PASS" \
             --ks-key-alias "$KEY_ALIAS" \
@@ -302,23 +307,18 @@ jobs:
 
           const releaseSections = [
             {
-              heading: "✨ Что нового",
+              heading: "🛠 Исправлено",
               items: [
-                "Расширена встроенная диагностика на смартфонах: теперь при выгрузке отчёта фиксируются события фоновой работы, переключения между динамиком, гарнитурой и микрофоном, входящие вызовы на экране блокировки, воспроизведение звуков, сохранение файлов и загрузка обновлений.",
-                "В диагностический отчёт на телефоне добавлена общая сводка о модели смартфона, версии системы и состоянии важных разрешений для звонков и уведомлений — без каких-либо личных данных, ключей и текста переписок.",
+                "Устранены технические причины предупреждений защиты на смартфонах и ложных срабатываний антивирусов на компьютерах при установке приложения.",
+                "Закреплена постоянная цифровая подпись мобильной сборки для надёжной и стабильной установки будущих обновлений.",
+                "Убраны лишние системные разрешения мобильной версии, которые не используются для звонков, чата и уведомлений.",
               ],
             },
             {
               heading: "⚡ Улучшено",
               items: [
-                "Запись диагностических данных на телефоне выполняется плавно в фоновом режиме, не замедляет интерфейс, не расходует лишний заряд батареи и автоматически очищает старые записи.",
-                "При нажатии кнопки выгрузки диагностики на телефоне все собранные события, состояние связи и данные об устройстве гарантированно объединяются в один готовый отчёт для отправки.",
-              ],
-            },
-            {
-              heading: "🛠 Исправлено",
-              items: [
-                "Устранены ситуации, когда часть системных сбоев при звонках в фоне, сохранении вложений или обновлении на телефоне не попадала в выгружаемый отчёт диагностики.",
+                "Кнопка обновления на смартфоне теперь безопасно открывает официальную страницу нового выпуска в системном браузере вместо встроенной установки из приложения.",
+                "Сделана более чистая сборка установщика для компьютеров с полными метаданными приложения и стандартной упаковкой.",
               ],
             },
           ];

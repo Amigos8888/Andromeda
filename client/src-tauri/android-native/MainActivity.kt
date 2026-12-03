@@ -639,13 +639,22 @@ class MainActivity : TauriActivity() {
         }
 
         @JavascriptInterface
-        fun downloadAndInstallApk(apkUrl: String, versionName: String) {
-            AndromedaUpdater.downloadAndInstall(
-                this@MainActivity,
-                apkUrl,
-                versionName
-            ) { phase, percent, downloadedBytes, totalBytes, error ->
-                emitUpdateProgressToWebView(phase, percent, downloadedBytes, totalBytes, error)
+        fun downloadAndInstallApk(releaseUrl: String, versionName: String) {
+            runOnUiThread {
+                val opened = AndromedaUpdater.openReleaseInBrowser(
+                    this@MainActivity,
+                    releaseUrl,
+                    versionName
+                )
+                if (!opened) {
+                    emitUpdateProgressToWebView(
+                        "error",
+                        0,
+                        0L,
+                        0L,
+                        "Не удалось открыть страницу релиза в системном браузере"
+                    )
+                }
             }
         }
 

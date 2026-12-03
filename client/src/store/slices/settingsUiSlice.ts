@@ -406,28 +406,21 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
   installAndroidUpdate: () => {
     const release = get().androidUpdateRelease;
     if (!release) return;
-    // Перед установкой APK корректно завершаем активный звонок, чтобы у собеседника не зависал ICE
-    if (get().activeRoomId) {
-      get().leaveCall();
-    }
     schedulePersistHistory(get, true);
     void flushPersistentAppConfigNow(get());
-    set({
-      androidUpdateProgress: {
-        phase: "downloading",
-        percent: 0,
-        downloadedBytes: 0,
-        totalBytes: release.apkSizeBytes,
-      },
-    });
-    downloadAndInstallAndroidApk(release, (progress) => {
+    set({ androidUpdateProgress: null });
+    const opened = downloadAndInstallAndroidApk(release, (progress) => {
       set({ androidUpdateProgress: progress });
       if (progress.phase === "error" && progress.error) {
         get().pushToast(progress.error, "error");
-      } else if (progress.phase === "permission_required" && progress.error) {
-        get().pushToast(progress.error, "info");
       }
     });
+    if (opened) {
+      get().pushToast(
+        `Открыта страница релиза v${release.version} в браузере`,
+        "info"
+      );
+    }
   },
 
   checkForUpdates: async (silent = false) => {

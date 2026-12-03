@@ -1,6 +1,6 @@
 [package]
 name = "sparta"
-version = "1.3.9"
+version = "1.4.0"
 description = "Andromeda — Ultra-lightweight P2P Voice, 4K120 Screen Share & Chat Desktop Messenger"
 authors = ["Andromeda Team"]
 edition = "2021"
@@ -44,6 +44,6 @@ windows-sys = { version = "0.59", features = [
 [profile.release]
 panic = "abort"
 codegen-units = 1
-lto = true
-opt-level = "s"
-strip = true
+lto = "thin"
+opt-level = 3
+strip = false

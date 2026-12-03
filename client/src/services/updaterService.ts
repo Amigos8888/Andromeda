@@ -9,7 +9,7 @@ const UNIFIED_OTA_MANIFEST_URL =
 const GITHUB_RELEASES_API_BASE =
   "https://api.github.com/repos/Amigosnoir/sparta/releases";
 
-export const FALLBACK_APP_VERSION = "1.3.9";
+export const FALLBACK_APP_VERSION = "1.4.0";
 
 export const DEFAULT_PATCH_NOTES_LINES: readonly string[] = [
   "Доступна новая версия Andromeda с улучшениями стабильности и удобства работы.",

@@ -9,8 +9,8 @@
 | Параметр | Текущее значение |
 | --- | --- |
 | **Проект / Репозиторий** | **Andromeda** (`Amigosnoir/sparta`, корень `d:\sparta\`) — бессерверный кроссплатформенный P2P-мессенджер (голос, стрим экрана 60 FPS, чат/файлы) |
-| **Актуальная версия** | **`1.3.9`** (`versionCode = 1003009`), `appId` / `identifier`: **`app.sparta.messenger`** |
-| **Целевые платформы** | **Windows x64** (`WebView2`, NSIS `Andromeda-v1.3.9-setup.exe`) · **Android ARM64** (`aarch64-linux-android`, `arm64-v8a`, `Andromeda-v1.3.9.apk`) |
+| **Актуальная версия** | **`1.4.0`** (`versionCode = 1004000`), `appId` / `identifier`: **`app.sparta.messenger`** |
+| **Целевые платформы** | **Windows x64** (`WebView2`, NSIS `Andromeda-v1.4.0-setup.exe`) · **Android ARM64** (`aarch64-linux-android`, `arm64-v8a`, `Andromeda-v1.4.0.apk`) |
 | **Каркас и Rust-ядро** | Tauri v2 **`2.13.0`** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) · Rust **`1.100.1`** (`edition = 2021`, `serde 1.0.229`, `serde_json 1.0.154`, `windows-sys 0.59.0`) |
 | **Плагины Tauri (Desktop)** | `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1`, `tauri-plugin-process 2.4.0` (строго под `#[cfg(not(target_os = "android"))]`) |
 | **Фронтенд UI / Стейт** | React **`18.3.1`**, TypeScript **`5.9.3`**, Vite **`6.4.6`**, Tailwind CSS **`3.4.19`**, Zustand **`5.1.0`**, `lucide-react 0.475.0` |
@@ -142,8 +142,8 @@ d:\sparta\
 
 | Файл | Ответственность |
 | --- | --- |
-| `AndroidManifest.xml` | Разрешения (`RECORD_AUDIO`, `CAMERA`, `POST_NOTIFICATIONS`, `USE_FULL_SCREEN_INTENT`, `WAKE_LOCK`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, FGS типы), `MainActivity`, `IncomingCallActivity`, `AndromedaCallService` (`stopWithTask=false`), `FileProvider` |
-| `file_paths.xml` | Пути `FileProvider`: `cache-path` (`updates/`, `diagnostics/`), `files-path` (`app_files`), `external-path` |
+| `AndroidManifest.xml` | Разрешения (`RECORD_AUDIO`, `CAMERA`, `POST_NOTIFICATIONS`, `USE_FULL_SCREEN_INTENT`, `WAKE_LOCK`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, FGS типы `dataSync\|microphone\|mediaPlayback\|connectedDevice`; без `REQUEST_INSTALL_PACKAGES`/`MANAGE_OWN_CALLS`/`PHONE_CALL`), `MainActivity`, `IncomingCallActivity`, `AndromedaCallService` (`stopWithTask=false`), `FileProvider` |
+| `file_paths.xml` | Пути `FileProvider`: `cache-path` (`diagnostics/`), `files-path` (`app_files`), `external-path` |
 | `MainActivity.kt` | `TauriActivity`, защита `onPause`/`onStop` (`onResume` + `resumeTimers`), JS-мост `window.__ANDROMEDA_ANDROID__`, `volumeControlStream`, ориентация `sensorLandscape`, Share Sheet, старт `AndromedaNativeLogger` |
 | `AndromedaNativeLogger.kt` | Потокобезопасный асинхронный буферизованный JSONL-логгер в `filesDir/diagnostics/android-native-*.jsonl` (ротация `<= 5` файлов / `<= 15 МБ`, без фонового поллинга, скраббинг секретов/текстов), снимок устройства/разрешений `ANDROID_DEVICE_SNAPSHOT` |
 | `AndromedaCallService.kt` | Двухрежимный Foreground Service (`START_STICKY`: `online` `DATA_SYNC` / `in_call` `MICROPHONE\|MEDIA_PLAYBACK`), `PARTIAL_WAKE_LOCK` + `WifiLock`, уведомления, мониторинг аудиомаршрутизации (`AudioDeviceCallback` + API 31+ `OnCommunicationDeviceChangedListener`), `onTimeout` (API 35+), `onTrimMemory`/`onLowMemory` |
@@ -152,7 +152,7 @@ d:\sparta\
 | `IncomingCallActivity.kt` | Полноэкранный lock-screen экран вызова (`Full-Screen Intent`, `setShowWhenLocked`, `setTurnScreenOn`, `requestDismissKeyguard`), таймер 30с, холодный автоприём и логирование отказов ОС |
 | `AndromedaSoundPlayer.kt` | Нативный PCM16 `AudioTrack` синтезатор с `tanh`-лимитером и жёсткими потоками ОС (`USAGE_MEDIA`, `USAGE_NOTIFICATION`, `USAGE_NOTIFICATION_RINGTONE`, `USAGE_VOICE_COMMUNICATION`) |
 | `AndromedaFileSaver.kt` | Фоновое потоковое сохранение файлов/фото чанками 384 КБ через `MediaStore` (`Pictures/Andromeda`, `Downloads/Andromeda`) + legacy API <= 28 |
-| `AndromedaUpdater.kt` | Загрузка OTA `.apk` в `cacheDir/updates/` с прогрессом и установкой через `FileProvider` + `REQUEST_INSTALL_PACKAGES` |
+| `AndromedaUpdater.kt` | Безопасное открытие официальной страницы релиза GitHub в системном браузере (`ACTION_VIEW`) без `REQUEST_INSTALL_PACKAGES` и встроенной установки APK |
 
 ---
 
@@ -242,17 +242,17 @@ d:\sparta\
 | **AndromedaCallService** | `ANDROID_FG_SERVICE_CREATED`/`STARTED`/`STOPPING`/`STOPPED`, `ANDROID_FG_STATE_CHANGED`, `ANDROID_FG_UI_HANDOFF`, `ANDROID_FG_STICKY_RESTART`, `ANDROID_FG_TASK_REMOVED`, `ANDROID_FG_SERVICE_TIMEOUT` (API 35+), `ANDROID_FG_MEMORY_PRESSURE`, `ANDROID_FG_TYPE_FALLBACK`/`ERROR`, `ANDROID_FG_LOCK_ERROR`, `ANDROID_AUDIO_ROUTING` (динамик/гарнитура/BT/микрофон), `ANDROID_NOTIFICATION_ERROR` |
 | **NostrBackgroundWatcher / Nip44Decryptor** | `ANDROID_BG_WATCHER_STARTED`/`STOPPED`, `ANDROID_BG_NETWORK_CHANGED`, `ANDROID_BG_WS_CONNECTED`/`DISCONNECTED`/`PING_FAILED`, `ANDROID_BG_CALL_EVENT`, `ANDROID_BG_PUSH_MESSAGE`, `ANDROID_KEYSTORE_ERROR`, `ANDROID_BG_DECRYPT_ERROR`, `ANDROID_NIP44_DECRYPT_ERROR` |
 | **IncomingCallActivity** | `ANDROID_INCOMING_CALL_SHOWN`/`UPDATED`/`ANSWER`/`KEYGUARD`/`REJECTED`/`TIMEOUT`, `ANDROID_INCOMING_CALL_OVERLAY_DENIED`, `ANDROID_INCOMING_CALL_ALERT_ERROR` |
-| **SoundPlayer / FileSaver / Updater** | `ANDROID_SOUND_ERROR`, `ANDROID_FILE_SAVE_ERROR`/`SCAN_WARN`, `ANDROID_OTA_UPDATE_STARTED`/`INSTALLER_LAUNCHED`/`PERMISSION_REQUIRED`/`UPDATE_ERROR` |
+| **SoundPlayer / FileSaver / Updater** | `ANDROID_SOUND_ERROR`, `ANDROID_FILE_SAVE_ERROR`/`SCAN_WARN`, `ANDROID_OTA_BROWSER_OPENED`/`UPDATE_ERROR` |
 
 ### 4.6. Конфигурация сборки, capabilities и R8
 
 | Файл | Критические настройки |
 | --- | --- |
-| `tauri.conf.json` | Одно окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]`, `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
+| `tauri.conf.json` | Одно окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling без отключения SmartScreen), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`, метаданные `publisher`/`copyright`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
 | `capabilities/default.json` | `platforms: ["linux","macOS","windows"]`, `windows: ["main","game-overlay","incoming-call"]`, права `core:window:*`, `core:tray:default`, `updater:default`, `process:default` |
 | `capabilities/mobile.json` | `platforms: ["android","iOS"]`, `windows: ["main"]`, права `core:default`, `core:event:default`, `core:window:default` |
-| `Cargo.toml` (`[profile.release]`) | `panic = "abort"`, `codegen-units = 1`, `lto = true`, `opt-level = "s"`, `strip = true` |
-| `release.yml` (R8 / ProGuard) | `-keepattributes *Annotation*`, `-keepclassmembers class * { @android.webkit.JavascriptInterface <methods>; }`, `-keep class app.sparta.messenger.** { *; }` |
+| `Cargo.toml` (`[profile.release]`) | `panic = "abort"`, `codegen-units = 1`, `lto = "thin"`, `opt-level = 3`, `strip = false` |
+| `release.yml` (Android CI / R8) | Постоянный релизный keystore из GitHub Secrets (`ANDROID_KEYSTORE_BASE64`, без одноразовых ключей), явный `release` (`isDebuggable = false`, `usesCleartextTraffic = "false"`), R8 keep `@JavascriptInterface` + `app.sparta.messenger.**` |
 
 ---
 
@@ -268,7 +268,7 @@ d:\sparta\
 | **Профиль, друзья, QR** | Ключи `secp256k1` (`nsec1...`), QR-вход ПК с телефона (`andromeda://auth?pk=...` + NIP-44), сканер QR-ключа на Android (`jsQR`/`BarcodeDetector`), живые GIF/WebP аватарки (до 3 МБ, Blossom/NIP-96 + кэш), SAO-бейджи по `pubkey` (`saoBadges.ts`), карточка друга (`FriendProfileModal`), 3 статуса, автодетектор ПК-игр (`game_activity.rs`) |
 | **Мобильная оболочка** | Адаптив `< 768px` (`MobileShell`, 3 вкладки `MobileTabBar`, `MobileProfileView`, `100dvh`, `safe-area`, цели `>= 44px`), скрытие чисто ПК-функций, карточка энергосбережения и разрешений Android |
 | **Диагностика «Чёрный ящик»** | Сквозная JSONL-телеметрия WebView + Rust + нативный Kotlin (`AndromedaNativeLogger`: `ANDROID_DEVICE_SNAPSHOT`, `ANDROID_FG_*`, `ANDROID_AUDIO_ROUTING`, `ANDROID_BG_*`, `ANDROID_KEYSTORE_ERROR`, `ANDROID_NIP44_DECRYPT_ERROR`, `ANDROID_INCOMING_CALL_*`, `ANDROID_SOUND_ERROR`, `ANDROID_FILE_SAVE_ERROR`, `ANDROID_OTA_*`), перехват `RTCPeerConnection`/`getStats`/`getDisplayMedia`, `UI_LAG`, breadcrumbs, двойной скраббинг, асинхронный ZIP-экспорт (Рабочий стол / Android Share Sheet) и «Скопировать лог для ИИ» |
-| **OTA-обновления** | Тихая проверка (3с после старта + каждые 15 мин) строго внутри настроек (бейдж на шестерёнке / вкладке «Профиль»), модалка «Что нового» с динамическим чтением GitHub Releases API, graceful hangup звонка перед установкой (Win minisign NSIS / Android `AndromedaUpdater` APK) |
+| **OTA-обновления** | Тихая проверка (3с после старта + каждые 15 мин) строго внутри настроек (бейдж на шестерёнке / вкладке «Профиль»), модалка «Что нового» с динамическим чтением GitHub Releases API; Win — minisign NSIS с graceful hangup звонка, Android — открытие страницы релиза GitHub в системном браузере |
 
 ---
 
@@ -329,6 +329,6 @@ cargo check --offline --target aarch64-linux-android
 #    и 100% идентичности AGENTS.md <-> .cursorrules
 
 # 5. Пост-проверка опубликованного GitHub Release (строго 3 ассета, isDraft: false)
-gh release view v1.3.9 --json isDraft,assets
+gh release view v1.4.0 --json isDraft,assets
 ```
 
