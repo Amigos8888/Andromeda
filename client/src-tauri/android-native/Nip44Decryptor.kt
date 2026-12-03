@@ -27,33 +27,110 @@ object Nip44Decryptor {
     }
 
     fun decrypt(payloadBase64: String, conversationKey: ByteArray): String? {
-        if (conversationKey.size != 32) return null
-        if (payloadBase64.length < 132 || payloadBase64.startsWith("#")) return null
+        if (conversationKey.size != 32) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_NIP44_DECRYPT_ERROR",
+                module = "Nip44Decryptor",
+                message = "Invalid conversation key length",
+                fields = mapOf("reason" to "invalid_key_length", "keyBytes" to conversationKey.size)
+            )
+            return null
+        }
+        if (payloadBase64.length < 132 || payloadBase64.startsWith("#")) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_NIP44_DECRYPT_ERROR",
+                module = "Nip44Decryptor",
+                message = "Invalid NIP-44 payload format",
+                fields = mapOf(
+                    "reason" to "invalid_payload_format",
+                    "payloadLen" to payloadBase64.length,
+                    "hasHashPrefix" to payloadBase64.startsWith("#")
+                )
+            )
+            return null
+        }
 
         val data = try {
             Base64.decode(payloadBase64, Base64.DEFAULT)
-        } catch (_: Throwable) {
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_NIP44_DECRYPT_ERROR",
+                module = "Nip44Decryptor",
+                message = "Base64 decode failed",
+                err = err,
+                fields = mapOf("reason" to "base64_decode_failed", "payloadLen" to payloadBase64.length)
+            )
             return null
         }
-        if (data.size < 99) return null
-        if ((data[0].toInt() and 0xFF) != 2) return null
+        if (data.size < 99) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_NIP44_DECRYPT_ERROR",
+                module = "Nip44Decryptor",
+                message = "Decoded NIP-44 payload too short",
+                fields = mapOf("reason" to "payload_too_short", "decodedLen" to data.size)
+            )
+            return null
+        }
+        val version = data[0].toInt() and 0xFF
+        if (version != 2) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_NIP44_DECRYPT_ERROR",
+                module = "Nip44Decryptor",
+                message = "Unsupported NIP-44 version",
+                fields = mapOf("reason" to "unsupported_version", "version" to version)
+            )
+            return null
+        }
 
         val nonce = data.copyOfRange(1, 33)
         val ciphertext = data.copyOfRange(33, data.size - 32)
         val mac = data.copyOfRange(data.size - 32, data.size)
 
-        val okm = hkdfExpandSha256(conversationKey, nonce, 76) ?: return null
+        val okm = hkdfExpandSha256(conversationKey, nonce, 76)
+        if (okm == null) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_NIP44_DECRYPT_ERROR",
+                module = "Nip44Decryptor",
+                message = "HKDF-SHA256 expansion failed",
+                fields = mapOf("reason" to "hkdf_failed")
+            )
+            return null
+        }
         val chachaKey = okm.copyOfRange(0, 32)
         val chachaNonce = okm.copyOfRange(32, 44)
         val hmacKey = okm.copyOfRange(44, 76)
 
-        val expectedMac = hmacSha256(hmacKey, nonce, ciphertext) ?: return null
+        val expectedMac = hmacSha256(hmacKey, nonce, ciphertext)
+        if (expectedMac == null) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_NIP44_DECRYPT_ERROR",
+                module = "Nip44Decryptor",
+                message = "HMAC-SHA256 calculation failed",
+                fields = mapOf("reason" to "hmac_compute_failed")
+            )
+            return null
+        }
         if (!MessageDigest.isEqual(expectedMac, mac)) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_NIP44_DECRYPT_ERROR",
+                module = "Nip44Decryptor",
+                message = "NIP-44 MAC verification failed",
+                fields = mapOf("reason" to "hmac_mismatch", "decodedLen" to data.size)
+            )
             return null
         }
 
         val padded = chacha20Xor(chachaKey, chachaNonce, ciphertext, 0)
-        return unpadNip44(padded)
+        val unpadded = unpadNip44(padded)
+        if (unpadded == null) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_NIP44_DECRYPT_ERROR",
+                module = "Nip44Decryptor",
+                message = "NIP-44 unpad failed",
+                fields = mapOf("reason" to "unpad_failed", "paddedLen" to padded.size)
+            )
+        }
+        return unpadded
     }
 
     private fun hkdfExpandSha256(prk: ByteArray, info: ByteArray, length: Int): ByteArray? {

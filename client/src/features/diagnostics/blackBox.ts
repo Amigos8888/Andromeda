@@ -3,11 +3,17 @@ import {
   getHardwareProfile,
   isTauriRuntime,
 } from "../../services/tauriBridge";
+import {
+  flushAndroidNativeDiagnostics,
+  getAndroidDeviceDiagnosticsSnapshot,
+  readRecentAndroidNativeDiagnostics,
+  type AndroidDeviceDiagnosticsSnapshot,
+} from "../mobile/androidBridge";
 import { isAndroidPlatform } from "../mobile/platform";
 
 const NSEC_PATTERN = /nsec1[0-9a-z]{20,}/gi;
 const SENSITIVE_KEY_PATTERN =
-  /(nsec|secret|password|credential|token|privatekey|chattext|messagebody)/i;
+  /(nsec|secret|password|credential|token|privatekey|convkey|conversationkey|bootstrapkey|sharedsecret|keyhex|chattext|messagebody|plaintext|bodytext|ciphertext)/i;
 
 const LAG_FRAME_THRESHOLD_MS = 120;
 const LOW_FPS_THRESHOLD = 30;
@@ -250,10 +256,11 @@ class BlackBoxDiagnostics {
   private lastLagReportAt = 0;
   private lastStreamDegradedAt = 0;
 
-  private appVersion = "1.3.8";
+  private appVersion = "1.3.9";
   private osTag: "windows" | "android" = "windows";
   private hwCompact = "initializing";
   private hardwareProfileEntry: Record<string, unknown> | null = null;
+  private androidDeviceSnapshot: AndroidDeviceDiagnosticsSnapshot | null = null;
 
   private breadcrumbs: BreadcrumbEntry[] = [];
   private recentErrors: Array<Record<string, unknown>> = [];
@@ -513,15 +520,45 @@ class BlackBoxDiagnostics {
   }
 
   /**
+   * Синхронно сбрасывает буфер дедупликации WebView и нативную очередь логов Android
+   * перед упаковкой архива «Чёрного ящика».
+   */
+  public flushPendingForExport(): void {
+    try {
+      this.flushAllDedupBuckets();
+      if (this.osTag === "android") {
+        flushAndroidNativeDiagnostics();
+      }
+    } catch {
+      // Игнорируем
+    }
+  }
+
+  /**
    * Собирает компактный отчёт текущей сессии для быстрого анализа ИИ:
-   * строка HARDWARE_PROFILE + последние 25 ошибок/аномалий (включая стрим и breadcrumbs).
+   * строка HARDWARE_PROFILE (со снимком Android-устройства и разрешений) + последние
+   * ошибки/аномалии WebView и нативных модулей Android.
    */
   public buildAiDiagnosticLog(): string {
     try {
       this.flushAllDedupBuckets();
       const lines: string[] = [];
+      const freshAndroidSnapshot =
+        this.osTag === "android"
+          ? getAndroidDeviceDiagnosticsSnapshot() ?? this.androidDeviceSnapshot
+          : null;
+      if (freshAndroidSnapshot) {
+        this.androidDeviceSnapshot = freshAndroidSnapshot;
+      }
+
       if (this.hardwareProfileEntry) {
-        lines.push(JSON.stringify(this.hardwareProfileEntry));
+        const hwOut = freshAndroidSnapshot
+          ? {
+              ...this.hardwareProfileEntry,
+              androidDevice: freshAndroidSnapshot,
+            }
+          : this.hardwareProfileEntry;
+        lines.push(JSON.stringify(hwOut));
       } else {
         lines.push(
           JSON.stringify({
@@ -530,6 +567,7 @@ class BlackBoxDiagnostics {
             v: this.appVersion,
             os: this.osTag,
             hw: this.hwCompact,
+            ...(freshAndroidSnapshot ? { androidDevice: freshAndroidSnapshot } : {}),
           })
         );
       }
@@ -551,6 +589,13 @@ class BlackBoxDiagnostics {
       } else {
         for (const item of tail) {
           lines.push(JSON.stringify(item));
+        }
+      }
+
+      if (this.osTag === "android") {
+        const nativeTail = readRecentAndroidNativeDiagnostics(AI_EXPORT_ERROR_LIMIT);
+        for (const rawLine of nativeTail) {
+          lines.push(rawLine.replace(NSEC_PATTERN, "[REDACTED_NSEC]"));
         }
       }
 
@@ -1160,6 +1205,12 @@ class BlackBoxDiagnostics {
       const resolvedVersion = rustHw?.appVersion || appVersion;
       this.appVersion = resolvedVersion;
 
+      const androidSnapshot =
+        this.osTag === "android" ? getAndroidDeviceDiagnosticsSnapshot() : null;
+      if (androidSnapshot) {
+        this.androidDeviceSnapshot = androidSnapshot;
+      }
+
       const cores =
         rustHw?.cpuCores ||
         (typeof navigator !== "undefined" ? navigator.hardwareConcurrency : 0);
@@ -1174,18 +1225,37 @@ class BlackBoxDiagnostics {
         rustHw?.cpuModel && rustHw.cpuModel !== "unknown"
           ? rustHw.cpuModel.replace(/\s+/g, " ").slice(0, 32)
           : `${cores}c`;
-      this.hwCompact = [
-        gpuLabel.slice(0, 36),
-        cpuShort,
-        ramGb || `${cores}c`,
-      ]
-        .filter(Boolean)
-        .join(" / ");
+
+      if (androidSnapshot) {
+        const deviceLabel = [androidSnapshot.manufacturer, androidSnapshot.model]
+          .filter((part) => part && part !== "unknown")
+          .join(" ")
+          .slice(0, 36);
+        this.hwCompact = [
+          gpuLabel.slice(0, 28),
+          deviceLabel || cpuShort,
+          `Android ${androidSnapshot.androidVersion} (SDK ${androidSnapshot.sdkInt})`,
+        ]
+          .filter(Boolean)
+          .join(" / ");
+      } else {
+        this.hwCompact = [
+          gpuLabel.slice(0, 36),
+          cpuShort,
+          ramGb || `${cores}c`,
+        ]
+          .filter(Boolean)
+          .join(" / ");
+      }
+
+      const resolvedOsVersion = androidSnapshot
+        ? `Android ${androidSnapshot.androidVersion} (SDK ${androidSnapshot.sdkInt}, ${androidSnapshot.abi})`
+        : rustHw?.osVersion || navigator.userAgent;
 
       this.logEvent("HARDWARE_PROFILE", {
         appVersion: resolvedVersion,
         os: rustHw?.os || this.osTag,
-        osVersion: rustHw?.osVersion || navigator.userAgent,
+        osVersion: resolvedOsVersion,
         cpuModel: rustHw?.cpuModel || "unknown",
         cpuCores: cores,
         ramTotalMb: rustHw?.ramTotalMb || 0,
@@ -1199,6 +1269,7 @@ class BlackBoxDiagnostics {
           refreshRateHz: refreshHz,
         },
         audioDevices,
+        ...(androidSnapshot ? { androidDevice: androidSnapshot } : {}),
       });
     } catch {
       // Игнорируем

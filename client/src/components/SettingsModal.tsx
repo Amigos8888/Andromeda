@@ -30,6 +30,7 @@ import {
   X,
 } from "lucide-react";
 import { blackBox } from "../features/diagnostics/blackBox";
+import { shareAndroidDiagnosticFile } from "../features/mobile/androidBridge";
 import {
   isAndroidPlatform,
   useHideDesktopOnlyFeatures,
@@ -315,9 +316,22 @@ export function SettingsModal() {
     if (exportingBlackBox) return;
     setExportingBlackBox(true);
     try {
-      const savedPath = await exportBlackBoxZip(profile?.nickname);
-      const fileName = savedPath.split(/[\\/]/).pop() ?? savedPath;
-      pushToast(`Чёрный ящик сохранён на Рабочий стол: ${fileName}`, "success");
+      blackBox.flushPendingForExport();
+      const savedPath = await exportBlackBoxZip(
+        isAndroidPlatform() ? "android" : profile?.nickname
+      );
+      if (isAndroidPlatform()) {
+        const shared = shareAndroidDiagnosticFile(savedPath);
+        pushToast(
+          shared
+            ? "Архив чёрного ящика готов к отправке"
+            : `Чёрный ящик сохранён: ${savedPath}`,
+          "success"
+        );
+      } else {
+        const fileName = savedPath.split(/[\\/]/).pop() ?? savedPath;
+        pushToast(`Чёрный ящик сохранён на Рабочий стол: ${fileName}`, "success");
+      }
     } catch (err) {
       pushToast(
         err instanceof Error

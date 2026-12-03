@@ -7,11 +7,15 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.RingtoneManager
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -121,6 +125,7 @@ class AndromedaCallService : Service() {
         }
 
         fun setUiAttached(context: Context, attached: Boolean) {
+            AndromedaNativeLogger.init(context)
             isUiAttached = attached
             if (!attached && BackgroundRelayConfig.load(context) == null) {
                 return
@@ -137,8 +142,18 @@ class AndromedaCallService : Service() {
                 } else {
                     context.startService(intent)
                 }
-            } catch (_: Throwable) {
-                // Игнорируем OEM-ограничение старта в фоне
+            } catch (err: Throwable) {
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_FG_SERVICE_ERROR",
+                    module = "AndromedaCallService",
+                    message = err.message ?: "setUiAttached service dispatch rejected",
+                    err = err,
+                    fields = mapOf(
+                        "action" to if (attached) "ui_attached" else "ui_detached",
+                        "wasRunning" to isRunning,
+                        "sdkInt" to Build.VERSION.SDK_INT,
+                    )
+                )
             }
         }
 
@@ -318,10 +333,42 @@ class AndromedaCallService : Service() {
                 manager.notify(INCOMING_CALL_NOTIFICATION_ID, notification)
                 notificationPosted = true
             } catch (err: Throwable) {
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_NOTIFICATION_ERROR",
+                    module = "AndromedaCallService",
+                    message = err.message ?: "incoming call notify failed",
+                    err = err,
+                    fields = mapOf(
+                        "channel" to CHANNEL_ID_INCOMING_CALL,
+                        "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId),
+                    )
+                )
                 stateListener?.invoke(
                     "error",
                     currentServiceMode,
                     err.message ?: "incoming call notify failed"
+                )
+            }
+
+            val fullScreenAllowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                try {
+                    manager.canUseFullScreenIntent()
+                } catch (_: Throwable) {
+                    false
+                }
+            } else {
+                true
+            }
+            if (!fullScreenAllowed) {
+                AndromedaNativeLogger.logWarn(
+                    type = "ANDROID_INCOMING_CALL_OVERLAY_DENIED",
+                    module = "AndromedaCallService",
+                    anomaly = true,
+                    fields = mapOf(
+                        "reason" to "full_screen_intent_not_granted",
+                        "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId),
+                        "sdkInt" to Build.VERSION.SDK_INT,
+                    )
                 )
             }
 
@@ -335,10 +382,35 @@ class AndromedaCallService : Service() {
                         putExtra(IncomingCallActivity.EXTRA_PLAY_FALLBACK_RINGTONE, !notificationPosted)
                     }
                     context.applicationContext.startActivity(directIntent)
-                } catch (_: Throwable) {
-                    // На Android 10+ при разблокированном экране Android показывает heads-up уведомление с Full-Screen Intent
+                } catch (err: Throwable) {
+                    AndromedaNativeLogger.logError(
+                        type = "ANDROID_INCOMING_CALL_OVERLAY_DENIED",
+                        module = "AndromedaCallService",
+                        message = err.message ?: "Direct startActivity for IncomingCallActivity blocked by OS",
+                        err = err,
+                        fields = mapOf(
+                            "reason" to "background_activity_launch_blocked",
+                            "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId),
+                            "screenLockedOrOff" to screenLockedOrOff,
+                            "notificationPosted" to notificationPosted,
+                            "fullScreenAllowed" to fullScreenAllowed,
+                            "sdkInt" to Build.VERSION.SDK_INT,
+                        )
+                    )
                 }
             }
+
+            AndromedaNativeLogger.logInfo(
+                type = "ANDROID_INCOMING_CALL_NOTIFY",
+                module = "AndromedaCallService",
+                fields = mapOf(
+                    "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId),
+                    "notificationPosted" to notificationPosted,
+                    "screenLockedOrOff" to screenLockedOrOff,
+                    "fullScreenAllowed" to fullScreenAllowed,
+                    "timeoutMs" to safeTimeout,
+                )
+            )
 
             return notificationPosted
         }
@@ -466,7 +538,14 @@ class AndromedaCallService : Service() {
             return try {
                 manager.notify(notifId, builder.build())
                 true
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_NOTIFICATION_ERROR",
+                    module = "AndromedaCallService",
+                    message = err.message ?: "message notification failed",
+                    err = err,
+                    fields = mapOf("channel" to channelId, "playSound" to playSound)
+                )
                 false
             }
         }
@@ -481,6 +560,7 @@ class AndromedaCallService : Service() {
             connectedRelays: Int,
             totalRelays: Int,
         ): Boolean {
+            AndromedaNativeLogger.init(context)
             val normalizedMode = if (mode == MODE_IN_CALL) MODE_IN_CALL else MODE_ONLINE
             val intent = Intent(context, AndromedaCallService::class.java).apply {
                 action = ACTION_START_OR_UPDATE
@@ -500,6 +580,17 @@ class AndromedaCallService : Service() {
                 }
                 true
             } catch (err: Throwable) {
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_FG_SERVICE_ERROR",
+                    module = "AndromedaCallService",
+                    message = err.message ?: "startForegroundService rejected",
+                    err = err,
+                    fields = mapOf(
+                        "action" to "start_or_update",
+                        "mode" to normalizedMode,
+                        "sdkInt" to Build.VERSION.SDK_INT,
+                    )
+                )
                 stateListener?.invoke(
                     "error",
                     normalizedMode,
@@ -530,6 +621,12 @@ class AndromedaCallService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var backgroundWatcher: NostrBackgroundWatcher? = null
+    private var audioDeviceCallback: AudioDeviceCallback? = null
+    private var commDeviceListener: Any? = null
+    @Volatile
+    private var audioCallbackReady: Boolean = false
+    @Volatile
+    private var lastAudioRouteSignature: String = ""
 
     private var currentMode: String = MODE_ONLINE
     private var currentTitle: String = "Andromeda • В сети"
@@ -543,14 +640,27 @@ class AndromedaCallService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        AndromedaNativeLogger.init(this)
+        AndromedaNativeLogger.logStartupSnapshotOnce(this)
         ensureNotificationChannels()
         ensureIncomingCallChannel(this)
         ensureMessageChannels(this)
+        registerAudioRoutingMonitor()
+        AndromedaNativeLogger.logInfo(
+            type = "ANDROID_FG_SERVICE_CREATED",
+            module = "AndromedaCallService",
+            fields = mapOf("sdkInt" to Build.VERSION.SDK_INT)
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                AndromedaNativeLogger.logInfo(
+                    type = "ANDROID_FG_SERVICE_STOPPING",
+                    module = "AndromedaCallService",
+                    fields = mapOf("reason" to "action_stop", "prevMode" to currentServiceMode)
+                )
                 stopBackgroundWatcher()
                 dismissIncomingCall(this)
                 stopSelfCleanly()
@@ -560,11 +670,17 @@ class AndromedaCallService : Service() {
             ACTION_UI_ATTACHED -> {
                 isUiAttached = true
                 stopBackgroundWatcher()
+                AndromedaNativeLogger.logInfo(
+                    type = "ANDROID_FG_UI_HANDOFF",
+                    module = "AndromedaCallService",
+                    fields = mapOf("attached" to true, "mode" to currentMode, "isRunning" to isRunning)
+                )
                 return if (isRunning) START_STICKY else START_NOT_STICKY
             }
 
             ACTION_UI_DETACHED -> {
                 isUiAttached = false
+                var handedOff = false
                 if (currentMode != MODE_IN_CALL) {
                     val cfg = BackgroundRelayConfig.load(this)
                     if (cfg != null) {
@@ -579,8 +695,14 @@ class AndromedaCallService : Service() {
                             currentServiceMode = currentMode
                         }
                         startBackgroundWatcherIfNeeded()
+                        handedOff = promoted
                     }
                 }
+                AndromedaNativeLogger.logInfo(
+                    type = "ANDROID_FG_UI_HANDOFF",
+                    module = "AndromedaCallService",
+                    fields = mapOf("attached" to false, "mode" to currentMode, "handedOffToWatcher" to handedOff)
+                )
                 return if (isRunning) START_STICKY else START_NOT_STICKY
             }
 
@@ -588,6 +710,11 @@ class AndromedaCallService : Service() {
                 val roomId = intent.getStringExtra(EXTRA_ROOM_ID) ?: activeIncomingRoomId
                 markRoomDismissed(roomId)
                 dismissIncomingCall(this)
+                AndromedaNativeLogger.logInfo(
+                    type = "ANDROID_INCOMING_CALL_REJECTED",
+                    module = "AndromedaCallService",
+                    fields = mapOf("source" to "notification_action", "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId))
+                )
                 actionListener?.invoke("reject_incoming_call", roomId)
                 return if (isRunning) START_STICKY else START_NOT_STICKY
             }
@@ -597,6 +724,7 @@ class AndromedaCallService : Service() {
                     currentMuted = !currentMuted
                     actionListener?.invoke("toggle_mute", null)
                     updateNotification()
+                    logAudioRouteSnapshot("notification_mute_toggled", force = true)
                 }
                 return START_STICKY
             }
@@ -615,6 +743,17 @@ class AndromedaCallService : Service() {
                 if (!isUiAttached) {
                     startBackgroundWatcherIfNeeded()
                 }
+                AndromedaNativeLogger.logInfo(
+                    type = "ANDROID_FG_STATE_CHANGED",
+                    module = "AndromedaCallService",
+                    fields = mapOf(
+                        "from" to MODE_IN_CALL,
+                        "to" to currentMode,
+                        "reason" to "notification_leave_call",
+                        "uiAttached" to isUiAttached,
+                    )
+                )
+                logAudioRouteSnapshot("call_ended_via_notification", force = true)
                 stateListener?.invoke("state_changed", currentMode, "notification_leave_call")
                 return START_STICKY
             }
@@ -623,6 +762,11 @@ class AndromedaCallService : Service() {
                 // Перезапуск START_STICKY системой после выгрузки процесса: восстанавливаем фоновый Nostr-наблюдатель
                 val cfg = BackgroundRelayConfig.load(this)
                 if (cfg == null) {
+                    AndromedaNativeLogger.logInfo(
+                        type = "ANDROID_FG_STICKY_RESTART",
+                        module = "AndromedaCallService",
+                        fields = mapOf("hasBgConfig" to false, "stopping" to true)
+                    )
                     stopSelfCleanly()
                     return START_NOT_STICKY
                 }
@@ -640,12 +784,24 @@ class AndromedaCallService : Service() {
                         startBackgroundWatcherIfNeeded()
                     }
                 }
+                AndromedaNativeLogger.logWarn(
+                    type = "ANDROID_FG_STICKY_RESTART",
+                    module = "AndromedaCallService",
+                    anomaly = !promoted,
+                    fields = mapOf(
+                        "hasBgConfig" to true,
+                        "promoted" to promoted,
+                        "relayCount" to cfg.relays.size,
+                        "uiAttached" to isUiAttached,
+                    )
+                )
                 return START_STICKY
             }
 
             ACTION_START_OR_UPDATE -> {
                 val wasRunning = isRunning
                 val prevMode = currentServiceMode
+                val prevMuted = currentMuted
 
                 val incomingMode = intent.getStringExtra(EXTRA_MODE)
                 if (incomingMode == MODE_IN_CALL || incomingMode == MODE_ONLINE) {
@@ -703,17 +859,46 @@ class AndromedaCallService : Service() {
                     isRunning = true
                     currentServiceMode = currentMode
                     if (!wasRunning) {
+                        AndromedaNativeLogger.logInfo(
+                            type = "ANDROID_FG_SERVICE_STARTED",
+                            module = "AndromedaCallService",
+                            fields = mapOf(
+                                "mode" to currentMode,
+                                "connectedRelays" to currentConnectedRelays,
+                                "totalRelays" to currentTotalRelays,
+                            )
+                        )
+                        if (currentMode == MODE_IN_CALL) {
+                            logAudioRouteSnapshot("call_started", force = true)
+                        }
                         stateListener?.invoke(
                             "started",
                             currentMode,
                             "relays=$currentConnectedRelays/$currentTotalRelays"
                         )
                     } else if (prevMode != currentMode) {
+                        AndromedaNativeLogger.logInfo(
+                            type = "ANDROID_FG_STATE_CHANGED",
+                            module = "AndromedaCallService",
+                            fields = mapOf(
+                                "from" to prevMode,
+                                "to" to currentMode,
+                                "muted" to currentMuted,
+                                "connectedRelays" to currentConnectedRelays,
+                                "totalRelays" to currentTotalRelays,
+                            )
+                        )
+                        logAudioRouteSnapshot(
+                            if (currentMode == MODE_IN_CALL) "entered_in_call" else "exited_in_call",
+                            force = true
+                        )
                         stateListener?.invoke(
                             "state_changed",
                             currentMode,
                             "from=$prevMode"
                         )
+                    } else if (currentMode == MODE_IN_CALL && prevMuted != currentMuted) {
+                        logAudioRouteSnapshot("call_mute_updated", force = true)
                     }
                 }
                 return START_STICKY
@@ -724,9 +909,49 @@ class AndromedaCallService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15+ (API 35+): корректно освобождаем квоту dataSync FGS без системного краша
+        AndromedaNativeLogger.logError(
+            type = "ANDROID_FG_SERVICE_TIMEOUT",
+            module = "AndromedaCallService",
+            message = "Android OS foreground service timeout triggered",
+            fields = mapOf(
+                "fgsType" to fgsType,
+                "mode" to currentMode,
+                "uiAttached" to isUiAttached,
+                "sdkInt" to Build.VERSION.SDK_INT,
+            )
+        )
+        AndromedaNativeLogger.flushAsync()
         stateListener?.invoke("timeout", currentMode, "fgsType=$fgsType")
         stopBackgroundWatcher()
         stopSelfCleanly()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            val critical = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+            AndromedaNativeLogger.logWarn(
+                type = "ANDROID_FG_MEMORY_PRESSURE",
+                module = "AndromedaCallService",
+                anomaly = critical,
+                fields = mapOf(
+                    "trimLevel" to level,
+                    "mode" to currentMode,
+                    "uiAttached" to isUiAttached,
+                )
+            )
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        AndromedaNativeLogger.logError(
+            type = "ANDROID_FG_MEMORY_PRESSURE",
+            module = "AndromedaCallService",
+            message = "Android OS onLowMemory triggered in Foreground Service",
+            fields = mapOf("mode" to currentMode, "uiAttached" to isUiAttached)
+        )
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -734,6 +959,7 @@ class AndromedaCallService : Service() {
         // если пользователь авторизован, переводим сервис в автономный нативный Nostr-наблюдатель
         // для мгновенного приёма входящих звонков и пробуждения экрана.
         isUiAttached = false
+        var handedOff = false
         if (currentMode != MODE_IN_CALL) {
             val cfg = BackgroundRelayConfig.load(this)
             if (cfg != null) {
@@ -742,22 +968,35 @@ class AndromedaCallService : Service() {
                 currentTotalRelays = cfg.relays.size
                 currentSubtitle = formatOnlineSubtitle(0, currentTotalRelays, true)
                 acquireLocks()
-                startForegroundSafely(buildNotification(), currentMode)
+                handedOff = startForegroundSafely(buildNotification(), currentMode)
                 startBackgroundWatcherIfNeeded()
             } else {
                 stopSelfCleanly()
             }
         }
+        AndromedaNativeLogger.logInfo(
+            type = "ANDROID_FG_TASK_REMOVED",
+            module = "AndromedaCallService",
+            fields = mapOf("mode" to currentMode, "handedOffToWatcher" to handedOff)
+        )
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
         val wasRunning = isRunning
+        val prevMode = currentServiceMode
         isRunning = false
         currentServiceMode = "stopped"
+        unregisterAudioRoutingMonitor()
         stopBackgroundWatcher()
         dismissIncomingCall(this)
         releaseLocks()
+        AndromedaNativeLogger.logInfo(
+            type = "ANDROID_FG_SERVICE_STOPPED",
+            module = "AndromedaCallService",
+            fields = mapOf("wasRunning" to wasRunning, "prevMode" to prevMode)
+        )
+        AndromedaNativeLogger.flushAsync()
         if (wasRunning) {
             stateListener?.invoke("stopped", "stopped", null)
         }
@@ -857,14 +1096,36 @@ class AndromedaCallService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val candidates = buildApi34TypeCandidates(mode)
             var lastError: String? = null
-            for (fgsType in candidates) {
+            var lastThrowable: Throwable? = null
+            for ((idx, fgsType) in candidates.withIndex()) {
                 try {
                     startForeground(NOTIFICATION_ID, notification, fgsType)
+                    if (idx > 0) {
+                        AndromedaNativeLogger.logWarn(
+                            type = "ANDROID_FG_TYPE_FALLBACK",
+                            module = "AndromedaCallService",
+                            anomaly = true,
+                            fields = mapOf(
+                                "mode" to mode,
+                                "fallbackIndex" to idx,
+                                "fgsType" to fgsType,
+                                "prevError" to lastError,
+                            )
+                        )
+                    }
                     return true
                 } catch (err: Throwable) {
                     lastError = err.message
+                    lastThrowable = err
                 }
             }
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_FG_SERVICE_ERROR",
+                module = "AndromedaCallService",
+                message = lastError ?: "startForeground(API 34+) failed for all types",
+                err = lastThrowable,
+                fields = mapOf("mode" to mode, "sdkInt" to Build.VERSION.SDK_INT)
+            )
             stateListener?.invoke(
                 "error",
                 mode,
@@ -883,8 +1144,17 @@ class AndromedaCallService : Service() {
             try {
                 startForeground(NOTIFICATION_ID, notification, primaryType)
                 return true
-            } catch (_: Throwable) {
-                // Fallback ниже
+            } catch (err: Throwable) {
+                AndromedaNativeLogger.logWarn(
+                    type = "ANDROID_FG_TYPE_FALLBACK",
+                    module = "AndromedaCallService",
+                    anomaly = true,
+                    fields = mapOf(
+                        "mode" to mode,
+                        "fgsType" to primaryType,
+                        "error" to (err.message ?: err.javaClass.simpleName),
+                    )
+                )
             }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val primaryType = if (mode == MODE_IN_CALL) {
@@ -895,8 +1165,17 @@ class AndromedaCallService : Service() {
             try {
                 startForeground(NOTIFICATION_ID, notification, primaryType)
                 return true
-            } catch (_: Throwable) {
-                // Fallback ниже
+            } catch (err: Throwable) {
+                AndromedaNativeLogger.logWarn(
+                    type = "ANDROID_FG_TYPE_FALLBACK",
+                    module = "AndromedaCallService",
+                    anomaly = true,
+                    fields = mapOf(
+                        "mode" to mode,
+                        "fgsType" to primaryType,
+                        "error" to (err.message ?: err.javaClass.simpleName),
+                    )
+                )
             }
         }
 
@@ -904,6 +1183,13 @@ class AndromedaCallService : Service() {
             startForeground(NOTIFICATION_ID, notification)
             true
         } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_FG_SERVICE_ERROR",
+                module = "AndromedaCallService",
+                message = err.message ?: "startForeground failed",
+                err = err,
+                fields = mapOf("mode" to mode, "sdkInt" to Build.VERSION.SDK_INT)
+            )
             stateListener?.invoke(
                 "error",
                 mode,
@@ -934,6 +1220,12 @@ class AndromedaCallService : Service() {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
                 )
             } else {
+                AndromedaNativeLogger.logWarn(
+                    type = "ANDROID_FG_PERMISSION_MISSING",
+                    module = "AndromedaCallService",
+                    anomaly = true,
+                    fields = mapOf("permission" to "RECORD_AUDIO", "mode" to mode)
+                )
                 stateListener?.invoke("permission_missing", mode, "RECORD_AUDIO")
                 listOf(
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
@@ -1076,8 +1368,14 @@ class AndromedaCallService : Service() {
                 }
             }
             wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
-        } catch (_: Throwable) {
-            // Игнорируем
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_FG_LOCK_ERROR",
+                module = "AndromedaCallService",
+                message = err.message ?: "Failed to acquire PARTIAL_WAKE_LOCK",
+                err = err,
+                fields = mapOf("lock" to "wake_lock", "mode" to currentMode)
+            )
         }
 
         try {
@@ -1096,8 +1394,14 @@ class AndromedaCallService : Service() {
             if (wifiLock?.isHeld == false) {
                 wifiLock?.acquire()
             }
-        } catch (_: Throwable) {
-            // Игнорируем
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_FG_LOCK_ERROR",
+                module = "AndromedaCallService",
+                message = err.message ?: "Failed to acquire WifiLock",
+                err = err,
+                fields = mapOf("lock" to "wifi_lock", "mode" to currentMode)
+            )
         }
     }
 
@@ -1119,5 +1423,187 @@ class AndromedaCallService : Service() {
             // Игнорируем
         }
         wifiLock = null
+    }
+
+    private fun registerAudioRoutingMonitor() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val devCallback = object : AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                    if (!audioCallbackReady || addedDevices.isNullOrEmpty()) return
+                    val interesting = addedDevices.mapNotNull { describeRelevantAudioDevice(it) }.distinct()
+                    if (interesting.isNotEmpty()) {
+                        logAudioRouteSnapshot("audio_device_added", force = true, changedDevices = interesting)
+                    }
+                }
+
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                    if (!audioCallbackReady || removedDevices.isNullOrEmpty()) return
+                    val interesting = removedDevices.mapNotNull { describeRelevantAudioDevice(it) }.distinct()
+                    if (interesting.isNotEmpty()) {
+                        logAudioRouteSnapshot("audio_device_removed", force = true, changedDevices = interesting)
+                    }
+                }
+            }
+            am.registerAudioDeviceCallback(devCallback, mainHandler)
+            audioDeviceCallback = devCallback
+            mainHandler.post { audioCallbackReady = true }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
+                    val devType = if (device != null) describeAudioDeviceType(device.type) else "none"
+                    logAudioRouteSnapshot(
+                        event = "communication_device_changed",
+                        force = false,
+                        changedDevices = listOf(devType)
+                    )
+                }
+                am.addOnCommunicationDeviceChangedListener(mainExecutor, listener)
+                commDeviceListener = listener
+            }
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logWarn(
+                type = "ANDROID_AUDIO_ROUTING_ERROR",
+                module = "AndromedaCallService",
+                fields = mapOf("error" to (err.message ?: err.javaClass.simpleName))
+            )
+        }
+    }
+
+    private fun unregisterAudioRoutingMonitor() {
+        audioCallbackReady = false
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        audioDeviceCallback?.let { cb ->
+            try {
+                am.unregisterAudioDeviceCallback(cb)
+            } catch (_: Throwable) {
+                // Игнорируем
+            }
+        }
+        audioDeviceCallback = null
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val listener = commDeviceListener as? AudioManager.OnCommunicationDeviceChangedListener
+            if (listener != null) {
+                try {
+                    am.removeOnCommunicationDeviceChangedListener(listener)
+                } catch (_: Throwable) {
+                    // Игнорируем
+                }
+            }
+        }
+        commDeviceListener = null
+    }
+
+    private fun logAudioRouteSnapshot(
+        event: String,
+        force: Boolean,
+        changedDevices: List<String>? = null,
+    ) {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val audioMode = describeAudioMode(am.mode)
+            val commDeviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.communicationDevice?.let { describeAudioDeviceType(it.type) } ?: "none"
+            } else {
+                "legacy"
+            }
+            @Suppress("DEPRECATION")
+            val speakerOn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.communicationDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || am.isSpeakerphoneOn
+            } else {
+                am.isSpeakerphoneOn
+            }
+            @Suppress("DEPRECATION")
+            val btScoOn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.communicationDevice?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    am.communicationDevice?.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            } else {
+                am.isBluetoothScoOn
+            }
+            val sysMicMuted = am.isMicrophoneMute
+
+            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .mapNotNull { describeRelevantAudioDevice(it) }
+                .distinct()
+            val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                .mapNotNull { describeRelevantAudioDevice(it) }
+                .distinct()
+
+            val signature = "$audioMode|$commDeviceType|$speakerOn|$btScoOn|$sysMicMuted|$currentMuted|$currentMode|${outputs.joinToString(",")}"
+            if (!force && signature == lastAudioRouteSignature) {
+                return
+            }
+            lastAudioRouteSignature = signature
+
+            val fields = LinkedHashMap<String, Any?>()
+            fields["event"] = event
+            fields["serviceMode"] = currentMode
+            fields["audioMode"] = audioMode
+            fields["commDevice"] = commDeviceType
+            fields["speakerphoneOn"] = speakerOn
+            fields["bluetoothScoOn"] = btScoOn
+            fields["systemMicMuted"] = sysMicMuted
+            fields["appMicMuted"] = currentMuted
+            fields["activeOutputs"] = outputs
+            fields["activeInputs"] = inputs
+            if (!changedDevices.isNullOrEmpty()) {
+                fields["changedDevices"] = changedDevices
+            }
+
+            AndromedaNativeLogger.logInfo(
+                type = "ANDROID_AUDIO_ROUTING",
+                module = "AndromedaCallService",
+                fields = fields
+            )
+        } catch (_: Throwable) {
+            // Игнорируем ошибку опроса AudioManager
+        }
+    }
+
+    private fun describeRelevantAudioDevice(info: AudioDeviceInfo): String? {
+        return when (info.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "builtin_speaker"
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "builtin_earpiece"
+            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "builtin_mic"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired_headset"
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "wired_headphones"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bluetooth_sco"
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "bluetooth_a2dp"
+            AudioDeviceInfo.TYPE_USB_DEVICE -> "usb_audio"
+            AudioDeviceInfo.TYPE_USB_HEADSET -> "usb_headset"
+            AudioDeviceInfo.TYPE_HEARING_AID -> "hearing_aid"
+            AudioDeviceInfo.TYPE_BLE_HEADSET -> "ble_headset"
+            AudioDeviceInfo.TYPE_BLE_SPEAKER -> "ble_speaker"
+            else -> null
+        }
+    }
+
+    private fun describeAudioDeviceType(type: Int): String {
+        return when (type) {
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "builtin_speaker"
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "builtin_earpiece"
+            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "builtin_mic"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired_headset"
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "wired_headphones"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bluetooth_sco"
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "bluetooth_a2dp"
+            AudioDeviceInfo.TYPE_USB_DEVICE -> "usb_audio"
+            AudioDeviceInfo.TYPE_USB_HEADSET -> "usb_headset"
+            AudioDeviceInfo.TYPE_HEARING_AID -> "hearing_aid"
+            AudioDeviceInfo.TYPE_BLE_HEADSET -> "ble_headset"
+            AudioDeviceInfo.TYPE_BLE_SPEAKER -> "ble_speaker"
+            else -> "type_$type"
+        }
+    }
+
+    private fun describeAudioMode(mode: Int): String {
+        return when (mode) {
+            AudioManager.MODE_NORMAL -> "NORMAL"
+            AudioManager.MODE_RINGTONE -> "RINGTONE"
+            AudioManager.MODE_IN_CALL -> "IN_CALL"
+            AudioManager.MODE_IN_COMMUNICATION -> "IN_COMMUNICATION"
+            else -> "MODE_$mode"
+        }
     }
 }

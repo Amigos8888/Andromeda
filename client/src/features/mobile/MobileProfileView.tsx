@@ -956,6 +956,7 @@ export function MobileProfileView({
                   disabled={exportingBlackBox}
                   onClick={() => {
                     setExportingBlackBox(true);
+                    blackBox.flushPendingForExport();
                     void exportBlackBoxZip("android")
                       .then((zipPath) => {
                         const shared = shareAndroidDiagnosticFile(zipPath);

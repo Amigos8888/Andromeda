@@ -27,6 +27,7 @@ object AndromedaUpdater {
         versionName: String,
         onProgress: (phase: String, percent: Int, downloadedBytes: Long, totalBytes: Long, error: String?) -> Unit,
     ) {
+        AndromedaNativeLogger.init(context)
         if (downloading) {
             onProgress("downloading", 0, 0L, 0L, null)
             return
@@ -35,9 +36,27 @@ object AndromedaUpdater {
 
         val appCtx = context.applicationContext
         val safeVersion = versionName.replace(Regex("[^0-9A-Za-z._-]"), "").ifEmpty { "latest" }
+        val urlHost = try {
+            URL(apkUrl).host.orEmpty()
+        } catch (_: Throwable) {
+            "invalid_url"
+        }
+
+        AndromedaNativeLogger.logInfo(
+            type = "ANDROID_OTA_UPDATE_STARTED",
+            module = "AndromedaUpdater",
+            fields = mapOf(
+                "targetVersion" to safeVersion,
+                "urlHost" to urlHost,
+                "sdkInt" to Build.VERSION.SDK_INT,
+            )
+        )
 
         Thread {
             var tmpFile: File? = null
+            var stage = "prepare"
+            var downloadedBytes = 0L
+            var totalBytes = 0L
             try {
                 val updatesDir = File(appCtx.cacheDir, "updates").apply { mkdirs() }
                 // Чистим старые APK перед загрузкой новой версии
@@ -52,12 +71,13 @@ object AndromedaUpdater {
 
                 onProgress("downloading", 0, 0L, 0L, null)
 
+                stage = "connect"
                 val connection = openFollowingRedirects(apkUrl)
-                val totalBytes = connection.contentLengthLong.coerceAtLeast(0L)
-                var downloadedBytes = 0L
+                totalBytes = connection.contentLengthLong.coerceAtLeast(0L)
                 var lastEmitPct = -1
                 var lastEmitTs = 0L
 
+                stage = "download"
                 connection.inputStream.use { input ->
                     FileOutputStream(tmpFile).use { output ->
                         val buffer = ByteArray(32 * 1024)
@@ -84,10 +104,12 @@ object AndromedaUpdater {
                 }
                 connection.disconnect()
 
+                stage = "verify"
                 if (downloadedBytes < 500_000L) {
                     throw IllegalStateException("Загруженный APK повреждён или слишком мал ($downloadedBytes байт)")
                 }
 
+                stage = "finalize_file"
                 if (targetFile.exists()) {
                     targetFile.delete()
                 }
@@ -96,10 +118,25 @@ object AndromedaUpdater {
                     tmpFile.delete()
                 }
 
+                stage = "launch_installer"
                 onProgress("installing", 100, downloadedBytes, totalBytes.coerceAtLeast(downloadedBytes), null)
-                launchInstaller(appCtx, targetFile, onProgress)
+                launchInstaller(appCtx, targetFile, safeVersion, onProgress)
             } catch (err: Throwable) {
                 tmpFile?.delete()
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_OTA_UPDATE_ERROR",
+                    module = "AndromedaUpdater",
+                    message = err.message ?: "Не удалось загрузить или установить обновление APK",
+                    err = err,
+                    fields = mapOf(
+                        "stage" to stage,
+                        "targetVersion" to safeVersion,
+                        "urlHost" to urlHost,
+                        "downloadedBytes" to downloadedBytes,
+                        "totalBytes" to totalBytes,
+                        "sdkInt" to Build.VERSION.SDK_INT,
+                    )
+                )
                 onProgress("error", 0, 0L, 0L, err.message ?: "Не удалось загрузить обновление APK")
             } finally {
                 downloading = false
@@ -144,11 +181,22 @@ object AndromedaUpdater {
     private fun launchInstaller(
         context: Context,
         apkFile: File,
+        targetVersion: String,
         onProgress: (phase: String, percent: Int, downloadedBytes: Long, totalBytes: Long, error: String?) -> Unit,
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
         ) {
+            AndromedaNativeLogger.logWarn(
+                type = "ANDROID_OTA_PERMISSION_REQUIRED",
+                module = "AndromedaUpdater",
+                anomaly = true,
+                fields = mapOf(
+                    "targetVersion" to targetVersion,
+                    "apkBytes" to apkFile.length(),
+                    "sdkInt" to Build.VERSION.SDK_INT,
+                )
+            )
             val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
                 data = Uri.parse("package:${context.packageName}")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -175,5 +223,13 @@ object AndromedaUpdater {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(installIntent)
+        AndromedaNativeLogger.logInfo(
+            type = "ANDROID_OTA_INSTALLER_LAUNCHED",
+            module = "AndromedaUpdater",
+            fields = mapOf(
+                "targetVersion" to targetVersion,
+                "apkBytes" to apkFile.length(),
+            )
+        )
     }
 }

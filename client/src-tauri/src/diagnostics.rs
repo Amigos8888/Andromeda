@@ -294,7 +294,34 @@ pub fn get_hardware_profile() -> HardwareProfileInfo {
     }
 }
 
+#[cfg(target_os = "android")]
+fn resolve_android_files_diagnostics_dir(app: &AppHandle) -> Option<PathBuf> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .or_else(|| app.path().app_config_dir().ok())?;
+    let files_dir = if data_dir.file_name().and_then(|n| n.to_str()) == Some("files") {
+        data_dir
+    } else {
+        data_dir.join("files")
+    };
+    let dir = files_dir.join("diagnostics");
+    if fs::create_dir_all(&dir).is_ok() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
 fn resolve_primary_diagnostics_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    #[cfg(target_os = "android")]
+    {
+        if let Some(dir) = resolve_android_files_diagnostics_dir(app) {
+            return Ok(dir);
+        }
+    }
+
     let base = app
         .path()
         .app_log_dir()
@@ -362,10 +389,20 @@ fn prune_diagnostics_dir(dir: &Path, keep_file_name: &str) {
         return;
     };
 
+    // Ротируем только сессионные логи WebView/Rust (`session-*.jsonl`), не затрагивая
+    // нативные Android-логи (`android-native-*.jsonl`), у которых своя независимая ротация 5 × 15 МБ.
     let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let is_session_log = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with("session-"))
+            .unwrap_or(false);
+        if !is_session_log {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -580,14 +617,83 @@ fn collect_jsonl_from_dir(dir: &Path, entries: &mut Vec<(String, Vec<u8>)>) {
     }
 }
 
+#[cfg(target_os = "android")]
+fn prune_old_exported_zips(export_dir: &Path, keep_zip_name: &str) {
+    const MAX_EXPORTED_ZIPS: usize = 3;
+    let Ok(entries) = fs::read_dir(export_dir) else {
+        return;
+    };
+    let mut zips: Vec<(PathBuf, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("zip") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                zips.push((path, meta.modified().unwrap_or(UNIX_EPOCH)));
+            }
+        }
+    }
+    zips.sort_by_key(|(_, modified)| *modified);
+    let mut remaining = zips.len();
+    for (path, _) in zips {
+        let is_current = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n == keep_zip_name)
+            .unwrap_or(false);
+        if is_current {
+            continue;
+        }
+        if remaining > MAX_EXPORTED_ZIPS {
+            if fs::remove_file(&path).is_ok() {
+                remaining = remaining.saturating_sub(1);
+            }
+        } else {
+            break;
+        }
+    }
+}
+
 pub fn export_black_box_zip(app: &AppHandle, label: Option<String>) -> Result<String, String> {
     let primary_dir = resolve_primary_diagnostics_dir(app)?;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
 
-    collect_jsonl_from_dir(&primary_dir, &mut entries);
-    if entries.is_empty() {
-        if let Some(dev_dir) = resolve_dev_mirror_dir() {
-            collect_jsonl_from_dir(&dev_dir, &mut entries);
+    {
+        let _guard = write_mutex()
+            .lock()
+            .map_err(|_| "Diagnostics write lock poisoned".to_string())?;
+
+        collect_jsonl_from_dir(&primary_dir, &mut entries);
+
+        // На Android дополнительно проверяем все возможные директории (filesDir/diagnostics,
+        // app_data_dir/diagnostics, app_log_dir/diagnostics, app_cache_dir/diagnostics),
+        // чтобы нативные Kotlin-логи и логи WebView гарантированно попадали в единый архив.
+        #[cfg(target_os = "android")]
+        {
+            let mut extra_dirs: Vec<PathBuf> = Vec::new();
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                extra_dirs.push(data_dir.join("files").join("diagnostics"));
+                extra_dirs.push(data_dir.join("diagnostics"));
+            }
+            if let Ok(log_dir) = app.path().app_log_dir() {
+                extra_dirs.push(log_dir.join("diagnostics"));
+            }
+            if let Ok(cache_dir) = app.path().app_cache_dir() {
+                extra_dirs.push(cache_dir.join("diagnostics"));
+            }
+            for candidate in extra_dirs {
+                if candidate != primary_dir && candidate.is_dir() {
+                    collect_jsonl_from_dir(&candidate, &mut entries);
+                }
+            }
+        }
+
+        if entries.is_empty() {
+            if let Some(dev_dir) = resolve_dev_mirror_dir() {
+                collect_jsonl_from_dir(&dev_dir, &mut entries);
+            }
         }
     }
 
@@ -611,6 +717,8 @@ pub fn export_black_box_zip(app: &AppHandle, label: Option<String>) -> Result<St
         }
     }
 
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+
     let zip_bytes = build_standard_zip(&entries);
     let export_dir = resolve_export_dir(app)?;
     fs::create_dir_all(&export_dir)
@@ -623,6 +731,9 @@ pub fn export_black_box_zip(app: &AppHandle, label: Option<String>) -> Result<St
 
     fs::write(&zip_path, &zip_bytes)
         .map_err(|e| format!("Не удалось записать архив чёрного ящика: {e}"))?;
+
+    #[cfg(target_os = "android")]
+    prune_old_exported_zips(&export_dir, &zip_name);
 
     #[cfg(windows)]
     {

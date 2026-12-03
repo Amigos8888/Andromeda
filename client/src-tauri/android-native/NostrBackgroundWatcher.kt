@@ -86,7 +86,14 @@ data class BackgroundRelayConfig(
                     .build()
                 keyGen.init(spec)
                 keyGen.generateKey()
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_KEYSTORE_ERROR",
+                    module = "BackgroundRelayConfig",
+                    message = err.message ?: "Failed to access or create AndroidKeyStore key",
+                    err = err,
+                    fields = mapOf("op" to "get_or_create_key", "sdkInt" to Build.VERSION.SDK_INT)
+                )
                 null
             }
         }
@@ -103,7 +110,14 @@ data class BackgroundRelayConfig(
                 System.arraycopy(iv, 0, combined, 1, iv.size)
                 System.arraycopy(ct, 0, combined, 1 + iv.size, ct.size)
                 Base64.encodeToString(combined, Base64.NO_WRAP)
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_KEYSTORE_ERROR",
+                    module = "BackgroundRelayConfig",
+                    message = err.message ?: "Failed to encrypt key bundle with AndroidKeyStore",
+                    err = err,
+                    fields = mapOf("op" to "encrypt_key_bundle")
+                )
                 null
             }
         }
@@ -112,15 +126,38 @@ data class BackgroundRelayConfig(
             val key = getOrCreateKeystoreKey() ?: return null
             return try {
                 val combined = Base64.decode(encoded, Base64.DEFAULT)
-                if (combined.size < 16) return null
+                if (combined.size < 16) {
+                    AndromedaNativeLogger.logError(
+                        type = "ANDROID_KEYSTORE_ERROR",
+                        module = "BackgroundRelayConfig",
+                        message = "Encrypted key bundle is truncated",
+                        fields = mapOf("op" to "decrypt_key_bundle", "reason" to "bundle_too_short", "bytes" to combined.size)
+                    )
+                    return null
+                }
                 val ivLen = combined[0].toInt() and 0xFF
-                if (ivLen < 12 || 1 + ivLen >= combined.size) return null
+                if (ivLen < 12 || 1 + ivLen >= combined.size) {
+                    AndromedaNativeLogger.logError(
+                        type = "ANDROID_KEYSTORE_ERROR",
+                        module = "BackgroundRelayConfig",
+                        message = "Encrypted key bundle has invalid IV length",
+                        fields = mapOf("op" to "decrypt_key_bundle", "reason" to "invalid_iv_len", "ivLen" to ivLen)
+                    )
+                    return null
+                }
                 val iv = combined.copyOfRange(1, 1 + ivLen)
                 val ct = combined.copyOfRange(1 + ivLen, combined.size)
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
                 String(cipher.doFinal(ct), Charsets.UTF_8)
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_KEYSTORE_ERROR",
+                    module = "BackgroundRelayConfig",
+                    message = err.message ?: "Failed to decrypt key bundle from AndroidKeyStore",
+                    err = err,
+                    fields = mapOf("op" to "decrypt_key_bundle")
+                )
                 null
             }
         }
@@ -136,12 +173,21 @@ data class BackgroundRelayConfig(
             convKeysJson: String,
             msgSoundsMuted: Boolean,
         ) {
+            AndromedaNativeLogger.init(context)
             if (inboxTagHash.isBlank() || selfPubkey.isBlank()) return
             val bundleObj = JSONObject().apply {
                 put("bootstrapKeyHex", bootstrapKeyHex.trim().lowercase())
                 put("convKeysJson", convKeysJson)
             }.toString()
             val encryptedBundle = encryptKeyBundle(bundleObj)
+            if (encryptedBundle == null) {
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_KEYSTORE_ERROR",
+                    module = "BackgroundRelayConfig",
+                    message = "Skipped saving encrypted conversation keys due to KeyStore failure",
+                    fields = mapOf("op" to "save_config")
+                )
+            }
 
             val editor = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -168,6 +214,7 @@ data class BackgroundRelayConfig(
         }
 
         fun load(context: Context): BackgroundRelayConfig? {
+            AndromedaNativeLogger.init(context)
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val inboxHash = prefs.getString(KEY_INBOX_HASH, null)?.trim().orEmpty()
@@ -244,8 +291,14 @@ data class BackgroundRelayConfig(
                                 }
                             }
                         }
-                    } catch (_: Throwable) {
-                        // Игнорируем
+                    } catch (err: Throwable) {
+                        AndromedaNativeLogger.logError(
+                            type = "ANDROID_KEYSTORE_ERROR",
+                            module = "BackgroundRelayConfig",
+                            message = err.message ?: "Failed to parse decrypted conversation keys bundle",
+                            err = err,
+                            fields = mapOf("op" to "parse_key_bundle")
+                        )
                     }
                 }
             }
@@ -303,6 +356,7 @@ class NostrBackgroundWatcher(
 
     @Synchronized
     fun start(cfg: BackgroundRelayConfig) {
+        AndromedaNativeLogger.init(context)
         if (running.get()) {
             if (config == cfg) return
             stop()
@@ -310,6 +364,17 @@ class NostrBackgroundWatcher(
         config = cfg
         running.set(true)
         connectedRelays.clear()
+
+        AndromedaNativeLogger.logInfo(
+            type = "ANDROID_BG_WATCHER_STARTED",
+            module = "NostrBackgroundWatcher",
+            fields = mapOf(
+                "relayCount" to cfg.relays.size,
+                "friendCount" to cfg.friendNamesByPubkey.size,
+                "convKeyCount" to cfg.friendConvKeysByPubkey.size,
+                "hasBootstrapKey" to (cfg.bootstrapKeyHex.length == 64),
+            )
+        )
 
         val relayCount = cfg.relays.size.coerceAtLeast(1)
         workerPool = Executors.newFixedThreadPool(relayCount)
@@ -335,6 +400,7 @@ class NostrBackgroundWatcher(
     @Synchronized
     fun stop() {
         if (!running.getAndSet(false)) return
+        val prevConnected = connectedRelays.size
         unregisterNetworkCallback()
 
         for (socket in activeSockets.values) {
@@ -360,6 +426,12 @@ class NostrBackgroundWatcher(
             // Игнорируем
         }
         workerPool = null
+
+        AndromedaNativeLogger.logInfo(
+            type = "ANDROID_BG_WATCHER_STOPPED",
+            module = "NostrBackgroundWatcher",
+            fields = mapOf("wasConnectedRelays" to prevConnected)
+        )
     }
 
     fun isRunning(): Boolean = running.get()
@@ -371,7 +443,22 @@ class NostrBackgroundWatcher(
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     if (!running.get()) return
+                    AndromedaNativeLogger.logInfo(
+                        type = "ANDROID_BG_NETWORK_CHANGED",
+                        module = "NostrBackgroundWatcher",
+                        fields = mapOf("state" to "available", "connectedRelays" to connectedRelays.size)
+                    )
                     sendKeepAlivePings()
+                }
+
+                override fun onLost(network: Network) {
+                    if (!running.get()) return
+                    AndromedaNativeLogger.logWarn(
+                        type = "ANDROID_BG_NETWORK_CHANGED",
+                        module = "NostrBackgroundWatcher",
+                        anomaly = true,
+                        fields = mapOf("state" to "lost", "connectedRelays" to connectedRelays.size)
+                    )
                 }
             }
             val request = NetworkRequest.Builder()
@@ -379,8 +466,13 @@ class NostrBackgroundWatcher(
                 .build()
             cm.registerNetworkCallback(request, callback)
             networkCallback = callback
-        } catch (_: Throwable) {
-            // Игнорируем
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_BG_NETWORK_ERROR",
+                module = "NostrBackgroundWatcher",
+                message = err.message ?: "Failed to register NetworkCallback",
+                err = err
+            )
         }
     }
 
@@ -400,12 +492,24 @@ class NostrBackgroundWatcher(
         var backoffMs = 2_000L
         while (running.get() && !Thread.currentThread().isInterrupted) {
             var socket: Socket? = null
+            var wasConnected = false
+            var disconnectError: Throwable? = null
             try {
                 socket = connectWebSocket(relayUrl)
                 activeSockets[relayUrl] = socket
+                wasConnected = true
                 if (connectedRelays.add(relayUrl)) {
                     onRelayCountChanged(connectedRelays.size, cfg.relays.size)
                 }
+                AndromedaNativeLogger.logInfo(
+                    type = "ANDROID_BG_WS_CONNECTED",
+                    module = "NostrBackgroundWatcher",
+                    fields = mapOf(
+                        "relay" to relayUrl,
+                        "connectedRelays" to connectedRelays.size,
+                        "totalRelays" to cfg.relays.size,
+                    )
+                )
                 backoffMs = 2_000L
 
                 val out = socket.getOutputStream()
@@ -428,12 +532,34 @@ class NostrBackgroundWatcher(
                 }
 
                 readFramesLoop(socket, input, out, cfg)
-            } catch (_: Throwable) {
-                // Переподключаемся ниже
+            } catch (err: Throwable) {
+                disconnectError = err
             } finally {
                 activeSockets.remove(relayUrl)
                 if (connectedRelays.remove(relayUrl)) {
                     onRelayCountChanged(connectedRelays.size, cfg.relays.size)
+                }
+                if (running.get()) {
+                    val reason = when {
+                        disconnectError != null -> disconnectError.message ?: disconnectError.javaClass.simpleName
+                        wasConnected -> "remote_closed_or_eof"
+                        else -> "connect_failed"
+                    }
+                    AndromedaNativeLogger.logEvent(
+                        type = "ANDROID_BG_WS_DISCONNECTED",
+                        module = "NostrBackgroundWatcher",
+                        level = if (disconnectError != null) "error" else "warn",
+                        anomaly = true,
+                        fields = mapOf(
+                            "relay" to relayUrl,
+                            "wasConnected" to wasConnected,
+                            "reason" to reason,
+                            "exception" to disconnectError?.javaClass?.simpleName,
+                            "backoffMs" to backoffMs,
+                            "connectedRelays" to connectedRelays.size,
+                            "totalRelays" to cfg.relays.size,
+                        )
+                    )
                 }
                 try {
                     socket?.close()
@@ -498,7 +624,7 @@ class NostrBackgroundWatcher(
             append("Connection: Upgrade\r\n")
             append("Sec-WebSocket-Key: ").append(secKey).append("\r\n")
             append("Sec-WebSocket-Version: 13\r\n")
-            append("User-Agent: Andromeda-Android/1.3.5\r\n")
+            append("User-Agent: Andromeda-Android/").append(BuildConfig.VERSION_NAME).append("\r\n")
             append("\r\n")
         }
 
@@ -625,7 +751,17 @@ class NostrBackgroundWatcher(
                 synchronized(socket) {
                     writeClientFrame(socket.getOutputStream(), 0x9, ByteArray(0))
                 }
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
+                AndromedaNativeLogger.logWarn(
+                    type = "ANDROID_BG_WS_PING_FAILED",
+                    module = "NostrBackgroundWatcher",
+                    anomaly = true,
+                    fields = mapOf(
+                        "relay" to url,
+                        "exception" to err.javaClass.simpleName,
+                        "error" to (err.message ?: "ping failed"),
+                    )
+                )
                 try {
                     socket.close()
                 } catch (_: Throwable) {
@@ -744,13 +880,32 @@ class NostrBackgroundWatcher(
         }
 
         if (hasCallEndTag) {
+            AndromedaNativeLogger.logInfo(
+                type = "ANDROID_BG_CALL_EVENT",
+                module = "NostrBackgroundWatcher",
+                fields = mapOf(
+                    "event" to "call_end",
+                    "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId),
+                )
+            )
             onCallEnded(roomId)
             return
         }
 
         if (hasCallTag && pubkey.length == 64 && pubkey != cfg.selfPubkey) {
             val effectiveRoomId = roomId ?: eventId
+            val knownFriend = cfg.friendNamesByPubkey.containsKey(pubkey)
             val callerName = cfg.friendNamesByPubkey[pubkey] ?: "Входящий звонок"
+            AndromedaNativeLogger.logInfo(
+                type = "ANDROID_BG_CALL_EVENT",
+                module = "NostrBackgroundWatcher",
+                fields = mapOf(
+                    "event" to "call_invite",
+                    "roomIdPrefix" to AndromedaNativeLogger.maskId(effectiveRoomId),
+                    "callerPubkeyPrefix" to AndromedaNativeLogger.maskId(pubkey),
+                    "knownFriend" to knownFriend,
+                )
+            )
             onIncomingCall(effectiveRoomId, pubkey, callerName)
             return
         }
@@ -767,18 +922,74 @@ class NostrBackgroundWatcher(
         cfg: BackgroundRelayConfig,
     ) {
         if (ciphertext.isBlank()) return
+        val hasFriendKey = cfg.friendConvKeysByPubkey.containsKey(senderPubkey)
+        val hasBootstrapKey = cfg.bootstrapKeyHex.length == 64
         val keyHex = if (encTag == "id") {
             cfg.bootstrapKeyHex
         } else {
             cfg.friendConvKeysByPubkey[senderPubkey] ?: cfg.bootstrapKeyHex
         }
 
-        val keyBytes = Nip44Decryptor.hexToBytes(keyHex) ?: return
-        val plaintext = Nip44Decryptor.decrypt(ciphertext, keyBytes) ?: return
+        if (keyHex.isBlank()) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_BG_DECRYPT_ERROR",
+                module = "NostrBackgroundWatcher",
+                message = "No conversation/bootstrap key available for background message",
+                fields = mapOf(
+                    "reason" to "missing_key",
+                    "encTag" to encTag,
+                    "senderPubkeyPrefix" to AndromedaNativeLogger.maskId(senderPubkey),
+                    "hasFriendKey" to hasFriendKey,
+                    "hasBootstrapKey" to hasBootstrapKey,
+                )
+            )
+            return
+        }
+
+        val keyBytes = Nip44Decryptor.hexToBytes(keyHex)
+        if (keyBytes == null) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_BG_DECRYPT_ERROR",
+                module = "NostrBackgroundWatcher",
+                message = "Stored background key is not valid 32-byte hex",
+                fields = mapOf(
+                    "reason" to "invalid_key_hex",
+                    "encTag" to encTag,
+                    "senderPubkeyPrefix" to AndromedaNativeLogger.maskId(senderPubkey),
+                )
+            )
+            return
+        }
+        val plaintext = Nip44Decryptor.decrypt(ciphertext, keyBytes)
+        if (plaintext == null) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_BG_DECRYPT_ERROR",
+                module = "NostrBackgroundWatcher",
+                message = "Failed to decrypt background chat_notify payload",
+                fields = mapOf(
+                    "reason" to "nip44_decrypt_failed",
+                    "encTag" to encTag,
+                    "senderPubkeyPrefix" to AndromedaNativeLogger.maskId(senderPubkey),
+                    "hasFriendKey" to hasFriendKey,
+                )
+            )
+            return
+        }
 
         val envelope = try {
             JSONObject(plaintext)
-        } catch (_: Throwable) {
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_BG_DECRYPT_ERROR",
+                module = "NostrBackgroundWatcher",
+                message = "Decrypted background message is not valid JSON",
+                err = err,
+                fields = mapOf(
+                    "reason" to "invalid_envelope_json",
+                    "encTag" to encTag,
+                    "senderPubkeyPrefix" to AndromedaNativeLogger.maskId(senderPubkey),
+                )
+            )
             return
         }
         val body = envelope.optJSONObject("body") ?: return
@@ -798,6 +1009,19 @@ class NostrBackgroundWatcher(
             attachmentName.isNotEmpty() -> "Отправил(а) файл: $attachmentName"
             else -> "Новое сообщение"
         }
+
+        AndromedaNativeLogger.logInfo(
+            type = "ANDROID_BG_PUSH_MESSAGE",
+            module = "NostrBackgroundWatcher",
+            fields = mapOf(
+                "encTag" to encTag,
+                "senderPubkeyPrefix" to AndromedaNativeLogger.maskId(senderPubkey),
+                "hasText" to text.isNotEmpty(),
+                "hasAttachment" to attachmentName.isNotEmpty(),
+                "isImage" to isImage,
+                "playSound" to !cfg.msgSoundsMuted,
+            )
+        )
 
         onIncomingMessage(
             fromId.ifEmpty { senderPubkey },

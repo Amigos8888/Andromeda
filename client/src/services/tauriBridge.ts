@@ -1,6 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { openAndroidExternalUrl } from "../features/mobile/androidBridge";
+import {
+  flushAndroidNativeDiagnostics,
+  openAndroidExternalUrl,
+} from "../features/mobile/androidBridge";
 import { isAndroidPlatform } from "../features/mobile/platform";
 import type {
   CaptureSourcesResponse,
@@ -579,6 +582,9 @@ export async function appendDiagnosticEvent(
 export async function exportBlackBoxZip(label?: string): Promise<string> {
   if (!isTauriRuntime()) {
     throw new Error("Экспорт чёрного ящика доступен только в приложении Andromeda");
+  }
+  if (isAndroidPlatform()) {
+    flushAndroidNativeDiagnostics();
   }
   return invoke<string>("export_black_box_zip", {
     label: label ?? null,

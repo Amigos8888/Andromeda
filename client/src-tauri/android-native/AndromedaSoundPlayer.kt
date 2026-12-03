@@ -115,7 +115,7 @@ object AndromedaSoundPlayer {
 
         playExecutor.execute {
             val pcm = renderTonesPcm16(tones, scale)
-            playPcmBuffer(pcm, usage, trackSlot = null)
+            playPcmBuffer(pcm, usage, trackSlot = null, kind = kind)
         }
     }
 
@@ -139,7 +139,8 @@ object AndromedaSoundPlayer {
                         playPcmBuffer(
                             pcm,
                             AudioAttributes.USAGE_NOTIFICATION_RINGTONE,
-                            trackSlot = "ringtone"
+                            trackSlot = "ringtone",
+                            kind = "ringtone"
                         )
                     },
                     0L,
@@ -158,7 +159,8 @@ object AndromedaSoundPlayer {
                         playPcmBuffer(
                             pcm,
                             AudioAttributes.USAGE_VOICE_COMMUNICATION,
-                            trackSlot = "dialtone"
+                            trackSlot = "dialtone",
+                            kind = "dialtone"
                         )
                     },
                     0L,
@@ -237,15 +239,30 @@ object AndromedaSoundPlayer {
         return pcm
     }
 
-    private fun playPcmBuffer(pcm: ShortArray, usage: Int, trackSlot: String?) {
+    private fun playPcmBuffer(pcm: ShortArray, usage: Int, trackSlot: String?, kind: String) {
         var track: AudioTrack? = null
         try {
             val byteLen = pcm.size * 2
-            val minBuf = AudioTrack.getMinBufferSize(
+            val rawMinBuf = AudioTrack.getMinBufferSize(
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(2048)
+            )
+            if (rawMinBuf < 0) {
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_SOUND_ERROR",
+                    module = "AndromedaSoundPlayer",
+                    message = "AudioTrack.getMinBufferSize returned error",
+                    fields = mapOf(
+                        "reason" to "min_buffer_error",
+                        "kind" to kind,
+                        "usage" to usage,
+                        "rawMinBuf" to rawMinBuf,
+                        "sampleRate" to SAMPLE_RATE,
+                    )
+                )
+            }
+            val minBuf = rawMinBuf.coerceAtLeast(2048)
 
             val attrs = AudioAttributes.Builder()
                 .setUsage(usage)
@@ -265,6 +282,21 @@ object AndromedaSoundPlayer {
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .build()
 
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_SOUND_ERROR",
+                    module = "AndromedaSoundPlayer",
+                    message = "AudioTrack failed to initialize",
+                    fields = mapOf(
+                        "reason" to "audio_track_not_initialized",
+                        "kind" to kind,
+                        "usage" to usage,
+                        "trackState" to track.state,
+                    )
+                )
+                return
+            }
+
             if (trackSlot == "ringtone") {
                 stopAndReleaseTrack(activeRingtoneTrack)
                 activeRingtoneTrack = track
@@ -273,15 +305,40 @@ object AndromedaSoundPlayer {
                 activeDialtoneTrack = track
             }
 
-            track.write(pcm, 0, pcm.size)
+            val written = track.write(pcm, 0, pcm.size)
+            if (written < 0) {
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_SOUND_ERROR",
+                    module = "AndromedaSoundPlayer",
+                    message = "AudioTrack write failed",
+                    fields = mapOf(
+                        "reason" to "audio_track_write_error",
+                        "kind" to kind,
+                        "usage" to usage,
+                        "writeCode" to written,
+                    )
+                )
+                return
+            }
             track.play()
 
             val waitMs = ((pcm.size.toLong() * 1000L) / SAMPLE_RATE) + 45L
             Thread.sleep(waitMs)
         } catch (_: InterruptedException) {
             // Прервано остановкой цикла
-        } catch (_: Throwable) {
-            // Игнорируем ошибку аудиоустройства
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_SOUND_ERROR",
+                module = "AndromedaSoundPlayer",
+                message = err.message ?: "AudioTrack playback failed",
+                err = err,
+                fields = mapOf(
+                    "reason" to "playback_exception",
+                    "kind" to kind,
+                    "usage" to usage,
+                    "trackSlot" to (trackSlot ?: "oneshot"),
+                )
+            )
         } finally {
             if (trackSlot == "ringtone" && activeRingtoneTrack === track) {
                 activeRingtoneTrack = null
@@ -298,13 +355,25 @@ object AndromedaSoundPlayer {
             if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
                 track.stop()
             }
-        } catch (_: Throwable) {
-            // Игнорируем
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_SOUND_ERROR",
+                module = "AndromedaSoundPlayer",
+                message = err.message ?: "AudioTrack stop failed",
+                err = err,
+                fields = mapOf("reason" to "track_stop_exception")
+            )
         }
         try {
             track.release()
-        } catch (_: Throwable) {
-            // Игнорируем
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_SOUND_ERROR",
+                module = "AndromedaSoundPlayer",
+                message = err.message ?: "AudioTrack release failed",
+                err = err,
+                fields = mapOf("reason" to "track_release_exception")
+            )
         }
     }
 }

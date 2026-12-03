@@ -36,6 +36,29 @@ export interface AndroidFileSaveResultPayload {
   error?: string;
 }
 
+export interface AndroidPermissionsSnapshot {
+  recordAudio: boolean;
+  postNotifications: boolean;
+  notificationsEnabled: boolean;
+  fullScreenIntent: boolean;
+  ignoringBatteryOptimizations: boolean;
+  powerSaveMode: boolean;
+  backgroundRestricted: boolean;
+}
+
+export interface AndroidDeviceDiagnosticsSnapshot {
+  manufacturer: string;
+  brand: string;
+  model: string;
+  device: string;
+  abi: string;
+  androidVersion: string;
+  sdkInt: number;
+  appVersion: string;
+  appVersionCode: number;
+  permissions: AndroidPermissionsSnapshot;
+}
+
 interface NativeAndroidBridge {
   isNativeAndroid?: () => boolean;
   isForegroundServiceRunning?: () => boolean;
@@ -97,6 +120,9 @@ interface NativeAndroidBridge {
   setScreenOrientation?: (mode: "unspecified" | "landscape" | "portrait") => void;
   downloadAndInstallApk?: (apkUrl: string, versionName: string) => void;
   shareDiagnosticFile?: (filePath: string) => void;
+  getDeviceDiagnosticsSnapshot?: () => string;
+  flushNativeDiagnostics?: () => boolean;
+  readRecentNativeDiagnostics?: (maxLines: number) => string;
   openExternalUrl?: (url: string) => boolean;
 }
 
@@ -307,6 +333,68 @@ export function shareAndroidDiagnosticFile(filePath: string): boolean {
   } catch (err) {
     console.warn("[AndroidBridge] shareDiagnosticFile failed:", err);
     return false;
+  }
+}
+
+export function getAndroidDeviceDiagnosticsSnapshot(): AndroidDeviceDiagnosticsSnapshot | null {
+  const bridge = getNativeBridge();
+  if (!bridge?.getDeviceDiagnosticsSnapshot) return null;
+  try {
+    const raw = bridge.getDeviceDiagnosticsSnapshot();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AndroidDeviceDiagnosticsSnapshot>;
+    if (!parsed || typeof parsed !== "object" || typeof parsed.sdkInt !== "number") {
+      return null;
+    }
+    const perms = (parsed.permissions ?? {}) as Partial<AndroidPermissionsSnapshot>;
+    return {
+      manufacturer: typeof parsed.manufacturer === "string" ? parsed.manufacturer : "unknown",
+      brand: typeof parsed.brand === "string" ? parsed.brand : "unknown",
+      model: typeof parsed.model === "string" ? parsed.model : "unknown",
+      device: typeof parsed.device === "string" ? parsed.device : "unknown",
+      abi: typeof parsed.abi === "string" ? parsed.abi : "unknown",
+      androidVersion: typeof parsed.androidVersion === "string" ? parsed.androidVersion : "unknown",
+      sdkInt: parsed.sdkInt,
+      appVersion: typeof parsed.appVersion === "string" ? parsed.appVersion : "",
+      appVersionCode: typeof parsed.appVersionCode === "number" ? parsed.appVersionCode : 0,
+      permissions: {
+        recordAudio: Boolean(perms.recordAudio),
+        postNotifications: Boolean(perms.postNotifications),
+        notificationsEnabled: Boolean(perms.notificationsEnabled),
+        fullScreenIntent: Boolean(perms.fullScreenIntent),
+        ignoringBatteryOptimizations: Boolean(perms.ignoringBatteryOptimizations),
+        powerSaveMode: Boolean(perms.powerSaveMode),
+        backgroundRestricted: Boolean(perms.backgroundRestricted),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function flushAndroidNativeDiagnostics(): boolean {
+  const bridge = getNativeBridge();
+  if (!bridge?.flushNativeDiagnostics) return false;
+  try {
+    return Boolean(bridge.flushNativeDiagnostics());
+  } catch {
+    return false;
+  }
+}
+
+export function readRecentAndroidNativeDiagnostics(maxLines = 25): string[] {
+  const bridge = getNativeBridge();
+  if (!bridge?.readRecentNativeDiagnostics) return [];
+  try {
+    const clamped = Math.max(1, Math.min(50, Math.round(maxLines)));
+    const raw = bridge.readRecentNativeDiagnostics(clamped);
+    if (!raw) return [];
+    return raw
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+  } catch {
+    return [];
   }
 }
 

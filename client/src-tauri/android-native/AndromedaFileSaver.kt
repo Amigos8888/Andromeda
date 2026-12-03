@@ -38,14 +38,29 @@ object AndromedaFileSaver {
         rawFileName: String,
         rawMimeType: String,
     ): Boolean {
+        AndromedaNativeLogger.init(context)
         val safeId = transferId.trim()
-        if (safeId.isEmpty()) return false
+        if (safeId.isEmpty()) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_FILE_SAVE_ERROR",
+                module = "AndromedaFileSaver",
+                message = "Empty transferId in beginSave",
+                fields = mapOf("stage" to "begin_save")
+            )
+            return false
+        }
 
         val sanitizedName = sanitizeFileName(rawFileName)
         val normalizedMime = rawMimeType.trim().ifEmpty { guessMimeFromName(sanitizedName) }
         val tmpDir = File(context.applicationContext.cacheDir, "andromeda_downloads_tmp")
-        if (!tmpDir.exists()) {
-            tmpDir.mkdirs()
+        if (!tmpDir.exists() && !tmpDir.mkdirs()) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_FILE_SAVE_ERROR",
+                module = "AndromedaFileSaver",
+                message = "Failed to create temporary download directory",
+                fields = mapOf("stage" to "begin_save", "mimeType" to normalizedMime)
+            )
+            return false
         }
         val tempFile = File(tmpDir, "tmp_${safeId.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.bin")
         if (tempFile.exists()) {
@@ -63,7 +78,16 @@ object AndromedaFileSaver {
     }
 
     fun appendChunk(transferId: String, base64Chunk: String): Boolean {
-        val transfer = transfers[transferId] ?: return false
+        val transfer = transfers[transferId]
+        if (transfer == null) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_FILE_SAVE_ERROR",
+                module = "AndromedaFileSaver",
+                message = "Unknown transferId in appendChunk",
+                fields = mapOf("stage" to "append_chunk", "transferIdPrefix" to AndromedaNativeLogger.maskId(transferId))
+            )
+            return false
+        }
         if (transfer.failed) return false
 
         ioExecutor.execute {
@@ -76,6 +100,18 @@ object AndromedaFileSaver {
             } catch (err: Throwable) {
                 transfer.failed = true
                 transfer.errorMessage = err.message ?: "Ошибка записи фрагмента файла"
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_FILE_SAVE_ERROR",
+                    module = "AndromedaFileSaver",
+                    message = err.message ?: "Failed to decode or write file chunk",
+                    err = err,
+                    fields = mapOf(
+                        "stage" to "append_chunk",
+                        "mimeType" to transfer.mimeType,
+                        "ext" to extractFileExtension(transfer.fileName),
+                        "chunkB64Len" to base64Chunk.length,
+                    )
+                )
             }
         }
         return true
@@ -97,24 +133,61 @@ object AndromedaFileSaver {
         transferId: String,
         onResult: (transferId: String, ok: Boolean, savedLocation: String?, error: String?) -> Unit,
     ): Boolean {
-        val transfer = transfers[transferId] ?: return false
+        AndromedaNativeLogger.init(context)
+        val transfer = transfers[transferId]
+        if (transfer == null) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_FILE_SAVE_ERROR",
+                module = "AndromedaFileSaver",
+                message = "Unknown transferId in commitSave",
+                fields = mapOf("stage" to "commit_save", "transferIdPrefix" to AndromedaNativeLogger.maskId(transferId))
+            )
+            return false
+        }
         val appCtx = context.applicationContext
 
         ioExecutor.execute {
             transfers.remove(transferId)
+            val isImage = transfer.mimeType.startsWith("image/", ignoreCase = true)
+            val apiPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "mediastore_api29" else "legacy_public"
+            val fileExt = extractFileExtension(transfer.fileName)
+            var sizeBytes = 0L
             try {
                 if (transfer.failed) {
                     cleanupTempFile(transfer.tempFile)
-                    onResult(transferId, false, null, transfer.errorMessage ?: "Ошибка подготовки файла")
+                    val errText = transfer.errorMessage ?: "Ошибка подготовки файла"
+                    AndromedaNativeLogger.logError(
+                        type = "ANDROID_FILE_SAVE_ERROR",
+                        module = "AndromedaFileSaver",
+                        message = errText,
+                        fields = mapOf(
+                            "stage" to "commit_precheck",
+                            "mimeType" to transfer.mimeType,
+                            "ext" to fileExt,
+                            "apiPath" to apiPath,
+                        )
+                    )
+                    onResult(transferId, false, null, errText)
                     return@execute
                 }
-                if (!transfer.tempFile.exists() || transfer.tempFile.length() <= 0L) {
+                sizeBytes = if (transfer.tempFile.exists()) transfer.tempFile.length() else 0L
+                if (sizeBytes <= 0L) {
                     cleanupTempFile(transfer.tempFile)
+                    AndromedaNativeLogger.logError(
+                        type = "ANDROID_FILE_SAVE_ERROR",
+                        module = "AndromedaFileSaver",
+                        message = "Temp file missing or empty at commitSave",
+                        fields = mapOf(
+                            "stage" to "commit_empty",
+                            "mimeType" to transfer.mimeType,
+                            "ext" to fileExt,
+                            "apiPath" to apiPath,
+                        )
+                    )
                     onResult(transferId, false, null, "Файл пустой или не был передан")
                     return@execute
                 }
 
-                val isImage = transfer.mimeType.startsWith("image/", ignoreCase = true)
                 val locationLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     saveViaMediaStoreApi29(appCtx, transfer, isImage)
                 } else {
@@ -125,6 +198,21 @@ object AndromedaFileSaver {
                 onResult(transferId, true, locationLabel, null)
             } catch (err: Throwable) {
                 cleanupTempFile(transfer.tempFile)
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_FILE_SAVE_ERROR",
+                    module = "AndromedaFileSaver",
+                    message = err.message ?: "MediaStore file save failed",
+                    err = err,
+                    fields = mapOf(
+                        "stage" to "commit_write",
+                        "mimeType" to transfer.mimeType,
+                        "ext" to fileExt,
+                        "isImage" to isImage,
+                        "sizeBytes" to sizeBytes,
+                        "apiPath" to apiPath,
+                        "sdkInt" to Build.VERSION.SDK_INT,
+                    )
+                )
                 onResult(
                     transferId,
                     false,
@@ -241,8 +329,15 @@ object AndromedaFileSaver {
                 arrayOf(transfer.mimeType),
                 null
             )
-        } catch (_: Throwable) {
-            // Игнорируем ошибку индексации
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logWarn(
+                type = "ANDROID_FILE_SAVE_SCAN_WARN",
+                module = "AndromedaFileSaver",
+                fields = mapOf(
+                    "mimeType" to transfer.mimeType,
+                    "error" to (err.message ?: err.javaClass.simpleName),
+                )
+            )
         }
 
         return if (isImage) {
@@ -250,6 +345,12 @@ object AndromedaFileSaver {
         } else {
             "Загрузки (Downloads/Andromeda)"
         }
+    }
+
+    private fun extractFileExtension(name: String): String {
+        val dot = name.lastIndexOf('.')
+        if (dot <= 0 || dot >= name.length - 1) return "none"
+        return name.substring(dot + 1).lowercase().take(12)
     }
 
     private fun cleanupTempFile(file: File) {

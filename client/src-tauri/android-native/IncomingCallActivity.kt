@@ -2,6 +2,7 @@ package app.sparta.messenger
 
 import android.app.Activity
 import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -14,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -66,6 +68,15 @@ class IncomingCallActivity : Activity() {
         override fun run() {
             val remainingMs = expiresAtMs - System.currentTimeMillis()
             if (remainingMs <= 0L) {
+                AndromedaNativeLogger.logWarn(
+                    type = "ANDROID_INCOMING_CALL_TIMEOUT",
+                    module = "IncomingCallActivity",
+                    anomaly = true,
+                    fields = mapOf(
+                        "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId),
+                        "handledAction" to handledAction,
+                    )
+                )
                 stopFallbackAlert()
                 AndromedaCallService.dismissIncomingCall(this@IncomingCallActivity)
                 finish()
@@ -79,14 +90,54 @@ class IncomingCallActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AndromedaNativeLogger.init(this)
         currentRef = WeakReference(this)
 
         configureLockScreenFlags()
         extractIntentExtras(intent)
         setContentView(buildCallScreenView())
 
-        if (intent.getBooleanExtra(EXTRA_PLAY_FALLBACK_RINGTONE, false)) {
+        val playFallback = intent.getBooleanExtra(EXTRA_PLAY_FALLBACK_RINGTONE, false)
+        if (playFallback) {
             startFallbackAlert()
+        }
+
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val fullScreenAllowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                nm?.canUseFullScreenIntent() ?: false
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            true
+        }
+        AndromedaNativeLogger.logInfo(
+            type = "ANDROID_INCOMING_CALL_SHOWN",
+            module = "IncomingCallActivity",
+            fields = mapOf(
+                "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId),
+                "keyguardLocked" to (km?.isKeyguardLocked ?: false),
+                "screenInteractive" to (pm?.isInteractive ?: true),
+                "fallbackRingtone" to playFallback,
+                "fullScreenIntentAllowed" to fullScreenAllowed,
+                "uiAttached" to AndromedaCallService.isUiAttached,
+                "sdkInt" to Build.VERSION.SDK_INT,
+            )
+        )
+        if (!fullScreenAllowed) {
+            AndromedaNativeLogger.logWarn(
+                type = "ANDROID_INCOMING_CALL_OVERLAY_DENIED",
+                module = "IncomingCallActivity",
+                anomaly = true,
+                fields = mapOf(
+                    "reason" to "full_screen_intent_not_granted",
+                    "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId),
+                    "sdkInt" to Build.VERSION.SDK_INT,
+                )
+            )
         }
 
         mainHandler.post(countdownRunnable)
@@ -98,6 +149,11 @@ class IncomingCallActivity : Activity() {
             setIntent(intent)
             extractIntentExtras(intent)
             setContentView(buildCallScreenView())
+            AndromedaNativeLogger.logInfo(
+                type = "ANDROID_INCOMING_CALL_UPDATED",
+                module = "IncomingCallActivity",
+                fields = mapOf("roomIdPrefix" to AndromedaNativeLogger.maskId(roomId))
+            )
         }
     }
 
@@ -111,19 +167,29 @@ class IncomingCallActivity : Activity() {
     }
 
     private fun configureLockScreenFlags() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
-        } else {
-            @Suppress("DEPRECATION")
-            window.addFlags(
-                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true)
+                setTurnScreenOn(true)
+            } else {
+                @Suppress("DEPRECATION")
+                window.addFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                )
+            }
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            window.statusBarColor = Color.parseColor("#0D0F12")
+            window.navigationBarColor = Color.parseColor("#0D0F12")
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_INCOMING_CALL_OVERLAY_DENIED",
+                module = "IncomingCallActivity",
+                message = err.message ?: "Failed to apply lock-screen window flags",
+                err = err,
+                fields = mapOf("reason" to "lock_screen_flags_failed", "sdkInt" to Build.VERSION.SDK_INT)
             )
         }
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        window.statusBarColor = Color.parseColor("#0D0F12")
-        window.navigationBarColor = Color.parseColor("#0D0F12")
     }
 
     private fun extractIntentExtras(src: Intent) {
@@ -354,6 +420,19 @@ class IncomingCallActivity : Activity() {
         stopFallbackAlert()
         AndromedaCallService.dismissIncomingCall(this)
 
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val wasLocked = km?.isKeyguardLocked ?: false
+        val coldStart = !AndromedaCallService.isUiAttached
+        AndromedaNativeLogger.logInfo(
+            type = "ANDROID_INCOMING_CALL_ANSWER",
+            module = "IncomingCallActivity",
+            fields = mapOf(
+                "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId),
+                "keyguardLocked" to wasLocked,
+                "coldAutoAnswer" to coldStart,
+            )
+        )
+
         val openMainIntent = Intent(this, MainActivity::class.java).apply {
             action = AndromedaCallService.ACTION_ANSWER_INCOMING_CALL
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -365,34 +444,69 @@ class IncomingCallActivity : Activity() {
             putExtra(AndromedaCallService.EXTRA_CALLER_PUBKEY, callerPubkey)
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-            if (km != null && km.isKeyguardLocked) {
-                try {
-                    km.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
-                        override fun onDismissSucceeded() {
-                            startActivity(openMainIntent)
-                            finish()
-                        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && km != null && wasLocked) {
+            try {
+                km.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
+                    override fun onDismissSucceeded() {
+                        AndromedaNativeLogger.logInfo(
+                            type = "ANDROID_INCOMING_CALL_KEYGUARD",
+                            module = "IncomingCallActivity",
+                            fields = mapOf("result" to "succeeded", "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId))
+                        )
+                        launchMainActivitySafely(openMainIntent, "keyguard_succeeded")
+                    }
 
-                        override fun onDismissCancelled() {
-                            startActivity(openMainIntent)
-                            finish()
-                        }
+                    override fun onDismissCancelled() {
+                        AndromedaNativeLogger.logWarn(
+                            type = "ANDROID_INCOMING_CALL_KEYGUARD",
+                            module = "IncomingCallActivity",
+                            anomaly = true,
+                            fields = mapOf("result" to "cancelled", "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId))
+                        )
+                        launchMainActivitySafely(openMainIntent, "keyguard_cancelled")
+                    }
 
-                        override fun onDismissError() {
-                            startActivity(openMainIntent)
-                            finish()
-                        }
-                    })
-                    return
-                } catch (_: Throwable) {
-                    // Запускаем напрямую ниже
-                }
+                    override fun onDismissError() {
+                        AndromedaNativeLogger.logWarn(
+                            type = "ANDROID_INCOMING_CALL_KEYGUARD",
+                            module = "IncomingCallActivity",
+                            anomaly = true,
+                            fields = mapOf("result" to "error", "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId))
+                        )
+                        launchMainActivitySafely(openMainIntent, "keyguard_error")
+                    }
+                })
+                return
+            } catch (err: Throwable) {
+                AndromedaNativeLogger.logError(
+                    type = "ANDROID_INCOMING_CALL_KEYGUARD",
+                    module = "IncomingCallActivity",
+                    message = err.message ?: "requestDismissKeyguard threw exception",
+                    err = err,
+                    fields = mapOf("roomIdPrefix" to AndromedaNativeLogger.maskId(roomId))
+                )
             }
         }
 
-        startActivity(openMainIntent)
+        launchMainActivitySafely(openMainIntent, "direct")
+    }
+
+    private fun launchMainActivitySafely(openMainIntent: Intent, path: String) {
+        try {
+            startActivity(openMainIntent)
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_INCOMING_CALL_OVERLAY_DENIED",
+                module = "IncomingCallActivity",
+                message = err.message ?: "Failed to launch MainActivity for cold auto-answer",
+                err = err,
+                fields = mapOf(
+                    "reason" to "launch_main_activity_failed",
+                    "path" to path,
+                    "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId),
+                )
+            )
+        }
         finish()
     }
 
@@ -401,16 +515,35 @@ class IncomingCallActivity : Activity() {
         handledAction = true
         stopFallbackAlert()
 
+        var serviceFallback = false
         val rejectIntent = Intent(this, AndromedaCallService::class.java).apply {
             action = AndromedaCallService.ACTION_REJECT_INCOMING_CALL
             putExtra(AndromedaCallService.EXTRA_ROOM_ID, roomId)
         }
         try {
             startService(rejectIntent)
-        } catch (_: Throwable) {
+        } catch (err: Throwable) {
+            serviceFallback = true
+            AndromedaNativeLogger.logWarn(
+                type = "ANDROID_INCOMING_CALL_REJECT_FALLBACK",
+                module = "IncomingCallActivity",
+                anomaly = true,
+                fields = mapOf(
+                    "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId),
+                    "error" to (err.message ?: err.javaClass.simpleName),
+                )
+            )
             AndromedaCallService.markRoomDismissed(roomId)
             AndromedaCallService.dismissIncomingCall(this)
         }
+        AndromedaNativeLogger.logInfo(
+            type = "ANDROID_INCOMING_CALL_REJECTED",
+            module = "IncomingCallActivity",
+            fields = mapOf(
+                "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId),
+                "serviceFallback" to serviceFallback,
+            )
+        )
         finish()
     }
 
@@ -429,8 +562,14 @@ class IncomingCallActivity : Activity() {
             }
             rt?.play()
             fallbackRingtone = rt
-        } catch (_: Throwable) {
-            // Игнорируем
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_INCOMING_CALL_ALERT_ERROR",
+                module = "IncomingCallActivity",
+                message = err.message ?: "Fallback ringtone failed",
+                err = err,
+                fields = mapOf("component" to "ringtone")
+            )
         }
 
         try {
@@ -448,8 +587,14 @@ class IncomingCallActivity : Activity() {
                 vib?.vibrate(pattern, 0)
             }
             fallbackVibrator = vib
-        } catch (_: Throwable) {
-            // Игнорируем
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_INCOMING_CALL_ALERT_ERROR",
+                module = "IncomingCallActivity",
+                message = err.message ?: "Fallback vibrator failed",
+                err = err,
+                fields = mapOf("component" to "vibrator")
+            )
         }
     }
 

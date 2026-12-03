@@ -36,6 +36,10 @@ class MainActivity : TauriActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
+        // Инициализируем потокобезопасный нативный логгер и пишем стартовый снимок устройства
+        AndromedaNativeLogger.init(this)
+        AndromedaNativeLogger.logStartupSnapshotOnce(this)
+
         // По умолчанию аппаратные кнопки громкости управляют основным мультимедиа-потоком
         volumeControlStream = AudioManager.STREAM_MUSIC
 
@@ -123,6 +127,15 @@ class MainActivity : TauriActivity() {
         pendingCallRoomId = roomId
         pendingCallCallerPubkey = callerPubkey
         pendingCallPeerId = null
+        AndromedaNativeLogger.logInfo(
+            type = "ANDROID_INCOMING_CALL_HANDOFF",
+            module = "MainActivity",
+            fields = mapOf(
+                "roomIdPrefix" to AndromedaNativeLogger.maskId(roomId),
+                "coldStart" to (activeWebView == null),
+                "hasCallerPubkey" to !callerPubkey.isNullOrBlank(),
+            )
+        )
         if (activeWebView != null) {
             dispatchCallActionToWebView("answer_incoming_call", roomId, callerPubkey, null)
         }
@@ -169,6 +182,7 @@ class MainActivity : TauriActivity() {
         if (BackgroundRelayConfig.load(this) != null) {
             AndromedaCallService.setUiAttached(this, false)
         }
+        AndromedaNativeLogger.flushAsync()
         super.onDestroy()
     }
 
@@ -275,6 +289,14 @@ class MainActivity : TauriActivity() {
         if (hasNotificationPermission()) return
         try {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) { granted ->
+                AndromedaNativeLogger.logInfo(
+                    type = "ANDROID_PERMISSION_RESULT",
+                    module = "MainActivity",
+                    fields = mapOf(
+                        "permission" to "POST_NOTIFICATIONS",
+                        "granted" to (granted == true),
+                    )
+                )
                 if (granted != true) {
                     dispatchServiceEventToWebView(
                         "permission_denied",
@@ -284,6 +306,13 @@ class MainActivity : TauriActivity() {
                 }
             }
         } catch (err: Throwable) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_PERMISSION_ERROR",
+                module = "MainActivity",
+                message = err.message ?: "POST_NOTIFICATIONS request failed",
+                err = err,
+                fields = mapOf("permission" to "POST_NOTIFICATIONS")
+            )
             dispatchServiceEventToWebView(
                 "error",
                 AndromedaCallService.currentServiceMode,
@@ -342,7 +371,15 @@ class MainActivity : TauriActivity() {
 
     private fun shareFileViaSheet(filePath: String) {
         val file = File(filePath)
-        if (!file.exists()) return
+        if (!file.exists()) {
+            AndromedaNativeLogger.logError(
+                type = "ANDROID_DIAGNOSTICS_SHARE_ERROR",
+                module = "MainActivity",
+                message = "BlackBox zip file does not exist for sharing",
+                fields = mapOf("fileName" to file.name)
+            )
+            return
+        }
         val uri = FileProvider.getUriForFile(
             this,
             "${packageName}.fileprovider",
@@ -548,6 +585,15 @@ class MainActivity : TauriActivity() {
             mimeType: String,
         ): Boolean {
             if (!hasLegacyStoragePermission()) {
+                AndromedaNativeLogger.logWarn(
+                    type = "ANDROID_FILE_SAVE_ERROR",
+                    module = "MainActivity",
+                    anomaly = true,
+                    fields = mapOf(
+                        "reason" to "legacy_storage_permission_missing",
+                        "sdkInt" to Build.VERSION.SDK_INT,
+                    )
+                )
                 runOnUiThread {
                     try {
                         requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE)) { _ -> }
@@ -608,9 +654,39 @@ class MainActivity : TauriActivity() {
             runOnUiThread {
                 try {
                     shareFileViaSheet(filePath)
-                } catch (_: Throwable) {
-                    // Игнорируем
+                } catch (err: Throwable) {
+                    AndromedaNativeLogger.logError(
+                        type = "ANDROID_DIAGNOSTICS_SHARE_ERROR",
+                        module = "MainActivity",
+                        message = err.message ?: "Failed to launch Android Share Sheet for BlackBox",
+                        err = err
+                    )
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun getDeviceDiagnosticsSnapshot(): String {
+            return try {
+                AndromedaNativeLogger.collectDeviceSnapshot(this@MainActivity).toString()
+            } catch (_: Throwable) {
+                "{}"
+            }
+        }
+
+        @JavascriptInterface
+        fun flushNativeDiagnostics(): Boolean {
+            AndromedaNativeLogger.init(this@MainActivity)
+            return AndromedaNativeLogger.flushSync(1_500L)
+        }
+
+        @JavascriptInterface
+        fun readRecentNativeDiagnostics(maxLines: Int): String {
+            return try {
+                val lines = AndromedaNativeLogger.readRecentLines(this@MainActivity, maxLines)
+                lines.joinToString("\n")
+            } catch (_: Throwable) {
+                ""
             }
         }
 
