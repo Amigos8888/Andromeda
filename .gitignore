@@ -1,28 +1,40 @@
 # Зависимости и сборки фронтенда
 node_modules/
+node_modules/.cache/
 dist/
 dist-ssr/
+build/
+.vite/
 *.local
 
-# Сборки Rust / Tauri
+# Сборки Rust / Tauri / Android
 target/
 client/src-tauri/gen/
+.gradle/
+.kotlin/
 *.pdb
 
 # Приватные ключи подписи OTA и локальные секреты (НИКОГДА не коммитить!)
 *.key
 *.key.pub
+*.keystore
+*.jks
+*.p12
 *.pem
 *.sig
 .env
 .env.*
 .dev.vars
 
-# Системные и IDE файлы
+# Временные, резервные, системные и IDE файлы
 .DS_Store
 Thumbs.db
 desktop.ini
 *.log
+*.tmp
+*.bak
+*.old
+*_backup*
 npm-debug.log*
 .vscode/
 .idea/

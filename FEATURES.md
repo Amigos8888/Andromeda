@@ -3,7 +3,7 @@
 > **ОБЯЗАТЕЛЬНЫЙ ДОКУМЕНТ ДЛЯ КАЖДОЙ СЕССИИ РАЗРАБОТКИ.**
 > Перед планированием или написанием нового кода изучите этот паспорт, чтобы не дублировать работающие возможности и не нарушить технические инварианты.
 > Перед каждым релизом обновляйте этот документ в соответствии с реальным состоянием кодовой базы.
-> **Актуальная версия:** `v1.4.0` (Windows x64 + Android ARM64 `aarch64`, репозиторий `Amigos8888/Andromeda`, локальный путь `d:\sparta\`).
+> **Актуальная версия:** `v1.4.1` (Windows x64 + Android ARM64 `aarch64`, репозиторий `Amigos8888/Andromeda`, локальный путь `d:\sparta\`).
 
 ---
 
@@ -201,7 +201,7 @@
 > Скопируйте блок ниже целиком и вставьте в начало любого нового чата, чтобы ИИ мгновенно знал архитектуру, стек и правила Andromeda.
 
 ```text
-ПРОЕКТ: Andromeda v1.4.0 (d:\sparta\, GitHub: Amigos8888/Andromeda) — ультралёгкий кроссплатформенный (Windows x64 + Android ARM64) бессерверный P2P-мессенджер для голосовых звонков, 60 FPS демонстрации экрана и P2P-чата. Полный актуальный срез архитектуры: d:\sparta\AI_CONTEXT.md (300–400 строк).
+ПРОЕКТ: Andromeda v1.4.1 (d:\sparta\, GitHub: Amigos8888/Andromeda) — ультралёгкий кроссплатформенный (Windows x64 + Android ARM64) бессерверный P2P-мессенджер для голосовых звонков, 60 FPS демонстрации экрана и P2P-чата. Полный актуальный срез архитектуры: d:\sparta\AI_CONTEXT.md (300–400 строк).
 СТЕК: Tauri 2.13.0 + Rust 1.100.1 (edition 2021, windows-sys 0.59, запрет .unwrap()/.expect()) + React 18.3.1 + TypeScript 5.9.3 + Vite 6.4.6 + Tailwind 3.4.19 + Zustand 5.1.0 (модульные слайсы в client/src/store/slices/) + Android Kotlin 2.2.10 (minSdk 24, targetSdk 37, AGP 9.5.2, Gradle 9.9.2).
 СЕТЬ И КРИПТО: 100% бессерверный Nostr (nostr-tools 2.26.1, 6 релеев, NIP-44 v2 с кэшем conversationKey и пакетной расшифровкой 6 событий/тик + батч-слиянием 60мс, secp256k1, kind:0 профиль, kind:3/30000 контакты, kind:4444 self-NIP-44 синхронизация истории чатов и журнала звонков ПК↔Android, kind:24242 сигналинг/статусы/self_sync/QR-авторизация/chat_notify ["t","andromeda-msg"]; локальный оптимистичный кеш lastSeen 30с + моментальный presence_ping на первом релее с since 30с и мгновенным presence_pong + триггер активности на любой входящий сигнал, маяк 18с, оффлайн 48с) + WebRTC Full-Mesh до 6 чел. (2.8с debounce на ICE disconnected, iceRestartGeneration без гонки EXHAUSTED после RECOVERED, graceful hangup звонка перед OTA install) + фоновый pre-warm и параллельные DM-сессии по ключу peerId::remoteDeviceId с гибридной Optimistic UI доставкой (P2P DataChannel файлы до 256 МБ / Nostr NIP-44 с дедупликацией по msgId).
 АУДИО, ЗВУКИ И ВИДЕО: Opus 48kHz 64–128 kbps FEC/DTX; браузерный NS всегда ВЫКЛ — локальный RNNoise AI (@shiguredo/rnnoise-wasm 2025.1.5 в AudioWorkletNode) + DSP с асинхронным yieldAudioInitFrame; звуки интерфейса нормализованы к 0 dBFS с DynamicsCompressorNode и setSinkId (на Android нативный AndromedaSoundPlayer.kt с жёсткими потоками ОС); стрим экрана Windows WGC с плавным ramp-up битрейта (0–2с/2–4.5с/4.5с+), раздельными потолками 30/60 FPS, защитой нижнего порога разрешения (scaleResolutionDownBy <= 2.0, без падения в 320x200), адаптивным contentHint (detail/motion), SDP x-google-*-bitrate на все видеокодеки и нативным WASAPI Shared Loopback fallback системного звука (system_audio.rs + systemAudioBridge.ts).

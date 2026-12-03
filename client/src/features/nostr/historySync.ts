@@ -501,14 +501,6 @@ export function loadPersistedHistory(
   );
 }
 
-export function savePersistedHistory(
-  pubkey: string | undefined | null,
-  snapshot: PersistedHistorySnapshot
-): void {
-  if (!pubkey || pubkey.length !== 64) return;
-  void savePersistedHistoryAsync(pubkey, snapshot);
-}
-
 export function isValidHistorySyncPayload(
   raw: unknown
 ): raw is HistorySyncPayload {

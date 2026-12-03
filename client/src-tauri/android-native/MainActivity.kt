@@ -224,28 +224,6 @@ class MainActivity : TauriActivity() {
         activeWebView?.evaluateJavascript(js, null)
     }
 
-    private fun emitUpdateProgressToWebView(
-        phase: String,
-        percent: Int,
-        downloadedBytes: Long,
-        totalBytes: Long,
-        error: String?,
-    ) {
-        val payload = JSONObject().apply {
-            put("phase", phase)
-            put("percent", percent)
-            put("downloadedBytes", downloadedBytes)
-            put("totalBytes", totalBytes)
-            if (error != null) {
-                put("error", error)
-            }
-        }
-        val js = "window.__ANDROMEDA_ANDROID_UPDATE_PROGRESS__ && window.__ANDROMEDA_ANDROID_UPDATE_PROGRESS__($payload);"
-        runOnUiThread {
-            activeWebView?.evaluateJavascript(js, null)
-        }
-    }
-
     private fun emitFileSaveResultToWebView(
         transferId: String,
         ok: Boolean,
@@ -635,26 +613,6 @@ class MainActivity : TauriActivity() {
         fun setScreenOrientation(mode: String) {
             runOnUiThread {
                 applyScreenOrientation(mode)
-            }
-        }
-
-        @JavascriptInterface
-        fun downloadAndInstallApk(releaseUrl: String, versionName: String) {
-            runOnUiThread {
-                val opened = AndromedaUpdater.openReleaseInBrowser(
-                    this@MainActivity,
-                    releaseUrl,
-                    versionName
-                )
-                if (!opened) {
-                    emitUpdateProgressToWebView(
-                        "error",
-                        0,
-                        0L,
-                        0L,
-                        "Не удалось открыть страницу релиза в системном браузере"
-                    )
-                }
             }
         }
 

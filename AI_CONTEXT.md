@@ -9,8 +9,8 @@
 | Параметр | Текущее значение |
 | --- | --- |
 | **Проект / Репозиторий** | **Andromeda** (`Amigos8888/Andromeda`, корень `d:\sparta\`) — бессерверный кроссплатформенный P2P-мессенджер (голос, стрим экрана 60 FPS, чат/файлы) |
-| **Актуальная версия** | **`1.4.0`** (`versionCode = 1004000`), `appId` / `identifier`: **`app.sparta.messenger`** |
-| **Целевые платформы** | **Windows x64** (`WebView2`, NSIS `Andromeda-v1.4.0-setup.exe`) · **Android ARM64** (`aarch64-linux-android`, `arm64-v8a`, `Andromeda-v1.4.0.apk`) |
+| **Актуальная версия** | **`1.4.1`** (`versionCode = 1004001`), `appId` / `identifier`: **`app.sparta.messenger`** |
+| **Целевые платформы** | **Windows x64** (`WebView2`, NSIS `Andromeda-v1.4.1-setup.exe`) · **Android ARM64** (`aarch64-linux-android`, `arm64-v8a`, `Andromeda-v1.4.1.apk`) |
 | **Каркас и Rust-ядро** | Tauri v2 **`2.13.0`** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) · Rust **`1.100.1`** (`edition = 2021`, `serde 1.0.229`, `serde_json 1.0.154`, `windows-sys 0.59.0`) |
 | **Плагины Tauri (Desktop)** | `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1`, `tauri-plugin-process 2.4.0` (строго под `#[cfg(not(target_os = "android"))]`) |
 | **Фронтенд UI / Стейт** | React **`18.3.1`**, TypeScript **`5.9.3`**, Vite **`6.4.6`**, Tailwind CSS **`3.4.19`**, Zustand **`5.1.0`**, `lucide-react 0.475.0` |
@@ -152,7 +152,6 @@ d:\sparta\
 | `IncomingCallActivity.kt` | Полноэкранный lock-screen экран вызова (`Full-Screen Intent`, `setShowWhenLocked`, `setTurnScreenOn`, `requestDismissKeyguard`), таймер 30с, холодный автоприём и логирование отказов ОС |
 | `AndromedaSoundPlayer.kt` | Нативный PCM16 `AudioTrack` синтезатор с `tanh`-лимитером и жёсткими потоками ОС (`USAGE_MEDIA`, `USAGE_NOTIFICATION`, `USAGE_NOTIFICATION_RINGTONE`, `USAGE_VOICE_COMMUNICATION`) |
 | `AndromedaFileSaver.kt` | Фоновое потоковое сохранение файлов/фото чанками 384 КБ через `MediaStore` (`Pictures/Andromeda`, `Downloads/Andromeda`) + legacy API <= 28 |
-| `AndromedaUpdater.kt` | Безопасное открытие официальной страницы релиза GitHub в системном браузере (`ACTION_VIEW`) без `REQUEST_INSTALL_PACKAGES` и встроенной установки APK |
 
 ---
 
@@ -329,6 +328,6 @@ cargo check --offline --target aarch64-linux-android
 #    и 100% идентичности AGENTS.md <-> .cursorrules
 
 # 5. Пост-проверка опубликованного GitHub Release (строго 3 ассета, isDraft: false)
-gh release view v1.4.0 --json isDraft,assets
+gh release view v1.4.1 --json isDraft,assets
 ```
 

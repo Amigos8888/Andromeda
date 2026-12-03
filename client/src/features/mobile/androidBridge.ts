@@ -2,7 +2,7 @@ import { blackBox } from "../diagnostics/blackBox";
 
 /**
  * Типизированный мост между TypeScript-фронтендом и нативным Android Kotlin-кодом
- * (`MainActivity.kt`, `AndromedaCallService.kt`, `AndromedaUpdater.kt`).
+ * (`MainActivity.kt`, `AndromedaCallService.kt`).
  * На Windows и в браузере все методы безопасно выполняются как no-op.
  */
 
@@ -118,7 +118,6 @@ interface NativeAndroidBridge {
   commitFileSave?: (transferId: string) => boolean;
   cancelFileSave?: (transferId: string) => void;
   setScreenOrientation?: (mode: "unspecified" | "landscape" | "portrait") => void;
-  downloadAndInstallApk?: (apkUrl: string, versionName: string) => void;
   shareDiagnosticFile?: (filePath: string) => void;
   getDeviceDiagnosticsSnapshot?: () => string;
   flushNativeDiagnostics?: () => boolean;
@@ -129,9 +128,6 @@ interface NativeAndroidBridge {
 declare global {
   interface Window {
     __ANDROMEDA_ANDROID__?: NativeAndroidBridge;
-    __ANDROMEDA_ANDROID_UPDATE_PROGRESS__?: (
-      payload: AndroidUpdateProgressPayload
-    ) => void;
     __ANDROMEDA_ANDROID_FILE_SAVE__?: (
       payload: AndroidFileSaveResultPayload
     ) => void;
@@ -304,23 +300,6 @@ export function setAndroidScreenOrientation(
     bridge.setScreenOrientation?.(mode);
   } catch (err) {
     console.warn("[AndroidBridge] Orientation switch warning:", err);
-  }
-}
-
-export function startNativeAndroidApkInstall(
-  apkUrl: string,
-  versionName: string,
-  onProgress: (payload: AndroidUpdateProgressPayload) => void
-): boolean {
-  const bridge = getNativeBridge();
-  if (!bridge?.downloadAndInstallApk) return false;
-  window.__ANDROMEDA_ANDROID_UPDATE_PROGRESS__ = onProgress;
-  try {
-    bridge.downloadAndInstallApk(apkUrl, versionName);
-    return true;
-  } catch (err) {
-    console.warn("[AndroidBridge] downloadAndInstallApk failed:", err);
-    return false;
   }
 }
 
