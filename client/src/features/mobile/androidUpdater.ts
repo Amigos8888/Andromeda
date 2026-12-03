@@ -5,9 +5,9 @@ import {
 } from "./androidBridge";
 
 const UNIFIED_OTA_MANIFEST_URL =
-  "https://github.com/Amigosnoir/sparta/releases/latest/download/latest.json";
+  "https://github.com/Amigos8888/Andromeda/releases/latest/download/latest.json";
 const GITHUB_LATEST_RELEASE_API =
-  "https://api.github.com/repos/Amigosnoir/sparta/releases/latest";
+  "https://api.github.com/repos/Amigos8888/Andromeda/releases/latest";
 
 export interface AndroidReleaseInfo {
   version: string;
@@ -110,7 +110,7 @@ async function checkViaUnifiedManifest(
           typeof androidEntry.size === "number" && androidEntry.size > 0
             ? androidEntry.size
             : 0,
-        releaseUrl: `https://github.com/Amigosnoir/sparta/releases/tag/v${rawVersion}`,
+        releaseUrl: `https://github.com/Amigos8888/Andromeda/releases/tag/v${rawVersion}`,
       },
     };
   } catch {
@@ -162,7 +162,7 @@ async function checkViaGitHubApiFallback(
     apkSizeBytes: typeof apkAsset.size === "number" ? apkAsset.size : 0,
     releaseUrl:
       data.html_url ||
-      `https://github.com/Amigosnoir/sparta/releases/tag/v${latestVersion}`,
+      `https://github.com/Amigos8888/Andromeda/releases/tag/v${latestVersion}`,
   };
 }
 
@@ -200,7 +200,7 @@ export function downloadAndInstallAndroidApk(
 ): boolean {
   const targetUrl = /^https:\/\//i.test(release.releaseUrl)
     ? release.releaseUrl
-    : `https://github.com/Amigosnoir/sparta/releases/tag/v${release.version}`;
+    : `https://github.com/Amigos8888/Andromeda/releases/tag/v${release.version}`;
 
   const opened = openAndroidExternalUrl(targetUrl);
   if (opened) {

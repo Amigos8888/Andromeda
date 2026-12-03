@@ -12,7 +12,7 @@ import android.os.Build
  */
 object AndromedaUpdater {
 
-    private const val RELEASES_BASE_URL = "https://github.com/Amigosnoir/sparta/releases"
+    private const val RELEASES_BASE_URL = "https://github.com/Amigos8888/Andromeda/releases"
 
     fun openReleaseInBrowser(
         context: Context,
@@ -56,7 +56,7 @@ object AndromedaUpdater {
     private fun resolveSafeReleaseUrl(rawUrl: String, safeVersion: String): String {
         val trimmed = rawUrl.trim()
         val lower = trimmed.lowercase()
-        if (lower.startsWith("https://github.com/amigosnoir/sparta/releases/") &&
+        if (lower.startsWith("https://github.com/amigos8888/andromeda/releases/") &&
             !lower.endsWith(".apk")
         ) {
             return trimmed

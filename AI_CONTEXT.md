@@ -8,7 +8,7 @@
 
 | Параметр | Текущее значение |
 | --- | --- |
-| **Проект / Репозиторий** | **Andromeda** (`Amigosnoir/sparta`, корень `d:\sparta\`) — бессерверный кроссплатформенный P2P-мессенджер (голос, стрим экрана 60 FPS, чат/файлы) |
+| **Проект / Репозиторий** | **Andromeda** (`Amigos8888/Andromeda`, корень `d:\sparta\`) — бессерверный кроссплатформенный P2P-мессенджер (голос, стрим экрана 60 FPS, чат/файлы) |
 | **Актуальная версия** | **`1.4.0`** (`versionCode = 1004000`), `appId` / `identifier`: **`app.sparta.messenger`** |
 | **Целевые платформы** | **Windows x64** (`WebView2`, NSIS `Andromeda-v1.4.0-setup.exe`) · **Android ARM64** (`aarch64-linux-android`, `arm64-v8a`, `Andromeda-v1.4.0.apk`) |
 | **Каркас и Rust-ядро** | Tauri v2 **`2.13.0`** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) · Rust **`1.100.1`** (`edition = 2021`, `serde 1.0.229`, `serde_json 1.0.154`, `windows-sys 0.59.0`) |
@@ -18,7 +18,7 @@
 | **Android SDK / Toolchain** | Kotlin **`2.2.10`**, AGP **`9.5.2`**, Gradle **`9.9.2`**, NDK **`27.2.12479018`**, `minSdk 24`, `compileSdk 37`, `targetSdk 37`, JDK 17 |
 | **AndroidX-зависимости** | `webkit 1.14.0`, `appcompat 1.7.1`, `activity-ktx 1.10.1`, `material 1.12.0`, `lifecycle-process 2.10.0` (WebSocket/NIP-44 без внешних Gradle-библиотек) |
 | **Кэши сборки (Windows)** | Строго `D:\DevCache\` (`CARGO_HOME`, `RUSTUP_HOME`, `GRADLE_USER_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `NDK_HOME=...\ndk\27.2.12479018`) |
-| **OTA-манифест и CI** | `https://github.com/Amigosnoir/sparta/releases/latest/download/latest.json` · `.github/workflows/release.yml` (строго 3 ассета, `generate_release_notes: false`) |
+| **OTA-манифест и CI** | `https://github.com/Amigos8888/Andromeda/releases/latest/download/latest.json` · `.github/workflows/release.yml` (строго 3 ассета, `generate_release_notes: false`) |
 
 ---
 

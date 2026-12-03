@@ -5,9 +5,9 @@ import { isAndroidPlatform } from "../features/mobile/platform";
 import { isTauriRuntime } from "./tauriBridge";
 
 const UNIFIED_OTA_MANIFEST_URL =
-  "https://github.com/Amigosnoir/sparta/releases/latest/download/latest.json";
+  "https://github.com/Amigos8888/Andromeda/releases/latest/download/latest.json";
 const GITHUB_RELEASES_API_BASE =
-  "https://api.github.com/repos/Amigosnoir/sparta/releases";
+  "https://api.github.com/repos/Amigos8888/Andromeda/releases";
 
 export const FALLBACK_APP_VERSION = "1.4.0";
 

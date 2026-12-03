@@ -37,7 +37,7 @@
     "publisher": "Andromeda Team",
     "copyright": "Copyright © 2026 Andromeda Team",
     "shortDescription": "Andromeda P2P Messenger",
-    "homepage": "https://github.com/Amigosnoir/sparta",
+    "homepage": "https://github.com/Amigos8888/Andromeda",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -59,7 +59,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg4MjIxRjkyQzY1OUNFQUIKUldTcnpsbkdraDhpaUJOQWZNYzlUd3kwVzlCU29BYTJqNitDeENoVDJHSk1DeWlyajRPTE5pOGQK",
       "endpoints": [
-        "https://github.com/Amigosnoir/sparta/releases/latest/download/latest.json"
+        "https://github.com/Amigos8888/Andromeda/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"
