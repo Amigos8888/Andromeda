@@ -31,7 +31,10 @@ import {
   statusLabel,
   statusRank,
 } from "../profile/presenceStatus";
-import { MobileProfileView } from "./MobileProfileView";
+import {
+  MobileProfileView,
+  type MobileProfileSection,
+} from "./MobileProfileView";
 import { MobileTabBar, type MobileTabId } from "./MobileTabBar";
 
 type MobileScreenMode = "tabs" | "dm" | "call" | "call_chat";
@@ -69,9 +72,8 @@ export function MobileShell() {
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [activeTab, setActiveTab] = useState<MobileTabId>("friends");
-  const [profileInitialSection, setProfileInitialSection] = useState<
-    "profile" | "audio" | "network"
-  >("profile");
+  const [profileInitialSection, setProfileInitialSection] =
+    useState<MobileProfileSection>("profile");
   const [screenMode, setScreenMode] = useState<MobileScreenMode>("tabs");
   const [addOpen, setAddOpen] = useState(false);
   const [friendIdInput, setFriendIdInput] = useState("");

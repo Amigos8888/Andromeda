@@ -117,3 +117,13 @@ input[type="range"].sparta-range::-webkit-slider-thumb:hover {
 .safe-area-bottom {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
+
+/* Скрытие полосы прокрутки для горизонтальной ленты вкладок настроек на узких экранах */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}

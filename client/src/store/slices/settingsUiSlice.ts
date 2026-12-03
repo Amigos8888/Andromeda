@@ -1,6 +1,7 @@
 import {
   checkAndroidReleaseUpdate,
   downloadAndInstallAndroidApk,
+  isNewerVersion,
 } from "../../features/mobile/androidUpdater";
 import { isAndroidPlatform } from "../../features/mobile/platform";
 import { nostrSignaling } from "../../services/nostrSignaling";
@@ -44,15 +45,19 @@ import type {
   StoreGet,
 } from "./types";
 
-const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1_000; // Каждые 15 минут
+const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1_000; // Резервный опрос каждые 15 минут
+const ANDROID_REALTIME_POLL_INTERVAL_MS = 25_000; // Лёгкий фоновый опрос latest.json (раз в 25 сек на Android в активном окне)
 const STARTUP_UPDATE_CHECK_DELAY_MS = 3_000; // Через 3 секунды после запуска
+const REALTIME_VERIFY_COOLDOWN_MS = 30_000; // Антиспам-окно при входящих WebSocket-пушах
 
 let startupUpdateTimer: number | null = null;
 let updateCheckTimer: number | null = null;
+let androidPollTimer: number | null = null;
 let overlayTestTimer: number | null = null;
 let lastOverlayVisible = false;
 let lastOverlayConfigKey = "";
 let lastOverlayPayloadSig = "";
+const realtimeVerifyAttemptAt = new Map<string, number>();
 
 function buildOverlayPayload(state: AppStoreState): GameOverlayPayload {
   const isTestMode = state.overlayTestSecondsLeft > 0;
@@ -247,6 +252,18 @@ export function startUpdateCheckTimers(get: StoreGet): void {
       startupUpdateTimer = null;
       void get().checkForAndroidUpdates(true);
     }, STARTUP_UPDATE_CHECK_DELAY_MS);
+    if (androidPollTimer !== null) {
+      window.clearInterval(androidPollTimer);
+    }
+    androidPollTimer = window.setInterval(() => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+      void get().checkForAndroidUpdates(true);
+    }, ANDROID_REALTIME_POLL_INTERVAL_MS);
   }
 }
 
@@ -277,6 +294,9 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
   androidUpdateRelease: null,
   androidUpdateChecking: false,
   androidUpdateProgress: null,
+
+  updateModalOpen: false,
+  dismissedUpdateModalVersion: null,
 
   updateNetworkSettings: (patch) => {
     const prev = get().networkSettings;
@@ -339,6 +359,16 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
   setSettingsOpen: (open) => set({ settingsOpen: open }),
   setLogoutConfirmOpen: (open) => set({ logoutConfirmOpen: open }),
   setInviteModalOpen: (open) => set({ inviteModalOpen: open }),
+  setUpdateModalOpen: (open) => set({ updateModalOpen: open }),
+  dismissUpdateModal: () => {
+    const st = get();
+    const activeVer =
+      st.updateVersion ?? st.androidUpdateRelease?.version ?? null;
+    set({
+      updateModalOpen: false,
+      ...(activeVer ? { dismissedUpdateModalVersion: activeVer } : {}),
+    });
+  },
 
   pushToast: (text, tone = "info") => {
     const id = crypto.randomUUID();
@@ -356,7 +386,7 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
     }));
   },
 
-  checkForAndroidUpdates: async (silent = false) => {
+  checkForAndroidUpdates: async (silent = false, options) => {
     if (get().androidUpdateChecking) {
       return Boolean(get().androidUpdateRelease);
     }
@@ -365,10 +395,17 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
       const currentVersion = await getCurrentAppVersion();
       const release = await checkAndroidReleaseUpdate(currentVersion);
       if (release) {
+        const prevDismissed = get().dismissedUpdateModalVersion;
+        const shouldAutoOpen =
+          !silent ||
+          (Boolean(options?.autoOpenModal) && prevDismissed !== release.version) ||
+          prevDismissed !== release.version;
         set({
           androidUpdateRelease: release,
           androidUpdateChecking: false,
+          ...(shouldAutoOpen ? { updateModalOpen: true } : {}),
         });
+        nostrSignaling.publishAppUpdateAvailable(release.version, release.notes);
         if (!silent) {
           get().pushToast(
             `Доступно обновление Andromeda v${release.version}`,
@@ -423,7 +460,7 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
     }
   },
 
-  checkForUpdates: async (silent = false) => {
+  checkForUpdates: async (silent = false, options) => {
     const current = get().updateStatus;
     if (
       current === "checking" ||
@@ -448,6 +485,11 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
         const resolvedNotes =
           (await fetchReleaseNotesForVersion(update.version)) ??
           (update.body && update.body.trim() ? update.body.trim() : null);
+        const prevDismissed = get().dismissedUpdateModalVersion;
+        const shouldAutoOpen =
+          !silent ||
+          (Boolean(options?.autoOpenModal) && prevDismissed !== update.version) ||
+          prevDismissed !== update.version;
         set({
           updateStatus: "available",
           availableUpdate: update,
@@ -457,7 +499,9 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
           updateDownloadedBytes: 0,
           updateTotalBytes: 0,
           updateError: null,
+          ...(shouldAutoOpen ? { updateModalOpen: true } : {}),
         });
+        nostrSignaling.publishAppUpdateAvailable(update.version, resolvedNotes);
         if (!silent) {
           get().pushToast(`Найдена новая версия v${update.version}`, "success");
         }
@@ -494,6 +538,44 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
         get().pushToast("Не удалось проверить обновления", "error");
       }
       return false;
+    }
+  },
+
+  handleRealtimeUpdateAvailable: async (payload) => {
+    const cleanVersion = payload.version.trim().replace(/^v/i, "");
+    if (!cleanVersion) return;
+    const currentVersion = get().appVersion || FALLBACK_APP_VERSION;
+    if (!isNewerVersion(cleanVersion, currentVersion)) {
+      return;
+    }
+
+    const st = get();
+    const alreadyReadyVersion = isAndroidPlatform()
+      ? st.androidUpdateRelease?.version
+      : st.updateVersion;
+
+    if (alreadyReadyVersion === cleanVersion) {
+      if (st.dismissedUpdateModalVersion !== cleanVersion) {
+        set({ updateModalOpen: true });
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const lastAttempt = realtimeVerifyAttemptAt.get(cleanVersion) ?? 0;
+    if (
+      payload.source === "websocket" &&
+      now - lastAttempt < REALTIME_VERIFY_COOLDOWN_MS
+    ) {
+      return;
+    }
+    realtimeVerifyAttemptAt.set(cleanVersion, now);
+
+    // Всегда верифицируем пуш напрямую через официальный GitHub Releases / latest.json (без кэша)
+    if (isAndroidPlatform()) {
+      await get().checkForAndroidUpdates(true, { autoOpenModal: true });
+    } else {
+      await get().checkForUpdates(true, { autoOpenModal: true });
     }
   },
 

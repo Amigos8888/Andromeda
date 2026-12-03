@@ -19,14 +19,15 @@ export interface WhatsNewModalProps {
   downloadedBytes?: number;
   totalBytes?: number;
   error?: string | null;
+  actionLabel?: string;
   onInstallNow: () => void;
   onClose: () => void;
 }
 
 /**
- * Единое модальное окно «Что нового» (Windows + Android), открываемое строго
- * из настроек при проверке или установке доступного обновления.
- * Загружает и аккуратно форматирует список изменений из поля `notes` файла `latest.json`.
+ * Единое модальное окно «Что нового» (Windows + Android).
+ * Открывается мгновенно при получении события `app:update_available`,
+ * а также вручную из настроек (нижняя статус-панель и вкладка «О приложении»).
  */
 export function WhatsNewModal({
   open,
@@ -39,6 +40,7 @@ export function WhatsNewModal({
   downloadedBytes = 0,
   totalBytes = 0,
   error,
+  actionLabel = "Установить сейчас",
   onInstallNow,
   onClose,
 }: WhatsNewModalProps) {
@@ -191,7 +193,7 @@ export function WhatsNewModal({
             ) : (
               <>
                 <ArrowDownToLine className="h-3.5 w-3.5" />
-                <span>Установить сейчас</span>
+                <span>{actionLabel}</span>
               </>
             )}
           </button>

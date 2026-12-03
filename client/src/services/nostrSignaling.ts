@@ -51,6 +51,9 @@ const STATUS_SUB_ID = "sparta-status";
 const PROFILE_SUB_ID = "sparta-profiles";
 const SELF_RESTORE_SUB_ID = "sparta-self-restore";
 const HISTORY_SYNC_SUB_ID = "sparta-history-sync";
+const APP_UPDATE_SUB_ID = "sparta-app-update";
+const APP_UPDATE_TAG = "andromeda-app-update";
+const APP_UPDATE_EVENT_NAME = "app:update_available";
 const PING_SUB_ID = "sparta-ping";
 
 const PRESENCE_BEACON_INTERVAL_MS = 18_000;
@@ -67,12 +70,21 @@ const MAX_KIND0_AVATAR_LEN = 360_000; // Лимит для kind: 0 (вмещае
 
 export type RelayConnectionState = "disconnected" | "connecting" | "connected";
 
+export interface AppUpdatePushPayload {
+  event: "app:update_available";
+  version: string;
+  tag?: string;
+  notes?: string;
+  pubDate?: string;
+}
+
 type SignalListener = (signal: IncomingVerifiedSignal) => void;
 type StatusBeaconListener = (beacon: IncomingStatusBeacon) => void;
 type ProfileMetadataListener = (meta: IncomingProfileMetadata) => void;
 type SelfContactsRestoreListener = (backup: IncomingSelfContactsBackup) => void;
 type SelfDeviceSyncListener = (sync: SelfDeviceSyncPayload) => void;
 type HistorySyncListener = (event: IncomingHistorySyncEvent) => void;
+type AppUpdateListener = (payload: AppUpdatePushPayload) => void;
 type RelayHealthListener = (
   state: RelayConnectionState,
   relays: RelayHealth[]
@@ -195,7 +207,16 @@ export class NostrSignalingTransport {
   private selfContactsRestoreListeners = new Set<SelfContactsRestoreListener>();
   private selfDeviceSyncListeners = new Set<SelfDeviceSyncListener>();
   private historySyncListeners = new Set<HistorySyncListener>();
+  private appUpdateListeners = new Set<AppUpdateListener>();
+  private announcedUpdateVersions = new Set<string>();
   private healthListeners = new Set<RelayHealthListener>();
+
+  public onAppUpdateAvailable(listener: AppUpdateListener): () => void {
+    this.appUpdateListeners.add(listener);
+    return () => {
+      this.appUpdateListeners.delete(listener);
+    };
+  }
 
   public onHistorySync(listener: HistorySyncListener): () => void {
     this.historySyncListeners.add(listener);
@@ -506,6 +527,7 @@ export class NostrSignalingTransport {
           this.subscribeOwnInbox(ws);
           this.subscribeFriendStatuses(ws);
           this.subscribeSelfHistorySync(ws);
+          this.subscribeAppUpdatePush(ws);
         } catch {
           reconnectedAny = true;
           this.forceReconnectRelay(managed);
@@ -1062,6 +1084,47 @@ export class NostrSignalingTransport {
     this.publishOwnStatus(this.selfStatus, this.selfRoomId, "presence_ping");
   }
 
+  /**
+   * Мгновенно оповещает подключённые клиенты по постоянным WebSocket-релеям
+   * о подтверждённом выходе новой версии (`app:update_available`), отправляя не более
+   * одного анонса на версию за сессию. Получатели всегда перепроверяют релиз на GitHub.
+   */
+  public publishAppUpdateAvailable(
+    version: string,
+    notes?: string | null
+  ): boolean {
+    if (!this.profile || !this.secretKey || !this.running) return false;
+    const cleanVersion = version.trim().replace(/^v/i, "");
+    if (!/^\d+\.\d+\.\d+/.test(cleanVersion)) return false;
+    if (this.announcedUpdateVersions.has(cleanVersion)) return false;
+    this.announcedUpdateVersions.add(cleanVersion);
+
+    const payload: AppUpdatePushPayload = {
+      event: APP_UPDATE_EVENT_NAME,
+      version: cleanVersion,
+      tag: `v${cleanVersion}`,
+      ...(notes && notes.trim() ? { notes: notes.trim().slice(0, 1200) } : {}),
+      pubDate: new Date().toISOString(),
+    };
+
+    const event = finalizeEvent(
+      {
+        kind: SPARTA_EVENT_KIND,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [
+          ["t", APP_UPDATE_TAG],
+          ["event", APP_UPDATE_EVENT_NAME],
+          ["v", cleanVersion],
+        ],
+        content: JSON.stringify(payload),
+      },
+      this.secretKey
+    );
+
+    this.rememberSeenEventId(event.id);
+    return this.broadcastEvent(event);
+  }
+
   public announceOfflineGracefully(): void {
     if (!this.running) return;
     this.publishOwnStatus("offline", null);
@@ -1177,6 +1240,7 @@ export class NostrSignalingTransport {
       this.subscribeFriendProfiles(ws);
       this.subscribeSelfRestore(ws);
       this.subscribeSelfHistorySync(ws);
+      this.subscribeAppUpdatePush(ws);
       this.emitHealth();
 
       // Моментально при подключении ПЕРВОГО же релея (без ожидания остальных 5 и без 250 мс таймера)
@@ -1385,6 +1449,26 @@ export class NostrSignalingTransport {
     }
   }
 
+  private subscribeAppUpdatePush(ws: WebSocket): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const since = Math.floor(Date.now() / 1000) - 180;
+    try {
+      ws.send(
+        JSON.stringify([
+          "REQ",
+          APP_UPDATE_SUB_ID,
+          {
+            kinds: [SPARTA_EVENT_KIND],
+            "#t": [APP_UPDATE_TAG],
+            since,
+          },
+        ])
+      );
+    } catch (err) {
+      console.warn("[Nostr] Failed to subscribe app update push:", err);
+    }
+  }
+
   private broadcastEvent(event: NostrEvent): boolean {
     const serialized = JSON.stringify(["EVENT", event]);
     let sentCount = 0;
@@ -1499,6 +1583,17 @@ export class NostrSignalingTransport {
       return;
     }
 
+    const hasAppUpdateTag = event.tags.some(
+      (t) => t[0] === "t" && t[1] === APP_UPDATE_TAG
+    );
+    if (subId === APP_UPDATE_SUB_ID || hasAppUpdateTag) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (Math.abs(nowSec - event.created_at) <= 300 && verifyEvent(event)) {
+        this.handleIncomingAppUpdatePush(event);
+      }
+      return;
+    }
+
     const nowSec = Math.floor(Date.now() / 1000);
     if (Math.abs(nowSec - event.created_at) > EVENT_MAX_AGE_SEC) {
       return;
@@ -1517,6 +1612,35 @@ export class NostrSignalingTransport {
 
     if (subId === INBOX_SUB_ID || encTag === "nip44" || encTag === "id") {
       this.handleIncomingDirectEvent(event, encTag === "nip44" ? "nip44" : "id");
+    }
+  }
+
+  private handleIncomingAppUpdatePush(event: NostrEvent): void {
+    let parsed: Partial<AppUpdatePushPayload>;
+    try {
+      parsed = JSON.parse(event.content) as Partial<AppUpdatePushPayload>;
+    } catch {
+      return;
+    }
+
+    if (parsed.event !== APP_UPDATE_EVENT_NAME) return;
+    const rawVersion =
+      typeof parsed.version === "string"
+        ? parsed.version.trim().replace(/^v/i, "")
+        : "";
+    if (!/^\d+\.\d+\.\d+/.test(rawVersion)) return;
+
+    const payload: AppUpdatePushPayload = {
+      event: APP_UPDATE_EVENT_NAME,
+      version: rawVersion,
+      tag: typeof parsed.tag === "string" ? parsed.tag.trim() : `v${rawVersion}`,
+      notes: typeof parsed.notes === "string" ? parsed.notes.trim() : undefined,
+      pubDate:
+        typeof parsed.pubDate === "string" ? parsed.pubDate.trim() : undefined,
+    };
+
+    for (const listener of this.appUpdateListeners) {
+      listener(payload);
     }
   }
 

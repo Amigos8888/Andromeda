@@ -56,6 +56,7 @@ export interface AndroidDeviceDiagnosticsSnapshot {
   sdkInt: number;
   appVersion: string;
   appVersionCode: number;
+  webviewVersion?: string;
   permissions: AndroidPermissionsSnapshot;
 }
 
@@ -336,6 +337,10 @@ export function getAndroidDeviceDiagnosticsSnapshot(): AndroidDeviceDiagnosticsS
       sdkInt: parsed.sdkInt,
       appVersion: typeof parsed.appVersion === "string" ? parsed.appVersion : "",
       appVersionCode: typeof parsed.appVersionCode === "number" ? parsed.appVersionCode : 0,
+      webviewVersion:
+        typeof parsed.webviewVersion === "string" && parsed.webviewVersion.trim()
+          ? parsed.webviewVersion.trim()
+          : undefined,
       permissions: {
         recordAudio: Boolean(perms.recordAudio),
         postNotifications: Boolean(perms.postNotifications),

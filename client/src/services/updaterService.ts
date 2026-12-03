@@ -1,15 +1,20 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { check, type Update } from "@tauri-apps/plugin-updater";
+import { check, Update } from "@tauri-apps/plugin-updater";
 import { isAndroidPlatform } from "../features/mobile/platform";
-import { isTauriRuntime } from "./tauriBridge";
+import { checkUpdateNoCache, isTauriRuntime } from "./tauriBridge";
 
-const UNIFIED_OTA_MANIFEST_URL =
+export const UNIFIED_OTA_MANIFEST_URL =
   "https://github.com/Amigos8888/Andromeda/releases/latest/download/latest.json";
-const GITHUB_RELEASES_API_BASE =
+export const GITHUB_RELEASES_API_BASE =
   "https://api.github.com/repos/Amigos8888/Andromeda/releases";
 
-export const FALLBACK_APP_VERSION = "1.4.2";
+export const FALLBACK_APP_VERSION = "1.4.3";
+
+export const NO_CACHE_REQUEST_HEADERS: Record<string, string> = {
+  "Cache-Control": "no-cache, no-store",
+  Pragma: "no-cache",
+};
 
 export const DEFAULT_PATCH_NOTES_LINES: readonly string[] = [
   "Доступна новая версия Andromeda с улучшениями стабильности и удобства работы.",
@@ -26,6 +31,58 @@ export interface UpdateDownloadProgress {
 interface GitHubReleaseNotesResponse {
   tag_name?: unknown;
   body?: unknown;
+}
+
+export function appendCacheBuster(url: string): string {
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}t=${Date.now()}`;
+}
+
+/**
+ * Выполняет запрос JSON с принудительным отключением кэша:
+ * динамический query-параметр `?t=<timestamp>`, `cache: "no-store"` и заголовки
+ * `Cache-Control: no-cache, no-store`, `Pragma: no-cache`.
+ * Если промежуточный CDN/CORS-префлайт отклонит нестандартные заголовки в браузере/WebView,
+ * прозрачно повторяет запрос с `cache: "no-store"` и свежим `?t=<timestamp>`.
+ */
+export async function fetchJsonNoCache<T>(
+  url: string,
+  acceptHeader: string,
+  signal?: AbortSignal
+): Promise<{ ok: boolean; status: number; data: T | null }> {
+  const bustedUrl = appendCacheBuster(url);
+  try {
+    const res = await fetch(bustedUrl, {
+      cache: "no-store",
+      headers: {
+        Accept: acceptHeader,
+        ...NO_CACHE_REQUEST_HEADERS,
+      },
+      signal,
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, data: null };
+    }
+    const data = (await res.json()) as T;
+    return { ok: true, status: res.status, data };
+  } catch (err) {
+    if (signal?.aborted) {
+      throw err;
+    }
+    // CORS-фолбэк для строгих редиректов (например, objects.githubusercontent.com)
+    const retryRes = await fetch(appendCacheBuster(url), {
+      cache: "no-store",
+      headers: {
+        Accept: acceptHeader,
+      },
+      signal,
+    });
+    if (!retryRes.ok) {
+      return { ok: false, status: retryRes.status, data: null };
+    }
+    const data = (await retryRes.json()) as T;
+    return { ok: true, status: retryRes.status, data };
+  }
 }
 
 function normalizeVersionTag(raw: string): string {
@@ -102,15 +159,14 @@ export async function fetchLatestManifestNotes(): Promise<string | null> {
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 8_000);
   try {
-    const res = await fetch(`${UNIFIED_OTA_MANIFEST_URL}?t=${Date.now()}`, {
-      cache: "no-store",
-      headers: { Accept: "application/json" },
-      signal: controller.signal,
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { notes?: unknown };
-    return typeof data.notes === "string" && data.notes.trim()
-      ? data.notes.trim()
+    const res = await fetchJsonNoCache<{ notes?: unknown }>(
+      UNIFIED_OTA_MANIFEST_URL,
+      "application/json",
+      controller.signal
+    );
+    if (!res.ok || !res.data) return null;
+    return typeof res.data.notes === "string" && res.data.notes.trim()
+      ? res.data.notes.trim()
       : null;
   } catch {
     return null;
@@ -125,13 +181,13 @@ async function fetchGitHubReleaseBody(
   expectedTag?: string
 ): Promise<string | null> {
   try {
-    const res = await fetch(url, {
-      cache: "no-store",
-      headers: { Accept: "application/vnd.github+json" },
-      signal,
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as GitHubReleaseNotesResponse;
+    const res = await fetchJsonNoCache<GitHubReleaseNotesResponse>(
+      url,
+      "application/vnd.github+json",
+      signal
+    );
+    if (!res.ok || !res.data) return null;
+    const data = res.data;
     if (expectedTag && typeof data.tag_name === "string") {
       if (data.tag_name.trim().toLowerCase() !== expectedTag.toLowerCase()) {
         return null;
@@ -147,7 +203,7 @@ async function fetchGitHubReleaseBody(
 
 /**
  * Динамически подтягивает описание изменений из поля `body` GitHub Releases API
- * для целевой версии (убирает дублирование текста между release.yml и клиентом).
+ * для целевой версии с полным отключением кэша (`?t=...`, `Cache-Control`, `Pragma`).
  * При недоступности API или отсутствии сети аккуратно откатывается на `latest.json`
  * и понятный офлайн-текст по умолчанию.
  */
@@ -189,7 +245,17 @@ export async function checkForAppUpdate(): Promise<Update | null> {
   if (!isTauriRuntime() || isAndroidPlatform()) {
     return null;
   }
-  return check({ timeout: 15_000 });
+  // Основной путь: нативный Rust-запрос к `latest.json?t=<unix_ms>` с заголовками
+  // `Cache-Control: no-cache, no-store` и `Pragma: no-cache` (обходит CDN и WebView-кэш).
+  try {
+    const meta = await checkUpdateNoCache();
+    return meta ? new Update(meta) : null;
+  } catch {
+    return check({
+      timeout: 15_000,
+      headers: NO_CACHE_REQUEST_HEADERS,
+    });
+  }
 }
 
 export async function downloadAndInstallUpdate(
@@ -203,44 +269,47 @@ export async function downloadAndInstallUpdate(
   // Двухшаговая установка (download -> graceful hangup звонка -> install):
   // на Windows NSIS завершает процесс сразу в update.install(), поэтому звонок
   // обязан корректно закрыться ДО запуска установщика.
-  await update.download((event) => {
-    switch (event.event) {
-      case "Started": {
-        totalBytes = event.data.contentLength ?? 0;
-        downloadedBytes = 0;
-        onProgress({
-          percent: 0,
-          downloadedBytes: 0,
-          totalBytes,
-          phase: "downloading",
-        });
-        break;
+  await update.download(
+    (event) => {
+      switch (event.event) {
+        case "Started": {
+          totalBytes = event.data.contentLength ?? 0;
+          downloadedBytes = 0;
+          onProgress({
+            percent: 0,
+            downloadedBytes: 0,
+            totalBytes,
+            phase: "downloading",
+          });
+          break;
+        }
+        case "Progress": {
+          downloadedBytes += event.data.chunkLength;
+          const percent =
+            totalBytes > 0
+              ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100))
+              : 50;
+          onProgress({
+            percent,
+            downloadedBytes,
+            totalBytes,
+            phase: "downloading",
+          });
+          break;
+        }
+        case "Finished": {
+          onProgress({
+            percent: 100,
+            downloadedBytes: totalBytes || downloadedBytes,
+            totalBytes: totalBytes || downloadedBytes,
+            phase: "installing",
+          });
+          break;
+        }
       }
-      case "Progress": {
-        downloadedBytes += event.data.chunkLength;
-        const percent =
-          totalBytes > 0
-            ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100))
-            : 50;
-        onProgress({
-          percent,
-          downloadedBytes,
-          totalBytes,
-          phase: "downloading",
-        });
-        break;
-      }
-      case "Finished": {
-        onProgress({
-          percent: 100,
-          downloadedBytes: totalBytes || downloadedBytes,
-          totalBytes: totalBytes || downloadedBytes,
-          phase: "installing",
-        });
-        break;
-      }
-    }
-  });
+    },
+    { headers: NO_CACHE_REQUEST_HEADERS }
+  );
 
   if (beforeInstall) {
     await beforeInstall();

@@ -12,10 +12,12 @@ import { StreamConfigModal } from "./components/StreamConfigModal";
 import { TitleBar } from "./components/TitleBar";
 import { MobileShell } from "./features/mobile/MobileShell";
 import {
+  isAndroidPlatform,
   useHideDesktopOnlyFeatures,
   useIsMobileViewport,
 } from "./features/mobile/platform";
 import { FriendProfileModal } from "./features/profile/FriendProfileModal";
+import { WhatsNewModal } from "./features/updater/WhatsNewModal";
 import { useAppStore } from "./store/useAppStore";
 
 export function App() {
@@ -26,6 +28,21 @@ export function App() {
   const connectionState = useAppStore((s) => s.connectionState);
   const profileModalFriendId = useAppStore((s) => s.profileModalFriendId);
   const toasts = useAppStore((s) => s.toasts);
+  const appVersion = useAppStore((s) => s.appVersion);
+  const availableUpdate = useAppStore((s) => s.availableUpdate);
+  const updateStatus = useAppStore((s) => s.updateStatus);
+  const updateVersion = useAppStore((s) => s.updateVersion);
+  const updateNotes = useAppStore((s) => s.updateNotes);
+  const updateProgress = useAppStore((s) => s.updateProgress);
+  const updateDownloadedBytes = useAppStore((s) => s.updateDownloadedBytes);
+  const updateTotalBytes = useAppStore((s) => s.updateTotalBytes);
+  const updateError = useAppStore((s) => s.updateError);
+  const androidUpdateRelease = useAppStore((s) => s.androidUpdateRelease);
+  const androidUpdateProgress = useAppStore((s) => s.androidUpdateProgress);
+  const updateModalOpen = useAppStore((s) => s.updateModalOpen);
+  const dismissUpdateModal = useAppStore((s) => s.dismissUpdateModal);
+  const installAvailableUpdate = useAppStore((s) => s.installAvailableUpdate);
+  const installAndroidUpdate = useAppStore((s) => s.installAndroidUpdate);
   const initializeApp = useAppStore((s) => s.initializeApp);
   const dismissToast = useAppStore((s) => s.dismissToast);
   const openFriendProfile = useAppStore((s) => s.openFriendProfile);
@@ -33,6 +50,7 @@ export function App() {
   const startCall = useAppStore((s) => s.startCall);
   const inviteToCall = useAppStore((s) => s.inviteToCall);
   const pushToast = useAppStore((s) => s.pushToast);
+  const isAndroid = isAndroidPlatform();
   const isMobileViewport = useIsMobileViewport();
   const hideDesktopOnly = useHideDesktopOnlyFeatures();
 
@@ -134,6 +152,61 @@ export function App() {
             </div>
           )}
         </div>
+      )}
+      {/* Глобальное модальное окно мгновенных обновлений (ПК и Android — открывается сразу при app:update_available) */}
+      {!isAndroid && availableUpdate && updateVersion && (
+        <WhatsNewModal
+          open={updateModalOpen}
+          currentVersion={appVersion}
+          targetVersion={updateVersion}
+          notes={updateNotes}
+          phase={
+            updateStatus === "downloading"
+              ? "downloading"
+              : updateStatus === "installing"
+                ? "installing"
+                : updateStatus === "error"
+                  ? "error"
+                  : "idle"
+          }
+          progressPercent={updateProgress}
+          downloadedBytes={updateDownloadedBytes}
+          totalBytes={updateTotalBytes}
+          error={updateError}
+          actionLabel="Установить сейчас"
+          onInstallNow={() => void installAvailableUpdate()}
+          onClose={dismissUpdateModal}
+        />
+      )}
+
+      {isAndroid && androidUpdateRelease && (
+        <WhatsNewModal
+          open={updateModalOpen}
+          currentVersion={appVersion}
+          targetVersion={androidUpdateRelease.version}
+          notes={androidUpdateRelease.notes}
+          sizeBytes={androidUpdateRelease.apkSizeBytes}
+          phase={
+            androidUpdateProgress?.phase === "downloading"
+              ? "downloading"
+              : androidUpdateProgress?.phase === "installing"
+                ? "installing"
+                : androidUpdateProgress?.phase === "error" ||
+                    androidUpdateProgress?.phase === "permission_required"
+                  ? "error"
+                  : "idle"
+          }
+          progressPercent={androidUpdateProgress?.percent ?? 0}
+          downloadedBytes={androidUpdateProgress?.downloadedBytes ?? 0}
+          totalBytes={
+            androidUpdateProgress?.totalBytes ||
+            androidUpdateRelease.apkSizeBytes
+          }
+          error={androidUpdateProgress?.error ?? null}
+          actionLabel="Скачать обновление"
+          onInstallNow={installAndroidUpdate}
+          onClose={dismissUpdateModal}
+        />
       )}
     </div>
   );

@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.Process
 import androidx.core.content.ContextCompat
+import androidx.webkit.WebViewCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
@@ -297,6 +298,12 @@ object AndromedaNativeLogger {
             "unknown"
         }
 
+        val webviewVersion = try {
+            WebViewCompat.getCurrentWebViewPackage(ctx)?.versionName.orEmpty().trim()
+        } catch (_: Throwable) {
+            ""
+        }
+
         return JSONObject().apply {
             put("manufacturer", (Build.MANUFACTURER ?: "unknown").trim().take(48))
             put("brand", (Build.BRAND ?: "unknown").trim().take(48))
@@ -307,6 +314,9 @@ object AndromedaNativeLogger {
             put("sdkInt", Build.VERSION.SDK_INT)
             put("appVersion", resolveAppVersion())
             put("appVersionCode", resolveAppVersionCode())
+            if (webviewVersion.isNotEmpty()) {
+                put("webviewVersion", webviewVersion.take(48))
+            }
             put("permissions", permissions)
         }
     }

@@ -599,6 +599,55 @@ export async function getHardwareProfile(): Promise<HardwareProfileInfo | null> 
   }
 }
 
+export interface BuildRuntimeInfo {
+  appVersion: string;
+  tauriVersion: string;
+  rustVersion: string;
+  webviewVersion: string | null;
+  os: string;
+  osVersion: string;
+  arch: string;
+}
+
+export interface NativeUpdateCheckMetadata {
+  rid: number;
+  currentVersion: string;
+  version: string;
+  date?: string;
+  body?: string;
+  rawJson: Record<string, unknown>;
+}
+
+export interface AppUpdateAvailableEvent {
+  version: string;
+  notes?: string | null;
+  source: "websocket" | "backend_poller" | "android_poller";
+}
+
+export async function getBuildRuntimeInfo(): Promise<BuildRuntimeInfo | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<BuildRuntimeInfo>("get_build_runtime_info");
+  } catch (err) {
+    console.warn("[BuildInfo] getBuildRuntimeInfo failed:", err);
+    return null;
+  }
+}
+
+export async function checkUpdateNoCache(): Promise<NativeUpdateCheckMetadata | null> {
+  if (!isTauriRuntime() || isAndroidPlatform()) return null;
+  return invoke<NativeUpdateCheckMetadata | null>("check_update_nocache");
+}
+
+export async function onAppUpdateAvailable(
+  handler: (payload: AppUpdateAvailableEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime() || isAndroidPlatform()) return () => {};
+  return listen<AppUpdateAvailableEvent>("app:update_available", (event) =>
+    handler(event.payload)
+  );
+}
+
 export async function appendDiagnosticEvent(
   entry: Record<string, unknown>
 ): Promise<void> {

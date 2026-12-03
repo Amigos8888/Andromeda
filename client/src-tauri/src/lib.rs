@@ -16,6 +16,7 @@ mod state;
 mod storage;
 mod system_audio;
 mod tray;
+mod updater_watch;
 
 use capture::CaptureSourcesResponse;
 use diagnostics::HardwareProfileInfo;
@@ -28,7 +29,8 @@ use storage::{
     PersistedAppConfig, PersistedChatHistory, PersistentAvatarRecord, PersistentAvatarSavePayload,
 };
 use system_audio::SystemAudioStartInfo;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, State, Webview};
+use updater_watch::{BuildRuntimeInfo, UpdateCheckMetadata};
 
 #[cfg(not(target_os = "android"))]
 use tauri::{Emitter, Manager, WindowEvent};
@@ -238,6 +240,16 @@ fn get_hardware_profile() -> HardwareProfileInfo {
 }
 
 #[tauri::command]
+fn get_build_runtime_info() -> BuildRuntimeInfo {
+    updater_watch::get_build_runtime_info()
+}
+
+#[tauri::command]
+async fn check_update_nocache(webview: Webview) -> Result<Option<UpdateCheckMetadata>, String> {
+    updater_watch::check_update_nocache(webview).await
+}
+
+#[tauri::command]
 fn append_diagnostic_event(app: AppHandle, entry: serde_json::Value) -> Result<(), String> {
     diagnostics::append_diagnostic_event(&app, entry)
 }
@@ -354,6 +366,7 @@ pub fn run() {
                 }
                 ptt::start_ptt_listener(app.handle().clone(), Arc::clone(&hook_state));
                 game_activity::start_game_activity_monitor(app.handle().clone());
+                updater_watch::start_update_watcher(app.handle().clone());
                 Ok(())
             })
             .on_window_event(move |window, event| {
@@ -440,6 +453,8 @@ pub fn run() {
             save_persistent_history,
             get_current_game,
             get_hardware_profile,
+            get_build_runtime_info,
+            check_update_nocache,
             append_diagnostic_event,
             export_black_box_zip,
             start_system_audio_loopback,

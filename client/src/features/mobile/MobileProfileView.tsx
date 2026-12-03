@@ -1,20 +1,18 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
+  ArrowDownToLine,
   BatteryCharging,
   Bell,
   Camera,
   Check,
   ChevronDown,
   Copy,
-  Download,
   Eye,
   EyeOff,
   FileArchive,
-  Globe,
   KeyRound,
   Loader2,
   LogOut,
-  Mic,
   QrCode,
   RefreshCw,
   RotateCcw,
@@ -22,13 +20,11 @@ import {
   Sparkles,
   Trash2,
   Upload,
-  User,
   Volume2,
   VolumeX,
 } from "lucide-react";
 import { UserAvatar } from "../../components/UserAvatar";
 import { exportBlackBoxZip } from "../../services/tauriBridge";
-import { sanitizeReleaseNotes } from "../../services/updaterService";
 import { useAppStore } from "../../store/useAppStore";
 import {
   DEFAULT_NETWORK_SETTINGS,
@@ -38,7 +34,7 @@ import {
   processAvatarFile,
   uploadAvatarWithFallback,
 } from "../../utils/avatar";
-import { AVATAR_PALETTE, encodeNsec, formatBytes } from "../../utils/identity";
+import { AVATAR_PALETTE, encodeNsec } from "../../utils/identity";
 import { soundFX } from "../../utils/sounds";
 import { audioEngine } from "../../webrtc/audioEngine";
 import { blackBox } from "../diagnostics/blackBox";
@@ -51,7 +47,13 @@ import { CreatorBadge } from "../profile/CreatorBadge";
 import { NsecQrModal } from "../profile/NsecQrModal";
 import { SELF_STATUS_OPTIONS } from "../profile/presenceStatus";
 import { QrCameraScannerModal } from "../profile/QrCameraScannerModal";
-import { WhatsNewModal } from "../updater/WhatsNewModal";
+import { AboutAppTab } from "../settings/AboutAppTab";
+import {
+  findSettingsNavItem,
+  getVisibleSettingsCategories,
+  type SettingsTabId,
+} from "../settings/settingsNavigation";
+import { VideoScreenSettingsTab } from "../video/VideoScreenSettingsTab";
 import { MicTestCard } from "../voice/MicTestCard";
 import {
   hasNativeAndroidBridge,
@@ -62,16 +64,18 @@ import {
   shareAndroidDiagnosticFile,
 } from "./androidBridge";
 
-type MobileProfileSection = "profile" | "audio" | "network";
+export type MobileProfileSection = Exclude<SettingsTabId, "overlay">;
 
 interface MobileProfileViewProps {
   initialSection?: MobileProfileSection;
 }
 
 /**
- * Полноэкранная вкладка «Профиль / Настройки» для мобильного интерфейса (< 768px).
- * Чисто десктопные функции (Игровой оверлей, Демонстрация экрана ПК, Win32 PTT,
- * Автозапуск с Windows и Windows RAM-тример) полностью скрыты.
+ * Полноэкранная вкладка настроек для Android / узких экранов (< 768px) в стиле Discord:
+ * - 4 категории («НАСТРОЙКИ ПОЛЬЗОВАТЕЛЯ», «НАСТРОЙКИ ПРИЛОЖЕНИЯ», «СИСТЕМА И СЕТЬ», «ИНФОРМАЦИЯ»)
+ * - Горизонтальная прокручиваемая полоса вкладок сверху + выпадающий список категорий
+ *   (контент занимает 100% ширины без сжимания и горизонтального скролла)
+ * - Чисто десктопные функции (Игровой оверлей, WGC-стрим ПК, Win32 PTT, RAM-тример) скрыты.
  */
 export function MobileProfileView({
   initialSection = "profile",
@@ -84,7 +88,6 @@ export function MobileProfileView({
   const relays = useAppStore((s) => s.relays);
   const androidUpdateRelease = useAppStore((s) => s.androidUpdateRelease);
   const androidUpdateChecking = useAppStore((s) => s.androidUpdateChecking);
-  const androidUpdateProgress = useAppStore((s) => s.androidUpdateProgress);
 
   const setSelfStatus = useAppStore((s) => s.setSelfStatus);
   const updateProfile = useAppStore((s) => s.updateProfile);
@@ -93,12 +96,12 @@ export function MobileProfileView({
   const updateNetworkSettings = useAppStore((s) => s.updateNetworkSettings);
   const setLogoutConfirmOpen = useAppStore((s) => s.setLogoutConfirmOpen);
   const checkForAndroidUpdates = useAppStore((s) => s.checkForAndroidUpdates);
-  const installAndroidUpdate = useAppStore((s) => s.installAndroidUpdate);
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [section, setSection] = useState<MobileProfileSection>(initialSection);
+  const [categoryMenuOpen, setCategoryMenuOpen] = useState(false);
   const [exportingBlackBox, setExportingBlackBox] = useState(false);
-  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
   const [nickname, setNickname] = useState(profile?.nickname ?? "");
   const [aboutText, setAboutText] = useState(profile?.about ?? "");
   const [avatarColor, setAvatarColor] = useState(
@@ -138,6 +141,10 @@ export function MobileProfileView({
   const [notifPermGranted, setNotifPermGranted] = useState(() =>
     isAndroidNotificationPermissionGranted()
   );
+
+  const visibleCategories = getVisibleSettingsCategories(true);
+  const flatMobileTabs = visibleCategories.flatMap((c) => c.items);
+  const activeTabMeta = findSettingsNavItem(section);
 
   useEffect(() => {
     if (!isNativeAndroid) return;
@@ -196,6 +203,12 @@ export function MobileProfileView({
     0,
     Math.min(100, Math.round(((micLevelDb + 75) / 65) * 100))
   );
+
+  const selectSection = (next: SettingsTabId) => {
+    if (next === "overlay") return;
+    setSection(next);
+    setCategoryMenuOpen(false);
+  };
 
   const handleCopyId = async () => {
     try {
@@ -303,16 +316,16 @@ export function MobileProfileView({
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-[#0d0f12]">
-      {/* Верхняя шапка с safe-area-top */}
+    <div className="flex min-h-0 flex-1 flex-col overflow-x-hidden bg-[#0d0f12]">
+      {/* Верхняя шапка с safe-area-top и адаптивной Discord-навигацией */}
       <header className="safe-area-top shrink-0 border-b border-white/[0.06] bg-[#14171c]">
-        <div className="flex items-center justify-between px-4 py-3">
+        <div className="flex items-center justify-between gap-2 px-4 py-3">
           <div className="flex min-w-0 items-center gap-3">
             <UserAvatar
               nickname={profile.nickname}
               avatarColor={profile.avatarColor}
               avatarUrl={profile.avatarUrl}
-              className="h-10 w-10 text-sm ring-2 ring-[#10b981]/60"
+              className="h-10 w-10 shrink-0 text-sm ring-2 ring-[#10b981]/60"
             />
             <div className="min-w-0">
               <div className="truncate text-sm font-semibold text-zinc-100">
@@ -333,39 +346,113 @@ export function MobileProfileView({
             </div>
           </div>
 
-          <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-1 font-mono text-[10px] text-zinc-400">
-            v{appVersion}
-          </span>
+          <button
+            type="button"
+            aria-expanded={categoryMenuOpen}
+            onClick={() => setCategoryMenuOpen((v) => !v)}
+            className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#0d0f12] px-2.5 text-[11px] font-medium text-zinc-300 active:bg-white/[0.06]"
+          >
+            <span>Разделы</span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 text-zinc-400 transition-transform duration-150 ${
+                categoryMenuOpen ? "rotate-180 text-zinc-100" : ""
+              }`}
+            />
+          </button>
         </div>
 
-        {/* Переключатель подразделов настроек */}
-        <div className="grid grid-cols-3 gap-1.5 px-3 pb-3">
-          {(
-            [
-              { id: "profile", label: "Профиль", icon: User },
-              { id: "audio", label: "Звук", icon: Mic },
-              { id: "network", label: "Сеть", icon: Globe },
-            ] as const
-          ).map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setSection(id)}
-              className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl text-xs font-medium transition ${
-                section === id
-                  ? "bg-[#3b82f6] text-white shadow"
-                  : "border border-white/[0.06] bg-[#0d0f12] text-zinc-400"
-              }`}
-            >
-              <Icon className="h-4 w-4" />
-              <span>{label}</span>
-            </button>
-          ))}
+        {/* Выпадающее меню с 4 категориями в стиле Discord */}
+        {categoryMenuOpen && (
+          <div className="max-h-72 space-y-2.5 overflow-y-auto border-t border-white/[0.06] bg-[#101318] px-3 py-3">
+            {visibleCategories.map((category, catIdx) => (
+              <div
+                key={category.id}
+                className={
+                  catIdx > 0 ? "border-t border-white/[0.05] pt-2.5" : ""
+                }
+              >
+                <div className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                  {category.title}
+                </div>
+                <div className="space-y-1">
+                  {category.items.map(({ id, label, icon: Icon }) => {
+                    const active = section === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => selectSection(id)}
+                        className={`flex min-h-[42px] w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium transition ${
+                          active
+                            ? "bg-[#3b82f6]/15 text-white ring-1 ring-[#3b82f6]/40"
+                            : "text-zinc-300 active:bg-white/[0.05]"
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-2.5">
+                          <Icon
+                            className={`h-4 w-4 shrink-0 ${
+                              active ? "text-[#3b82f6]" : "text-zinc-500"
+                            }`}
+                          />
+                          <span className="truncate">{label}</span>
+                        </span>
+                        {id === "about" && Boolean(androidUpdateRelease) && (
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-[#10b981]" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Горизонтальная прокручиваемая полоса вкладок сверху (контент занимает 100% ширины) */}
+        <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto px-3 pb-3 pt-0.5">
+          {flatMobileTabs.map(({ id, shortLabel, icon: Icon }) => {
+            const active = section === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => selectSection(id)}
+                className={`relative inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3.5 text-xs font-medium transition ${
+                  active
+                    ? "bg-[#3b82f6] text-white shadow"
+                    : "border border-white/[0.06] bg-[#0d0f12] text-zinc-400 active:bg-white/[0.06]"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0" />
+                <span>{shortLabel}</span>
+                {id === "about" && Boolean(androidUpdateRelease) && (
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-[#10b981]" />
+                )}
+              </button>
+            );
+          })}
         </div>
       </header>
 
-      {/* Контент выбранного подраздела */}
-      <div className="flex-1 space-y-4 overflow-y-auto p-4">
+      {/* Контент выбранного подраздела (100% ширины экрана, без обрезания) */}
+      <div className="min-w-0 flex-1 space-y-4 overflow-y-auto overflow-x-hidden p-4">
+        {activeTabMeta && (
+          <div className="flex items-center justify-between border-b border-white/[0.06] pb-2.5">
+            <div className="min-w-0">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                {activeTabMeta.category.title}
+              </div>
+              <h2 className="mt-0.5 truncate text-sm font-semibold text-zinc-100">
+                {activeTabMeta.item.label}
+              </h2>
+            </div>
+            <span className="shrink-0 rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 font-mono text-[10px] text-zinc-400">
+              v{appVersion}
+            </span>
+          </div>
+        )}
+
+        {/* 1. ПРОФИЛЬ И АККАУНТ */}
         {section === "profile" && (
           <>
             {/* Статус в сети */}
@@ -690,315 +777,12 @@ export function MobileProfileView({
                 }}
               />
             </div>
-
-            {/* Обновление приложения по воздуху (Android OTA APK) */}
-            <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
-                  <Download className="h-4 w-4 text-[#10b981]" />
-                  Обновление приложения
-                </div>
-                <span className="rounded-md border border-white/[0.08] bg-[#0d0f12] px-2 py-0.5 font-mono text-[10px] text-zinc-400">
-                  v{appVersion}
-                </span>
-              </div>
-
-              {androidUpdateRelease ? (
-                <div className="space-y-2.5">
-                  <div className="rounded-xl border border-[#10b981]/35 bg-[#10b981]/10 px-3 py-2 text-xs text-emerald-200">
-                    Доступна новая версия{" "}
-                    <span className="font-mono font-semibold">
-                      v{androidUpdateRelease.version}
-                    </span>
-                    {androidUpdateRelease.apkSizeBytes > 0 && (
-                      <span className="ml-1.5 text-[11px] text-emerald-300/80">
-                        ({formatBytes(androidUpdateRelease.apkSizeBytes)})
-                      </span>
-                    )}
-                  </div>
-
-                  {androidUpdateRelease.notes && (
-                    <div className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3 text-[11px] leading-relaxed text-zinc-300">
-                      {sanitizeReleaseNotes(androidUpdateRelease.notes).map(
-                        (line, idx) => {
-                          const isHeading =
-                            !line.startsWith("•") &&
-                            (line.endsWith(":") || /^(?:✨|🛠|⚡)/.test(line));
-                          return (
-                            <p
-                              key={idx}
-                              className={
-                                isHeading
-                                  ? `${idx > 0 ? "pt-1.5" : ""} font-semibold text-zinc-100`
-                                  : "text-zinc-300"
-                              }
-                            >
-                              {line}
-                            </p>
-                          );
-                        }
-                      )}
-                    </div>
-                  )}
-
-                  {androidUpdateProgress &&
-                    (androidUpdateProgress.phase === "downloading" ||
-                      androidUpdateProgress.phase === "installing") && (
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-[11px] text-zinc-300">
-                          <span>
-                            {androidUpdateProgress.phase === "installing"
-                              ? "Открытие установщика Android..."
-                              : "Загрузка обновления APK..."}
-                          </span>
-                          <span className="font-mono">
-                            {androidUpdateProgress.percent}%
-                          </span>
-                        </div>
-                        <div className="h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
-                          <div
-                            className="h-full bg-[#10b981] transition-all duration-150"
-                            style={{ width: `${androidUpdateProgress.percent}%` }}
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                  {androidUpdateProgress?.error && (
-                    <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-200">
-                      {androidUpdateProgress.error}
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    disabled={
-                      androidUpdateProgress?.phase === "downloading" ||
-                      androidUpdateProgress?.phase === "installing"
-                    }
-                    onClick={() => setWhatsNewOpen(true)}
-                    className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#10b981] text-xs font-semibold text-[#051811] transition active:bg-emerald-400 disabled:opacity-55"
-                  >
-                    {androidUpdateProgress?.phase === "downloading" ? (
-                      <>
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                        Загрузка {androidUpdateProgress.percent}%
-                      </>
-                    ) : androidUpdateProgress?.phase === "installing" ? (
-                      <>
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                        Открытие установщика...
-                      </>
-                    ) : (
-                      <>
-                        <Download className="h-4 w-4" />
-                        Обновить до v{androidUpdateRelease.version}
-                      </>
-                    )}
-                  </button>
-                </div>
-              ) : (
-                <p className="text-[11px] text-zinc-500">
-                  Проверка релизов GitHub запускается автоматически при старте.
-                  Все настройки и ключи сохраняются при обновлении.
-                </p>
-              )}
-
-              <button
-                type="button"
-                disabled={androidUpdateChecking}
-                onClick={() => {
-                  void checkForAndroidUpdates(false).then((found) => {
-                    if (found) setWhatsNewOpen(true);
-                  });
-                }}
-                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/[0.08] bg-[#0d0f12] text-xs font-medium text-zinc-200 active:bg-white/[0.06] disabled:opacity-50"
-              >
-                {androidUpdateChecking ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Проверка обновлений...
-                  </>
-                ) : (
-                  <>
-                    <RefreshCw className="h-4 w-4 text-[#3b82f6]" />
-                    Проверить обновления
-                  </>
-                )}
-              </button>
-
-              {androidUpdateRelease && (
-                <WhatsNewModal
-                  open={whatsNewOpen}
-                  currentVersion={appVersion}
-                  targetVersion={androidUpdateRelease.version}
-                  notes={androidUpdateRelease.notes}
-                  sizeBytes={androidUpdateRelease.apkSizeBytes}
-                  phase={
-                    androidUpdateProgress?.phase === "downloading"
-                      ? "downloading"
-                      : androidUpdateProgress?.phase === "installing"
-                        ? "installing"
-                        : androidUpdateProgress?.phase === "error" ||
-                            androidUpdateProgress?.phase === "permission_required"
-                          ? "error"
-                          : "idle"
-                  }
-                  progressPercent={androidUpdateProgress?.percent ?? 0}
-                  downloadedBytes={androidUpdateProgress?.downloadedBytes ?? 0}
-                  totalBytes={
-                    androidUpdateProgress?.totalBytes ||
-                    androidUpdateRelease.apkSizeBytes
-                  }
-                  error={androidUpdateProgress?.error ?? null}
-                  onInstallNow={installAndroidUpdate}
-                  onClose={() => setWhatsNewOpen(false)}
-                />
-              )}
-            </div>
-
-            {/* Фоновая работа и энергосбережение Android */}
-            {isNativeAndroid && (
-              <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
-                    <BatteryCharging className="h-4 w-4 text-[#10b981]" />
-                    Фоновая работа на Android
-                  </div>
-                  <span
-                    className={`rounded-md border px-2 py-0.5 text-[10px] font-medium ${
-                      batteryOptIgnored
-                        ? "border-[#10b981]/35 bg-[#10b981]/10 text-emerald-300"
-                        : "border-amber-500/35 bg-amber-500/10 text-amber-200"
-                    }`}
-                  >
-                    {batteryOptIgnored ? "Без ограничений" : "Экономия батареи"}
-                  </span>
-                </div>
-                <p className="text-[11px] leading-relaxed text-zinc-500">
-                  Постоянная служба удерживает 6 релеев Nostr и голосовой звонок
-                  в свёрнутом режиме. Отключите экономию батареи для Andromeda,
-                  чтобы система не усыпляла связь при блокировке экрана.
-                </p>
-
-                <div className="grid grid-cols-1 gap-2">
-                  {!batteryOptIgnored && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        requestAndroidIgnoreBatteryOptimizations();
-                        pushToast(
-                          "Разрешите фоновую работу без ограничений в системном окне",
-                          "info"
-                        );
-                      }}
-                      className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 text-xs font-semibold text-amber-200 active:bg-amber-500/25"
-                    >
-                      <BatteryCharging className="h-4 w-4" />
-                      Отключить экономию батареи
-                    </button>
-                  )}
-
-                  {!notifPermGranted && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        requestAndroidNotificationPermission();
-                      }}
-                      className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#3b82f6]/40 bg-[#3b82f6]/15 text-xs font-semibold text-blue-200 active:bg-[#3b82f6]/25"
-                    >
-                      <Bell className="h-4 w-4" />
-                      Разрешить уведомления в шторке
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Автономная диагностика «Чёрный ящик» на Android */}
-            <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
-              <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
-                <FileArchive className="h-4 w-4 text-[#3b82f6]" />
-                Диагностика («Чёрный ящик»)
-              </div>
-              <p className="text-[11px] leading-relaxed text-zinc-500">
-                Сохраняет логи звонков, WebRTC ICE и железа в ZIP без приватных
-                ключей и переписки для быстрой отправки.
-              </p>
-              <div className="grid grid-cols-1 gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const summary = blackBox.buildAiDiagnosticLog();
-                    void navigator.clipboard
-                      .writeText(summary)
-                      .then(() =>
-                        pushToast(
-                          "Лог для ИИ скопирован в буфер обмена",
-                          "success"
-                        )
-                      )
-                      .catch(() =>
-                        pushToast(
-                          "Не удалось скопировать лог в буфер обмена",
-                          "error"
-                        )
-                      );
-                  }}
-                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 text-xs font-semibold text-emerald-200 active:bg-[#10b981]/25"
-                >
-                  <Copy className="h-4 w-4" />
-                  Скопировать лог для ИИ
-                </button>
-
-                <button
-                  type="button"
-                  disabled={exportingBlackBox}
-                  onClick={() => {
-                    setExportingBlackBox(true);
-                    blackBox.flushPendingForExport();
-                    void exportBlackBoxZip("android")
-                      .then((zipPath) => {
-                        const shared = shareAndroidDiagnosticFile(zipPath);
-                        pushToast(
-                          shared
-                            ? "Архив чёрного ящика готов к отправке"
-                            : `Чёрный ящик сохранён: ${zipPath}`,
-                          "success"
-                        );
-                      })
-                      .catch((err) => {
-                        pushToast(
-                          err instanceof Error
-                            ? err.message
-                            : "Не удалось собрать чёрный ящик",
-                          "error"
-                        );
-                      })
-                      .finally(() => setExportingBlackBox(false));
-                  }}
-                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#3b82f6]/35 bg-[#3b82f6]/15 text-xs font-semibold text-blue-200 active:bg-[#3b82f6]/25 disabled:opacity-50"
-                >
-                  {exportingBlackBox ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      Сборка архива...
-                    </>
-                  ) : (
-                    <>
-                      <FileArchive className="h-4 w-4" />
-                      Выгрузить чёрный ящик (.zip)
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
           </>
         )}
 
+        {/* 2. ЗВУК И ГОЛОС */}
         {section === "audio" && (
           <>
-            {/* Микрофон */}
             <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
               <div className="flex items-center justify-between">
                 <label className="text-xs font-semibold text-zinc-200">
@@ -1031,7 +815,6 @@ export function MobileProfileView({
               </select>
             </div>
 
-            {/* Звуки интерфейса */}
             <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
               <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
                 <Bell className="h-4 w-4 text-[#3b82f6]" />
@@ -1105,7 +888,6 @@ export function MobileProfileView({
               </div>
             </div>
 
-            {/* Битрейт голоса Opus */}
             <div className="space-y-2.5 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
               <div className="text-xs font-semibold text-zinc-200">
                 Битрейт голоса (Opus, 48 kHz, FEC)
@@ -1130,35 +912,34 @@ export function MobileProfileView({
               </div>
             </div>
 
-            {/* DSP */}
             <div className="space-y-2 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
               <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
                 Обработка голоса (DSP)
               </div>
-                {(
-                  [
-                    {
-                      key: "noiseSuppression",
-                      label: "Нейросетевое шумоподавление (RNNoise AI)",
-                      restart: false,
-                    },
-                    {
-                      key: "echoCancellation",
-                      label: "Эхоподавление (AEC)",
-                      restart: true,
-                    },
-                    {
-                      key: "autoGainControl",
-                      label: "Авторегулировка усиления (AGC)",
-                      restart: true,
-                    },
-                    {
-                      key: "noiseGateEnabled",
-                      label: "Студийный DSP (Noise Gate + Компрессор + 80 Hz)",
-                      restart: false,
-                    },
-                  ] as const
-                ).map((item) => (
+              {(
+                [
+                  {
+                    key: "noiseSuppression",
+                    label: "Нейросетевое шумоподавление (RNNoise AI)",
+                    restart: false,
+                  },
+                  {
+                    key: "echoCancellation",
+                    label: "Эхоподавление (AEC)",
+                    restart: true,
+                  },
+                  {
+                    key: "autoGainControl",
+                    label: "Авторегулировка усиления (AGC)",
+                    restart: true,
+                  },
+                  {
+                    key: "noiseGateEnabled",
+                    label: "Студийный DSP (Noise Gate + Компрессор + 80 Hz)",
+                    restart: false,
+                  },
+                ] as const
+              ).map((item) => (
                 <label
                   key={item.key}
                   className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 text-xs text-zinc-200"
@@ -1213,9 +994,17 @@ export function MobileProfileView({
           </>
         )}
 
+        {/* 3. ВИДЕО И ЭКРАН */}
+        {section === "video" && (
+          <VideoScreenSettingsTab
+            hideDesktopOnly
+            cardSurfaceClass="rounded-2xl border border-white/[0.06] bg-[#14171c] p-4"
+          />
+        )}
+
+        {/* 4. СЕТЬ И РЕЛЕИ */}
         {section === "network" && (
           <>
-            {/* Компактная карточка состояния сети */}
             <NetworkStatusSummary
               relays={relays}
               turnEnabled={turnEnabled}
@@ -1223,7 +1012,6 @@ export function MobileProfileView({
               compactMobile
             />
 
-            {/* Сворачиваемый спойлер расширенных настроек сети (по умолчанию закрыт) */}
             <div className="overflow-hidden rounded-2xl border border-white/[0.06] bg-[#14171c]">
               <button
                 type="button"
@@ -1236,7 +1024,7 @@ export function MobileProfileView({
                     Расширенные настройки сети
                   </div>
                   <div className="mt-0.5 text-[11px] text-zinc-500">
-                    Релеи Nostr, резервный TURN и режим 4G/5G / Starlink
+                    Релеи Nostr, серверы TURN/STUN и режим 4G/5G / Starlink
                   </div>
                 </div>
                 <ChevronDown
@@ -1248,7 +1036,6 @@ export function MobileProfileView({
 
               {advancedNetworkOpen && (
                 <div className="space-y-4 border-t border-white/[0.06] p-4">
-                  {/* Бессерверный сигналинг Nostr */}
                   <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="text-xs font-semibold text-zinc-200">
@@ -1299,11 +1086,10 @@ export function MobileProfileView({
                     />
                   </div>
 
-                  {/* Резервный TURN */}
                   <div className="space-y-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
                     <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
                       <Shield className="h-4 w-4 text-[#3b82f6]" />
-                      Резервный TURN-сервер (Мобильный интернет / CGNAT)
+                      Серверы TURN / STUN (Мобильный интернет / CGNAT)
                     </div>
                     <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 text-xs text-zinc-200">
                       <span>Включить резервный TURN (Metered)</span>
@@ -1374,6 +1160,216 @@ export function MobileProfileView({
             </div>
           </>
         )}
+
+        {/* 5. СИСТЕМА И ДИАГНОСТИКА */}
+        {section === "system" && (
+          <>
+            {isNativeAndroid && (
+              <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                    <BatteryCharging className="h-4 w-4 text-[#10b981]" />
+                    Фоновая работа на Android
+                  </div>
+                  <span
+                    className={`rounded-md border px-2 py-0.5 text-[10px] font-medium ${
+                      batteryOptIgnored
+                        ? "border-[#10b981]/35 bg-[#10b981]/10 text-emerald-300"
+                        : "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                    }`}
+                  >
+                    {batteryOptIgnored ? "Без ограничений" : "Экономия батареи"}
+                  </span>
+                </div>
+                <p className="text-[11px] leading-relaxed text-zinc-500">
+                  Постоянная служба удерживает 6 релеев Nostr и голосовой звонок
+                  в свёрнутом режиме. Отключите экономию батареи для Andromeda,
+                  чтобы система не усыпляла связь при блокировке экрана.
+                </p>
+
+                <div className="grid grid-cols-1 gap-2">
+                  {!batteryOptIgnored && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        requestAndroidIgnoreBatteryOptimizations();
+                        pushToast(
+                          "Разрешите фоновую работу без ограничений в системном окне",
+                          "info"
+                        );
+                      }}
+                      className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 text-xs font-semibold text-amber-200 active:bg-amber-500/25"
+                    >
+                      <BatteryCharging className="h-4 w-4" />
+                      Отключить экономию батареи
+                    </button>
+                  )}
+
+                  {!notifPermGranted && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        requestAndroidNotificationPermission();
+                      }}
+                      className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#3b82f6]/40 bg-[#3b82f6]/15 text-xs font-semibold text-blue-200 active:bg-[#3b82f6]/25"
+                    >
+                      <Bell className="h-4 w-4" />
+                      Разрешить уведомления в шторке
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Автономная диагностика «Чёрный ящик» на Android */}
+            <div className="space-y-3 rounded-2xl border border-white/[0.06] bg-[#14171c] p-4">
+              <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                <FileArchive className="h-4 w-4 text-[#3b82f6]" />
+                Диагностика («Чёрный ящик»)
+              </div>
+              <p className="text-[11px] leading-relaxed text-zinc-500">
+                Сохраняет логи звонков, WebRTC ICE, нативной службы и устройства
+                в ZIP без приватных ключей и переписки для быстрой отправки.
+              </p>
+              <div className="grid grid-cols-1 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const summary = blackBox.buildAiDiagnosticLog();
+                    void navigator.clipboard
+                      .writeText(summary)
+                      .then(() =>
+                        pushToast(
+                          "Лог для ИИ скопирован в буфер обмена",
+                          "success"
+                        )
+                      )
+                      .catch(() =>
+                        pushToast(
+                          "Не удалось скопировать лог в буфер обмена",
+                          "error"
+                        )
+                      );
+                  }}
+                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 text-xs font-semibold text-emerald-200 active:bg-[#10b981]/25"
+                >
+                  <Copy className="h-4 w-4" />
+                  Скопировать лог для ИИ
+                </button>
+
+                <button
+                  type="button"
+                  disabled={exportingBlackBox}
+                  onClick={() => {
+                    setExportingBlackBox(true);
+                    blackBox.flushPendingForExport();
+                    void exportBlackBoxZip("android")
+                      .then((zipPath) => {
+                        const shared = shareAndroidDiagnosticFile(zipPath);
+                        pushToast(
+                          shared
+                            ? "Архив чёрного ящика готов к отправке"
+                            : `Чёрный ящик сохранён: ${zipPath}`,
+                          "success"
+                        );
+                      })
+                      .catch((err) => {
+                        pushToast(
+                          err instanceof Error
+                            ? err.message
+                            : "Не удалось собрать чёрный ящик",
+                          "error"
+                        );
+                      })
+                      .finally(() => setExportingBlackBox(false));
+                  }}
+                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#3b82f6]/35 bg-[#3b82f6]/15 text-xs font-semibold text-blue-200 active:bg-[#3b82f6]/25 disabled:opacity-50"
+                >
+                  {exportingBlackBox ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Сборка архива...
+                    </>
+                  ) : (
+                    <>
+                      <FileArchive className="h-4 w-4" />
+                      Выгрузить чёрный ящик (.zip)
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* 6. О ПРИЛОЖЕНИИ */}
+        {section === "about" && (
+          <AboutAppTab cardSurfaceClass="rounded-2xl border border-white/[0.06] bg-[#14171c] p-4" />
+        )}
+      </div>
+
+      {/* Нижняя компактная статус-панель обновлений в настройках Android */}
+      <div className="shrink-0 border-t border-white/[0.06] bg-[#101318] px-3.5 py-2.5">
+        <div className="flex items-center justify-between gap-2.5">
+          <div className="flex min-w-0 items-center gap-2">
+            {androidUpdateChecking ? (
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#3b82f6]" />
+            ) : androidUpdateRelease ? (
+              <ArrowDownToLine className="h-4 w-4 shrink-0 text-[#10b981]" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+            )}
+            <div className="min-w-0">
+              <div className="truncate text-xs font-medium text-zinc-200">
+                {androidUpdateRelease
+                  ? `Доступна v${androidUpdateRelease.version}`
+                  : `Andromeda v${appVersion}`}
+              </div>
+              <div
+                className={`truncate text-[10px] ${
+                  androidUpdateRelease ? "text-[#10b981]" : "text-zinc-500"
+                }`}
+              >
+                {androidUpdateChecking
+                  ? "Проверка обновлений..."
+                  : androidUpdateRelease
+                    ? "Нажмите, чтобы посмотреть изменения и скачать"
+                    : "Мгновенная доставка обновлений активна"}
+              </div>
+            </div>
+          </div>
+
+          {androidUpdateRelease ? (
+            <button
+              type="button"
+              onClick={() => setUpdateModalOpen(true)}
+              className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl bg-[#10b981] px-3 text-xs font-semibold text-[#051811] active:bg-emerald-400"
+            >
+              <ArrowDownToLine className="h-3.5 w-3.5" />
+              Обновить
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={androidUpdateChecking}
+              onClick={() => {
+                void checkForAndroidUpdates(false, { autoOpenModal: true }).then(
+                  (found) => {
+                    if (found) setUpdateModalOpen(true);
+                  }
+                );
+              }}
+              className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-medium text-zinc-200 active:bg-white/[0.08] disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${
+                  androidUpdateChecking ? "animate-spin" : ""
+                }`}
+              />
+              Проверить
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

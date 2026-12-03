@@ -170,19 +170,35 @@ export interface SettingsUiSlice {
   androidUpdateChecking: boolean;
   androidUpdateProgress: AndroidUpdateProgressPayload | null;
 
+  updateModalOpen: boolean;
+  dismissedUpdateModalVersion: string | null;
+
   updateNetworkSettings: (patch: Partial<NetworkSettings>) => void;
   updateOverlaySettings: (patch: Partial<OverlaySettings>) => void;
   triggerOverlayTest: () => void;
   setSettingsOpen: (open: boolean) => void;
   setLogoutConfirmOpen: (open: boolean) => void;
   setInviteModalOpen: (open: boolean) => void;
+  setUpdateModalOpen: (open: boolean) => void;
+  dismissUpdateModal: () => void;
   pushToast: (text: string, tone?: ToastNotice["tone"]) => void;
   dismissToast: (id: string) => void;
 
-  checkForUpdates: (silent?: boolean) => Promise<boolean>;
+  checkForUpdates: (
+    silent?: boolean,
+    options?: { autoOpenModal?: boolean }
+  ) => Promise<boolean>;
   installAvailableUpdate: () => Promise<void>;
-  checkForAndroidUpdates: (silent?: boolean) => Promise<boolean>;
+  checkForAndroidUpdates: (
+    silent?: boolean,
+    options?: { autoOpenModal?: boolean }
+  ) => Promise<boolean>;
   installAndroidUpdate: () => void;
+  handleRealtimeUpdateAvailable: (payload: {
+    version: string;
+    notes?: string | null;
+    source: "websocket" | "backend_poller" | "android_poller";
+  }) => Promise<void>;
 }
 
 export type AppStoreState = AuthProfileSlice &

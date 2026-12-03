@@ -309,15 +309,18 @@ jobs:
             {
               heading: "✨ Что нового",
               items: [
-                "В поле ввода чата на компьютере добавлено контекстное меню по правой кнопке мыши: «Вставить», «Копировать», «Вырезать» и «Выделить всё».",
-                "Пункт «Вставить» поддерживает и текст (вставляется точно в позицию курсора), и изображения или скриншоты из буфера обмена — картинка сразу прикрепляется к сообщению. При пустом буфере пункт аккуратно становится неактивным.",
+                "Окно настроек полностью обновлено в удобном стиле с разделением на 4 понятные категории: настройки пользователя, настройки приложения, система и сеть, а также информация.",
+                "Добавлена отдельная вкладка «Видео и экран» со всеми параметрами демонстрации экрана, выбора разрешения, частоты кадров, ускорения видеокартой, громкости трансляций и проверки камеры.",
+                "Появилась вкладка «О приложении» с актуальной версией клиента, подробными сведениями о системе, быстрой ссылкой на страницу проекта, кнопкой копирования характеристик и проверкой обновлений.",
+                "Включена мгновенная доставка уведомлений о новых версиях: как только выходит свежее обновление, на компьютере и смартфоне сразу появляется окно со списком изменений и кнопкой установки без перезапуска приложения.",
               ],
             },
             {
               heading: "⚡ Улучшено",
               items: [
-                "Встроенная диагностика на компьютерах и смартфонах теперь строго изолирована по текущей версии приложения: при обычном перезапуске история диагностики сохраняется, а после обновления старые записи автоматически очищаются.",
-                "При выгрузке диагностического архива и копировании краткого отчёта дополнительно отбираются только события актуальной версии, с полным сохранением защиты личных данных и переписок.",
+                "Экран настроек на телефонах полностью адаптирован под узкие экраны: переключение разделов вынесено в удобную верхнюю прокручиваемую ленту и меню категорий, благодаря чему сами настройки занимают всю ширину экрана без обрезания.",
+                "Проверка новых версий теперь всегда обращается за свежими данными без задержек на устаревший кэш, поэтому вышедшие обновления находятся сразу после публикации.",
+                "Индикатор запущенной игры перенесён в раздел игрового оверлея, а управление памятью и диагностика объединены в отдельном разделе системы.",
               ],
             },
           ];
@@ -417,3 +420,85 @@ jobs:
             echo "Release verification failed!" >&2
             exit 1
           fi
+
+      - name: Broadcast instant app:update_available push to Nostr relays
+        continue-on-error: true
+        shell: bash
+        env:
+          VERSION: ${{ steps.prep.outputs.version }}
+          TAG: ${{ steps.prep.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/andromeda-push
+          cd /tmp/andromeda-push
+          npm init -y > /dev/null 2>&1
+          npm install --no-save --no-audit --no-fund nostr-tools@2.26.1 > /dev/null 2>&1
+          node <<'NODE'
+          const { generateSecretKey, finalizeEvent } = require("nostr-tools/pure");
+          const relays = [
+            "wss://nostr.mom",
+            "wss://nos.lol",
+            "wss://relay.angor.io",
+            "wss://relay.nostr.net",
+            "wss://nostr.bitcoiner.social",
+            "wss://offchain.pub",
+          ];
+          const version = String(process.env.VERSION || "").trim();
+          const tag = String(process.env.TAG || `v${version}`).trim();
+          const payload = {
+            event: "app:update_available",
+            version,
+            tag,
+            pubDate: new Date().toISOString(),
+          };
+          const sk = generateSecretKey();
+          const ev = finalizeEvent(
+            {
+              kind: 24242,
+              created_at: Math.floor(Date.now() / 1000),
+              tags: [
+                ["t", "andromeda-app-update"],
+                ["event", "app:update_available"],
+                ["v", version],
+              ],
+              content: JSON.stringify(payload),
+            },
+            sk
+          );
+          const wire = JSON.stringify(["EVENT", ev]);
+
+          function publishToRelay(url) {
+            return new Promise((resolve) => {
+              let done = false;
+              const finish = (ok, detail) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                try { ws.close(); } catch {}
+                resolve({ url, ok, detail });
+              };
+              const timer = setTimeout(() => finish(false, "timeout"), 6000);
+              let ws;
+              try {
+                ws = new WebSocket(url);
+              } catch (err) {
+                finish(false, String(err));
+                return;
+              }
+              ws.addEventListener("open", () => {
+                try {
+                  ws.send(wire);
+                  setTimeout(() => finish(true, "sent"), 900);
+                } catch (err) {
+                  finish(false, String(err));
+                }
+              });
+              ws.addEventListener("error", () => finish(false, "ws_error"));
+            });
+          }
+
+          Promise.all(relays.map(publishToRelay)).then((results) => {
+            const okCount = results.filter((r) => r.ok).length;
+            console.log(`Broadcasted app:update_available (${tag}) to ${okCount}/${relays.length} relays`, results);
+          });
+          NODE

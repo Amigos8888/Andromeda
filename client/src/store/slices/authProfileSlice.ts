@@ -20,6 +20,7 @@ import {
   isTauriRuntime,
   loadPersistentAppConfig,
   loadPersistentAvatar,
+  onAppUpdateAvailable,
   onGameActivityChanged,
   onGameOverlayReady,
   onIncomingCallAction,
@@ -585,6 +586,14 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       handleIncomingHistorySync(syncEvent, get, set);
     });
 
+    nostrSignaling.onAppUpdateAvailable((payload) => {
+      void get().handleRealtimeUpdateAvailable({
+        version: payload.version,
+        notes: payload.notes,
+        source: "websocket",
+      });
+    });
+
     const onBeforeUnload = () => {
       const st = get();
       flushPresenceLastSeenCache();
@@ -794,6 +803,14 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       void onGameActivityChanged(({ game }) => {
         set({ selfCurrentGame: game });
         nostrSignaling.setCurrentGame(get().showGameActivity ? game : null);
+      });
+
+      void onAppUpdateAvailable((payload) => {
+        void get().handleRealtimeUpdateAvailable({
+          version: payload.version,
+          notes: payload.notes,
+          source: payload.source ?? "backend_poller",
+        });
       });
     }
 

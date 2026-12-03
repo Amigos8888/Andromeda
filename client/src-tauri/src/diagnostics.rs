@@ -302,7 +302,7 @@ mod win_hw {
     }
 
     pub fn query_os_version() -> String {
-        let product = read_hklm_string(
+        let mut product = read_hklm_string(
             r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
             "ProductName",
         )
@@ -315,6 +315,13 @@ mod win_hw {
             r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
             "CurrentBuildNumber",
         );
+
+        // Windows 11 сохраняет "Windows 10" в ProductName реестра при сборке >= 22000
+        if let Some(ref b) = build {
+            if b.parse::<u32>().unwrap_or(0) >= 22_000 && product.contains("Windows 10") {
+                product = product.replacen("Windows 10", "Windows 11", 1);
+            }
+        }
 
         let mut parts = vec![product];
         if let Some(dv) = display_ver {

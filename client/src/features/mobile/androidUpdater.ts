@@ -1,13 +1,15 @@
-import { fetchReleaseNotesForVersion } from "../../services/updaterService";
+import {
+  fetchJsonNoCache,
+  fetchReleaseNotesForVersion,
+  GITHUB_RELEASES_API_BASE,
+  UNIFIED_OTA_MANIFEST_URL,
+} from "../../services/updaterService";
 import {
   openAndroidExternalUrl,
   type AndroidUpdateProgressPayload,
 } from "./androidBridge";
 
-const UNIFIED_OTA_MANIFEST_URL =
-  "https://github.com/Amigos8888/Andromeda/releases/latest/download/latest.json";
-const GITHUB_LATEST_RELEASE_API =
-  "https://api.github.com/repos/Amigos8888/Andromeda/releases/latest";
+const GITHUB_LATEST_RELEASE_API = `${GITHUB_RELEASES_API_BASE}/latest`;
 
 export interface AndroidReleaseInfo {
   version: string;
@@ -67,17 +69,15 @@ async function checkViaUnifiedManifest(
   signal: AbortSignal
 ): Promise<{ checked: boolean; release: AndroidReleaseInfo | null }> {
   try {
-    const res = await fetch(`${UNIFIED_OTA_MANIFEST_URL}?t=${Date.now()}`, {
-      cache: "no-store",
-      headers: {
-        Accept: "application/json",
-      },
-      signal,
-    });
-    if (!res.ok) {
+    const res = await fetchJsonNoCache<UnifiedOtaManifest>(
+      UNIFIED_OTA_MANIFEST_URL,
+      "application/json",
+      signal
+    );
+    if (!res.ok || !res.data) {
       return { checked: false, release: null };
     }
-    const manifest = (await res.json()) as UnifiedOtaManifest;
+    const manifest = res.data;
     const androidEntry = manifest.platforms?.["android-aarch64"];
     const rawVersion = (androidEntry?.version || manifest.version || "")
       .trim()
@@ -122,17 +122,15 @@ async function checkViaGitHubApiFallback(
   currentVersion: string,
   signal: AbortSignal
 ): Promise<AndroidReleaseInfo | null> {
-  const res = await fetch(GITHUB_LATEST_RELEASE_API, {
-    cache: "no-store",
-    headers: {
-      Accept: "application/vnd.github+json",
-    },
-    signal,
-  });
-  if (!res.ok) {
+  const res = await fetchJsonNoCache<GitHubReleaseResponse>(
+    GITHUB_LATEST_RELEASE_API,
+    "application/vnd.github+json",
+    signal
+  );
+  if (!res.ok || !res.data) {
     throw new Error(`GitHub API HTTP ${res.status}`);
   }
-  const data = (await res.json()) as GitHubReleaseResponse;
+  const data = res.data;
   const latestVersion = (data.tag_name ?? "").trim().replace(/^v/i, "");
   if (!latestVersion || !isNewerVersion(latestVersion, currentVersion)) {
     return null;
