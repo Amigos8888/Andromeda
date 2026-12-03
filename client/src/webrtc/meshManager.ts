@@ -543,7 +543,11 @@ export class WebRtcMeshManager {
 
     for (const peer of this.callPeers.values()) {
       if (peer.voiceSender) {
-        await peer.voiceSender.replaceTrack(newTrack).catch(() => {});
+        await peer.voiceSender.replaceTrack(newTrack).catch((err) => {
+          blackBox.logUiActionError("webrtc_replace_voice_track", err, {
+            peerId: peer.peerId,
+          });
+        });
       } else if (newTrack) {
         peer.voiceSender = peer.pc.addTrack(newTrack, stream);
       }
@@ -718,7 +722,11 @@ export class WebRtcMeshManager {
           rampStage: this.getCurrentScreenRampStage(),
           isRelay: peer.lastKnownCandidateType === "relay",
           protectResolutionFloor: peer.screenResolutionFloorProtected,
-        }).catch(() => {});
+        }).catch((err) => {
+          blackBox.logUiActionError("webrtc_apply_screen_params", err, {
+            peerId: peer.peerId,
+          });
+        });
       }
     }
   }
@@ -910,7 +918,6 @@ export class WebRtcMeshManager {
     const messageId = crypto.randomUUID();
     const fileId = crypto.randomUUID();
     const timestamp = Date.now();
-    const localPreviewUrl = URL.createObjectURL(file);
 
     const sessions: P2PDataChannelSession[] = [];
     if (channelKey === "call") {
@@ -930,6 +937,8 @@ export class WebRtcMeshManager {
           : "P2P-канал с другом не установлен (друг должен быть в сети)"
       );
     }
+
+    const localPreviewUrl = URL.createObjectURL(file);
 
     const message: ChatMessage = {
       id: messageId,
@@ -1259,6 +1268,21 @@ export class WebRtcMeshManager {
     };
   }
 
+  public closeDmPeersForUser(peerId: string): void {
+    const targetKey = peerKey(peerId);
+    let closedAny = false;
+    for (const [mapKey, dm] of Array.from(this.dmPeers.entries())) {
+      if (peerKey(dm.peerId) === targetKey) {
+        this.teardownPeer(dm);
+        this.dmPeers.delete(mapKey);
+        closedAny = true;
+      }
+    }
+    if (!closedAny) return;
+    this.callbacks?.onDmReadyChange(peerId, false);
+    this.callbacks?.onDmStateChange?.(peerId, "idle");
+  }
+
   public destroy(): void {
     this.leaveCallRoom();
     for (const dm of this.dmPeers.values()) {
@@ -1386,7 +1410,11 @@ export class WebRtcMeshManager {
     task: () => Promise<void>
   ): Promise<void> {
     const run = peer.signalingChain
-      .catch(() => {})
+      .catch((err) => {
+        blackBox.logUiActionError("webrtc_signaling_chain", err, {
+          peerId: peer.peerId,
+        });
+      })
       .then(async () => {
         if (peer.pc.signalingState === "closed") return;
         await task();
@@ -1419,7 +1447,11 @@ export class WebRtcMeshManager {
               !t.sender.track
           );
         if (existingAudioTransceiver) {
-          void existingAudioTransceiver.sender.replaceTrack(micTrack).catch(() => {});
+          void existingAudioTransceiver.sender.replaceTrack(micTrack).catch((err) => {
+            blackBox.logUiActionError("webrtc_attach_existing_audio_track", err, {
+              peerId: peer.peerId,
+            });
+          });
           existingAudioTransceiver.direction = "sendrecv";
           peer.voiceSender = existingAudioTransceiver.sender;
         } else {
@@ -1450,8 +1482,10 @@ export class WebRtcMeshManager {
       if (!hasAudioTransceiver) {
         try {
           peer.pc.addTransceiver("audio", { direction: "recvonly" });
-        } catch {
-          // Игнорируем
+        } catch (err) {
+          blackBox.logUiActionError("webrtc_add_recvonly_audio_transceiver", err, {
+            peerId: peer.peerId,
+          });
         }
       }
     }

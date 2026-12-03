@@ -1,3 +1,4 @@
+import { blackBox } from "../features/diagnostics/blackBox";
 import type { ChatMessage } from "../types/app";
 
 export const FILE_CHUNK_SIZE = 16_384; // 16 КБ — безопасно для всех SCTP-стеков WebRTC
@@ -166,7 +167,10 @@ export class P2PDataChannelSession {
     try {
       this.channel.send(JSON.stringify(packet));
       return true;
-    } catch {
+    } catch (err) {
+      blackBox.logUiActionError("p2p_datachannel_send_control", err, {
+        kind: packet.kind,
+      });
       return false;
     }
   }
@@ -302,7 +306,8 @@ export class P2PDataChannelSession {
     let packet: DataChannelControlPacket;
     try {
       packet = JSON.parse(raw) as DataChannelControlPacket;
-    } catch {
+    } catch (err) {
+      blackBox.logUiActionError("p2p_datachannel_parse_control", err);
       return;
     }
 

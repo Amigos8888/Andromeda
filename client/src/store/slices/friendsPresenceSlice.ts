@@ -1,3 +1,4 @@
+import { blackBox } from "../../features/diagnostics/blackBox";
 import { nostrSignaling } from "../../services/nostrSignaling";
 import type { FriendEntry } from "../../types/app";
 import type {
@@ -6,6 +7,7 @@ import type {
   IncomingStatusBeacon,
 } from "../../types/signaling";
 import { soundFX } from "../../utils/sounds";
+import { meshManager } from "../../webrtc/meshManager";
 import { scheduleDmPrewarm } from "./chatHistorySlice";
 import {
   initialNetwork,
@@ -23,10 +25,27 @@ import type {
   StoreSet,
 } from "./types";
 
-const PRESENCE_STALE_MS = 48_000;
-const OPTIMISTIC_ONLINE_WINDOW_MS = 30_000;
+const PRESENCE_STALE_MS = 110_000;
+const OPTIMISTIC_ONLINE_WINDOW_MS = 90_000;
 const PRESENCE_PONG_DEDUP_MS = 1_500;
 const PRESENCE_SWEEP_INTERVAL_MS = 5_000;
+const DEFAULT_RESUME_GRACE_MS = 15_000;
+
+let presenceResumeGraceUntil = 0;
+let ownRelaysDisconnectedSince: number | null = null;
+
+/**
+ * Продлевает защитное окно после восстановления сети/выхода из трея или фона,
+ * чтобы статусы друзей не сбрасывались в офлайн до прихода `presence_pong`.
+ */
+export function markPresenceResumeGrace(
+  durationMs = DEFAULT_RESUME_GRACE_MS
+): void {
+  presenceResumeGraceUntil = Math.max(
+    presenceResumeGraceUntil,
+    Date.now() + Math.max(3_000, durationMs)
+  );
+}
 
 const presenceLastSeenCache: Record<string, number> = (() => {
   const raw = readStorage<Record<string, unknown>>(
@@ -154,6 +173,25 @@ export function sendPresencePongIfNeeded(
 export function runPresenceStalenessSweep(get: StoreGet, set: StoreSet): void {
   const st = get();
   const now = Date.now();
+
+  // В защитном окне после возврата из трея/сна/разрыва сети ждём свежих `presence_pong`
+  if (now < presenceResumeGraceUntil) {
+    return;
+  }
+
+  // Если локальные Nostr-релеи сейчас недоступны — не сбрасываем друзей в офлайн
+  // из-за собственного кратковременного разрыва сети (до истечения PRESENCE_STALE_MS).
+  if (nostrSignaling.getConnectedCount() === 0) {
+    if (ownRelaysDisconnectedSince === null) {
+      ownRelaysDisconnectedSince = now;
+    }
+    if (now - ownRelaysDisconnectedSince < PRESENCE_STALE_MS) {
+      return;
+    }
+  } else {
+    ownRelaysDisconnectedSince = null;
+  }
+
   let changed = false;
 
   const updated = st.friends.map((f) => {
@@ -166,6 +204,13 @@ export function runPresenceStalenessSweep(get: StoreGet, set: StoreSet): void {
       st.participants.some((p) => sameId(p.userId, f.userId))
     ) {
       friendLastHeartbeatAt.set(key, now);
+      return f;
+    }
+
+    // Если открыт живой прямой P2P DataChannel с другом — друг точно в сети
+    if (meshManager.isDmConnected(f.userId)) {
+      friendLastHeartbeatAt.set(key, now);
+      updatePresenceLastSeenCache(f.userId, now);
       return f;
     }
 
@@ -212,6 +257,17 @@ export function touchFriendHeartbeat(
     : existing.status;
 
   if (shouldPromote) {
+    if (
+      existing.known &&
+      existing.lastSeenAt !== null &&
+      now - existing.lastSeenAt < PRESENCE_STALE_MS * 2
+    ) {
+      blackBox.logPresenceMismatch("live_traffic_while_marked_offline", {
+        friendId: key,
+        silentMs: now - existing.lastSeenAt,
+        dmConnected: meshManager.isDmConnected(existing.userId),
+      });
+    }
     scheduleDmPrewarm(existing.userId, existing.nickname, get);
   }
 
@@ -261,6 +317,7 @@ export function upsertFriendLivePresence(
   if (peer.status === "offline") {
     friendLastHeartbeatAt.delete(peerKey);
     updatePresenceLastSeenCache(peer.userId, null);
+    meshManager.closeDmPeersForUser(peer.userId);
   } else {
     friendLastHeartbeatAt.set(peerKey, now);
     updatePresenceLastSeenCache(peer.userId, now);

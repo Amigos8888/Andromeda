@@ -37,7 +37,8 @@ const FPS_OPTIONS: StreamFps[] = [60, 30];
 function readSavedCameraId(): string {
   try {
     return localStorage.getItem(CAMERA_STORAGE_KEY) || "default";
-  } catch {
+  } catch (err) {
+    blackBox.logUiActionError("video_settings_read_camera_id", err);
     return "default";
   }
 }
@@ -45,8 +46,8 @@ function readSavedCameraId(): string {
 function saveCameraId(deviceId: string): void {
   try {
     localStorage.setItem(CAMERA_STORAGE_KEY, deviceId);
-  } catch {
-    // Игнорируем ограничения хранилища
+  } catch (err) {
+    blackBox.logUiActionError("video_settings_save_camera_id", err);
   }
 }
 
@@ -125,8 +126,8 @@ export function VideoScreenSettingsTab({
       for (const track of cameraStreamRef.current.getTracks()) {
         try {
           track.stop();
-        } catch {
-          // Игнорируем
+        } catch (err) {
+          blackBox.logUiActionError("video_settings_stop_camera_track", err);
         }
       }
       cameraStreamRef.current = null;

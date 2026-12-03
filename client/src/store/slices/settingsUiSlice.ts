@@ -473,14 +473,17 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
         );
       } else if (progress.phase === "installing") {
         // Если пользователь отменит системный установщик Android и вернётся в приложение,
-        // разблокируем модальное окно, чтобы можно было повторить или закрыть его.
+        // разблокируем модальное окно. Задержка 1.5 сек защищает от мгновенного focus до старта PackageInstaller.
         if (typeof window !== "undefined") {
-          const resetIfReturned = () => {
-            if (get().androidUpdateProgress?.phase === "installing") {
-              set({ androidUpdateProgress: null });
-            }
-          };
-          window.addEventListener("focus", resetIfReturned, { once: true });
+          window.setTimeout(() => {
+            if (get().androidUpdateProgress?.phase !== "installing") return;
+            const resetIfReturned = () => {
+              if (get().androidUpdateProgress?.phase === "installing") {
+                set({ androidUpdateProgress: null });
+              }
+            };
+            window.addEventListener("focus", resetIfReturned, { once: true });
+          }, 1_500);
         }
       }
     });
@@ -522,7 +525,9 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
 
       if (update) {
         if (prevUpdate && prevUpdate !== update) {
-          void prevUpdate.close().catch(() => {});
+          void prevUpdate.close().catch((err) => {
+            blackBox.logUiActionError("updater_close_prev_handle", err);
+          });
         }
         const resolvedNotes =
           (await fetchReleaseNotesForVersion(update.version)) ??

@@ -146,7 +146,9 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
     const ctx = ctxRef.current;
     ctxRef.current = null;
     if (ctx && ctx.state !== "closed") {
-      void ctx.close().catch(() => {});
+      void ctx.close().catch((err) => {
+        blackBox.logUiActionError("mic_test_audio_ctx_close", err);
+      });
     }
 
     setRnnoiseReady(false);
@@ -159,8 +161,8 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
     if (rec && rec.state !== "inactive") {
       try {
         rec.stop();
-      } catch {
-        // Уже остановлен
+      } catch (err) {
+        blackBox.logUiActionError("mic_test_recorder_stop_early", err);
       }
     }
   }, [clearRecordTimer]);
@@ -175,8 +177,8 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       if (rec.state !== "inactive") {
         try {
           rec.stop();
-        } catch {
-          // Игнорируем
+        } catch (err) {
+          blackBox.logUiActionError("mic_test_recorder_stop_all", err);
         }
       }
       recorderRef.current = null;
@@ -195,7 +197,9 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       const outId = settingsRef.current.outputDeviceId;
       if (typeof audioEl.setSinkId === "function") {
         const target = !outId || outId === "default" ? "" : outId;
-        await audioEl.setSinkId(target).catch(() => {});
+        await audioEl.setSinkId(target).catch((err) => {
+          blackBox.logUiActionError("mic_test_playback_set_sink", err);
+        });
       }
       playbackAudioRef.current = audioEl;
       audioEl.onended = () => {
@@ -236,7 +240,9 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
         audioSettings.outputDeviceId === "default"
           ? ""
           : audioSettings.outputDeviceId;
-      void ctx.setSinkId(target).catch(() => {});
+      void ctx.setSinkId(target).catch((err) => {
+        blackBox.logUiActionError("mic_test_live_set_sink", err);
+      });
     }
   }, [
     audioSettings.noiseSuppression,
@@ -308,7 +314,9 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
         !s.outputDeviceId || s.outputDeviceId === "default"
           ? ""
           : s.outputDeviceId;
-      await ctx.setSinkId(target).catch(() => {});
+      await ctx.setSinkId(target).catch((err) => {
+        blackBox.logUiActionError("mic_test_init_set_sink", err);
+      });
     }
 
     const source = ctx.createMediaStreamSource(stream);

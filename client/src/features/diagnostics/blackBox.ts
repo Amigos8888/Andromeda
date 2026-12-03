@@ -274,7 +274,7 @@ class BlackBoxDiagnostics {
   private lastLagReportAt = 0;
   private lastStreamDegradedAt = 0;
 
-  private appVersion = "1.4.4";
+  private appVersion = "1.4.5";
   private osTag: "windows" | "android" = "windows";
   private hwCompact = "initializing";
   private hardwareProfileEntry: Record<string, unknown> | null = null;
@@ -633,6 +633,25 @@ class BlackBoxDiagnostics {
   }
 
   /**
+   * Записывает расхождение статуса присутствия друга (`PRESENCE_MISMATCH`), например
+   * при получении живого P2P-трафика от контакта, ошибочно помеченного как офлайн.
+   */
+  public logPresenceMismatch(
+    reason: string,
+    details?: Record<string, unknown>
+  ): void {
+    this.logEvent(
+      "PRESENCE_MISMATCH",
+      {
+        reason,
+        message: reason,
+        ...(details ?? {}),
+      },
+      true
+    );
+  }
+
+  /**
    * Синхронно сбрасывает буфер дедупликации WebView и нативную очередь логов Android
    * перед упаковкой архива «Чёрного ящика».
    */
@@ -842,6 +861,15 @@ class BlackBoxDiagnostics {
       this.recentErrors.push(entry);
       if (this.recentErrors.length > MAX_RECENT_ERRORS) {
         this.recentErrors.shift();
+      }
+    }
+    if (typeof window !== "undefined") {
+      try {
+        window.dispatchEvent(
+          new CustomEvent("andromeda:blackbox", { detail: entry })
+        );
+      } catch {
+        // Игнорируем ошибку рассылки диагностического события
       }
     }
     if (isTauriRuntime()) {
@@ -1265,10 +1293,18 @@ class BlackBoxDiagnostics {
             bestSnapshotScore = pcScore;
           }
 
-          // Автоматическая фиксация деградации стрима (STREAM_DEGRADED)
+          // Автоматическая фиксация реальной деградации стрима (STREAM_DEGRADED).
+          // Статичный рабочий стол WGC / переменный FPS с 0 потерь и qualityLimitation="none"
+          // является штатным энергосбережением кодировщика, а не деградацией потока.
           if (hasVideo) {
             const reasons: string[] = [];
-            if (videoFps > 0 && videoFps < 22) {
+            const hasResourceLimitation =
+              qualityReason === "cpu" || qualityReason === "bandwidth";
+            if (
+              videoFps > 0 &&
+              videoFps < 22 &&
+              (hasResourceLimitation || droppedDelta >= 5 || lossPct > 2)
+            ) {
               reasons.push(`low_fps_${videoFps}`);
             }
             if (droppedDelta >= 15) {
@@ -1277,7 +1313,7 @@ class BlackBoxDiagnostics {
             if (lossPct > 5) {
               reasons.push(`packet_loss_${lossPct}pct`);
             }
-            if (qualityReason === "cpu" || qualityReason === "bandwidth") {
+            if (hasResourceLimitation) {
               reasons.push(`quality_limit_${qualityReason}`);
             }
             if (
@@ -1418,6 +1454,8 @@ class BlackBoxDiagnostics {
     let lastFrameTs = performance.now();
     let fpsWindowStart = lastFrameTs;
     let framesInWindow = 0;
+    let resumeGraceUntil = lastFrameTs + 600;
+    let consecutiveSlowFrames = 0;
 
     const tick = (now: number) => {
       if (document.hidden) {
@@ -1431,6 +1469,14 @@ class BlackBoxDiagnostics {
       lastFrameTs = now;
       framesInWindow += 1;
 
+      // После выхода из фона / смены фокуса окна ОС не считаем первый скачок rAF зависанием UI
+      if (now < resumeGraceUntil || (typeof document.hasFocus === "function" && !document.hasFocus())) {
+        consecutiveSlowFrames = 0;
+        fpsWindowStart = now;
+        framesInWindow = 0;
+        return;
+      }
+
       const windowMs = now - fpsWindowStart;
       let measuredFps: number | null = null;
       if (windowMs >= 1_000) {
@@ -1439,7 +1485,13 @@ class BlackBoxDiagnostics {
         framesInWindow = 0;
       }
 
-      const isFreeze = deltaMs > LAG_FRAME_THRESHOLD_MS;
+      if (deltaMs > LAG_FRAME_THRESHOLD_MS) {
+        consecutiveSlowFrames += 1;
+      } else {
+        consecutiveSlowFrames = 0;
+      }
+
+      const isFreeze = deltaMs > 250 || consecutiveSlowFrames >= 2;
       const isLowFps = measuredFps !== null && measuredFps < LOW_FPS_THRESHOLD;
 
       if (
@@ -1447,6 +1499,7 @@ class BlackBoxDiagnostics {
         now - this.lastLagReportAt >= LAG_REPORT_COOLDOWN_MS
       ) {
         this.lastLagReportAt = now;
+        consecutiveSlowFrames = 0;
         this.logEvent(
           "UI_LAG",
           {
@@ -1464,6 +1517,8 @@ class BlackBoxDiagnostics {
       lastFrameTs = now;
       fpsWindowStart = now;
       framesInWindow = 0;
+      consecutiveSlowFrames = 0;
+      resumeGraceUntil = now + 600;
       if (this.rafId === null && !document.hidden) {
         this.rafId = requestAnimationFrame(tick);
       }
@@ -1490,9 +1545,19 @@ class BlackBoxDiagnostics {
       }
     };
 
+    const onFocus = () => {
+      try {
+        resumeMonitor();
+      } catch {
+        // Игнорируем
+      }
+    };
+
     document.addEventListener("visibilitychange", onVisibility);
-    this.cleanupHooks.push(() =>
-      document.removeEventListener("visibilitychange", onVisibility)
+    window.addEventListener("focus", onFocus);
+    this.cleanupHooks.push(
+      () => document.removeEventListener("visibilitychange", onVisibility),
+      () => window.removeEventListener("focus", onFocus)
     );
 
     if (!document.hidden) {
@@ -1552,13 +1617,17 @@ class BlackBoxDiagnostics {
           anomalies.push(`ice_${peer.iceState}`);
         }
         if (peer.outboundVideo) {
-          if (peer.outboundVideo.fps > 0 && peer.outboundVideo.fps < 25) {
+          const isQualityLimited =
+            Boolean(peer.outboundVideo.qualityLimitationReason) &&
+            peer.outboundVideo.qualityLimitationReason !== "none";
+          if (
+            isQualityLimited &&
+            peer.outboundVideo.fps > 0 &&
+            peer.outboundVideo.fps < 25
+          ) {
             anomalies.push(`outbound_low_fps_${peer.outboundVideo.fps}`);
           }
-          if (
-            peer.outboundVideo.qualityLimitationReason &&
-            peer.outboundVideo.qualityLimitationReason !== "none"
-          ) {
+          if (isQualityLimited) {
             anomalies.push(
               `quality_limit_${peer.outboundVideo.qualityLimitationReason}`
             );
@@ -1568,7 +1637,12 @@ class BlackBoxDiagnostics {
           }
         }
         if (peer.inboundVideo) {
-          if (peer.inboundVideo.fps > 0 && peer.inboundVideo.fps < 25) {
+          const hasPacketLoss = (this.latestRtcSnapshot?.packetLossPct ?? 0) > 2;
+          if (
+            hasPacketLoss &&
+            peer.inboundVideo.fps > 0 &&
+            peer.inboundVideo.fps < 25
+          ) {
             anomalies.push(`inbound_low_fps_${peer.inboundVideo.fps}`);
           }
         }

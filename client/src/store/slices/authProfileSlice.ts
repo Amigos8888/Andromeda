@@ -83,8 +83,8 @@ import {
   handleIncomingProfileMetadata,
   handleIncomingStatusBeacon,
   handleSelfContactsRestore,
+  markPresenceResumeGrace,
   resolveStartupFriendPresence,
-  runPresenceStalenessSweep,
   startPresenceSweepTimer,
 } from "./friendsPresenceSlice";
 import {
@@ -549,6 +549,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       if (state === "connected") {
         flushPendingNostrDmQueue();
         if (prevState !== "connected") {
+          markPresenceResumeGrace(15_000);
           for (const f of get().friends) {
             if (f.status !== "offline") {
               scheduleDmPrewarm(f.userId, f.nickname, get);
@@ -612,13 +613,15 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       // нативный NostrBackgroundWatcher продолжает ждать входящие звонки в фоне.
       if (!isAndroidPlatform()) {
         nostrSignaling.announceOfflineGracefully();
+        meshManager.destroy();
       }
       void flushPersistentAppConfigNow(get());
     };
     window.addEventListener("beforeunload", onBeforeUnload);
 
     const onWindowOnline = () => {
-      runPresenceStalenessSweep(get, set);
+      markPresenceResumeGrace(15_000);
+      nostrSignaling.reconnectDisconnectedRelaysImmediately();
     };
     window.addEventListener("online", onWindowOnline);
 
@@ -637,7 +640,8 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
         schedulePersistHistory(get, true);
         void flushPersistentAppConfigNow(get());
       } else {
-        runPresenceStalenessSweep(get, set);
+        markPresenceResumeGrace(15_000);
+        nostrSignaling.reconnectDisconnectedRelaysImmediately();
         if (isAndroid) {
           const pending = consumeAndroidPendingCallAction();
           if (pending?.action === "answer_incoming_call") {
@@ -738,6 +742,11 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
 
       void onMainWindowVisibility(({ obscured }) => {
         set({ mainWindowObscured: obscured });
+        if (!obscured) {
+          markPresenceResumeGrace(15_000);
+          nostrSignaling.broadcastPresencePing();
+          nostrSignaling.probeAllFriends();
+        }
       });
 
       void onGameOverlayReady(() => {

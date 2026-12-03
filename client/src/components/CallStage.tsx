@@ -55,6 +55,7 @@ export function CallStage({
   const focusedStreamPeerId = useAppStore((s) => s.focusedStreamPeerId);
   const streamViewerVisible = useAppStore((s) => s.streamViewerVisible);
   const chatOpen = useAppStore((s) => s.chatOpen);
+  const activeChatChannel = useAppStore((s) => s.activeChatChannel);
   const unreadByChannel = useAppStore((s) => s.unreadByChannel);
 
   const setFriendVolume = useAppStore((s) => s.setFriendVolume);
@@ -278,7 +279,7 @@ export function CallStage({
             onClick={() => {
               if (mobileMode && onMobileOpenChat) {
                 onMobileOpenChat();
-              } else if (chatOpen) {
+              } else if (chatOpen && activeChatChannel === "call") {
                 setChatOpen(false);
               } else {
                 openCallChat();
@@ -288,7 +289,7 @@ export function CallStage({
             className={`relative inline-flex items-center justify-center gap-1.5 rounded-lg border text-xs font-medium transition ${
               mobileMode ? "h-11 min-w-[44px] px-2.5" : "px-3 py-1.5"
             } ${
-              chatOpen
+              chatOpen && activeChatChannel === "call"
                 ? "border-[#3b82f6]/40 bg-[#3b82f6]/15 text-blue-300"
                 : "border-white/[0.08] bg-white/[0.03] text-zinc-200 hover:bg-white/[0.07]"
             }`}

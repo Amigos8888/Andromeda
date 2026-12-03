@@ -909,7 +909,11 @@ export class AudioEngine {
     try {
       const ctx = await this.ensureContext(this.settings?.outputDeviceId);
       if (ctx.state !== "running") {
-        await ctx.resume().catch(() => {});
+        await ctx.resume().catch((err) => {
+          if (!(err instanceof DOMException && err.name === "NotAllowedError")) {
+            blackBox.logUiActionError("audio_engine_remote_ctx_resume", err);
+          }
+        });
       }
       if (this.masterOutputGain && ctx.state !== "closed") {
         const trackStream = liveTrack ? new MediaStream([liveTrack]) : stream;

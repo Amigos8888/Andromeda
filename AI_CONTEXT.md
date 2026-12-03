@@ -9,8 +9,8 @@
 | Параметр | Текущее значение |
 | --- | --- |
 | **Проект / Репозиторий** | **Andromeda** (`Amigos8888/Andromeda`, корень `d:\sparta\`) — бессерверный кроссплатформенный P2P-мессенджер (голос, стрим экрана 60 FPS, чат/файлы) |
-| **Актуальная версия** | **`1.4.4`** (`versionCode = 1004004`), `appId` / `identifier`: **`app.sparta.messenger`** |
-| **Целевые платформы** | **Windows x64** (`WebView2`, NSIS `Andromeda-v1.4.4-setup.exe`) · **Android ARM64** (`aarch64-linux-android`, `arm64-v8a`, `Andromeda-v1.4.4.apk`) |
+| **Актуальная версия** | **`1.4.5`** (`versionCode = 1004005`), `appId` / `identifier`: **`app.sparta.messenger`** |
+| **Целевые платформы** | **Windows x64** (`WebView2`, NSIS `Andromeda-v1.4.5-setup.exe`) · **Android ARM64** (`aarch64-linux-android`, `arm64-v8a`, `Andromeda-v1.4.5.apk`) |
 | **Каркас и Rust-ядро** | Tauri v2 **`2.13.0`** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) · Rust **`1.100.1`** (`edition = 2021`, `serde 1.0.229`, `serde_json 1.0.154`, `windows-sys 0.59.0`) |
 | **Плагины Tauri (Desktop)** | `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1`, `tauri-plugin-process 2.4.0` (строго под `#[cfg(not(target_os = "android"))]`) |
 | **Фронтенд UI / Стейт** | React **`18.3.1`**, TypeScript **`5.9.3`**, Vite **`6.4.6`**, Tailwind CSS **`3.4.19`**, Zustand **`5.1.0`**, `lucide-react 0.475.0` |
@@ -62,10 +62,11 @@ d:\sparta\
     │   ├── webrtc/{meshManager,audioEngine,screenCapture,sdpUtils,dataChannel}.ts
     │   ├── services/{nostrSignaling,tauriBridge,updaterService,clipboardService}.ts
     │   ├── utils/{avatar,identity,sounds,chatLinks,desktopClipboard,appGuards}.ts
-    │   ├── components/{TitleBar,Sidebar,CallStage,ControlDock,ChatPanel,StreamPlayer,StreamConfigModal,
-    │   │               SettingsModal,OnboardingModal,LogoutConfirmModal,IncomingCallModal,InviteModal,
-    │   │               GameOverlay,UserAvatar,ErrorBoundary}.tsx
+    │   ├── components/{TitleBar,Sidebar,CallStage,ControlDock,ChatPanel,DesktopInputContextMenu,StreamPlayer,
+    │   │               StreamConfigModal,SettingsModal,OnboardingModal,LogoutConfirmModal,IncomingCallModal,
+    │   │               InviteModal,GameOverlay,UserAvatar,ErrorBoundary}.tsx
     │   └── features/{voice,video,overlay,profile,nostr,mobile,settings,diagnostics,updater}/
+    ├── tests/e2e-stress.mjs (сквозной стенд Playwright E2E + Chaos/Monkey + WebRTC getStats)
     └── src-tauri/
         ├── tauri.conf.json, Cargo.toml, capabilities/{default,mobile}.json
         ├── src/ (16 Rust-модулей)
@@ -80,8 +81,8 @@ d:\sparta\
 | `types.ts` | Интерфейсы `AppStoreState`, всех 7 слайсов, `ToastNotice`, `StoreGet`, `StoreSet` |
 | `storeShared.ts` | `STORAGE_KEYS`, стартовая гидратация, дебаунс-запись `config.json` (`diskConfigHydrated`, `explicitLogout`), синк Android FGS/BG-конфига |
 | `authProfileSlice.ts` | `initializeApp`, онбординг/вход по `nsec`, выход с очисткой, `kind: 0` профиль/био/аватар, гидратация диска, подписки на события Tauri/Android |
-| `friendsPresenceSlice.ts` | Контакты (`kind: 3` + `kind: 30000`), `presence` маяки/sweep, оптимистичный кэш `lastSeen`, здоровье 6 релеев, карточка друга |
-| `voiceAudioSlice.ts` | `AudioSettings`, `RNNoise AI`/DSP, `mute`/`deafen`, громкость пиров (`0–200%`) и стрима, `PTT`, `speakingPeers` |
+| `friendsPresenceSlice.ts` | Контакты (`kind: 3` + `kind: 30000`), `presence` маяки/sweep (`110с` stale + `15с` resume grace + защита живых DM DataChannel), оптимистичный кэш `lastSeen` (`90с`), `PRESENCE_MISMATCH`, закрытие DM-пиров при офлайне, здоровье 6 релеев |
+| `voiceAudioSlice.ts` | `AudioSettings`, `RNNoise AI`/DSP, `mute`/`deafen` (с восстановлением микрофона после undeafen), громкость пиров (`0–200%`) и стрима, `PTT`, `speakingPeers` |
 | `callWebRtcSlice.ts` | Комнаты до 6 чел. (`startCall`, `inviteToCall`, `accept/decline`, `leaveCall`), входящие вызовы + `self_sync`, холодный автоприём Android, `peerMeta` |
 | `screenStreamSlice.ts` | Конфигурация, старт/стоп и live-переключение параметров стрима экрана Windows, `remoteScreens`, `focusedStreamPeerId` |
 | `chatHistorySlice.ts` | DM и чат комнаты, Optimistic UI, прогрев DM DataChannel, гибридная доставка (P2P / NIP-44), дисковая история `history_*.json`, `kind: 4444` |
@@ -102,18 +103,18 @@ d:\sparta\
 | `features/profile/*` | `avatarUploader.ts` (Blossom/NIP-96), `localAvatarCache.ts`, `presenceStatus.ts`, `saoBadges.ts` + `CreatorBadge.tsx`, `FriendProfileModal.tsx`, `GameActivityCard.tsx`, QR (`NsecQrModal`, `PcQrLoginModal`, `QrCameraScannerModal`, `qrCodeEncoder`) |
 | `features/nostr/*` | `historySync.ts` (`kind: 4444` + миграция на диск), `multiDeviceSync.ts` (`CURRENT_DEVICE_ID`, `self_sync`), `NetworkStatusSummary.tsx`, `qrAuthProtocol.ts` |
 | `features/mobile/*` | `platform.ts` (`< 768px` / Android), `MobileShell.tsx`, `MobileTabBar.tsx`, `MobileProfileView.tsx`, `androidBridge.ts`, `androidUpdater.ts` (прямой `.apk` + нативный загрузчик с прогрессом) |
-| `features/diagnostics/blackBox.ts` | `BlackBoxDiagnostics`: перехват `RTCPeerConnection`/`getStats`/`getDisplayMedia`, `UI_LAG`, `CLIPBOARD_ERROR`, `UI_ACTION_ERROR`, breadcrumbs, `HARDWARE_PROFILE` + `androidDevice`, скраббинг, `buildAiDiagnosticLog()` |
+| `features/diagnostics/blackBox.ts` | `BlackBoxDiagnostics`: перехват `RTCPeerConnection`/`getStats`/`getDisplayMedia`, `UI_LAG`, `CLIPBOARD_ERROR`, `UI_ACTION_ERROR`, `PRESENCE_MISMATCH`, breadcrumbs, `HARDWARE_PROFILE` + `androidDevice`, скраббинг, `buildAiDiagnosticLog()` |
 | `utils/*` | `avatar.ts` (GIF/WebP <= 3 МБ без `<canvas>`, статика `256×256`), `identity.ts` (`nsec`/`npub`), `sounds.ts` (0 dBFS + `DynamicsCompressor` / Android native), `chatLinks.ts`, `desktopClipboard.ts`, `appGuards.ts` |
 
-### 2.5. UI-компоненты и замороженная геометрия (`client/src/components/`, 15 файлов)
+### 2.5. UI-компоненты и замороженная геометрия (`client/src/components/`, 16 файлов)
 
 | Компонент | Зона экрана и инварианты |
 | --- | --- |
 | `TitleBar.tsx` | Верхняя полоса ПК (`>= 768px`, `data-tauri-drag-region`): логотип `Λ Andromeda` + кнопки `_`, `□`, `×` (в трей); без кнопок OTA |
 | `Sidebar.tsx` | Левая панель ПК (`240px`): шапка (`vX.X.X`, релеи `N/6`), список друзей (сортировка: `in_call` -> `online` -> `dnd` -> `offline`), нижний профиль + **единственная шестерёнка** настроек (с зелёным бейджем OTA) |
-| `CallStage.tsx` | Центр: вне звонка — **неприкосновенный** заголовок `«Andromeda готова к звонкам»`, ID и быстрые звонки; в звонке — сетка до 6 карточек (`speaking-ring`, `P2P/TURN · RTT`, громкость `0–200%`) |
+| `CallStage.tsx` | Центр: вне звонка — **неприкосновенный** заголовок `«Andromeda готова к звонкам»`, ID и быстрые звонки; в звонке — сетка до 6 карточек (`speaking-ring`, `P2P/TURN · RTT`, громкость `0–200%`), кнопка «Чат» корректно переключает с DM на чат звонка |
 | `ControlDock.tsx` | Нижний док: **отсутствует в DOM** при `activeRoomId === null`; порядок кнопок фиксирован: Микрофон (`PTT`) · Наушники · «Стрим экрана» (скрыта на Android) · «Выйти» (без шестерёнки!) |
-| `ChatPanel.tsx` | Правая панель (`320px`, сворачиваемая): изолированный `ChatComposerForm` (portal-меню поля ввода поверх `document.body` на ПК — строго 3 пункта: «Вставить», «Копировать», «Вырезать», через `clipboardService.ts`), мемоизированный `ChatMessageRow`, оконный рендер (16→50, +50), кликабельные URL, portal-меню копирования сообщений, журнал звонков |
+| `ChatPanel.tsx` + `DesktopInputContextMenu.tsx` | Правая панель (`320px`, сворачиваемая) + единое глобальное portal-меню ПК для ВСЕХ остальных полей ввода (`<input>`/`<textarea>` в регистрации, входе по `nsec`, добавлении друзей, настройках) строго из 3 пунктов («Вставить», «Копировать», «Вырезать», без «Выделить всё»), через `clipboardService.ts`; в `ChatComposerForm` + `Ctrl+V` фолбэк для Win32 `CF_DIB`, оконный рендер (16→50, +50), кликабельные URL |
 | `StreamPlayer.tsx` | Плеер стрима: переключение стримов, телеметрия (`GPU`/`CPU`, `P2P`/`TURN`, RTT), громкость `0–200%`, live `60/30 FPS`, PiP, полноэкранный (`sensorLandscape` на Android), GPU-композитинг |
 | `SettingsModal.tsx` | Discord-структура на 4 категории / 7 вкладок (`Профиль и аккаунт`, `Звук и голос`, `Видео и экран`, `Игровой оверлей` + `GameActivityCard`, `Сеть и релеи`, `Система и диагностика`, `О приложении`), `max-w-[880px] h-[660px]` (ПК 2 колонки) / верхние прокручиваемые вкладки + меню категорий (узкие экраны, 100% ширины); без дублирующей нижней панели обновлений (единственная карточка OTA — в «О приложении») |
 | `StreamConfigModal.tsx` | Настройка стрима ПК: экраны/окна WGC, умный DPI-фильтр разрешений, `60/30 FPS`, CBR-Lock `15–35 Мбит/с`, кодировщик, системный звук, debounce запуска |
@@ -193,7 +194,7 @@ d:\sparta\
 | **`3`** | Открытый | Список контактов (`p`-теги друзей) |
 | **`30000`** | `["d", "andromeda-friends"]` | Резервная копия друзей с метаданными (`userId`, `nickname`, `avatarColor`, `nostrPubkey`) |
 | **`4444`** | Self **NIP-44 v2**, `["t", "andromeda-history-v1"]` | Кросс-девайсная синхронизация истории чатов и `call_log` (ПК ↔ Android), `since`, расшифровка 6/тик + батч 60мс |
-| **`24242`** | Эфемерный **NIP-44 v2** / `enc: id` / `self_sync` | WebRTC (`rtc_offer`, `rtc_answer`, `rtc_ice_batch`, `dm_peer_request`), звонки (`call_invite` 4с ретрансляция / TTL 30с + `["t","andromeda-call"]`/`["room",id]`, `call_accept/reject/cancel` + `andromeda-call-end`), ЛС (`chat_notify` + `["t","andromeda-msg"]`), `presence` (маяк 18с, оффлайн 48с, sweep 5с, `presence_ping`/`pong` + `currentGame`), `self_device_sync`, QR-авторизация ПК (`["t","andromeda-qr-auth"]`), Blossom auth (`blossom.primal.net/upload`) |
+| **`24242`** | Эфемерный **NIP-44 v2** / `enc: id` / `self_sync` | WebRTC (`rtc_offer`, `rtc_answer`, `rtc_ice_batch`, `dm_peer_request`), звонки (`call_invite` 4с ретрансляция / TTL 30с + `["t","andromeda-call"]`/`["room",id]`, `call_accept/reject/cancel` + `andromeda-call-end`), ЛС (`chat_notify` + `["t","andromeda-msg"]`), `presence` (маяк 18с, оффлайн 110с + 15с grace, `since` 120с, sweep 5с, `presence_ping`/`pong` + `currentGame`), `self_device_sync`, QR-авторизация ПК (`["t","andromeda-qr-auth"]`), Blossom auth (`blossom.primal.net/upload`) |
 | **`27235`** | NIP-98 HTTP Auth | Авторизация загрузки аватаров на резервные медиа-серверы (`nostr.build/api/v2/nip96/upload`, `cdn.satellite.earth`) |
 
 **Типы конвертов `DirectSignalBody` (`v: 2`, внутри `kind: 24242`):**
@@ -337,6 +338,6 @@ cd d:\sparta\client\src-tauri\gen\android
 #    и 100% идентичности AGENTS.md <-> .cursorrules
 
 # 6. Пост-проверка опубликованного GitHub Release (строго 3 ассета, isDraft: false)
-gh release view v1.4.4 --json isDraft,assets
+gh release view v1.4.5 --json isDraft,assets
 ```
 

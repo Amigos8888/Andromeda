@@ -42,3 +42,7 @@ npm-debug.log*
 # Локальные диагностические логи «Чёрного ящика»
 /diagnostics/
 /client/diagnostics/
+
+# Скриншоты и артефакты локальных прогонов Playwright E2E
+/test-results/
+/client/test-results/

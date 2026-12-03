@@ -41,6 +41,7 @@ function buildInitialPeerVolumes(): Record<string, number> {
 }
 
 const initialPeerVolumes = buildInitialPeerVolumes();
+let mutedBeforeDeafen = false;
 
 export const createVoiceAudioSlice: AppSliceCreator<VoiceAudioSlice> = (
   set,
@@ -125,6 +126,9 @@ export const createVoiceAudioSlice: AppSliceCreator<VoiceAudioSlice> = (
   toggleMute: () => {
     const nextMuted = !get().muted;
     const nextDeafened = nextMuted ? get().deafened : false;
+    if (!nextDeafened) {
+      mutedBeforeDeafen = false;
+    }
     set({ muted: nextMuted, deafened: nextDeafened });
 
     audioEngine.setMuted(nextMuted);
@@ -144,7 +148,14 @@ export const createVoiceAudioSlice: AppSliceCreator<VoiceAudioSlice> = (
 
   toggleDeafen: () => {
     const nextDeafened = !get().deafened;
-    const nextMuted = nextDeafened ? true : get().muted;
+    let nextMuted: boolean;
+    if (nextDeafened) {
+      mutedBeforeDeafen = get().muted;
+      nextMuted = true;
+    } else {
+      nextMuted = mutedBeforeDeafen;
+      mutedBeforeDeafen = false;
+    }
     set({ deafened: nextDeafened, muted: nextMuted });
 
     audioEngine.setDeafened(nextDeafened);

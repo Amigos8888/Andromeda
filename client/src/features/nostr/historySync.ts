@@ -1,3 +1,4 @@
+import { blackBox } from "../diagnostics/blackBox";
 import {
   isTauriRuntime,
   loadPersistentHistory,
@@ -382,7 +383,8 @@ function readLegacyLocalStorageHistory(
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     return normalizePersistedHistorySnapshot(parsed);
-  } catch {
+  } catch (err) {
+    blackBox.logUiActionError("history_read_legacy_localstorage", err);
     return null;
   }
 }
@@ -390,8 +392,8 @@ function readLegacyLocalStorageHistory(
 function clearLegacyLocalStorageHistory(pubkey: string): void {
   try {
     localStorage.removeItem(storageKeyForPubkey(pubkey));
-  } catch {
-    // Игнорируем
+  } catch (err) {
+    blackBox.logUiActionError("history_clear_legacy_localstorage", err);
   }
 }
 
@@ -419,7 +421,8 @@ function writeLocalStorageHistoryFallback(
         })
       );
       return true;
-    } catch {
+    } catch (err) {
+      blackBox.logUiActionError("history_write_localstorage_fallback", err);
       return false;
     }
   }

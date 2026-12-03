@@ -104,7 +104,11 @@ export function StreamPlayer() {
 
     const ensurePlay = () => {
       if (isLocal && !streamViewerVisible) return;
-      videoEl.play().catch(() => {});
+      videoEl.play().catch((err) => {
+        if (!(err instanceof DOMException && err.name === "AbortError")) {
+          blackBox.logUiActionError("stream_player_video_play", err);
+        }
+      });
     };
 
     videoEl.srcObject = activeStream;
@@ -161,9 +165,17 @@ export function StreamPlayer() {
       // Фикс зелёного кадра при входе/выходе из Fullscreen в WebView2
       const videoEl = videoRef.current;
       if (videoEl && videoEl.srcObject) {
-        videoEl.play().catch(() => {});
+        videoEl.play().catch((err) => {
+          if (!(err instanceof DOMException && err.name === "AbortError")) {
+            blackBox.logUiActionError("stream_player_fullscreen_play", err);
+          }
+        });
         window.requestAnimationFrame(() => {
-          videoRef.current?.play().catch(() => {});
+          videoRef.current?.play().catch((err) => {
+            if (!(err instanceof DOMException && err.name === "AbortError")) {
+              blackBox.logUiActionError("stream_player_fullscreen_raf_play", err);
+            }
+          });
         });
       }
     };

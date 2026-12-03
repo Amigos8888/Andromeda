@@ -7,8 +7,6 @@ import {
 } from "nostr-tools/pure";
 import { bytesToHex, hexToBytes, utf8Encoder } from "nostr-tools/utils";
 import { blackBox } from "../features/diagnostics/blackBox";
-import { isAndroidForegroundServiceActive } from "../features/mobile/androidBridge";
-import { isAndroidPlatform } from "../features/mobile/platform";
 import {
   HISTORY_SYNC_EVENT_KIND,
   HISTORY_SYNC_TAG,
@@ -63,7 +61,7 @@ const RESUME_PROBE_COOLDOWN_MS = 4_000;
 const HISTORY_INITIAL_LOOKBACK_SEC = 30 * 24 * 60 * 60;
 const ICE_BATCH_DELAY_MS = 140;
 const ICE_BATCH_MAX_SIZE = 12;
-const EVENT_MAX_AGE_SEC = 75;
+const EVENT_MAX_AGE_SEC = 120;
 const SEEN_IDS_LIMIT = 1_200;
 const MAX_INLINE_AVATAR_LEN = 45_000; // Безопасный лимит для NIP-44 (< 65 KB plaintext)
 const MAX_KIND0_AVATAR_LEN = 360_000; // Лимит для kind: 0 (вмещает GIF data-URL до 250 КБ)
@@ -174,17 +172,24 @@ export class NostrSignalingTransport {
   private lastResumeProbeAt = 0;
   private historySyncSinceSec = 0;
 
+  private isBrowserOffline(): boolean {
+    return typeof navigator !== "undefined" && navigator.onLine === false;
+  }
+
   private readonly handleOnlineResume = () => {
     if (!this.running) return;
-    // При активной фоновой службе Android переподключаем релеи даже в свёрнутом состоянии
-    if (
-      typeof document !== "undefined" &&
-      document.visibilityState === "hidden" &&
-      !(isAndroidPlatform() && isAndroidForegroundServiceActive())
-    ) {
-      return;
-    }
+    // Переподключаем релеи немедленно при восстановлении сети даже в свёрнутом окне / трее
     this.reconnectDisconnectedRelaysImmediately();
+  };
+
+  private readonly handleNetworkOffline = () => {
+    if (!this.running) return;
+    for (const managed of this.relays.values()) {
+      if (managed.reconnectTimer !== null) {
+        window.clearTimeout(managed.reconnectTimer);
+        managed.reconnectTimer = null;
+      }
+    }
   };
 
   private readonly handleVisibilityResume = () => {
@@ -193,7 +198,7 @@ export class NostrSignalingTransport {
       typeof document !== "undefined" &&
       document.visibilityState === "hidden"
     ) {
-      // На Android с активным Foreground Service сокеты релеев и keep-alive не прерываются в фоне
+      // В фоне сокеты и keep-alive продолжают работать без принудительного реконнекта
       return;
     }
     this.reconnectDisconnectedRelaysImmediately();
@@ -400,6 +405,7 @@ export class NostrSignalingTransport {
     if (this.resumeHooksBound || typeof window === "undefined") return;
     this.resumeHooksBound = true;
     window.addEventListener("online", this.handleOnlineResume);
+    window.addEventListener("offline", this.handleNetworkOffline);
     document.addEventListener("visibilitychange", this.handleVisibilityResume);
     const navConn = (
       navigator as Navigator & {
@@ -413,6 +419,7 @@ export class NostrSignalingTransport {
     if (!this.resumeHooksBound || typeof window === "undefined") return;
     this.resumeHooksBound = false;
     window.removeEventListener("online", this.handleOnlineResume);
+    window.removeEventListener("offline", this.handleNetworkOffline);
     document.removeEventListener("visibilitychange", this.handleVisibilityResume);
     const navConn = (
       navigator as Navigator & {
@@ -1209,6 +1216,11 @@ export class NostrSignalingTransport {
 
   private connectRelay(managed: ManagedRelaySocket): void {
     if (!this.running) return;
+    if (this.isBrowserOffline()) {
+      managed.status = "disconnected";
+      this.emitHealth();
+      return;
+    }
 
     const startedAt = performance.now();
     managed.status = "connecting";
@@ -1217,7 +1229,8 @@ export class NostrSignalingTransport {
     let ws: WebSocket;
     try {
       ws = new WebSocket(managed.url);
-    } catch {
+    } catch (err) {
+      blackBox.logUiActionError("nostr_ws_construct", err, { relay: managed.url });
       managed.status = "disconnected";
       this.scheduleRelayReconnect(managed);
       return;
@@ -1295,12 +1308,13 @@ export class NostrSignalingTransport {
           {
             relay: managed.url,
             remainingConnected: this.getConnectedCount(),
+            browserOffline: this.isBrowserOffline(),
           },
-          this.getConnectedCount() === 0
+          this.getConnectedCount() === 0 && !this.isBrowserOffline()
         );
       }
 
-      if (this.running) {
+      if (this.running && !this.isBrowserOffline()) {
         this.scheduleRelayReconnect(managed);
       }
     };
@@ -1309,6 +1323,10 @@ export class NostrSignalingTransport {
   private scheduleRelayReconnect(managed: ManagedRelaySocket): void {
     if (managed.reconnectTimer !== null) {
       window.clearTimeout(managed.reconnectTimer);
+      managed.reconnectTimer = null;
+    }
+    if (this.isBrowserOffline()) {
+      return;
     }
     const delay = Math.min(
       1_500 * Math.pow(1.7, managed.reconnectAttempts),
@@ -1318,7 +1336,7 @@ export class NostrSignalingTransport {
 
     managed.reconnectTimer = window.setTimeout(() => {
       managed.reconnectTimer = null;
-      if (this.running) {
+      if (this.running && !this.isBrowserOffline()) {
         this.connectRelay(managed);
       }
     }, Math.round(delay + Math.random() * 600));
@@ -1326,7 +1344,7 @@ export class NostrSignalingTransport {
 
   private subscribeOwnInbox(ws: WebSocket): void {
     if (!this.selfInboxHash || ws.readyState !== WebSocket.OPEN) return;
-    const since = Math.floor(Date.now() / 1000) - 30;
+    const since = Math.floor(Date.now() / 1000) - 120;
     try {
       ws.send(
         JSON.stringify([
@@ -1356,8 +1374,8 @@ export class NostrSignalingTransport {
       return;
     }
 
-    // Запрашиваем свежие presence-события за последние 30 секунд для мгновенного отображения онлайн-друзей
-    const since = Math.floor(Date.now() / 1000) - 30;
+    // Запрашиваем свежие presence-события за последние 120 секунд для мгновенного отображения онлайн-друзей
+    const since = Math.floor(Date.now() / 1000) - 120;
     try {
       ws.send(
         JSON.stringify([

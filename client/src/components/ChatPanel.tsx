@@ -45,7 +45,7 @@ import {
   readClipboardForChatPaste,
   writeClipboardText,
 } from "../services/clipboardService";
-import { openExternalUrl } from "../services/tauriBridge";
+import { isTauriRuntime, openExternalUrl } from "../services/tauriBridge";
 import { useAppStore } from "../store/useAppStore";
 import type { ChatAttachment, ChatMessage } from "../types/app";
 import { parseMessageTextSegments } from "../utils/chatLinks";
@@ -378,26 +378,57 @@ const ChatComposerForm = memo(function ChatComposerForm({
     setDraft("");
   };
 
-  // Вставка скриншотов прямо из буфера обмена (Ctrl+V)
+  // Вставка скриншотов прямо из буфера обмена (Ctrl+V), включая резервный Win32 CF_DIB в WebView2
   const handlePaste = (e: ClipboardEvent<HTMLInputElement>) => {
     const items = e.clipboardData?.items;
-    if (!items) return;
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
-      if (item && item.kind === "file") {
-        const file = item.getAsFile();
-        if (file) {
-          e.preventDefault();
-          const namedFile =
-            file.name && file.name !== "image.png"
-              ? file
-              : new File([file], `screenshot-${Date.now()}.png`, {
-                  type: file.type || "image/png",
-                });
-          onSendFile(namedFile);
-          return;
+    if (items) {
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item && item.kind === "file") {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            const namedFile =
+              file.name && file.name !== "image.png"
+                ? file
+                : new File([file], `screenshot-${Date.now()}.png`, {
+                    type: file.type || "image/png",
+                  });
+            onSendFile(namedFile);
+            return;
+          }
         }
       }
+    }
+
+    const files = e.clipboardData?.files;
+    if (files && files.length > 0) {
+      const firstFile = files[0];
+      if (firstFile) {
+        e.preventDefault();
+        const namedFile =
+          firstFile.name && firstFile.name !== "image.png"
+            ? firstFile
+            : new File([firstFile], `screenshot-${Date.now()}.png`, {
+                type: firstFile.type || "image/png",
+              });
+        onSendFile(namedFile);
+        return;
+      }
+    }
+
+    // В Windows WebView2 скриншоты Win+Shift+S (CF_DIB) иногда приходят в onPaste с пустым clipboardData
+    const plainText = e.clipboardData?.getData("text/plain") ?? "";
+    if (!plainText && isDesktopInput && isTauriRuntime()) {
+      void readClipboardForChatPaste("chat_input_ctrl_v_fallback")
+        .then((payload) => {
+          if (payload.kind === "image") {
+            onSendFile(payload.file);
+          }
+        })
+        .catch((err) => {
+          blackBox.logUiActionError("chat_input_ctrl_v_fallback", err);
+        });
     }
   };
 

@@ -228,9 +228,58 @@ mod win_clipboard {
         }
     }
 
+    fn read_clipboard_unicode_text() -> Result<Option<String>, String> {
+        if unsafe {
+            IsClipboardFormatAvailable(CF_UNICODETEXT) == 0
+                && IsClipboardFormatAvailable(CF_TEXT) == 0
+        } {
+            return Ok(None);
+        }
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+        if handle.is_null() {
+            let code = unsafe { GetLastError() };
+            return Err(format!(
+                "Win32 GetClipboardData(CF_UNICODETEXT) failed (code={code})"
+            ));
+        }
+        let size_bytes = unsafe { GlobalSize(handle) };
+        let max_units = (size_bytes / 2).min(MAX_CLIPBOARD_TEXT_UTF16_UNITS);
+        if max_units == 0 {
+            return Ok(None);
+        }
+        let ptr = unsafe { GlobalLock(handle) };
+        if ptr.is_null() {
+            let code = unsafe { GetLastError() };
+            return Err(format!(
+                "Win32 GlobalLock(CF_UNICODETEXT) failed (code={code})"
+            ));
+        }
+        let units = unsafe { std::slice::from_raw_parts(ptr as *const u16, max_units) };
+        let nul_pos = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        let text = String::from_utf16_lossy(&units[..nul_pos]);
+        unsafe {
+            let _ = GlobalUnlock(handle);
+        }
+        if text.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(text))
+        }
+    }
+
     pub fn read_desktop_clipboard() -> Result<DesktopClipboardContent, String> {
         let _guard = open_clipboard_with_retry()?;
         let mut last_read_error: Option<String> = None;
+
+        // Извлекаем текст заранее (если он присутствует одновременно с картинкой,
+        // readClipboardText всё равно получит текст без потери данных).
+        let text_opt = match read_clipboard_unicode_text() {
+            Ok(val) => val,
+            Err(err) => {
+                last_read_error = Some(err);
+                None
+            }
+        };
 
         // 1. Оригинальный PNG (браузеры, Discord, Telegram, графические редакторы)
         let png_fmt = png_clipboard_format();
@@ -239,7 +288,7 @@ mod win_clipboard {
                 Ok(png_bytes) if png_bytes.len() >= 8 && &png_bytes[..4] == b"\x89PNG" => {
                     return Ok(DesktopClipboardContent {
                         kind: "image".to_string(),
-                        text: None,
+                        text: text_opt,
                         image_base64: Some(base64_encode(&png_bytes)),
                         mime_type: Some("image/png".to_string()),
                         file_name: Some("screenshot.png".to_string()),
@@ -260,7 +309,7 @@ mod win_clipboard {
                         if let Some(bmp_bytes) = wrap_dib_as_bmp(&dib_bytes) {
                             return Ok(DesktopClipboardContent {
                                 kind: "image".to_string(),
-                                text: None,
+                                text: text_opt,
                                 image_base64: Some(base64_encode(&bmp_bytes)),
                                 mime_type: Some("image/bmp".to_string()),
                                 file_name: Some("screenshot.bmp".to_string()),
@@ -279,47 +328,14 @@ mod win_clipboard {
         }
 
         // 3. Обычный текст UTF-16LE (CF_UNICODETEXT; Windows автоматически синтезирует из CF_TEXT)
-        if unsafe {
-            IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
-                || IsClipboardFormatAvailable(CF_TEXT) != 0
-        } {
-            let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
-            if handle.is_null() {
-                let code = unsafe { GetLastError() };
-                last_read_error = Some(format!(
-                    "Win32 GetClipboardData(CF_UNICODETEXT) failed (code={code})"
-                ));
-            } else {
-                let size_bytes = unsafe { GlobalSize(handle) };
-                let max_units = (size_bytes / 2).min(MAX_CLIPBOARD_TEXT_UTF16_UNITS);
-                if max_units > 0 {
-                    let ptr = unsafe { GlobalLock(handle) };
-                    if ptr.is_null() {
-                        let code = unsafe { GetLastError() };
-                        last_read_error = Some(format!(
-                            "Win32 GlobalLock(CF_UNICODETEXT) failed (code={code})"
-                        ));
-                    } else {
-                        let units =
-                            unsafe { std::slice::from_raw_parts(ptr as *const u16, max_units) };
-                        let nul_pos = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-                        let text = String::from_utf16_lossy(&units[..nul_pos]);
-                        unsafe {
-                            let _ = GlobalUnlock(handle);
-                        }
-                        if !text.is_empty() {
-                            return Ok(DesktopClipboardContent {
-                                kind: "text".to_string(),
-                                text: Some(text),
-                                image_base64: None,
-                                mime_type: None,
-                                file_name: None,
-                            });
-                        }
-                        return Ok(DesktopClipboardContent::empty());
-                    }
-                }
-            }
+        if let Some(text) = text_opt {
+            return Ok(DesktopClipboardContent {
+                kind: "text".to_string(),
+                text: Some(text),
+                image_base64: None,
+                mime_type: None,
+                file_name: None,
+            });
         }
 
         if let Some(err) = last_read_error {

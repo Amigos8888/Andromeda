@@ -1,6 +1,7 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, Update } from "@tauri-apps/plugin-updater";
+import { blackBox } from "../features/diagnostics/blackBox";
 import { isAndroidPlatform } from "../features/mobile/platform";
 import { checkUpdateNoCache, isTauriRuntime } from "./tauriBridge";
 
@@ -9,7 +10,7 @@ export const UNIFIED_OTA_MANIFEST_URL =
 export const GITHUB_RELEASES_API_BASE =
   "https://api.github.com/repos/Amigos8888/Andromeda/releases";
 
-export const FALLBACK_APP_VERSION = "1.4.4";
+export const FALLBACK_APP_VERSION = "1.4.5";
 
 export const NO_CACHE_REQUEST_HEADERS: Record<string, string> = {
   "Cache-Control": "no-cache, no-store",
@@ -150,7 +151,8 @@ export async function getCurrentAppVersion(): Promise<string> {
   }
   try {
     return await getVersion();
-  } catch {
+  } catch (err) {
+    blackBox.logUiActionError("updater_get_version", err);
     return FALLBACK_APP_VERSION;
   }
 }

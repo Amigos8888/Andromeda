@@ -1,5 +1,6 @@
 package app.sparta.messenger
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -46,7 +47,13 @@ object AndromedaUpdater {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
         return try {
             context.applicationContext.packageManager.canRequestPackageInstalls()
-        } catch (_: Throwable) {
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logWarn(
+                type = "ANDROID_OTA_PERMISSION_CHECK_ERROR",
+                module = "AndromedaUpdater",
+                anomaly = true,
+                fields = mapOf("error" to (err.message ?: err.javaClass.simpleName))
+            )
             false
         }
     }
@@ -167,36 +174,45 @@ object AndromedaUpdater {
 
                 stage = "connect"
                 val connection = openFollowingRedirects(trimmedUrl)
-                totalBytes = connection.contentLengthLong.coerceAtLeast(0L)
-                var lastEmitPct = -1
-                var lastEmitTs = 0L
+                try {
+                    totalBytes = connection.contentLengthLong.coerceAtLeast(0L)
+                    var lastEmitPct = -1
+                    var lastEmitTs = 0L
 
-                stage = "download"
-                connection.inputStream.use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        val buffer = ByteArray(32 * 1024)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            output.write(buffer, 0, read)
-                            downloadedBytes += read
+                    stage = "download"
+                    connection.inputStream.use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            val buffer = ByteArray(32 * 1024)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                output.write(buffer, 0, read)
+                                downloadedBytes += read
 
-                            val now = System.currentTimeMillis()
-                            val pct = if (totalBytes > 0L) {
-                                ((downloadedBytes * 99L) / totalBytes).toInt().coerceIn(0, 99)
-                            } else {
-                                50
+                                val now = System.currentTimeMillis()
+                                val pct = if (totalBytes > 0L) {
+                                    ((downloadedBytes * 99L) / totalBytes).toInt().coerceIn(0, 99)
+                                } else {
+                                    // При chunked-передаче без Content-Length плавно отображаем прогресс до 95%
+                                    (10 + (downloadedBytes / (512L * 1024L)).toInt() * 5).coerceIn(10, 95)
+                                }
+                                val shouldEmit = if (totalBytes > 0L) {
+                                    pct != lastEmitPct && (now - lastEmitTs >= 120L || pct >= 99)
+                                } else {
+                                    now - lastEmitTs >= 250L
+                                }
+                                if (shouldEmit) {
+                                    lastEmitPct = pct
+                                    lastEmitTs = now
+                                    onProgress("downloading", pct, downloadedBytes, totalBytes, null)
+                                }
                             }
-                            if (pct != lastEmitPct && (now - lastEmitTs >= 120L || pct >= 99)) {
-                                lastEmitPct = pct
-                                lastEmitTs = now
-                                onProgress("downloading", pct, downloadedBytes, totalBytes, null)
-                            }
+                            output.fd.sync()
                         }
-                        output.fd.sync()
                     }
+                } finally {
+                    connection.disconnect()
                 }
-                connection.disconnect()
 
                 stage = "verify"
                 if (!isValidCachedApk(tmpFile)) {
@@ -259,7 +275,13 @@ object AndromedaUpdater {
                     magic[2] == 0x03.toByte() &&
                     magic[3] == 0x04.toByte()
             }
-        } catch (_: Throwable) {
+        } catch (err: Throwable) {
+            AndromedaNativeLogger.logWarn(
+                type = "ANDROID_OTA_VERIFY_ERROR",
+                module = "AndromedaUpdater",
+                anomaly = true,
+                fields = mapOf("error" to (err.message ?: err.javaClass.simpleName))
+            )
             false
         }
     }
@@ -347,15 +369,26 @@ object AndromedaUpdater {
 
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(apkUri, APK_MIME_TYPE)
+            clipData = ClipData.newRawUri("apk", apkUri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
 
         try {
             context.startActivity(viewIntent)
-        } catch (_: Throwable) {
+        } catch (viewErr: Throwable) {
+            AndromedaNativeLogger.logWarn(
+                type = "ANDROID_OTA_VIEW_INTENT_FALLBACK",
+                module = "AndromedaUpdater",
+                anomaly = false,
+                fields = mapOf(
+                    "targetVersion" to targetVersion,
+                    "reason" to (viewErr.message ?: viewErr.javaClass.simpleName),
+                )
+            )
             val installIntent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
                 data = apkUri
+                clipData = ClipData.newRawUri("apk", apkUri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)

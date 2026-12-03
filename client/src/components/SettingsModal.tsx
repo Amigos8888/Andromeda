@@ -205,28 +205,32 @@ export function SettingsModal() {
   }, [hideDesktopOnly, tab]);
 
   useEffect(() => {
+    if (!open && capturingPttKey) {
+      setCapturingPttKey(false);
+      void cancelPttKeyCapture();
+    }
+  }, [open, capturingPttKey, setCapturingPttKey]);
+
+  useEffect(() => {
     if (!open) {
       setQrModalOpen(false);
       setPcScannerOpen(false);
       setPcLinkedNotice(null);
       setAdvancedNetworkOpen(false);
       setMobileMenuOpen(false);
-      if (capturingPttKey) {
-        setCapturingPttKey(false);
-        void cancelPttKeyCapture();
-      }
       return;
     }
 
-    setRelaysText(networkSettings.relays.join("\n"));
-    setTurnEnabled(networkSettings.turnEnabled);
-    setTurnUrls(networkSettings.turnUrls);
-    setTurnUsername(networkSettings.turnUsername);
-    setTurnCredential(networkSettings.turnCredential);
-    setForceRelay(networkSettings.forceRelay);
-    setNickname(profile?.nickname ?? "");
-    setAboutText(profile?.about ?? "");
-    setAvatarColor(profile?.avatarColor ?? "#3b82f6");
+    const st = useAppStore.getState();
+    setRelaysText(st.networkSettings.relays.join("\n"));
+    setTurnEnabled(st.networkSettings.turnEnabled);
+    setTurnUrls(st.networkSettings.turnUrls);
+    setTurnUsername(st.networkSettings.turnUsername);
+    setTurnCredential(st.networkSettings.turnCredential);
+    setForceRelay(st.networkSettings.forceRelay);
+    setNickname(st.profile?.nickname ?? "");
+    setAboutText(st.profile?.about ?? "");
+    setAvatarColor(st.profile?.avatarColor ?? "#3b82f6");
 
     void loadAudioDevices();
     void refreshMemory();
@@ -235,7 +239,7 @@ export function SettingsModal() {
     return () => {
       unsubLevel();
     };
-  }, [open, networkSettings, profile, capturingPttKey, setCapturingPttKey]);
+  }, [open, profile?.userId]);
 
   if (!open) return null;
 

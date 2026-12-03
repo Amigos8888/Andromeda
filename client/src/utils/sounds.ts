@@ -1,3 +1,4 @@
+import { blackBox } from "../features/diagnostics/blackBox";
 import {
   hasNativeAndroidBridge,
   playAndroidNativeSound,
@@ -47,8 +48,8 @@ class SoundSynthesizer {
     this.outputDeviceId = normalized;
     if (this.ctx && typeof this.ctx.setSinkId === "function") {
       const target = normalized === "default" ? "" : normalized;
-      void this.ctx.setSinkId(target).catch(() => {
-        // Устройство по умолчанию в системном микшере Windows
+      void this.ctx.setSinkId(target).catch((err) => {
+        blackBox.logUiActionError("sound_fx_set_sink", err);
       });
     }
   }
@@ -103,16 +104,23 @@ class SoundSynthesizer {
           this.outputDeviceId !== "default" &&
           typeof ctx.setSinkId === "function"
         ) {
-          void ctx.setSinkId(this.outputDeviceId).catch(() => {});
+          void ctx.setSinkId(this.outputDeviceId).catch((err) => {
+            blackBox.logUiActionError("sound_fx_init_set_sink", err);
+          });
         }
       }
 
       if (this.ctx.state === "suspended") {
-        void this.ctx.resume().catch(() => {});
+        void this.ctx.resume().catch((err) => {
+          if (!(err instanceof DOMException && err.name === "NotAllowedError")) {
+            blackBox.logUiActionError("sound_fx_ctx_resume", err);
+          }
+        });
       }
 
       return this.masterGain ? { ctx: this.ctx, bus: this.masterGain } : null;
-    } catch {
+    } catch (err) {
+      blackBox.logUiActionError("sound_fx_ensure_bus", err);
       return null;
     }
   }

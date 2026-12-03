@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { CallStage } from "./components/CallStage";
 import { ChatPanel } from "./components/ChatPanel";
 import { ControlDock } from "./components/ControlDock";
+import { DesktopInputContextMenu } from "./components/DesktopInputContextMenu";
 import { IncomingCallModal } from "./components/IncomingCallModal";
 import { InviteModal } from "./components/InviteModal";
 import { LogoutConfirmModal } from "./components/LogoutConfirmModal";
@@ -208,6 +209,7 @@ export function App() {
           onClose={dismissUpdateModal}
         />
       )}
+      <DesktopInputContextMenu />
     </div>
   );
 }

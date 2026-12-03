@@ -598,8 +598,13 @@ class MainActivity : TauriActivity() {
                 runOnUiThread {
                     try {
                         requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE)) { _ -> }
-                    } catch (_: Throwable) {
-                        // Игнорируем
+                    } catch (err: Throwable) {
+                        AndromedaNativeLogger.logError(
+                            type = "ANDROID_STORAGE_PERMISSION_ERROR",
+                            module = "MainActivity",
+                            message = err.message ?: "Failed to request legacy storage permission",
+                            err = err
+                        )
                     }
                 }
                 return false
@@ -719,8 +724,13 @@ class MainActivity : TauriActivity() {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     startActivity(intent)
-                } catch (_: Throwable) {
-                    // Нет браузера или некорректный URI
+                } catch (err: Throwable) {
+                    AndromedaNativeLogger.logError(
+                        type = "ANDROID_OPEN_URL_ERROR",
+                        module = "MainActivity",
+                        message = err.message ?: "Failed to open external URL",
+                        err = err
+                    )
                 }
             }
             return true

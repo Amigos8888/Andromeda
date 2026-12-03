@@ -260,7 +260,7 @@ export async function readClipboardText(
     try {
       const nativeData = await readDesktopClipboard();
       if (nativeData) {
-        if (nativeData.kind === "text" && nativeData.text) {
+        if (nativeData.text && nativeData.text.length > 0) {
           return { kind: "text", text: nativeData.text };
         }
         if (nativeData.kind === "empty" || nativeData.kind === "image") {

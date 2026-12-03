@@ -481,7 +481,8 @@ export function playAndroidNativeSound(
   try {
     bridge.playNativeSound(kind, Math.max(0, Math.min(100, Math.round(volumePercent))), inCall);
     return true;
-  } catch {
+  } catch (err) {
+    blackBox.logUiActionError("android_play_native_sound", err, { kind });
     return false;
   }
 }
@@ -495,7 +496,8 @@ export function startAndroidNativeLoop(
   try {
     bridge.startNativeLoop(kind, Math.max(0, Math.min(100, Math.round(volumePercent))));
     return true;
-  } catch {
+  } catch (err) {
+    blackBox.logUiActionError("android_start_native_loop", err, { kind });
     return false;
   }
 }
@@ -507,8 +509,8 @@ export function stopAndroidNativeLoop(
   if (!bridge?.stopNativeLoop) return;
   try {
     bridge.stopNativeLoop(kind);
-  } catch {
-    // Игнорируем
+  } catch (err) {
+    blackBox.logUiActionError("android_stop_native_loop", err, { kind });
   }
 }
 
@@ -517,8 +519,8 @@ export function clearAndroidBackgroundRelayConfig(): void {
   if (!bridge?.clearBackgroundRelayConfig) return;
   try {
     bridge.clearBackgroundRelayConfig();
-  } catch {
-    // Игнорируем
+  } catch (err) {
+    blackBox.logUiActionError("android_clear_bg_relay_config", err);
   }
 }
 
@@ -553,8 +555,8 @@ export function dismissAndroidIncomingCallNotification(): void {
   if (!bridge?.dismissIncomingCallNotification) return;
   try {
     bridge.dismissIncomingCallNotification();
-  } catch {
-    // Игнорируем
+  } catch (err) {
+    blackBox.logUiActionError("android_dismiss_incoming_call", err);
   }
 }
 
@@ -585,7 +587,8 @@ export function consumeAndroidPendingCallAction(): AndroidCallNotificationAction
       };
     }
     return null;
-  } catch {
+  } catch (err) {
+    blackBox.logUiActionError("android_consume_pending_call_action", err);
     return null;
   }
 }
