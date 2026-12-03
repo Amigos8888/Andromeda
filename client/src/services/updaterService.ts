@@ -9,7 +9,7 @@ const UNIFIED_OTA_MANIFEST_URL =
 const GITHUB_RELEASES_API_BASE =
   "https://api.github.com/repos/Amigos8888/Andromeda/releases";
 
-export const FALLBACK_APP_VERSION = "1.4.1";
+export const FALLBACK_APP_VERSION = "1.4.2";
 
 export const DEFAULT_PATCH_NOTES_LINES: readonly string[] = [
   "Доступна новая версия Andromeda с улучшениями стабильности и удобства работы.",

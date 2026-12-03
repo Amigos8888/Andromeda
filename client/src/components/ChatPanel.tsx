@@ -15,6 +15,8 @@ import {
 } from "react";
 import {
   ArrowLeft,
+  Check,
+  ClipboardPaste,
   Copy,
   Download,
   FileText,
@@ -27,6 +29,7 @@ import {
   PhoneMissed,
   PhoneOutgoing,
   RefreshCw,
+  Scissors,
   Send,
   X,
 } from "lucide-react";
@@ -43,6 +46,10 @@ import {
   copyTextToClipboard,
   parseMessageTextSegments,
 } from "../utils/chatLinks";
+import {
+  hasDesktopClipboardContent,
+  readClipboardForChatPaste,
+} from "../utils/desktopClipboard";
 import { formatBytes, formatTimeShort } from "../utils/identity";
 import { meshManager } from "../webrtc/meshManager";
 import { UserAvatar } from "./UserAvatar";
@@ -307,6 +314,15 @@ const MessageTextContent = memo(function MessageTextContent({
   );
 });
 
+interface InputContextMenuState {
+  x: number;
+  y: number;
+  selStart: number;
+  selEnd: number;
+  hasSelection: boolean;
+  canPaste: boolean;
+}
+
 const ChatComposerForm = memo(function ChatComposerForm({
   mobileFullscreen,
   onSendText,
@@ -317,7 +333,40 @@ const ChatComposerForm = memo(function ChatComposerForm({
   onSendFile: (file: File) => void;
 }) {
   const [draft, setDraft] = useState("");
+  const [inputMenu, setInputMenu] = useState<InputContextMenuState | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textInputRef = useRef<HTMLInputElement | null>(null);
+  const inputMenuRef = useRef<HTMLDivElement | null>(null);
+  const clipboardCheckSeqRef = useRef(0);
+
+  const isDesktopInput = !mobileFullscreen && !isAndroidPlatform();
+
+  useEffect(() => {
+    if (!inputMenu) return;
+    const close = () => setInputMenu(null);
+    const handlePointerDown = (e: Event) => {
+      const target = e.target as Node | null;
+      if (inputMenuRef.current && target && inputMenuRef.current.contains(target)) {
+        return;
+      }
+      setInputMenu(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setInputMenu(null);
+      }
+    };
+    window.addEventListener("pointerdown", handlePointerDown, { capture: true });
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("blur", close);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDown, {
+        capture: true,
+      });
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("blur", close);
+    };
+  }, [inputMenu]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -349,62 +398,225 @@ const ChatComposerForm = memo(function ChatComposerForm({
     }
   };
 
-  return (
-    <form
-      onSubmit={handleSubmit}
-      className={`flex shrink-0 items-center gap-2 border-t border-white/[0.06] p-3 ${
-        mobileFullscreen ? "safe-area-bottom" : ""
-      }`}
-    >
-      <input
-        ref={fileInputRef}
-        type="file"
-        className="hidden"
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) {
-            onSendFile(file);
-          }
-          e.target.value = "";
-        }}
-      />
+  // Кастомное контекстное меню поля ввода на ПК (Вставить текст/картинку, Копировать, Вырезать, Выделить всё)
+  const handleInputContextMenu = (e: ReactMouseEvent<HTMLInputElement>) => {
+    if (!isDesktopInput) return;
+    e.preventDefault();
+    e.stopPropagation();
 
-      <button
-        type="button"
-        onClick={() => fileInputRef.current?.click()}
-        title="Отправить файл (P2P до 256 МБ)"
-        className={`flex shrink-0 items-center justify-center rounded-xl border border-white/[0.06] bg-[#0d0f12] text-zinc-400 transition hover:text-zinc-100 ${
-          mobileFullscreen ? "h-11 w-11" : "h-9 w-9"
-        }`}
-      >
-        <Paperclip className="h-4 w-4" />
-      </button>
+    const inputEl = textInputRef.current ?? e.currentTarget;
+    if (document.activeElement !== inputEl) {
+      inputEl.focus();
+    }
+    const selStart = inputEl.selectionStart ?? draft.length;
+    const selEnd = inputEl.selectionEnd ?? draft.length;
+    const hasSelection = selEnd > selStart;
 
-      <input
-        type="text"
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onPaste={handlePaste}
-        placeholder={
-          mobileFullscreen
-            ? "Написать сообщение..."
-            : "Сообщение или Ctrl+V скрин..."
+    const menuW = 188;
+    const menuH = 164;
+    const maxX = Math.max(8, window.innerWidth - menuW - 8);
+    const maxY = Math.max(8, window.innerHeight - menuH - 8);
+    const x = Math.max(8, Math.min(e.clientX, maxX));
+    const y = Math.max(8, Math.min(e.clientY, maxY));
+
+    const reqSeq = ++clipboardCheckSeqRef.current;
+    setInputMenu({
+      x,
+      y,
+      selStart,
+      selEnd,
+      hasSelection,
+      canPaste: true,
+    });
+
+    void hasDesktopClipboardContent().then((hasContent) => {
+      if (clipboardCheckSeqRef.current !== reqSeq) return;
+      setInputMenu((prev) => (prev ? { ...prev, canPaste: hasContent } : null));
+    });
+  };
+
+  const handleMenuPaste = async () => {
+    const snapshot = inputMenu;
+    setInputMenu(null);
+    if (!snapshot || !snapshot.canPaste) return;
+
+    const payload = await readClipboardForChatPaste();
+    if (payload.kind === "image") {
+      onSendFile(payload.file);
+      return;
+    }
+    if (payload.kind === "text" && payload.text.length > 0) {
+      const normalized = payload.text.replace(/\r?\n/g, " ");
+      const start = Math.max(0, Math.min(snapshot.selStart, draft.length));
+      const end = Math.max(start, Math.min(snapshot.selEnd, draft.length));
+      const nextDraft = `${draft.slice(0, start)}${normalized}${draft.slice(end)}`;
+      const nextCaret = start + normalized.length;
+      setDraft(nextDraft);
+      window.requestAnimationFrame(() => {
+        const el = textInputRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCaret, nextCaret);
         }
-        className={`min-w-0 flex-1 rounded-xl border border-white/[0.06] bg-[#0d0f12] px-3 text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6] ${
-          mobileFullscreen ? "h-11 text-sm" : "h-9 text-xs"
-        }`}
-      />
+      });
+    }
+  };
 
-      <button
-        type="submit"
-        disabled={!draft.trim()}
-        className={`flex shrink-0 items-center justify-center rounded-xl bg-[#3b82f6] text-white transition hover:bg-blue-500 disabled:opacity-40 ${
-          mobileFullscreen ? "h-11 w-11" : "h-9 w-9"
+  const handleMenuCopy = async () => {
+    const snapshot = inputMenu;
+    setInputMenu(null);
+    if (!snapshot || !snapshot.hasSelection) return;
+    const selected = draft.slice(snapshot.selStart, snapshot.selEnd);
+    if (selected) {
+      await copyTextToClipboard(selected);
+    }
+    textInputRef.current?.focus();
+  };
+
+  const handleMenuCut = async () => {
+    const snapshot = inputMenu;
+    setInputMenu(null);
+    if (!snapshot || !snapshot.hasSelection) return;
+    const start = Math.max(0, Math.min(snapshot.selStart, draft.length));
+    const end = Math.max(start, Math.min(snapshot.selEnd, draft.length));
+    const selected = draft.slice(start, end);
+    if (selected) {
+      await copyTextToClipboard(selected);
+    }
+    const nextDraft = `${draft.slice(0, start)}${draft.slice(end)}`;
+    setDraft(nextDraft);
+    window.requestAnimationFrame(() => {
+      const el = textInputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(start, start);
+      }
+    });
+  };
+
+  const handleMenuSelectAll = () => {
+    setInputMenu(null);
+    const el = textInputRef.current;
+    if (el && draft.length > 0) {
+      el.focus();
+      el.setSelectionRange(0, draft.length);
+    }
+  };
+
+  return (
+    <>
+      <form
+        onSubmit={handleSubmit}
+        className={`flex shrink-0 items-center gap-2 border-t border-white/[0.06] p-3 ${
+          mobileFullscreen ? "safe-area-bottom" : ""
         }`}
       >
-        <Send className="h-4 w-4" />
-      </button>
-    </form>
+        <input
+          ref={fileInputRef}
+          type="file"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) {
+              onSendFile(file);
+            }
+            e.target.value = "";
+          }}
+        />
+
+        <button
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          title="Отправить файл (P2P до 256 МБ)"
+          className={`flex shrink-0 items-center justify-center rounded-xl border border-white/[0.06] bg-[#0d0f12] text-zinc-400 transition hover:text-zinc-100 ${
+            mobileFullscreen ? "h-11 w-11" : "h-9 w-9"
+          }`}
+        >
+          <Paperclip className="h-4 w-4" />
+        </button>
+
+        <input
+          ref={textInputRef}
+          type="text"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onPaste={handlePaste}
+          onContextMenu={handleInputContextMenu}
+          placeholder={
+            mobileFullscreen
+              ? "Написать сообщение..."
+              : "Сообщение или Ctrl+V скрин..."
+          }
+          className={`min-w-0 flex-1 rounded-xl border border-white/[0.06] bg-[#0d0f12] px-3 text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6] ${
+            mobileFullscreen ? "h-11 text-sm" : "h-9 text-xs"
+          }`}
+        />
+
+        <button
+          type="submit"
+          disabled={!draft.trim()}
+          className={`flex shrink-0 items-center justify-center rounded-xl bg-[#3b82f6] text-white transition hover:bg-blue-500 disabled:opacity-40 ${
+            mobileFullscreen ? "h-11 w-11" : "h-9 w-9"
+          }`}
+        >
+          <Send className="h-4 w-4" />
+        </button>
+      </form>
+
+      {inputMenu && (
+        <div
+          ref={inputMenuRef}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          style={{ left: `${inputMenu.x}px`, top: `${inputMenu.y}px` }}
+          className="fixed z-[75] min-w-[180px] overflow-hidden rounded-xl border border-white/[0.1] bg-[#181c23]/95 p-1 shadow-2xl backdrop-blur-md"
+        >
+          <button
+            type="button"
+            disabled={!inputMenu.canPaste}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void handleMenuPaste()}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-100 transition hover:bg-white/[0.08] active:bg-white/[0.12] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+          >
+            <ClipboardPaste className="h-3.5 w-3.5 shrink-0 text-blue-400" />
+            <span>Вставить</span>
+          </button>
+          <button
+            type="button"
+            disabled={!inputMenu.hasSelection}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void handleMenuCopy()}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-100 transition hover:bg-white/[0.08] active:bg-white/[0.12] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+          >
+            <Copy className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+            <span>Копировать</span>
+          </button>
+          <button
+            type="button"
+            disabled={!inputMenu.hasSelection}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void handleMenuCut()}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-100 transition hover:bg-white/[0.08] active:bg-white/[0.12] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+          >
+            <Scissors className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+            <span>Вырезать</span>
+          </button>
+          <div className="my-1 border-t border-white/[0.06]" />
+          <button
+            type="button"
+            disabled={draft.length === 0}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={handleMenuSelectAll}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-100 transition hover:bg-white/[0.08] active:bg-white/[0.12] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+          >
+            <Check className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+            <span>Выделить всё</span>
+          </button>
+        </div>
+      )}
+    </>
   );
 });
 

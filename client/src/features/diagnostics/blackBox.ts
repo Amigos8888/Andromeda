@@ -247,6 +247,8 @@ function normalizeQualityReason(
   return raw ? "other" : "none";
 }
 
+const LAST_LOGGED_VERSION_STORAGE_KEY = "sparta:diag:last_logged_version";
+
 class BlackBoxDiagnostics {
   private started = false;
   private interceptorsInstalled = false;
@@ -256,7 +258,7 @@ class BlackBoxDiagnostics {
   private lastLagReportAt = 0;
   private lastStreamDegradedAt = 0;
 
-  private appVersion = "1.4.1";
+  private appVersion = "1.4.2";
   private osTag: "windows" | "android" = "windows";
   private hwCompact = "initializing";
   private hardwareProfileEntry: Record<string, unknown> | null = null;
@@ -276,12 +278,54 @@ class BlackBoxDiagnostics {
     | (() => Promise<DiagnosticTelemetrySnapshot | null>)
     | null = null;
 
+  /**
+   * Сравнивает текущую версию приложения с `last_logged_version` в localStorage:
+   * - совпадают -> сохраняет накопленные буферы;
+   * - отличаются (обновление/откат) -> очищает все буферы ошибок/breadcrumbs до записи новых событий.
+   */
+  private syncLocalVersionIsolation(targetVersion: string): boolean {
+    const clean = targetVersion.trim();
+    if (!clean) return false;
+    try {
+      const stored =
+        typeof window !== "undefined" && window.localStorage
+          ? window.localStorage.getItem(LAST_LOGGED_VERSION_STORAGE_KEY)?.trim() ?? null
+          : null;
+
+      if (stored === clean) {
+        return false;
+      }
+
+      this.clearInMemoryDiagnosticBuffers();
+      if (typeof window !== "undefined" && window.localStorage) {
+        window.localStorage.setItem(LAST_LOGGED_VERSION_STORAGE_KEY, clean);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private clearInMemoryDiagnosticBuffers(): void {
+    for (const bucket of this.dedupBuckets.values()) {
+      if (bucket.timer !== null) {
+        window.clearTimeout(bucket.timer);
+      }
+    }
+    this.dedupBuckets.clear();
+    this.recentErrors = [];
+    this.breadcrumbs = [];
+    this.hardwareProfileEntry = null;
+    this.androidDeviceSnapshot = null;
+  }
+
   public start(appVersion: string): void {
     try {
       if (appVersion) {
         this.appVersion = appVersion;
       }
       this.osTag = isAndroidPlatform() ? "android" : "windows";
+      this.syncLocalVersionIsolation(this.appVersion);
       if (this.started) return;
       this.started = true;
 
@@ -551,7 +595,11 @@ class BlackBoxDiagnostics {
         this.androidDeviceSnapshot = freshAndroidSnapshot;
       }
 
-      if (this.hardwareProfileEntry) {
+      const currentVersion = this.appVersion;
+      if (
+        this.hardwareProfileEntry &&
+        this.hardwareProfileEntry.v === currentVersion
+      ) {
         const hwOut = freshAndroidSnapshot
           ? {
               ...this.hardwareProfileEntry,
@@ -564,7 +612,7 @@ class BlackBoxDiagnostics {
           JSON.stringify({
             type: "HARDWARE_PROFILE",
             ts: new Date().toISOString(),
-            v: this.appVersion,
+            v: currentVersion,
             os: this.osTag,
             hw: this.hwCompact,
             ...(freshAndroidSnapshot ? { androidDevice: freshAndroidSnapshot } : {}),
@@ -572,13 +620,15 @@ class BlackBoxDiagnostics {
         );
       }
 
-      const tail = this.recentErrors.slice(-AI_EXPORT_ERROR_LIMIT);
+      const tail = this.recentErrors
+        .filter((item) => item.v === currentVersion)
+        .slice(-AI_EXPORT_ERROR_LIMIT);
       if (tail.length === 0) {
         lines.push(
           JSON.stringify({
             type: "SESSION_SUMMARY",
             ts: new Date().toISOString(),
-            v: this.appVersion,
+            v: currentVersion,
             os: this.osTag,
             hw: this.hwCompact,
             appState: this.resolveAppState(),
@@ -595,7 +645,14 @@ class BlackBoxDiagnostics {
       if (this.osTag === "android") {
         const nativeTail = readRecentAndroidNativeDiagnostics(AI_EXPORT_ERROR_LIMIT);
         for (const rawLine of nativeTail) {
-          lines.push(rawLine.replace(NSEC_PATTERN, "[REDACTED_NSEC]"));
+          try {
+            const parsed = JSON.parse(rawLine) as { v?: unknown } | null;
+            if (parsed && parsed.v === currentVersion) {
+              lines.push(rawLine.replace(NSEC_PATTERN, "[REDACTED_NSEC]"));
+            }
+          } catch {
+            // Пропускаем невалидные или чужие строки без совпадения версии
+          }
         }
       }
 
@@ -1203,7 +1260,12 @@ class BlackBoxDiagnostics {
           : 0;
 
       const resolvedVersion = rustHw?.appVersion || appVersion;
-      this.appVersion = resolvedVersion;
+      if (resolvedVersion !== this.appVersion) {
+        this.appVersion = resolvedVersion;
+        this.syncLocalVersionIsolation(resolvedVersion);
+      } else {
+        this.appVersion = resolvedVersion;
+      }
 
       const androidSnapshot =
         this.osTag === "android" ? getAndroidDeviceDiagnosticsSnapshot() : null;

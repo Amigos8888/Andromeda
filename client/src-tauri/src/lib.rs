@@ -4,6 +4,7 @@ compile_error!(
 );
 
 mod capture;
+mod clipboard;
 mod diagnostics;
 mod game_activity;
 mod incoming_call;
@@ -262,6 +263,16 @@ fn stop_system_audio_loopback() -> bool {
 }
 
 #[tauri::command]
+fn check_desktop_clipboard() -> clipboard::ClipboardAvailability {
+    clipboard::check_clipboard_availability()
+}
+
+#[tauri::command]
+fn read_desktop_clipboard() -> clipboard::DesktopClipboardContent {
+    clipboard::read_desktop_clipboard()
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty()
@@ -433,6 +444,8 @@ pub fn run() {
             export_black_box_zip,
             start_system_audio_loopback,
             stop_system_audio_loopback,
+            check_desktop_clipboard,
+            read_desktop_clipboard,
             open_external_url,
         ])
         .run(tauri::generate_context!());

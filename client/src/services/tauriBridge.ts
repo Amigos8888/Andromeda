@@ -447,6 +447,37 @@ export async function onSystemAudioPcm(
   );
 }
 
+export interface ClipboardAvailability {
+  hasText: boolean;
+  hasImage: boolean;
+}
+
+export interface DesktopClipboardContent {
+  kind: "image" | "text" | "empty";
+  text?: string | null;
+  imageBase64?: string | null;
+  mimeType?: string | null;
+  fileName?: string | null;
+}
+
+export async function checkDesktopClipboard(): Promise<ClipboardAvailability | null> {
+  if (!isTauriRuntime() || isAndroidPlatform()) return null;
+  try {
+    return await invoke<ClipboardAvailability>("check_desktop_clipboard");
+  } catch {
+    return null;
+  }
+}
+
+export async function readDesktopClipboard(): Promise<DesktopClipboardContent | null> {
+  if (!isTauriRuntime() || isAndroidPlatform()) return null;
+  try {
+    return await invoke<DesktopClipboardContent>("read_desktop_clipboard");
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Открывает внешнюю HTTP(S)-ссылку в системном браузере по умолчанию
  * (Windows ShellExecuteW / Android ACTION_VIEW / web window.open).

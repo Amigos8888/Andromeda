@@ -44,6 +44,7 @@ object AndromedaNativeLogger {
     private const val DIAGNOSTICS_SUBDIR = "diagnostics"
     private const val FILE_PREFIX = "android-native-"
     private const val FILE_SUFFIX = ".jsonl"
+    private const val VERSION_MARKER_FILE = "last_logged_version.txt"
     private const val MAX_NATIVE_FILES = 5
     private const val MAX_SINGLE_FILE_BYTES = 3L * 1024L * 1024L // 3 МБ на сегмент (5 x 3 МБ <= 15 МБ)
     private const val MAX_TOTAL_BYTES = 15L * 1024L * 1024L // не более 5 файлов и <= 15 МБ
@@ -65,6 +66,7 @@ object AndromedaNativeLogger {
     private var appContext: Context? = null
 
     private val startupSnapshotLogged = AtomicBoolean(false)
+    private val versionSynced = AtomicBoolean(false)
     private val flushScheduled = AtomicBoolean(false)
     private val fileSegmentIndex = AtomicInteger(0)
     private val droppedCount = AtomicInteger(0)
@@ -89,6 +91,99 @@ object AndromedaNativeLogger {
         val ctx = context?.applicationContext ?: return
         if (appContext == null) {
             appContext = ctx
+        }
+        ensureVersionSync(ctx)
+    }
+
+    /**
+     * Изолирует логи «Чёрного ящика» по текущей версии сборки:
+     * - если `last_logged_version.txt` совпадает с текущей версией — логи сохраняются;
+     * - если версия изменилась (обновление/откат) — полностью удаляет старые `.jsonl`/`.zip`
+     *   и сбрасывает буферы памяти до записи новых событий.
+     */
+    private fun ensureVersionSync(ctx: Context) {
+        if (versionSynced.get()) return
+        val currentVersion = resolveAppVersion()
+        if (currentVersion == "unknown") return
+        val dir = resolveDiagnosticsDir(ctx) ?: return
+
+        synchronized(fileWriteLock) {
+            if (versionSynced.get()) return
+            try {
+                val marker = File(dir, VERSION_MARKER_FILE)
+                val stored = if (marker.isFile) {
+                    marker.readText(Charsets.UTF_8).trim()
+                } else {
+                    ""
+                }
+
+                if (stored != currentVersion) {
+                    writeQueue.clear()
+                    synchronized(recentLock) {
+                        recentLines.clear()
+                    }
+                    droppedCount.set(0)
+                    currentFile = null
+                    fileSegmentIndex.set(0)
+                    startupSnapshotLogged.set(false)
+
+                    purgeFilesWithSuffix(dir, FILE_SUFFIX)
+                    purgeFilesWithSuffix(File(ctx.cacheDir, DIAGNOSTICS_SUBDIR), FILE_SUFFIX)
+                    purgeFilesWithSuffix(File(ctx.cacheDir, DIAGNOSTICS_SUBDIR), ".zip")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        purgeFilesWithSuffix(File(ctx.dataDir, DIAGNOSTICS_SUBDIR), FILE_SUFFIX)
+                        try {
+                            val dataCrash = File(ctx.dataDir, "crash.log")
+                            if (dataCrash.isFile) dataCrash.delete()
+                        } catch (_: Throwable) {
+                            // Игнорируем
+                        }
+                    }
+                    try {
+                        val filesCrash = File(ctx.filesDir, "crash.log")
+                        if (filesCrash.isFile) filesCrash.delete()
+                    } catch (_: Throwable) {
+                        // Игнорируем
+                    }
+
+                    val tmpMarker = File(dir, "$VERSION_MARKER_FILE.tmp")
+                    tmpMarker.writeText(currentVersion, Charsets.UTF_8)
+                    if (!tmpMarker.renameTo(marker)) {
+                        marker.writeText(currentVersion, Charsets.UTF_8)
+                        tmpMarker.delete()
+                    }
+                }
+            } catch (_: Throwable) {
+                // Ошибка синхронизации версии диагностики никогда не роняет приложение
+            } finally {
+                versionSynced.set(true)
+            }
+        }
+    }
+
+    private fun purgeFilesWithSuffix(dir: File, suffix: String) {
+        try {
+            if (!dir.isDirectory) return
+            dir.listFiles { file ->
+                file.isFile && file.name.endsWith(suffix, ignoreCase = true)
+            }?.forEach { file ->
+                try {
+                    file.delete()
+                } catch (_: Throwable) {
+                    // Игнорируем
+                }
+            }
+        } catch (_: Throwable) {
+            // Игнорируем
+        }
+    }
+
+    private fun matchesCurrentVersion(line: String, expectedVersion: String): Boolean {
+        if (expectedVersion == "unknown") return true
+        return try {
+            JSONObject(line).optString("v", "") == expectedVersion
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -348,15 +443,16 @@ object AndromedaNativeLogger {
         init(context)
         flushSync(1_000L)
         val limit = maxLines.coerceIn(1, 60)
+        val currentVersion = resolveAppVersion()
 
         val memSnapshot: List<String> = synchronized(recentLock) {
-            ArrayList(recentLines)
+            recentLines.filter { matchesCurrentVersion(it, currentVersion) }
         }
         if (memSnapshot.size >= limit) {
             return memSnapshot.takeLast(limit)
         }
 
-        val diskLines = readTailFromDisk(limit)
+        val diskLines = readTailFromDisk(limit, currentVersion)
         if (diskLines.isEmpty()) {
             return memSnapshot.takeLast(limit)
         }
@@ -500,7 +596,7 @@ object AndromedaNativeLogger {
         }
     }
 
-    private fun readTailFromDisk(maxLines: Int): List<String> {
+    private fun readTailFromDisk(maxLines: Int, expectedVersion: String): List<String> {
         val dir = resolveDiagnosticsDir() ?: return emptyList()
         return synchronized(fileWriteLock) {
             try {
@@ -516,6 +612,7 @@ object AndromedaNativeLogger {
                     for (raw in seq) {
                         val trimmed = raw.trim()
                         if (trimmed.isEmpty()) continue
+                        if (!matchesCurrentVersion(trimmed, expectedVersion)) continue
                         if (ring.size >= maxLines) {
                             ring.removeFirst()
                         }

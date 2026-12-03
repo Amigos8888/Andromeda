@@ -151,7 +151,7 @@ pub fn append_crash_log(message: &str) {
         .unwrap_or_default();
 
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "[unix:{ts}] {message}");
+        let _ = writeln!(file, "[v:{}][unix:{ts}] {message}", env!("CARGO_PKG_VERSION"));
     }
 }
 

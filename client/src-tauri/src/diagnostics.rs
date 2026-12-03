@@ -22,6 +22,7 @@ pub struct HardwareProfileInfo {
 
 const MAX_SESSION_FILES: usize = 5;
 const MAX_TOTAL_DIAGNOSTICS_BYTES: u64 = 15 * 1024 * 1024;
+const VERSION_MARKER_FILE: &str = "last_logged_version.txt";
 #[cfg(windows)]
 const DEV_DIAGNOSTICS_DIR: &str = r"d:\sparta\diagnostics";
 #[cfg(windows)]
@@ -30,6 +31,11 @@ const DEV_REPO_MARKER: &str = r"d:\sparta\AGENTS.md";
 static SESSION_FILENAME: OnceLock<String> = OnceLock::new();
 static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static DIAGNOSTICS_DIR_CACHE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static VERSION_SYNC_DONE: OnceLock<()> = OnceLock::new();
+
+fn current_app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
 
 fn write_mutex() -> &'static Mutex<()> {
     WRITE_LOCK.get_or_init(|| Mutex::new(()))
@@ -39,8 +45,93 @@ fn diagnostics_dir_cache() -> &'static Mutex<Option<PathBuf>> {
     DIAGNOSTICS_DIR_CACHE.get_or_init(|| Mutex::new(None))
 }
 
+fn purge_files_with_extension(dir: &Path, ext: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Сверяет версию текущей сборки с `last_logged_version.txt` в папке логов.
+/// - Совпадают -> ничего не удаляет (сохраняет историю при обычных перезапусках).
+/// - Не совпадают (обновление/откат/первый запуск) -> полностью очищает старые `.jsonl`
+///   и обновляет маркер текущей версии. Возвращает `true`, если была выполнена очистка.
+fn sync_dir_version_marker(dir: &Path, expected_version: &str) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let marker_path = dir.join(VERSION_MARKER_FILE);
+    let stored = fs::read_to_string(&marker_path)
+        .ok()
+        .map(|s| s.trim().to_string());
+    if stored.as_deref() == Some(expected_version) {
+        return false;
+    }
+
+    purge_files_with_extension(dir, "jsonl");
+    if crate::storage::atomic_write_bytes(&marker_path, expected_version.as_bytes()).is_err() {
+        let _ = fs::write(&marker_path, expected_version.as_bytes());
+    }
+    true
+}
+
+fn ensure_version_sync_locked(app: &AppHandle, primary_dir: &Path) {
+    if VERSION_SYNC_DONE.get().is_some() {
+        return;
+    }
+    let current_ver = current_app_version();
+
+    let primary_purged = sync_dir_version_marker(primary_dir, current_ver);
+    if primary_purged {
+        #[cfg(target_os = "android")]
+        {
+            let mut extra_dirs: Vec<PathBuf> = Vec::new();
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                extra_dirs.push(data_dir.join("files").join("diagnostics"));
+                extra_dirs.push(data_dir.join("diagnostics"));
+            }
+            if let Ok(log_dir) = app.path().app_log_dir() {
+                extra_dirs.push(log_dir.join("diagnostics"));
+            }
+            if let Ok(cache_dir) = app.path().app_cache_dir() {
+                let cache_diag = cache_dir.join("diagnostics");
+                purge_files_with_extension(&cache_diag, "zip");
+                extra_dirs.push(cache_diag);
+            }
+            for candidate in extra_dirs {
+                if candidate != primary_dir && candidate.is_dir() {
+                    purge_files_with_extension(&candidate, "jsonl");
+                }
+            }
+        }
+
+        if let Ok(cfg_dir) = crate::storage::resolve_persistent_dir(app) {
+            let crash_path = cfg_dir.join("crash.log");
+            if crash_path.is_file() {
+                let _ = fs::remove_file(&crash_path);
+            }
+        }
+    }
+
+    if let Some(dev_dir) = resolve_dev_mirror_dir() {
+        if dev_dir != primary_dir {
+            let _ = sync_dir_version_marker(&dev_dir, current_ver);
+        }
+    }
+
+    let _ = VERSION_SYNC_DONE.set(());
+}
+
 pub fn update_diagnostics_dir_cache(app: &AppHandle) {
     if let Ok(dir) = resolve_primary_diagnostics_dir(app) {
+        if let Ok(_guard) = write_mutex().lock() {
+            ensure_version_sync_locked(app, &dir);
+        }
         if let Ok(mut guard) = diagnostics_dir_cache().lock() {
             *guard = Some(dir);
         }
@@ -462,6 +553,7 @@ pub fn append_diagnostic_event(app: &AppHandle, entry: serde_json::Value) -> Res
         .map_err(|_| "Diagnostics write lock poisoned".to_string())?;
 
     let primary_dir = resolve_primary_diagnostics_dir(app)?;
+    ensure_version_sync_locked(app, &primary_dir);
     append_line_to_dir(&primary_dir, file_name, &safe_line)?;
 
     if let Some(dev_dir) = resolve_dev_mirror_dir() {
@@ -597,7 +689,51 @@ fn resolve_export_dir(app: &AppHandle) -> Result<PathBuf, String> {
     }
 }
 
-fn collect_jsonl_from_dir(dir: &Path, entries: &mut Vec<(String, Vec<u8>)>) {
+/// Фильтрует строки JSONL строго по тегу текущей версии (`"v": "<expected_version>"`),
+/// сохраняя скраббинг секретов `nsec`.
+fn filter_jsonl_bytes_by_version(raw: &[u8], expected_version: &str) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw);
+    let mut filtered = String::with_capacity(text.len());
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let matches_version = serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .and_then(|val| {
+                val.get("v")
+                    .and_then(|v| v.as_str())
+                    .map(|ver| ver == expected_version)
+            })
+            .unwrap_or(false);
+        if matches_version {
+            let safe = scrub_sensitive_nsec(trimmed);
+            filtered.push_str(&safe);
+            filtered.push('\n');
+        }
+    }
+    filtered.into_bytes()
+}
+
+fn filter_crash_log_by_version(raw: &[u8], expected_version: &str) -> Vec<u8> {
+    let tag = format!("[v:{expected_version}]");
+    let text = String::from_utf8_lossy(raw);
+    let mut filtered = String::new();
+    for line in text.lines() {
+        if line.contains(&tag) {
+            filtered.push_str(&scrub_sensitive_nsec(line));
+            filtered.push('\n');
+        }
+    }
+    filtered.into_bytes()
+}
+
+fn collect_jsonl_from_dir(
+    dir: &Path,
+    expected_version: &str,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) {
     if let Ok(read_dir) = fs::read_dir(dir) {
         for item in read_dir.flatten() {
             let path = item.path();
@@ -610,7 +746,10 @@ fn collect_jsonl_from_dir(dir: &Path, entries: &mut Vec<(String, Vec<u8>)>) {
                     continue;
                 }
                 if let Ok(bytes) = fs::read(&path) {
-                    entries.push((name.to_string(), bytes));
+                    let filtered = filter_jsonl_bytes_by_version(&bytes, expected_version);
+                    if !filtered.is_empty() {
+                        entries.push((name.to_string(), filtered));
+                    }
                 }
             }
         }
@@ -658,6 +797,7 @@ fn prune_old_exported_zips(export_dir: &Path, keep_zip_name: &str) {
 
 pub fn export_black_box_zip(app: &AppHandle, label: Option<String>) -> Result<String, String> {
     let primary_dir = resolve_primary_diagnostics_dir(app)?;
+    let expected_version = current_app_version();
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
 
     {
@@ -665,11 +805,12 @@ pub fn export_black_box_zip(app: &AppHandle, label: Option<String>) -> Result<St
             .lock()
             .map_err(|_| "Diagnostics write lock poisoned".to_string())?;
 
-        collect_jsonl_from_dir(&primary_dir, &mut entries);
+        ensure_version_sync_locked(app, &primary_dir);
+        collect_jsonl_from_dir(&primary_dir, expected_version, &mut entries);
 
         // На Android дополнительно проверяем все возможные директории (filesDir/diagnostics,
         // app_data_dir/diagnostics, app_log_dir/diagnostics, app_cache_dir/diagnostics),
-        // чтобы нативные Kotlin-логи и логи WebView гарантированно попадали в единый архив.
+        // чтобы нативные Kotlin-логи и логи WebView текущей версии гарантированно попадали в архив.
         #[cfg(target_os = "android")]
         {
             let mut extra_dirs: Vec<PathBuf> = Vec::new();
@@ -685,25 +826,26 @@ pub fn export_black_box_zip(app: &AppHandle, label: Option<String>) -> Result<St
             }
             for candidate in extra_dirs {
                 if candidate != primary_dir && candidate.is_dir() {
-                    collect_jsonl_from_dir(&candidate, &mut entries);
+                    collect_jsonl_from_dir(&candidate, expected_version, &mut entries);
                 }
             }
         }
 
         if entries.is_empty() {
             if let Some(dev_dir) = resolve_dev_mirror_dir() {
-                collect_jsonl_from_dir(&dev_dir, &mut entries);
+                collect_jsonl_from_dir(&dev_dir, expected_version, &mut entries);
             }
         }
     }
 
-    // Прикладываем crash.log, если он существует
+    // Прикладываем crash.log только с записями текущей версии
     if let Ok(cfg_dir) = crate::storage::resolve_persistent_dir(app) {
         let crash_path = cfg_dir.join("crash.log");
         if crash_path.exists() {
             if let Ok(bytes) = fs::read(&crash_path) {
-                if !bytes.is_empty() {
-                    entries.push(("crash.log".to_string(), bytes));
+                let filtered_crash = filter_crash_log_by_version(&bytes, expected_version);
+                if !filtered_crash.is_empty() {
+                    entries.push(("crash.log".to_string(), filtered_crash));
                 }
             }
         }
