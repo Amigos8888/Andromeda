@@ -1,5 +1,9 @@
 import { blackBox } from "../features/diagnostics/blackBox";
 import {
+  getSystemLoopbackAudioLevel,
+  registerLoopbackMicHealthProvider,
+} from "../features/video/systemAudioBridge";
+import {
   createRnnoiseSuppressor,
   type RnnoiseSuppressorHandle,
 } from "../features/voice/noiseSuppressor";
@@ -160,6 +164,20 @@ const ANTISLEEP_CHECK_INTERVAL_MS = 1_000;
 const MIC_RECOVERY_COOLDOWN_MS = 2_000;
 const MIC_RECOVERY_BACKOFF_DELAYS_MS = [400, 1_000, 2_000] as const;
 const RTP_AUDIO_FRESH_MS = 350;
+const AUDIO_HEALTH_WINDOW_MS = 15_000;
+const LEAK_RING_CAPACITY = 60; // 3 сек @ 20 Гц (шаг 50 мс)
+const LEAK_MIN_SAMPLES = 40; // >= 2 сек накопленных сэмплов
+const LEAK_EVAL_INTERVAL_MS = 1_000;
+const LEAK_CORR_THRESHOLD = 0.68;
+const LEAK_MAX_LAG_TICKS = 2; // ±100 мс
+const LEAK_WARN_THROTTLE_MS = 15_000;
+
+export interface AudioHealthMetrics {
+  micPeakDb: number;
+  localUnderruns: number;
+  loopbackLeakDetected: boolean;
+  loopbackLeakCorr: number;
+}
 
 function normalizePeerKey(peerId: string): string {
   return peerId.trim().toLowerCase();
@@ -191,9 +209,102 @@ export function computeRms(samples: Float32Array): number {
   return Math.sqrt(sumSq / Math.max(1, samples.length));
 }
 
+function computeRmsAndPeak(samples: Float32Array): {
+  rms: number;
+  peak: number;
+} {
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const v = samples[i] ?? 0;
+    sumSq += v * v;
+    const abs = v < 0 ? -v : v;
+    if (abs > peak) peak = abs;
+  }
+  return {
+    rms: Math.sqrt(sumSq / Math.max(1, samples.length)),
+    peak,
+  };
+}
+
 export function rmsToDb(rms: number): number {
   if (rms < 1e-6) return -100;
   return 20 * Math.log10(rms);
+}
+
+/**
+ * Вычисляет максимальную положительную корреляцию Пирсона между огибающими dB
+ * микрофона и системного WASAPI loopback в окне лагов `[-maxLag, +maxLag]` без аллокаций.
+ */
+export function computeLoopbackLeakCorrelation(
+  micRing: Float32Array,
+  loopbackRing: Float32Array,
+  ringHead: number,
+  sampleCount: number,
+  maxLag = LEAK_MAX_LAG_TICKS
+): { corr: number; peakMicDb: number; peakLoopbackDb: number } {
+  const cap = micRing.length;
+  if (sampleCount < LEAK_MIN_SAMPLES || cap === 0) {
+    return { corr: 0, peakMicDb: -100, peakLoopbackDb: -100 };
+  }
+
+  const start = (ringHead - sampleCount + cap * 2) % cap;
+  let peakMicDb = -100;
+  let peakLoopbackDb = -100;
+  for (let i = 0; i < sampleCount; i += 1) {
+    const idx = (start + i) % cap;
+    const m = micRing[idx] ?? -80;
+    const l = loopbackRing[idx] ?? -80;
+    if (m > peakMicDb) peakMicDb = m;
+    if (l > peakLoopbackDb) peakLoopbackDb = l;
+  }
+  if (peakLoopbackDb < -45 || peakMicDb < -52) {
+    return { corr: 0, peakMicDb, peakLoopbackDb };
+  }
+
+  let bestR = 0;
+  for (let lag = -maxLag; lag <= maxLag; lag += 1) {
+    const iStart = Math.max(0, lag);
+    const iEnd = Math.min(sampleCount, sampleCount + lag);
+    const n = iEnd - iStart;
+    if (n < 24) continue;
+
+    let sumM = 0;
+    let sumL = 0;
+    for (let i = iStart; i < iEnd; i += 1) {
+      const mIdx = (start + i) % cap;
+      const lIdx = (start + i - lag) % cap;
+      sumM += micRing[mIdx] ?? -80;
+      sumL += loopbackRing[lIdx] ?? -80;
+    }
+    const meanM = sumM / n;
+    const meanL = sumL / n;
+
+    let varM = 0;
+    let varL = 0;
+    let cov = 0;
+    for (let i = iStart; i < iEnd; i += 1) {
+      const mIdx = (start + i) % cap;
+      const lIdx = (start + i - lag) % cap;
+      const dm = (micRing[mIdx] ?? -80) - meanM;
+      const dl = (loopbackRing[lIdx] ?? -80) - meanL;
+      varM += dm * dm;
+      varL += dl * dl;
+      cov += dm * dl;
+    }
+
+    const stdM = Math.sqrt(varM / n);
+    const stdL = Math.sqrt(varL / n);
+    if (stdM < 3.0 || stdL < 3.0) continue;
+
+    const denom = Math.sqrt(varM * varL);
+    if (denom > 1e-6) {
+      const r = cov / denom;
+      if (r > bestR) bestR = r;
+    }
+  }
+
+  return { corr: bestR, peakMicDb, peakLoopbackDb };
 }
 
 /**
@@ -263,6 +374,105 @@ export class AudioEngine {
   private lastEmittedMicLevelDb = -100;
   private audioMountRoot: HTMLDivElement | null = null;
   private unlockHooksInstalled = false;
+
+  // Диагностика здоровья аудиопотока (15-сек скользящее окно без лишних таймеров)
+  private healthWindowStartedAt = 0;
+  private currentWindowMicPeakDb = -100;
+  private currentWindowLocalUnderruns = 0;
+  private currentWindowLoopbackLeakDetected = false;
+  private currentWindowLoopbackLeakCorr = 0;
+  private lastWindowMicPeakDb = -100;
+  private lastWindowLocalUnderruns = 0;
+  private lastWindowLoopbackLeakDetected = false;
+  private lastWindowLoopbackLeakCorr = 0;
+
+  // Кольцевые буферы огибающих dB для детекции утечки системного loopback в микрофон
+  private readonly leakMicDbRing = new Float32Array(LEAK_RING_CAPACITY);
+  private readonly leakLoopbackDbRing = new Float32Array(LEAK_RING_CAPACITY);
+  private leakRingHead = 0;
+  private leakRingCount = 0;
+  private lastLeakEvalAt = 0;
+  private leakConsecutiveHits = 0;
+  private lastLeakWarnLoggedAt = 0;
+
+  constructor() {
+    registerLoopbackMicHealthProvider(() => {
+      const h = this.getAudioHealthMetrics();
+      return {
+        micPeakDb: h.micPeakDb,
+        loopbackLeakDetected: h.loopbackLeakDetected,
+      };
+    });
+  }
+
+  private resetAudioHealthWindow(now: number): void {
+    this.healthWindowStartedAt = now;
+    this.currentWindowMicPeakDb = -100;
+    this.currentWindowLocalUnderruns = 0;
+    this.currentWindowLoopbackLeakDetected = false;
+    this.currentWindowLoopbackLeakCorr = 0;
+  }
+
+  private resetLeakDetector(): void {
+    this.leakRingHead = 0;
+    this.leakRingCount = 0;
+    this.leakConsecutiveHits = 0;
+    this.lastLeakEvalAt = 0;
+  }
+
+  private rotateAudioHealthWindowIfNeeded(now: number): void {
+    if (this.healthWindowStartedAt === 0) {
+      this.healthWindowStartedAt = now;
+      return;
+    }
+    if (now - this.healthWindowStartedAt >= AUDIO_HEALTH_WINDOW_MS) {
+      this.lastWindowMicPeakDb = this.currentWindowMicPeakDb;
+      this.lastWindowLocalUnderruns = this.currentWindowLocalUnderruns;
+      this.lastWindowLoopbackLeakDetected =
+        this.currentWindowLoopbackLeakDetected;
+      this.lastWindowLoopbackLeakCorr = this.currentWindowLoopbackLeakCorr;
+      this.resetAudioHealthWindow(now);
+    }
+  }
+
+  private recordLocalUnderrun(count = 1): void {
+    if (count <= 0) return;
+    const now = performance.now();
+    this.rotateAudioHealthWindowIfNeeded(now);
+    this.currentWindowLocalUnderruns += count;
+  }
+
+  public getAudioHealthMetrics(): AudioHealthMetrics {
+    const now = performance.now();
+    this.rotateAudioHealthWindowIfNeeded(now);
+    const windowAgeMs =
+      this.healthWindowStartedAt > 0 ? now - this.healthWindowStartedAt : 0;
+    const blendPrevious = windowAgeMs < 3_000;
+
+    const micPeakDb = blendPrevious
+      ? Math.max(this.currentWindowMicPeakDb, this.lastWindowMicPeakDb)
+      : this.currentWindowMicPeakDb;
+    const localUnderruns = blendPrevious
+      ? Math.max(this.currentWindowLocalUnderruns, this.lastWindowLocalUnderruns)
+      : this.currentWindowLocalUnderruns;
+    const loopbackLeakDetected = blendPrevious
+      ? this.currentWindowLoopbackLeakDetected ||
+        this.lastWindowLoopbackLeakDetected
+      : this.currentWindowLoopbackLeakDetected;
+    const loopbackLeakCorr = blendPrevious
+      ? Math.max(
+          this.currentWindowLoopbackLeakCorr,
+          this.lastWindowLoopbackLeakCorr
+        )
+      : this.currentWindowLoopbackLeakCorr;
+
+    return {
+      micPeakDb: Math.round(micPeakDb * 10) / 10,
+      localUnderruns,
+      loopbackLeakDetected,
+      loopbackLeakCorr: Math.round(loopbackLeakCorr * 100) / 100,
+    };
+  }
 
   private readonly handleDeviceChange = () => {
     if (!this.callWatchdogActive) return;
@@ -532,6 +742,9 @@ export class AudioEngine {
     this.callWatchdogTicker = startBackgroundInterval(() => {
       if (!this.callWatchdogActive) return;
       if (this.ctx && this.ctx.state !== "running") {
+        if (this.rawMicStream || this.remoteVoices.size > 0) {
+          this.recordLocalUnderrun(1);
+        }
         void this.ctx.resume().catch((err) => {
           blackBox.logError(
             "AUDIO_CONTEXT_RESUME_FAILED",
@@ -982,7 +1195,8 @@ export class AudioEngine {
       ctx,
       effectiveNoiseSuppression,
       (msg) => blackBox.logError("RNNOISE_WORKLET_ERROR", msg),
-      0
+      0,
+      (count) => this.recordLocalUnderrun(count)
     );
     await yieldAudioInitFrame();
 
@@ -1146,6 +1360,12 @@ export class AudioEngine {
     this.micDestination = null;
     this.localSpeaking = false;
     this.lastEmittedMicLevelDb = -100;
+    this.resetLeakDetector();
+    this.resetAudioHealthWindow(0);
+    this.lastWindowMicPeakDb = -100;
+    this.lastWindowLocalUnderruns = 0;
+    this.lastWindowLoopbackLeakDetected = false;
+    this.lastWindowLoopbackLeakCorr = 0;
 
     if (this.remoteVoices.size === 0) {
       this.stopVadLoop();
@@ -1808,12 +2028,64 @@ export class AudioEngine {
 
   private tickVad(): void {
     const now = performance.now();
+    this.rotateAudioHealthWindowIfNeeded(now);
 
-    // 1. Локальный микрофон: Плавный Noise Gate (hold 400 мс, release 260 мс, мягкий floor) + VAD
+    // 1. Локальный микрофон: Плавный Noise Gate (hold 400 мс, release 260 мс, мягкий floor) + VAD + пик/утечка loopback
     if (this.localAnalyser && this.ctx) {
       this.localAnalyser.getFloatTimeDomainData(this.localVadBuffer);
-      const rms = computeRms(this.localVadBuffer);
+      const { rms, peak } = computeRmsAndPeak(this.localVadBuffer);
       const db = rmsToDb(rms);
+      const peakDb = rmsToDb(peak);
+
+      if (peakDb > this.currentWindowMicPeakDb) {
+        this.currentWindowMicPeakDb = peakDb;
+      }
+
+      const loopback = getSystemLoopbackAudioLevel();
+      if (loopback.active && now - loopback.updatedAtMs <= 300) {
+        const clampedMicDb = db < -80 ? -80 : db > 0 ? 0 : db;
+        const clampedLbDb =
+          loopback.rmsDb < -80 ? -80 : loopback.rmsDb > 0 ? 0 : loopback.rmsDb;
+        this.leakMicDbRing[this.leakRingHead] = clampedMicDb;
+        this.leakLoopbackDbRing[this.leakRingHead] = clampedLbDb;
+        this.leakRingHead = (this.leakRingHead + 1) % LEAK_RING_CAPACITY;
+        if (this.leakRingCount < LEAK_RING_CAPACITY) {
+          this.leakRingCount += 1;
+        }
+
+        if (
+          this.leakRingCount >= LEAK_MIN_SAMPLES &&
+          now - this.lastLeakEvalAt >= LEAK_EVAL_INTERVAL_MS
+        ) {
+          this.lastLeakEvalAt = now;
+          const res = computeLoopbackLeakCorrelation(
+            this.leakMicDbRing,
+            this.leakLoopbackDbRing,
+            this.leakRingHead,
+            this.leakRingCount
+          );
+          if (res.corr >= LEAK_CORR_THRESHOLD) {
+            this.leakConsecutiveHits += 1;
+            if (res.corr > this.currentWindowLoopbackLeakCorr) {
+              this.currentWindowLoopbackLeakCorr = res.corr;
+            }
+            if (this.leakConsecutiveHits >= 2) {
+              this.currentWindowLoopbackLeakDetected = true;
+              if (now - this.lastLeakWarnLoggedAt >= LEAK_WARN_THROTTLE_MS) {
+                this.lastLeakWarnLoggedAt = now;
+                blackBox.logVoice(
+                  "WARN",
+                  `Audio loopback leak detected: mic_peak_db=${res.peakMicDb.toFixed(1)} loopback_peak_db=${res.peakLoopbackDb.toFixed(1)} corr=${res.corr.toFixed(2)} loopback_leak_detected=true`
+                );
+              }
+            }
+          } else if (this.leakConsecutiveHits > 0) {
+            this.leakConsecutiveHits -= 1;
+          }
+        }
+      } else if (this.leakRingCount > 0 || this.leakConsecutiveHits > 0) {
+        this.resetLeakDetector();
+      }
 
       if (
         this.micLevelListeners.size > 0 &&

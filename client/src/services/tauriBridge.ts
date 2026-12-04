@@ -458,6 +458,7 @@ export interface SystemAudioPcmEvent {
   frames: number;
   sampleRate: number;
   channels: number;
+  captureUnderruns?: number;
 }
 
 export interface SystemAudioStartInfo {
@@ -738,6 +739,23 @@ export async function appendDiagnosticEvent(
     await invoke("append_diagnostic_event", { entry });
   } catch {
     // Избегаем рекурсивного логирования ошибок самой диагностики
+  }
+}
+
+export interface WebView2FrontendPerfMetrics {
+  domNodes: number;
+  jsHeapMb: number | null;
+  uiFps: number;
+}
+
+export async function reportWebView2PerfMetrics(
+  metrics: WebView2FrontendPerfMetrics | null
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("report_webview2_perf_metrics", { metrics });
+  } catch {
+    // Избегаем рекурсивного логирования ошибок телеметрии
   }
 }
 

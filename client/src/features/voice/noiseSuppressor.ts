@@ -47,7 +47,8 @@ export async function createRnnoiseSuppressor(
   ctx: AudioContext,
   initialEnabled: boolean,
   onDiagnosticError?: (message: string) => void,
-  jitterBufferMs = 0
+  jitterBufferMs = 0,
+  onUnderrun?: (count: number) => void
 ): Promise<RnnoiseSuppressorHandle | null> {
   const loaded = await ensureWorkletModuleLoaded(ctx);
   if (!loaded || ctx.state === "closed") {
@@ -71,11 +72,17 @@ export async function createRnnoiseSuppressor(
     let disposed = false;
 
     node.port.onmessage = (
-      event: MessageEvent<{ type?: string; message?: string }>
+      event: MessageEvent<{ type?: string; message?: string; count?: number }>
     ) => {
       if (event.data?.type === "error" && event.data.message) {
         console.warn("[RNNoise] WASM worklet error:", event.data.message);
         onDiagnosticError?.(event.data.message);
+      } else if (
+        event.data?.type === "underrun" &&
+        typeof event.data.count === "number" &&
+        event.data.count > 0
+      ) {
+        onUnderrun?.(event.data.count);
       }
     };
 

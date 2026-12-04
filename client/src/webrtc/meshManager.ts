@@ -42,6 +42,7 @@ import {
   applyVoiceSenderParameters,
   captureNativeScreenStream,
   collectPeerLinkMetrics,
+  computeDeltaCounter,
   computeDeltaPacketLossPct,
   getDynamicStreamBitrates,
   resolveLockedTargetDimensions,
@@ -2310,13 +2311,16 @@ export class WebRtcMeshManager {
             if (dc.readyState === "open") {
               try {
                 dc.send("ANDR_IDR");
+                return true;
               } catch (err) {
                 blackBox.logWebRtcNet(
                   "WARN",
                   `Native video dc.send(ANDR_IDR) failed (${peer.peerId}): label=${dc.label} state=${dc.readyState} err=${err instanceof Error ? err.message : String(err)}`
                 );
+                return false;
               }
             }
+            return false;
           }
         );
         peer.remoteNativeDecoder = decoder;
@@ -3659,9 +3663,17 @@ export class WebRtcMeshManager {
           link.rawPacketsReceived,
           link.remoteFractionLostPct
         );
+        const peerAudioUnderruns = computeDeltaCounter(
+          peer.pc,
+          "voice_concealment_15s",
+          link.rawConcealmentEvents
+        );
+        const audioHealth = audioEngine.getAudioHealthMetrics();
+        const totalAudioUnderruns =
+          peerAudioUnderruns + audioHealth.localUnderruns;
         blackBox.logVoice(
-          "INFO",
-          `Voice net stats (${peer.peerId}): ice=${link.candidateType} rtt=${link.rttMs}ms jitter=${link.jitterMs}ms packet_loss=${voiceLossPct}%`
+          audioHealth.loopbackLeakDetected ? "WARN" : "INFO",
+          `Voice net stats (${peer.peerId}): ice=${link.candidateType} rtt=${link.rttMs}ms jitter=${link.jitterMs}ms packet_loss=${voiceLossPct}% audio_underruns=${totalAudioUnderruns} mic_peak_db=${audioHealth.micPeakDb.toFixed(1)} loopback_leak_detected=${audioHealth.loopbackLeakDetected}`
         );
       }
     } catch {

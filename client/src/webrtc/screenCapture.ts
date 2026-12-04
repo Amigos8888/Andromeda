@@ -528,6 +528,7 @@ export interface PeerVoiceAndNetMetrics {
   bytesReceived: number;
   rawPacketsLost: number;
   rawPacketsReceived: number;
+  rawConcealmentEvents: number;
   remoteFractionLostPct: number;
 }
 
@@ -540,6 +541,37 @@ const peerPacketSnapshots = new WeakMap<
   RTCPeerConnection,
   Map<string, PacketCounterSnapshot>
 >();
+
+const peerScalarSnapshots = new WeakMap<
+  RTCPeerConnection,
+  Map<string, number>
+>();
+
+/**
+ * Вычисляет неотрицательную дельту монотонного WebRTC-счётчика (например, `concealmentEvents`)
+ * между соседними срезами для конкретного `RTCPeerConnection` и области `deltaScope`.
+ */
+export function computeDeltaCounter(
+  pc: RTCPeerConnection,
+  deltaScope: string,
+  currentValue: number
+): number {
+  const safeVal =
+    Number.isFinite(currentValue) && currentValue > 0
+      ? Math.floor(currentValue)
+      : 0;
+  let scopeMap = peerScalarSnapshots.get(pc);
+  if (!scopeMap) {
+    scopeMap = new Map<string, number>();
+    peerScalarSnapshots.set(pc, scopeMap);
+  }
+  const prev = scopeMap.get(deltaScope);
+  scopeMap.set(deltaScope, safeVal);
+  if (prev === undefined) {
+    return safeVal;
+  }
+  return safeVal >= prev ? safeVal - prev : safeVal;
+}
 
 /**
  * Вычисляет мгновенную потерю пакетов по дельте между соседними срезами:
@@ -682,6 +714,7 @@ export async function collectPeerLinkMetrics(
       bytesReceived: 0,
       rawPacketsLost: 0,
       rawPacketsReceived: 0,
+      rawConcealmentEvents: 0,
       remoteFractionLostPct: 0,
     };
   }
@@ -691,6 +724,7 @@ export async function collectPeerLinkMetrics(
   let jitterMs = 0;
   let packetsLost = 0;
   let packetsReceived = 0;
+  let concealmentEvents = 0;
   let remoteFractionLostPct = 0;
   let bytesSent = 0;
   let bytesReceived = 0;
@@ -706,6 +740,13 @@ export async function collectPeerLinkMetrics(
       }
       if (typeof r.packetsReceived === "number" && r.packetsReceived > 0) {
         packetsReceived += r.packetsReceived;
+      }
+      if (
+        typeof r.concealmentEvents === "number" &&
+        Number.isFinite(r.concealmentEvents) &&
+        r.concealmentEvents > 0
+      ) {
+        concealmentEvents += r.concealmentEvents;
       }
     } else if (r.type === "remote-inbound-rtp") {
       if (typeof r.jitter === "number" && Number.isFinite(r.jitter)) {
@@ -739,6 +780,7 @@ export async function collectPeerLinkMetrics(
     bytesReceived,
     rawPacketsLost: packetsLost,
     rawPacketsReceived: packetsReceived,
+    rawConcealmentEvents: concealmentEvents,
     remoteFractionLostPct: Math.round(remoteFractionLostPct * 10) / 10,
   };
 }

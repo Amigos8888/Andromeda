@@ -25,7 +25,7 @@ use native_stream::{
     NativeStreamConfig, NativeStreamStartInfo, NetworkFeedbackPayload, VideoEncoderInfo,
 };
 use overlay::OverlayWindowConfig;
-use performance::ProcessMemoryInfo;
+use performance::{ProcessMemoryInfo, WebView2FrontendMetrics};
 use serde::Serialize;
 use state::AppRuntimeState;
 use std::sync::{atomic::Ordering, Arc};
@@ -105,9 +105,15 @@ fn update_call_runtime_state(
         let streaming = state.streaming.load(Ordering::Acquire);
         performance::apply_runtime_priority(in_call, streaming);
         if !in_call {
+            performance::update_webview2_frontend_metrics(None);
             performance::trim_working_set();
         }
     }
+}
+
+#[tauri::command]
+fn report_webview2_perf_metrics(metrics: Option<WebView2FrontendMetrics>) {
+    performance::update_webview2_frontend_metrics(metrics);
 }
 
 #[tauri::command]
@@ -606,6 +612,7 @@ pub fn run() {
             start_ptt_key_capture,
             cancel_ptt_key_capture,
             update_call_runtime_state,
+            report_webview2_perf_metrics,
             set_screen_share_priority,
             list_capture_sources,
             get_process_memory_mb,

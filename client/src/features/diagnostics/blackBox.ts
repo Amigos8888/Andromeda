@@ -6,8 +6,14 @@ import {
   getHardwareProfile,
   isTauriRuntime,
   registerTauriBridgeErrorReporter,
+  reportWebView2PerfMetrics,
+  type WebView2FrontendPerfMetrics,
 } from "../../services/tauriBridge";
 import type { HardwareProfileInfo } from "../../types/app";
+import {
+  startBackgroundInterval,
+  type BackgroundTicker,
+} from "../../utils/backgroundTimer";
 
 export type BlackBoxTag =
   | "APP"
@@ -68,11 +74,21 @@ interface RingEntry {
   count: number;
 }
 
+interface PerformanceWithMemory extends Performance {
+  memory?: {
+    usedJSHeapSize?: number;
+    totalJSHeapSize?: number;
+    jsHeapSizeLimit?: number;
+  };
+}
+
 const RING_WINDOW_MS = 15 * 60 * 1_000; // Кольцевой буфер 15 минут
 const RING_MAX_ENTRIES = 4_000;
 const DEDUP_WINDOW_MS = 5_000; // 5-секундная дедупликация -> (xN)
 const UI_LAG_THRESHOLD_MS = 250;
 const UI_LAG_THROTTLE_MS = 5_000;
+const WEBVIEW2_PERF_INTERVAL_MS = 10_000;
+const WEBVIEW2_PERF_WARMUP_MS = 2_000;
 const LAST_LOGGED_VERSION_STORAGE_KEY = "sparta:diag:last_logged_version";
 
 const AUTO_RECOVERY_WARN_EVENTS = new Set([
@@ -315,7 +331,7 @@ async function enumerateBrowserAudioDevices(): Promise<{
 
 class UniversalBlackBoxV2 {
   private started = false;
-  private appVersion = "2.5.1";
+  private appVersion = "2.5.3";
   private ringBuffer: RingEntry[] = [];
   private cleanupHooks: Array<() => void> = [];
   private startupSnapshotLogged = false;
@@ -328,6 +344,13 @@ class UniversalBlackBoxV2 {
   private webglRenderer = "N/A";
 
   private appStateProvider: (() => DiagnosticAppState) | null = null;
+  private callTelemetryActive = false;
+  private uiPerfTicker: BackgroundTicker | null = null;
+  private uiPerfWarmupTimer: number | null = null;
+  private uiPerfRafId: number | null = null;
+  private uiPerfRafFrames = 0;
+  private uiPerfWindowStartMs = 0;
+  private uiPerfVisibilityBound = false;
 
   private syncLocalVersionIsolation(targetVersion: string): void {
     const clean = targetVersion.trim();
@@ -697,12 +720,157 @@ class UniversalBlackBoxV2 {
     }
   }
 
+  private readonly onUiPerfRaf = (): void => {
+    this.uiPerfRafId = null;
+    if (!this.callTelemetryActive) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    this.uiPerfRafFrames += 1;
+    if (
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+    ) {
+      this.uiPerfRafId = window.requestAnimationFrame(this.onUiPerfRaf);
+    }
+  };
+
+  private startUiPerfRafIfVisible(): void {
+    if (!this.callTelemetryActive || this.uiPerfRafId !== null) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+    ) {
+      this.uiPerfRafId = window.requestAnimationFrame(this.onUiPerfRaf);
+    }
+  }
+
+  private stopUiPerfRaf(): void {
+    if (this.uiPerfRafId !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(this.uiPerfRafId);
+      this.uiPerfRafId = null;
+    }
+  }
+
+  private readonly handleUiPerfVisibilityChange = (): void => {
+    if (!this.callTelemetryActive) return;
+    if (typeof document !== "undefined" && document.hidden) {
+      this.stopUiPerfRaf();
+    } else {
+      this.startUiPerfRafIfVisible();
+    }
+  };
+
+  private sampleWebView2Metrics(
+    resetWindow: boolean
+  ): WebView2FrontendPerfMetrics {
+    const now =
+      typeof performance !== "undefined" ? performance.now() : Date.now();
+    const domNodes =
+      typeof document !== "undefined"
+        ? document.getElementsByTagName("*").length
+        : 0;
+
+    let jsHeapMb: number | null = null;
+    if (typeof performance !== "undefined") {
+      const mem = (performance as PerformanceWithMemory).memory;
+      const usedBytes = mem?.usedJSHeapSize;
+      if (
+        typeof usedBytes === "number" &&
+        Number.isFinite(usedBytes) &&
+        usedBytes >= 0
+      ) {
+        jsHeapMb = Math.round((usedBytes / (1024 * 1024)) * 10) / 10;
+      }
+    }
+
+    const elapsedSec = Math.max(0.25, (now - this.uiPerfWindowStartMs) / 1_000);
+    const uiFps = Math.round((this.uiPerfRafFrames / elapsedSec) * 10) / 10;
+
+    if (resetWindow) {
+      this.uiPerfRafFrames = 0;
+      this.uiPerfWindowStartMs = now;
+    }
+
+    return { domNodes, jsHeapMb, uiFps };
+  }
+
+  private flushWebView2Metrics(resetWindow: boolean): void {
+    if (!this.callTelemetryActive) return;
+    try {
+      const sample = this.sampleWebView2Metrics(resetWindow);
+      if (isTauriRuntime()) {
+        void reportWebView2PerfMetrics(sample);
+      } else if (resetWindow) {
+        const callState = this.appStateProvider?.().call;
+        const trigger =
+          callState === "streaming"
+            ? "periodic_stream_10s"
+            : "periodic_call_10s";
+        const heapStr =
+          sample.jsHeapMb !== null ? sample.jsHeapMb.toFixed(1) : "n/a";
+        this.logPerf(
+          "INFO",
+          `trigger=${trigger} | dom_nodes=${sample.domNodes} js_heap_mb=${heapStr} ui_fps=${sample.uiFps.toFixed(1)}`
+        );
+      }
+    } catch {
+      // Телеметрия WebView2 никогда не прерывает звонок
+    }
+  }
+
   public startCallTelemetry(): void {
-    // Периодическая сетевая телеметрия звонка и стрима отправляется напрямую из MeshManager ([VOICE] и [WEBRTC-NET])
+    if (this.callTelemetryActive) return;
+    this.callTelemetryActive = true;
+    this.uiPerfRafFrames = 0;
+    this.uiPerfWindowStartMs =
+      typeof performance !== "undefined" ? performance.now() : Date.now();
+
+    if (typeof document !== "undefined" && !this.uiPerfVisibilityBound) {
+      document.addEventListener(
+        "visibilitychange",
+        this.handleUiPerfVisibilityChange
+      );
+      this.uiPerfVisibilityBound = true;
+    }
+
+    this.startUiPerfRafIfVisible();
+
+    if (typeof window !== "undefined") {
+      this.uiPerfWarmupTimer = window.setTimeout(() => {
+        this.uiPerfWarmupTimer = null;
+        this.flushWebView2Metrics(false);
+      }, WEBVIEW2_PERF_WARMUP_MS);
+    }
+
+    this.uiPerfTicker = startBackgroundInterval(() => {
+      this.flushWebView2Metrics(true);
+    }, WEBVIEW2_PERF_INTERVAL_MS);
   }
 
   public stopCallTelemetry(): void {
-    // No-op: интервалы управляются жизненным циклом MeshManager
+    if (!this.callTelemetryActive) return;
+    this.callTelemetryActive = false;
+    this.stopUiPerfRaf();
+
+    if (this.uiPerfWarmupTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(this.uiPerfWarmupTimer);
+      this.uiPerfWarmupTimer = null;
+    }
+    if (this.uiPerfTicker !== null) {
+      this.uiPerfTicker.stop();
+      this.uiPerfTicker = null;
+    }
+    if (typeof document !== "undefined" && this.uiPerfVisibilityBound) {
+      document.removeEventListener(
+        "visibilitychange",
+        this.handleUiPerfVisibilityChange
+      );
+      this.uiPerfVisibilityBound = false;
+    }
+    this.uiPerfRafFrames = 0;
+    if (isTauriRuntime()) {
+      void reportWebView2PerfMetrics(null);
+    }
   }
 
   public clearActiveVideoTelemetry(): void {
@@ -910,6 +1078,7 @@ class UniversalBlackBoxV2 {
 
   public dispose(): void {
     try {
+      this.stopCallTelemetry();
       for (const fn of this.cleanupHooks) {
         try {
           fn();

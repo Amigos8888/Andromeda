@@ -23,7 +23,7 @@ mod win_wasapi {
     use std::mem::{size_of, ManuallyDrop};
     use std::ptr;
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
         Arc, Mutex, OnceLock,
     };
@@ -35,7 +35,8 @@ mod win_wasapi {
         eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
         IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
         IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
-        IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
+        IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY,
+        AUDCLNT_BUFFERFLAGS_SILENT,
         AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
         AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
         AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -75,10 +76,12 @@ mod win_wasapi {
         frames: usize,
         sample_rate: u32,
         channels: u16,
+        capture_underruns: u32,
     }
 
     struct ActiveLoopbackSession {
         stop_flag: Arc<AtomicBool>,
+        capture_underruns: Arc<AtomicU64>,
         join: Option<JoinHandle<()>>,
     }
 
@@ -584,10 +587,12 @@ mod win_wasapi {
             if let Some(handle) = session.join.take() {
                 let _ = handle.join();
             }
+            let underruns = session.capture_underruns.load(Ordering::Relaxed);
+            let level = if underruns > 0 { "WARN" } else { "INFO" };
             crate::diagnostics::log_rust_event(
                 "RUST-AUDIO",
-                "INFO",
-                "WASAPI loopback capture stopped",
+                level,
+                &format!("WASAPI loopback capture stopped (audio_underruns={underruns})"),
             );
             return true;
         }
@@ -602,12 +607,14 @@ mod win_wasapi {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop_flag);
+        let capture_underruns = Arc::new(AtomicU64::new(0));
+        let thread_underruns = Arc::clone(&capture_underruns);
         let (tx, rx) = mpsc::sync_channel::<Result<SystemAudioStartInfo, String>>(1);
 
         let join = std::thread::Builder::new()
             .name("wasapi-process-loopback".to_string())
             .spawn(move || {
-                run_wasapi_loop(app, target_pid, thread_stop, tx);
+                run_wasapi_loop(app, target_pid, thread_stop, thread_underruns, tx);
             })
             .map_err(|e| format!("Не удалось запустить поток WASAPI loopback: {e}"))?;
 
@@ -620,6 +627,7 @@ mod win_wasapi {
                 if let Ok(mut guard) = session_lock().lock() {
                     *guard = Some(ActiveLoopbackSession {
                         stop_flag,
+                        capture_underruns,
                         join: Some(join),
                     });
                 }
@@ -637,6 +645,7 @@ mod win_wasapi {
         app: AppHandle,
         target_pid: Option<u32>,
         stop_flag: Arc<AtomicBool>,
+        capture_underruns: Arc<AtomicU64>,
         ready_tx: SyncSender<Result<SystemAudioStartInfo, String>>,
     ) {
         let co_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -777,6 +786,7 @@ mod win_wasapi {
             SampleEncoding::Float32 | SampleEncoding::Pcm32 => (src_channels as usize) * 4,
             SampleEncoding::Pcm16 => (src_channels as usize) * 2,
         };
+        let mut pending_capture_underruns: u32 = 0;
 
         while !stop_flag.load(Ordering::Acquire) {
             let mut processed_any = false;
@@ -804,7 +814,14 @@ mod win_wasapi {
                 }
                 .is_err()
                 {
+                    pending_capture_underruns = pending_capture_underruns.saturating_add(1);
+                    capture_underruns.fetch_add(1, Ordering::Relaxed);
                     break;
+                }
+
+                if (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0 {
+                    pending_capture_underruns = pending_capture_underruns.saturating_add(1);
+                    capture_underruns.fetch_add(1, Ordering::Relaxed);
                 }
 
                 let frames = frames_avail as usize;
@@ -838,6 +855,7 @@ mod win_wasapi {
                         frames: CHUNK_FRAMES,
                         sample_rate: TARGET_SAMPLE_RATE,
                         channels: TARGET_CHANNELS,
+                        capture_underruns: std::mem::take(&mut pending_capture_underruns),
                     };
                     let _ = app.emit_to("main", "system-audio-pcm", payload);
                 }

@@ -1255,6 +1255,7 @@ mod win_perf {
                 webview2_count,
                 webview2_eco_qos,
                 webview2_gpu_proc,
+                webview2_frontend: super::get_fresh_webview2_frontend_metrics(),
                 top_processes,
             }
         }
@@ -1278,6 +1279,14 @@ pub struct WebView2GpuProcessLoad {
     pub ram_mb: f64,
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebView2FrontendMetrics {
+    pub dom_nodes: u32,
+    pub js_heap_mb: Option<f64>,
+    pub ui_fps: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct SystemLoadSnapshot {
     pub sys_cpu_pct: f64,
@@ -1295,6 +1304,7 @@ pub struct SystemLoadSnapshot {
     pub webview2_count: u32,
     pub webview2_eco_qos: bool,
     pub webview2_gpu_proc: Option<WebView2GpuProcessLoad>,
+    pub webview2_frontend: Option<WebView2FrontendMetrics>,
     pub top_processes: Vec<TopProcessLoad>,
 }
 
@@ -1329,6 +1339,23 @@ impl SystemLoadSnapshot {
             .join(", ")
     }
 
+    fn format_webview2_frontend_part(&self, trigger: &str) -> String {
+        if let Some(fe) = self.webview2_frontend {
+            let js_heap = match fe.js_heap_mb {
+                Some(mb) => format!("{mb:.1}"),
+                None => "n/a".to_string(),
+            };
+            format!(
+                " dom_nodes={} js_heap_mb={} ui_fps={:.1}",
+                fe.dom_nodes, js_heap, fe.ui_fps
+            )
+        } else if trigger == "periodic_call_10s" || trigger == "periodic_stream_10s" {
+            " dom_nodes=n/a js_heap_mb=n/a ui_fps=n/a".to_string()
+        } else {
+            String::new()
+        }
+    }
+
     pub fn format_perf_log_line(&self, trigger: &str) -> String {
         let wv2_gpu_part = match &self.webview2_gpu_proc {
             Some(g) => format!(
@@ -1337,8 +1364,9 @@ impl SystemLoadSnapshot {
             ),
             None => "none".to_string(),
         };
+        let wv2_frontend_part = self.format_webview2_frontend_part(trigger);
         format!(
-            "trigger={} | sys_cpu_pct={:.1}% sys_gpu_pct={:.1}% sys_ram={}/{}MB sys_ram_free_mb={} | app_cpu_pct={:.1}% app_gpu_pct={:.1}% app_ram_mb={:.1} eco_qos={} | webview2_count={} webview2_cpu_pct={:.1}% webview2_gpu_pct={:.1}% webview2_ram_mb={:.1} webview2_eco_qos={} | webview2_gpu_proc=[{}] | top5=[{}]",
+            "trigger={} | sys_cpu_pct={:.1}% sys_gpu_pct={:.1}% sys_ram={}/{}MB sys_ram_free_mb={} | app_cpu_pct={:.1}% app_gpu_pct={:.1}% app_ram_mb={:.1} eco_qos={} | webview2_count={} webview2_cpu_pct={:.1}% webview2_gpu_pct={:.1}% webview2_ram_mb={:.1} webview2_eco_qos={}{} | webview2_gpu_proc=[{}] | top5=[{}]",
             trigger,
             self.sys_cpu_pct,
             self.sys_gpu_pct,
@@ -1354,6 +1382,7 @@ impl SystemLoadSnapshot {
             self.webview2_gpu_pct,
             self.webview2_ram_mb,
             self.webview2_eco_qos,
+            wv2_frontend_part,
             wv2_gpu_part,
             self.format_top_processes()
         )
@@ -1403,13 +1432,54 @@ struct PerfTriggerState {
 
 static LATEST_SYSTEM_LOAD: std::sync::OnceLock<std::sync::Mutex<Option<CachedSystemLoad>>> =
     std::sync::OnceLock::new();
+static LATEST_WEBVIEW2_FRONTEND: std::sync::OnceLock<
+    std::sync::Mutex<Option<(WebView2FrontendMetrics, std::time::Instant)>>,
+> = std::sync::OnceLock::new();
 static PERF_TRIGGER: std::sync::OnceLock<
     std::sync::Arc<(std::sync::Mutex<PerfTriggerState>, std::sync::Condvar)>,
 > = std::sync::OnceLock::new();
 static PERF_MONITOR_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
+const WEBVIEW2_FRONTEND_METRICS_TTL: std::time::Duration = std::time::Duration::from_secs(25);
+
 fn latest_system_load_lock() -> &'static std::sync::Mutex<Option<CachedSystemLoad>> {
     LATEST_SYSTEM_LOAD.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn latest_webview2_frontend_lock(
+) -> &'static std::sync::Mutex<Option<(WebView2FrontendMetrics, std::time::Instant)>> {
+    LATEST_WEBVIEW2_FRONTEND.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Обновляет (или очищает) последние метрики WebView2 (`dom_nodes`, `js_heap_mb`, `ui_fps`),
+/// переданные фронтендом за 10-секундный интервал активного звонка/стрима.
+pub fn update_webview2_frontend_metrics(metrics: Option<WebView2FrontendMetrics>) {
+    let Ok(mut guard) = latest_webview2_frontend_lock().lock() else {
+        return;
+    };
+    *guard = metrics.map(|mut m| {
+        m.js_heap_mb = m
+            .js_heap_mb
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * 10.0).round() / 10.0);
+        m.ui_fps = if m.ui_fps.is_finite() && m.ui_fps >= 0.0 {
+            (m.ui_fps * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        (m, std::time::Instant::now())
+    });
+}
+
+/// Возвращает актуальные метрики WebView2, если они обновлялись в пределах TTL (25 с).
+pub fn get_fresh_webview2_frontend_metrics() -> Option<WebView2FrontendMetrics> {
+    let guard = latest_webview2_frontend_lock().lock().ok()?;
+    let (metrics, updated_at) = (*guard)?;
+    if updated_at.elapsed() <= WEBVIEW2_FRONTEND_METRICS_TTL {
+        Some(metrics)
+    } else {
+        None
+    }
 }
 
 fn perf_trigger_pair() -> &'static std::sync::Arc<(std::sync::Mutex<PerfTriggerState>, std::sync::Condvar)> {
@@ -1609,16 +1679,18 @@ pub fn start_system_load_monitor(state: std::sync::Arc<crate::state::AppRuntimeS
                         if should_warn {
                             last_wv2_warn_at = Some(alert_now);
                             let gpu_pid = snap.webview2_gpu_proc.as_ref().map(|g| g.pid).unwrap_or(0);
+                            let fe_part = snap.format_webview2_frontend_part(&trigger_label);
                             crate::diagnostics::log_rust_event(
                                 "PERF",
                                 "WARN",
                                 &format!(
-                                    "ANDROMEDA_WEBVIEW2_HIGH_LOAD: webview2_cpu_pct={:.1}% webview2_gpu_pct={:.1}% webview2_ram_mb={:.1} webview2_count={} webview2_gpu_pid={}",
+                                    "ANDROMEDA_WEBVIEW2_HIGH_LOAD: webview2_cpu_pct={:.1}% webview2_gpu_pct={:.1}% webview2_ram_mb={:.1} webview2_count={} webview2_gpu_pid={}{}",
                                     snap.webview2_cpu_pct,
                                     snap.webview2_gpu_pct,
                                     snap.webview2_ram_mb,
                                     snap.webview2_count,
-                                    gpu_pid
+                                    gpu_pid,
+                                    fe_part
                                 ),
                             );
                         }
@@ -1778,7 +1850,9 @@ pub fn query_process_tree_memory() -> ProcessTreeMemoryInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::{SystemLoadSnapshot, TopProcessLoad, WebView2GpuProcessLoad};
+    use super::{
+        SystemLoadSnapshot, TopProcessLoad, WebView2FrontendMetrics, WebView2GpuProcessLoad,
+    };
 
     #[test]
     fn system_load_snapshot_thresholds_and_formatting() {
@@ -1803,6 +1877,11 @@ mod tests {
                 gpu_pct: 49.0,
                 ram_mb: 110.0,
             }),
+            webview2_frontend: Some(WebView2FrontendMetrics {
+                dom_nodes: 412,
+                js_heap_mb: Some(54.3),
+                ui_fps: 60.0,
+            }),
             top_processes: vec![TopProcessLoad {
                 exe_name: "cs2.exe".to_string(),
                 pid: 9001,
@@ -1821,8 +1900,20 @@ mod tests {
         assert!(line.contains("sys_gpu_pct=91.2%"));
         assert!(line.contains("sys_ram_free_mb=1384"));
         assert!(line.contains("webview2_count=5"));
+        assert!(line.contains("dom_nodes=412"));
+        assert!(line.contains("js_heap_mb=54.3"));
+        assert!(line.contains("ui_fps=60.0"));
         assert!(line.contains("webview2_gpu_proc=[pid=4242"));
         assert!(line.contains("cs2.exe(pid=9001"));
+
+        let mut snap_no_heap = snap.clone();
+        snap_no_heap.webview2_frontend = Some(WebView2FrontendMetrics {
+            dom_nodes: 320,
+            js_heap_mb: None,
+            ui_fps: 16.5,
+        });
+        let stream_line = snap_no_heap.format_perf_log_line("periodic_stream_10s");
+        assert!(stream_line.contains("dom_nodes=320 js_heap_mb=n/a ui_fps=16.5"));
 
         let err_attach = snap.format_error_attachment();
         assert!(err_attach.contains("sys_cpu=88.5%"));

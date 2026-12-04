@@ -224,6 +224,7 @@ interface DecodedFrameSlot {
   frame: VideoFrame;
   sourceTsMs: number;
   enqueuedAtMs: number;
+  arrivedLate: boolean;
 }
 
 /**
@@ -268,17 +269,19 @@ export class NativeH264CanvasDecoder {
 
   // RFC-3550 оценка джиттера + сетевые параметры канала (P2P / TURN)
   private prevTransitMs: number | null = null;
+  private minTransitMs: number | null = null;
   private jitterMs = 8;
   private isRelayNetwork = false;
   private networkRttMs = 0;
   private estimatedSourceFps = 60;
+  private encodedFrameLateByTs = new Map<number, boolean>();
 
   private onFirstFrame: (() => void) | null;
   private firstFrameFired = false;
   private readonly peerId: string | null;
   private readonly peerLabel: string;
   private readonly isLocalPreview: boolean;
-  private readonly onRequestKeyframe: (() => void) | null;
+  private readonly onRequestKeyframe: (() => boolean | void) | null;
   private lastLocalPreviewFeedAt = 0;
   private lastLocalPreviewDrawAt = 0;
   private lastKeyframeRequestAt = 0;
@@ -307,9 +310,13 @@ export class NativeH264CanvasDecoder {
   private rxPacketsInWindow = 0;
   private rxDecodedInWindow = 0;
   private rxBytesInWindow = 0;
-  private rxDroppedQueueInWindow = 0;
+  private rxDropLateInWindow = 0;
+  private rxDropOverflowInWindow = 0;
   private rxIncompleteFramesInWindow = 0;
   private rxKeyframeWaitsInWindow = 0;
+  private rxPliSentInWindow = 0;
+  private rxJitterBufDelayMsSum = 0;
+  private rxJitterBufSamples = 0;
   private rxRenderedInWindow = 0;
   private rxDroppedRenderInWindow = 0;
   private rxRepeatedRenderInWindow = 0;
@@ -323,7 +330,7 @@ export class NativeH264CanvasDecoder {
     fps = 60,
     onFirstFrame?: () => void,
     peerId?: string,
-    onRequestKeyframe?: () => void
+    onRequestKeyframe?: () => boolean | void
   ) {
     this.configuredWidth = initialWidth;
     this.configuredHeight = initialHeight;
@@ -374,6 +381,7 @@ export class NativeH264CanvasDecoder {
       this.ctx2d = null;
       this.clearFrameQueueAndRaf();
       this.encodedQueue.length = 0;
+      this.encodedFrameLateByTs.clear();
       this.lastEnqueuedFrameId = -1;
       this.closeDecoder();
       this.awaitingKeyframe = true;
@@ -389,6 +397,7 @@ export class NativeH264CanvasDecoder {
     this.ctx2d = canvas.getContext("2d", { alpha: false });
     this.clearFrameQueueAndRaf();
     this.encodedQueue.length = 0;
+    this.encodedFrameLateByTs.clear();
     this.lastEnqueuedFrameId = -1;
     this.resetPlayoutClock();
     this.awaitingKeyframe = true;
@@ -469,7 +478,7 @@ export class NativeH264CanvasDecoder {
     arrivalMs: number,
     sourceTsMs: number,
     actualFps: number
-  ): void {
+  ): number {
     if (actualFps >= 15 && actualFps <= 120) {
       this.estimatedSourceFps =
         this.estimatedSourceFps * 0.85 + actualFps * 0.15;
@@ -480,9 +489,19 @@ export class NativeH264CanvasDecoder {
       // Отбрасываем аномальные скачки часов (> 1.2 сек при рестарте потока)
       if (diff < 1_200) {
         this.jitterMs += (diff - this.jitterMs) / 16;
+      } else {
+        this.minTransitMs = transit;
       }
     }
+    if (this.minTransitMs === null || transit < this.minTransitMs) {
+      this.minTransitMs = transit;
+    } else {
+      // Плавный дрейф базовой линии (+0.05 мс/кадр) для компенсации рассинхрона часов
+      this.minTransitMs = Math.min(transit, this.minTransitMs + 0.05);
+    }
+    const networkLatenessMs = Math.max(0, transit - this.minTransitMs);
     this.prevTransitMs = transit;
+    return networkLatenessMs;
   }
 
   private syncCanvasBufferSize(
@@ -547,11 +566,15 @@ export class NativeH264CanvasDecoder {
     }
     const slot = this.frameQueue.shift();
     if (slot) {
-      this.drawAndCloseFrame(slot.frame, performance.now());
+      this.drawAndCloseFrame(slot.frame, performance.now(), slot.enqueuedAtMs);
     }
   }
 
-  private drawAndCloseFrame(frame: VideoFrame, nowMs: number): void {
+  private drawAndCloseFrame(
+    frame: VideoFrame,
+    nowMs: number,
+    enqueuedAtMs = 0
+  ): void {
     try {
       if (this.targetCanvas && this.ctx2d) {
         const frameW =
@@ -565,6 +588,11 @@ export class NativeH264CanvasDecoder {
         this.ctx2d.drawImage(frame, 0, 0, targetW, targetH);
         this.lastRenderedAtMs = nowMs;
         this.rxRenderedInWindow += 1;
+        if (!this.isLocalPreview && enqueuedAtMs > 0) {
+          const bufDelayMs = clamp(nowMs - enqueuedAtMs, 0, 2_000);
+          this.rxJitterBufDelayMsSum += bufDelayMs;
+          this.rxJitterBufSamples += 1;
+        }
         if (this.isLocalPreview) {
           this.lastLocalPreviewDrawAt = nowMs;
         }
@@ -661,7 +689,7 @@ export class NativeH264CanvasDecoder {
     ) {
       const slot = this.frameQueue.shift();
       if (slot) {
-        this.drawAndCloseFrame(slot.frame, nowMs);
+        this.drawAndCloseFrame(slot.frame, nowMs, slot.enqueuedAtMs);
         this.baseSourceMs = slot.sourceTsMs;
         // Добавляем мягкую подушку джиттера для последующих кадров
         this.baseRenderMs = nowMs + Math.round(targetDelayMs * 0.65);
@@ -705,10 +733,15 @@ export class NativeH264CanvasDecoder {
             // ignore
           }
           this.rxDroppedRenderInWindow += 1;
+          if (chosen.arrivedLate || chosen.enqueuedAtMs + 4 >= dueMs) {
+            this.rxDropLateInWindow += 1;
+          } else {
+            this.rxDropOverflowInWindow += 1;
+          }
           chosen = this.frameQueue.shift()!;
         }
       }
-      this.drawAndCloseFrame(chosen.frame, nowMs);
+      this.drawAndCloseFrame(chosen.frame, nowMs, chosen.enqueuedAtMs);
     }
 
     if (!this.disposed && this.targetCanvas) {
@@ -742,6 +775,7 @@ export class NativeH264CanvasDecoder {
       now - this.pendingAssembly.startedAt >= AVCH_ASSEMBLY_TIMEOUT_MS
     ) {
       this.rxIncompleteFramesInWindow += 1;
+      this.rxDropLateInWindow += 1;
       this.lastStats.droppedFrames += 1;
       this.pendingAssembly = null;
       this.awaitingKeyframe = true;
@@ -757,9 +791,11 @@ export class NativeH264CanvasDecoder {
     const hasActivity =
       this.rxPacketsInWindow > 0 ||
       this.rxDecodedInWindow > 0 ||
-      this.rxDroppedQueueInWindow > 0 ||
+      this.rxDropLateInWindow > 0 ||
+      this.rxDropOverflowInWindow > 0 ||
       this.rxIncompleteFramesInWindow > 0 ||
       this.rxKeyframeWaitsInWindow > 0 ||
+      this.rxPliSentInWindow > 0 ||
       this.rxRenderedInWindow > 0 ||
       this.rxDroppedRenderInWindow > 0 ||
       this.rxRepeatedRenderInWindow > 0;
@@ -778,18 +814,28 @@ export class NativeH264CanvasDecoder {
     const resHeight = this.lastStats.height || this.configuredHeight;
     const decodeQueue = this.decoder?.decodeQueueSize ?? 0;
     const targetBufMs = this.computeTargetJitterDelayMs();
+    const jitterBufMs =
+      this.rxJitterBufSamples > 0
+        ? Math.round(this.rxJitterBufDelayMsSum / this.rxJitterBufSamples)
+        : this.frameQueue.length > 0
+          ? Math.round(this.frameQueue.length * this.computeFrameIntervalMs())
+          : 0;
 
     blackBox.logWebRtcNet(
       "INFO",
-      `Native video rx (${this.peerId}): rx_fps=${rxFps} decoded=${this.rxDecodedInWindow} dropped_queue=${this.rxDroppedQueueInWindow} incomplete_frames=${this.rxIncompleteFramesInWindow} keyframe_waits=${this.rxKeyframeWaitsInWindow} res=${resWidth}x${resHeight} bitrate=${bitrateKbps}kbps jitter=${Math.round(this.jitterMs)}ms target_buf=${targetBufMs}ms | [NATIVE-RENDER] rendered_fps=${renderedFps} dropped_render=${this.rxDroppedRenderInWindow} repeated_render=${this.rxRepeatedRenderInWindow} queue_depth=${this.frameQueue.length} enc_queue=${this.encodedQueue.length} decode_queue=${decodeQueue} attached=${this.targetCanvas ? 1 : 0}`
+      `Native video rx (${this.peerId}): rx_fps=${rxFps} decoded=${this.rxDecodedInWindow} drop_late=${this.rxDropLateInWindow} drop_overflow=${this.rxDropOverflowInWindow} incomplete_frames=${this.rxIncompleteFramesInWindow} keyframe_waits=${this.rxKeyframeWaitsInWindow} pli=${this.rxPliSentInWindow} res=${resWidth}x${resHeight} bitrate=${bitrateKbps}kbps jitter=${Math.round(this.jitterMs)}ms jitter_buf_ms=${jitterBufMs} target_buf=${targetBufMs}ms | [NATIVE-RENDER] rendered_fps=${renderedFps} dropped_render=${this.rxDroppedRenderInWindow} repeated_render=${this.rxRepeatedRenderInWindow} queue_depth=${this.frameQueue.length} enc_queue=${this.encodedQueue.length} decode_queue=${decodeQueue} attached=${this.targetCanvas ? 1 : 0}`
     );
 
     this.rxPacketsInWindow = 0;
     this.rxDecodedInWindow = 0;
     this.rxBytesInWindow = 0;
-    this.rxDroppedQueueInWindow = 0;
+    this.rxDropLateInWindow = 0;
+    this.rxDropOverflowInWindow = 0;
     this.rxIncompleteFramesInWindow = 0;
     this.rxKeyframeWaitsInWindow = 0;
+    this.rxPliSentInWindow = 0;
+    this.rxJitterBufDelayMsSum = 0;
+    this.rxJitterBufSamples = 0;
     this.rxRenderedInWindow = 0;
     this.rxDroppedRenderInWindow = 0;
     this.rxRepeatedRenderInWindow = 0;
@@ -826,7 +872,10 @@ export class NativeH264CanvasDecoder {
       return;
     }
     this.lastKeyframeRequestAt = now;
-    this.onRequestKeyframe();
+    const sent = this.onRequestKeyframe();
+    if (sent !== false) {
+      this.rxPliSentInWindow += 1;
+    }
   }
 
   private logDecoderDecodeError(reason: string, queueSize: number): void {
@@ -998,8 +1047,13 @@ export class NativeH264CanvasDecoder {
         Math.round((frame.bitrateKbps / 1000) * 10) / 10;
     }
 
+    let networkLatenessMs = 0;
     if (!this.isLocalPreview) {
-      this.updateJitterEstimate(now, frame.timestampMs, frame.actualFps);
+      networkLatenessMs = this.updateJitterEstimate(
+        now,
+        frame.timestampMs,
+        frame.actualFps
+      );
     }
 
     // Сохраняем последний опорный кадр для мгновенного старта при маунте StreamPlayer
@@ -1065,10 +1119,26 @@ export class NativeH264CanvasDecoder {
       this.awaitingKeyframe = false;
       // Если в очереди скопился устаревший GOP (> 12 кадров) и пришёл свежий IDR — прыгаем сразу на него
       if (this.encodedQueue.length > 12) {
-        this.rxDroppedQueueInWindow += this.encodedQueue.length;
-        this.lastStats.droppedFrames += this.encodedQueue.length;
+        const dropped = this.encodedQueue.length;
+        const decoderBacklogged =
+          (this.decoder?.decodeQueueSize ?? 0) >= DECODER_FEED_HIGH_WATERMARK;
+        if (decoderBacklogged) {
+          this.rxDropOverflowInWindow += dropped;
+        } else {
+          this.rxDropLateInWindow += dropped;
+        }
+        this.lastStats.droppedFrames += dropped;
         this.encodedQueue.length = 0;
       }
+    } else if (
+      this.lastEnqueuedFrameId >= 0 &&
+      frame.frameId <= this.lastEnqueuedFrameId &&
+      this.lastEnqueuedFrameId - frame.frameId < 1_000
+    ) {
+      // Кадр пришёл с опозданием (старше уже поставленных в очередь)
+      this.rxDropLateInWindow += 1;
+      this.lastStats.droppedFrames += 1;
+      return;
     } else if (
       this.lastEnqueuedFrameId >= 0 &&
       frame.frameId > this.lastEnqueuedFrameId + 1
@@ -1079,6 +1149,18 @@ export class NativeH264CanvasDecoder {
       this.requestKeyframeThrottled();
       return;
     }
+
+    const targetDelayMs = this.computeTargetJitterDelayMs();
+    if (this.encodedFrameLateByTs.size >= 64) {
+      const oldestKey = this.encodedFrameLateByTs.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.encodedFrameLateByTs.delete(oldestKey);
+      }
+    }
+    this.encodedFrameLateByTs.set(
+      Math.round(frame.timestampMs),
+      networkLatenessMs > targetDelayMs
+    );
 
     this.encodedQueue.push(frame);
     this.lastEnqueuedFrameId = frame.frameId;
@@ -1094,13 +1176,13 @@ export class NativeH264CanvasDecoder {
       }
       if (newestKfIdx > 0) {
         this.encodedQueue.splice(0, newestKfIdx);
-        this.rxDroppedQueueInWindow += newestKfIdx;
+        this.rxDropOverflowInWindow += newestKfIdx;
         this.lastStats.droppedFrames += newestKfIdx;
       } else {
         const dropped = this.encodedQueue.length;
         this.encodedQueue.length = 0;
         this.awaitingKeyframe = true;
-        this.rxDroppedQueueInWindow += dropped;
+        this.rxDropOverflowInWindow += dropped;
         this.lastStats.droppedFrames += dropped;
         this.logDecoderQueueOverflow(
           dropped,
@@ -1137,8 +1219,9 @@ export class NativeH264CanvasDecoder {
             this.awaitingKeyframe = true;
             const dropped = this.encodedQueue.length;
             this.encodedQueue.length = 0;
+            this.encodedFrameLateByTs.clear();
             if (!this.isLocalPreview) {
-              this.rxDroppedQueueInWindow += Math.max(1, dropped);
+              this.rxDropOverflowInWindow += Math.max(1, dropped);
               this.lastStats.droppedFrames += Math.max(1, dropped);
               this.logDecoderQueueOverflow(
                 qSize,
@@ -1243,10 +1326,14 @@ export class NativeH264CanvasDecoder {
             Number.isFinite(videoFrame.timestamp)
               ? videoFrame.timestamp / 1_000
               : now;
+          const tsKey = Math.round(sourceTsMs);
+          const arrivedLate = this.encodedFrameLateByTs.get(tsKey) ?? false;
+          this.encodedFrameLateByTs.delete(tsKey);
           this.frameQueue.push({
             frame: videoFrame,
             sourceTsMs,
             enqueuedAtMs: now,
+            arrivedLate,
           });
           this.lastFrameEnqueuedAtMs = now;
 
@@ -1262,6 +1349,7 @@ export class NativeH264CanvasDecoder {
               }
               if (!this.isLocalPreview) {
                 this.rxDroppedRenderInWindow += 1;
+                this.rxDropOverflowInWindow += 1;
               }
             }
           }
@@ -1315,6 +1403,7 @@ export class NativeH264CanvasDecoder {
     this.disposed = true;
     this.highQueueSince = null;
     this.encodedQueue.length = 0;
+    this.encodedFrameLateByTs.clear();
     this.cachedKeyframe = null;
     this.clearFrameQueueAndRaf();
     if (this.rxReportTicker) {

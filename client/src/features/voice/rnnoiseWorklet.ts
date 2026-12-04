@@ -68,6 +68,9 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
   private readonly maxRingFill: number;
   private primed = false;
   private lastOutSample = 0;
+  private hasReceivedInput = false;
+  private underrunCount = 0;
+  private quantaSinceReport = 0;
 
   // Fractional resampling state for non-48kHz audio contexts (e.g. 44.1kHz Bluetooth/USB headsets)
   private readonly needsResample: boolean;
@@ -242,7 +245,19 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
       }
       this.lastOutSample = last;
       if (this.targetJitterSamples > 0) {
+        this.underrunCount += 1;
         this.primed = false;
+      }
+    }
+  }
+
+  private maybeReportUnderruns(): void {
+    this.quantaSinceReport += 1;
+    if (this.quantaSinceReport >= 375) {
+      this.quantaSinceReport = 0;
+      if (this.underrunCount > 0) {
+        this.port.postMessage({ type: "underrun", count: this.underrunCount });
+        this.underrunCount = 0;
       }
     }
   }
@@ -259,9 +274,14 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
     }
 
     if (!inputChannel || inputChannel.length === 0) {
+      if (this.hasReceivedInput) {
+        this.underrunCount += 1;
+      }
       outputChannel.fill(0);
+      this.maybeReportUnderruns();
       return true;
     }
+    this.hasReceivedInput = true;
 
     const len = inputChannel.length;
 
@@ -275,6 +295,7 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
       } else {
         outputChannel.set(inputChannel);
       }
+      this.maybeReportUnderruns();
       return true;
     }
 
@@ -309,6 +330,7 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
     }
 
     this.drainToOutput(outputChannel);
+    this.maybeReportUnderruns();
     return true;
   }
 }
