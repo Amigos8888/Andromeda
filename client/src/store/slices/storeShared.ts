@@ -51,19 +51,258 @@ export const STORAGE_KEYS = {
   overlay: "sparta:overlay:v1",
   showGameActivity: "sparta:showGameActivity:v1",
   presenceCache: "sparta:presenceLastSeen:v1",
+  migrationV201: "sparta:migration:v201",
 } as const;
 
 export const MAX_OVERLAY_INLINE_AVATAR_LEN = 350_000;
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 export function readStorage<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return fallback;
-    return JSON.parse(raw) as T;
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed === null || parsed === undefined) return fallback;
+    return parsed as T;
   } catch {
     return fallback;
   }
 }
+
+export function readStorageObject<T extends object>(
+  key: string,
+  fallback: T
+): T {
+  const value = readStorage<unknown>(key, fallback);
+  return isPlainObject(value) ? (value as T) : fallback;
+}
+
+export function readStorageArray<T>(key: string, fallback: T[] = []): T[] {
+  const value = readStorage<unknown>(key, fallback);
+  return Array.isArray(value) ? (value as T[]) : fallback;
+}
+
+const ACTIVE_STORAGE_KEY_SET = new Set<string>([
+  STORAGE_KEYS.profile,
+  STORAGE_KEYS.friends,
+  STORAGE_KEYS.friendEdges,
+  STORAGE_KEYS.pendingFriendActions,
+  STORAGE_KEYS.audio,
+  STORAGE_KEYS.network,
+  STORAGE_KEYS.stream,
+  STORAGE_KEYS.streamVolume,
+  STORAGE_KEYS.peerVolumes,
+  STORAGE_KEYS.selfStatus,
+  STORAGE_KEYS.overlay,
+  STORAGE_KEYS.showGameActivity,
+  STORAGE_KEYS.presenceCache,
+  STORAGE_KEYS.migrationV201,
+  "sparta:diag:last_logged_version",
+  "sparta:preferredCameraId:v1",
+]);
+
+const ACTIVE_STORAGE_PREFIXES = ["sparta:history:v1:"] as const;
+
+const LEGACY_KEYS_HANDLED_EXPLICITLY = new Set<string>([
+  STORAGE_KEYS.legacyProfile,
+  STORAGE_KEYS.legacyFriends,
+  STORAGE_KEYS.legacyStream,
+]);
+
+let legacyMigrationSummary: string | null = null;
+
+export function getLegacyMigrationSummary(): string | null {
+  return legacyMigrationSummary;
+}
+
+/**
+ * Безопасная одноразовая миграция и очистка несовместимых данных от v1.x при первом запуске v2.0.1:
+ * - сохраняет валидный профиль (ключи nsec/npub), друзей и настройки пользователя;
+ * - переносит устаревшие ключи `:v1` в `:v2` и удаляет неиспользуемые ключи `sparta:*` от прошлых версий;
+ * - очищает повреждённый JSON, устаревшие профили кодировщика (gpu_h264/cpu_vp8) и зависшие хэндлы окон.
+ */
+function migrateLegacyV1StorageOnce(): void {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  try {
+    if (localStorage.getItem(STORAGE_KEYS.migrationV201) === "1") {
+      return;
+    }
+
+    const actions: string[] = [];
+    const safeRemove = (key: string) => {
+      try {
+        if (localStorage.getItem(key) !== null) {
+          localStorage.removeItem(key);
+          actions.push(`rm:${key}`);
+        }
+      } catch {
+        // Игнорируем сбой доступа к localStorage
+      }
+    };
+
+    // 1. Удаляем любые устаревшие ключи `sparta:*` от v1.x, не входящие в актуальный список v2
+    try {
+      const keysToCheck: string[] = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (k) keysToCheck.push(k);
+      }
+      for (const k of keysToCheck) {
+        if (!k.startsWith("sparta:")) continue;
+        if (ACTIVE_STORAGE_KEY_SET.has(k) || LEGACY_KEYS_HANDLED_EXPLICITLY.has(k)) {
+          continue;
+        }
+        if (ACTIVE_STORAGE_PREFIXES.some((prefix) => k.startsWith(prefix))) {
+          continue;
+        }
+        safeRemove(k);
+      }
+    } catch {
+      // Игнорируем ошибку перечисления localStorage
+    }
+
+    // 2. Профиль: перенос sparta:profile:v1 -> sparta:profile:v2 и защита от битого JSON
+    const rawV2Profile = readStorage<unknown>(STORAGE_KEYS.profile, null);
+    const validV2Profile = isPlainObject(rawV2Profile)
+      ? ensureProfileKeys(rawV2Profile as Partial<UserProfile>)
+      : null;
+    if (validV2Profile) {
+      safeRemove(STORAGE_KEYS.legacyProfile);
+    } else {
+      if (localStorage.getItem(STORAGE_KEYS.profile) !== null) {
+        safeRemove(STORAGE_KEYS.profile);
+      }
+      const rawV1Profile = readStorage<unknown>(STORAGE_KEYS.legacyProfile, null);
+      const migratedProfile = isPlainObject(rawV1Profile)
+        ? ensureProfileKeys(rawV1Profile as Partial<UserProfile>)
+        : null;
+      if (migratedProfile) {
+        localStorage.setItem(STORAGE_KEYS.profile, JSON.stringify(migratedProfile));
+        actions.push("migrated:profile:v1->v2");
+      }
+      safeRemove(STORAGE_KEYS.legacyProfile);
+    }
+
+    // 3. Друзья: перенос sparta:friends:v1 -> sparta:friends:v2 и фильтрация битых записей
+    const rawV2Friends = readStorage<unknown>(STORAGE_KEYS.friends, null);
+    if (Array.isArray(rawV2Friends)) {
+      const cleaned = rawV2Friends.filter(
+        (item) =>
+          isPlainObject(item) &&
+          typeof item.userId === "string" &&
+          item.userId.trim().length > 0
+      );
+      if (cleaned.length !== rawV2Friends.length) {
+        localStorage.setItem(STORAGE_KEYS.friends, JSON.stringify(cleaned));
+        actions.push("sanitized:friends:v2");
+      }
+      safeRemove(STORAGE_KEYS.legacyFriends);
+    } else {
+      if (localStorage.getItem(STORAGE_KEYS.friends) !== null) {
+        safeRemove(STORAGE_KEYS.friends);
+      }
+      const rawV1Friends = readStorage<unknown>(STORAGE_KEYS.legacyFriends, null);
+      if (Array.isArray(rawV1Friends)) {
+        const cleaned = rawV1Friends.filter(
+          (item) =>
+            isPlainObject(item) &&
+            typeof item.userId === "string" &&
+            item.userId.trim().length > 0
+        );
+        if (cleaned.length > 0) {
+          localStorage.setItem(STORAGE_KEYS.friends, JSON.stringify(cleaned));
+          actions.push("migrated:friends:v1->v2");
+        }
+      }
+      safeRemove(STORAGE_KEYS.legacyFriends);
+    }
+
+    // 4. Настройки стрима: миграция v1.x кодировщиков и сброс устаревших хэндлов окон/мониторов
+    const rawStreamV2 = readStorage<unknown>(STORAGE_KEYS.stream, null);
+    const rawStreamV1 = readStorage<unknown>(STORAGE_KEYS.legacyStream, null);
+    const streamSource = isPlainObject(rawStreamV2)
+      ? rawStreamV2
+      : isPlainObject(rawStreamV1)
+        ? rawStreamV1
+        : null;
+    if (streamSource) {
+      const sanitizedStream = sanitizeStreamConfig({
+        ...DEFAULT_STREAM_CONFIG,
+        ...(streamSource as Partial<Omit<StreamQualityConfig, "resolution" | "fps" | "encoder">> & {
+          resolution?: string;
+          fps?: number;
+          encoder?: string;
+        }),
+        hwnd: null,
+        hmonitor: null,
+        targetPid: null,
+      });
+      localStorage.setItem(STORAGE_KEYS.stream, JSON.stringify(sanitizedStream));
+      actions.push("sanitized:stream:v2");
+    } else if (localStorage.getItem(STORAGE_KEYS.stream) !== null) {
+      safeRemove(STORAGE_KEYS.stream);
+    }
+    safeRemove(STORAGE_KEYS.legacyStream);
+
+    // 5. Проверка структурной целостности остальных ключей настроек
+    for (const objKey of [
+      STORAGE_KEYS.audio,
+      STORAGE_KEYS.network,
+      STORAGE_KEYS.overlay,
+      STORAGE_KEYS.peerVolumes,
+      STORAGE_KEYS.friendEdges,
+      STORAGE_KEYS.presenceCache,
+    ]) {
+      const raw = localStorage.getItem(objKey);
+      if (raw !== null) {
+        const parsed = readStorage<unknown>(objKey, null);
+        if (!isPlainObject(parsed)) {
+          safeRemove(objKey);
+        }
+      }
+    }
+    if (localStorage.getItem(STORAGE_KEYS.pendingFriendActions) !== null) {
+      const parsedPending = readStorage<unknown>(
+        STORAGE_KEYS.pendingFriendActions,
+        null
+      );
+      if (!Array.isArray(parsedPending)) {
+        safeRemove(STORAGE_KEYS.pendingFriendActions);
+      }
+    }
+
+    // 6. Очистка устаревших записей кэша онлайн-статусов (> 24 часов)
+    const presenceRaw = readStorage<unknown>(STORAGE_KEYS.presenceCache, null);
+    if (isPlainObject(presenceRaw)) {
+      const cutoff = Date.now() - 24 * 60 * 60 * 1_000;
+      const pruned: Record<string, number> = {};
+      let dropped = 0;
+      for (const [k, v] of Object.entries(presenceRaw)) {
+        if (typeof v === "number" && Number.isFinite(v) && v >= cutoff) {
+          pruned[k] = v;
+        } else {
+          dropped += 1;
+        }
+      }
+      if (dropped > 0) {
+        localStorage.setItem(STORAGE_KEYS.presenceCache, JSON.stringify(pruned));
+        actions.push(`pruned:presence(${dropped})`);
+      }
+    }
+
+    localStorage.setItem(STORAGE_KEYS.migrationV201, "1");
+    if (actions.length > 0) {
+      legacyMigrationSummary = actions.join(", ");
+    }
+  } catch {
+    // Миграция никогда не должна мешать запуску приложения
+  }
+}
+
+migrateLegacyV1StorageOnce();
 
 export function writeStorage(key: string, value: unknown): void {
   try {
@@ -200,9 +439,12 @@ export function sanitizeOverlaySettings(
 // Начальные значения, восстанавливаемые из localStorage при холодном старте
 // ---------------------------------------------------------------------------
 
-const rawInitialProfile =
-  readStorage<Partial<UserProfile> | null>(STORAGE_KEYS.profile, null) ??
-  readStorage<Partial<UserProfile> | null>(STORAGE_KEYS.legacyProfile, null);
+const rawInitialProfileCandidate =
+  readStorage<unknown>(STORAGE_KEYS.profile, null) ??
+  readStorage<unknown>(STORAGE_KEYS.legacyProfile, null);
+const rawInitialProfile = isPlainObject(rawInitialProfileCandidate)
+  ? (rawInitialProfileCandidate as Partial<UserProfile>)
+  : null;
 
 export const initialProfile: UserProfile | null = rawInitialProfile
   ? ensureProfileKeys(rawInitialProfile)
@@ -213,21 +455,26 @@ if (initialProfile) {
 
 export const initialAudio: AudioSettings = {
   ...DEFAULT_AUDIO_SETTINGS,
-  ...readStorage<Partial<AudioSettings>>(STORAGE_KEYS.audio, {}),
+  ...readStorageObject<Partial<AudioSettings>>(STORAGE_KEYS.audio, {}),
 };
 
-const storedNetwork = readStorage<Partial<NetworkSettings>>(
+const storedNetwork = readStorageObject<Partial<NetworkSettings>>(
   STORAGE_KEYS.network,
   {}
 );
-const storedTurnUrls = (storedNetwork.turnUrls ?? "").trim();
+const storedTurnUrls =
+  typeof storedNetwork.turnUrls === "string"
+    ? storedNetwork.turnUrls.trim()
+    : "";
 const needsDefaultTurnMigration = storedTurnUrls.length === 0;
 export const initialNetwork: NetworkSettings = {
   ...DEFAULT_NETWORK_SETTINGS,
   ...storedNetwork,
   relays:
     Array.isArray(storedNetwork.relays) && storedNetwork.relays.length > 0
-      ? storedNetwork.relays
+      ? storedNetwork.relays.filter(
+          (r): r is string => typeof r === "string" && r.trim().length > 0
+        )
       : [...DEFAULT_NOSTR_RELAYS],
   ...(needsDefaultTurnMigration
     ? {
@@ -238,22 +485,30 @@ export const initialNetwork: NetworkSettings = {
       }
     : {}),
 };
+if (initialNetwork.relays.length === 0) {
+  initialNetwork.relays = [...DEFAULT_NOSTR_RELAYS];
+}
 if (needsDefaultTurnMigration) {
   writeStorage(STORAGE_KEYS.network, initialNetwork);
 }
 
-const rawStoredStreamV2 = readStorage<
-  (Partial<Omit<StreamQualityConfig, "resolution" | "fps">> & {
-    resolution?: string;
-    fps?: number;
-  }) | null
->(STORAGE_KEYS.stream, null);
+const rawStoredStreamV2Raw = readStorage<unknown>(STORAGE_KEYS.stream, null);
+const rawStoredStreamV2 = isPlainObject(rawStoredStreamV2Raw)
+  ? (rawStoredStreamV2Raw as Partial<
+      Omit<StreamQualityConfig, "resolution" | "fps" | "encoder">
+    > & {
+      resolution?: string;
+      fps?: number;
+      encoder?: string;
+    })
+  : null;
 const rawLegacyStream = rawStoredStreamV2
   ? null
-  : readStorage<
-      Partial<Omit<StreamQualityConfig, "resolution" | "fps">> & {
+  : readStorageObject<
+      Partial<Omit<StreamQualityConfig, "resolution" | "fps" | "encoder">> & {
         resolution?: string;
         fps?: number;
+        encoder?: string;
       }
     >(STORAGE_KEYS.legacyStream, {});
 
@@ -278,12 +533,13 @@ if (
   writeStorage(STORAGE_KEYS.stream, initialStream);
 }
 
-export const initialStreamVolume = readStorage<number>(
-  STORAGE_KEYS.streamVolume,
-  100
-);
+const rawStreamVol = readStorage<unknown>(STORAGE_KEYS.streamVolume, 100);
+export const initialStreamVolume =
+  typeof rawStreamVol === "number" && Number.isFinite(rawStreamVol)
+    ? Math.max(0, Math.min(200, Math.round(rawStreamVol)))
+    : 100;
 
-const rawInitialSelfStatus = readStorage<string>(
+const rawInitialSelfStatus = readStorage<unknown>(
   STORAGE_KEYS.selfStatus,
   "online"
 );
@@ -293,11 +549,11 @@ export const initialSelfStatus: UserSelfStatus =
     : "online";
 
 export const initialOverlay: OverlaySettings = sanitizeOverlaySettings(
-  readStorage<Partial<OverlaySettings>>(STORAGE_KEYS.overlay, {})
+  readStorageObject<Partial<OverlaySettings>>(STORAGE_KEYS.overlay, {})
 );
 
 export const initialShowGameActivity: boolean =
-  readStorage<boolean>(STORAGE_KEYS.showGameActivity, true) !== false;
+  readStorage<unknown>(STORAGE_KEYS.showGameActivity, true) !== false;
 
 // ---------------------------------------------------------------------------
 // Регистрация subscribe без циклической зависимости на useAppStore.ts

@@ -51,13 +51,17 @@ fn refresh_and_emit_now(app: &AppHandle) {
 }
 
 /// Запускает лёгкий фоновый мониторинг любых запущенных игр раз в 10 секунд (Windows).
+/// Откладывает первое сканирование на 4 секунды, чтобы не конкурировать со стартом окна входа.
 #[cfg(windows)]
 pub fn start_game_activity_monitor(app_handle: AppHandle) {
     let spawn_res = std::thread::Builder::new()
         .name("andromeda-game-activity".into())
-        .spawn(move || loop {
-            refresh_and_emit_now(&app_handle);
-            std::thread::sleep(std::time::Duration::from_secs(10));
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            loop {
+                refresh_and_emit_now(&app_handle);
+                std::thread::sleep(std::time::Duration::from_secs(10));
+            }
         });
 
     if let Err(err) = spawn_res {

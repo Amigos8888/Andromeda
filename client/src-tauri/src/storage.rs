@@ -191,7 +191,7 @@ pub fn update_crash_logger_dir(app: &AppHandle) {
 // с безопасным deep merge, #[serde(default)] и атомарной записью через .tmp
 // ---------------------------------------------------------------------------
 
-const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 3;
+const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -256,12 +256,243 @@ fn deep_merge_json(target: &mut serde_json::Value, patch: serde_json::Value) {
     }
 }
 
+fn value_as_u32(v: &serde_json::Value) -> Option<u32> {
+    if let Some(n) = v.as_u64() {
+        u32::try_from(n).ok()
+    } else if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= 0.0 && f <= (u32::MAX as f64) {
+            Some(f.round() as u32)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn value_as_u64(v: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        Some(n)
+    } else if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= 0.0 {
+            Some(f.round() as u64)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn is_valid_profile_value(val: &serde_json::Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let has_user_id = obj
+        .get("userId")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_nick = obj
+        .get("nickname")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    has_user_id && has_nick
+}
+
+fn parse_resilient_config(raw: &str) -> Option<PersistedAppConfig> {
+    let root: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if let Ok(cfg) = serde_json::from_value::<PersistedAppConfig>(root.clone()) {
+        return Some(cfg);
+    }
+
+    // Отказоустойчивый пополевой разбор конфига со старых версий v1.x,
+    // если одно из второстепенных полей имело null или несовместимый тип.
+    let map = root.as_object()?;
+    let mut cfg = PersistedAppConfig {
+        schema_version: map
+            .get("schemaVersion")
+            .and_then(value_as_u32)
+            .unwrap_or(1),
+        updated_at: map.get("updatedAt").and_then(value_as_u64).unwrap_or(0),
+        ..PersistedAppConfig::default()
+    };
+
+    if let Some(prof) = map.get("profile") {
+        if is_valid_profile_value(prof) {
+            cfg.profile = Some(prof.clone());
+        }
+    }
+    if let Some(arr) = map.get("friends").and_then(|v| v.as_array()) {
+        cfg.friends = arr.iter().filter(|v| v.is_object()).cloned().collect();
+    }
+    if let Some(edges) = map.get("friendEdges") {
+        if edges.is_object() {
+            cfg.friend_edges = edges.clone();
+        }
+    }
+    if let Some(arr) = map.get("pendingFriendActions").and_then(|v| v.as_array()) {
+        cfg.pending_friend_actions = arr.iter().filter(|v| v.is_object()).cloned().collect();
+    }
+    if let Some(obj) = map.get("audioSettings") {
+        if obj.is_object() {
+            cfg.audio_settings = obj.clone();
+        }
+    }
+    if let Some(obj) = map.get("networkSettings") {
+        if obj.is_object() {
+            cfg.network_settings = obj.clone();
+        }
+    }
+    if let Some(obj) = map.get("streamConfig") {
+        if obj.is_object() {
+            cfg.stream_config = obj.clone();
+        }
+    }
+    if let Some(vol) = map.get("streamVolume").and_then(value_as_u32) {
+        cfg.stream_volume = Some(vol.min(200));
+    }
+    if let Some(obj) = map.get("peerVolumes") {
+        if obj.is_object() {
+            cfg.peer_volumes = obj.clone();
+        }
+    }
+    if let Some(st) = map.get("selfStatus").and_then(|v| v.as_str()) {
+        cfg.self_status = Some(st.to_string());
+    }
+    if let Some(obj) = map.get("overlaySettings") {
+        if obj.is_object() {
+            cfg.overlay_settings = obj.clone();
+        }
+    }
+    if let Some(flag) = map.get("showGameActivity").and_then(|v| v.as_bool()) {
+        cfg.show_game_activity = Some(flag);
+    }
+
+    Some(cfg)
+}
+
+/// Безопасная миграция и очистка несовместимых полей от v1.x / v2.0.0 при переходе на v2.0.1+:
+/// полностью сохраняет валидный профиль (ключи nsec/npub), друзей и настройки,
+/// очищая устаревшие значения кодировщиков, невалидные хэндлы окон/мониторов и битые типы.
+fn sanitize_and_migrate_config(cfg: &mut PersistedAppConfig) -> bool {
+    let mut changed = false;
+
+    if let Some(ref prof) = cfg.profile {
+        if !is_valid_profile_value(prof) {
+            cfg.profile = None;
+            changed = true;
+        }
+    }
+
+    let orig_friends_len = cfg.friends.len();
+    cfg.friends.retain(|entry| {
+        entry
+            .as_object()
+            .and_then(|o| o.get("userId"))
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    });
+    if cfg.friends.len() != orig_friends_len {
+        changed = true;
+    }
+
+    if !cfg.friend_edges.is_object() {
+        cfg.friend_edges = serde_json::json!({});
+        changed = true;
+    }
+    let orig_pending_len = cfg.pending_friend_actions.len();
+    cfg.pending_friend_actions.retain(|entry| entry.is_object());
+    if cfg.pending_friend_actions.len() != orig_pending_len {
+        changed = true;
+    }
+    if !cfg.audio_settings.is_object() {
+        cfg.audio_settings = serde_json::json!({});
+        changed = true;
+    }
+    if !cfg.network_settings.is_object() {
+        cfg.network_settings = serde_json::json!({});
+        changed = true;
+    }
+    if !cfg.peer_volumes.is_object() {
+        cfg.peer_volumes = serde_json::json!({});
+        changed = true;
+    }
+    if !cfg.overlay_settings.is_object() {
+        cfg.overlay_settings = serde_json::json!({});
+        changed = true;
+    }
+
+    if !cfg.stream_config.is_object() {
+        cfg.stream_config = serde_json::json!({});
+        changed = true;
+    }
+
+    if let Some(stream_map) = cfg.stream_config.as_object_mut() {
+        // Ремаппинг устаревших кодировщиков v1.x (gpu_h264 / gpu_av1_vp9 / cpu_vp8) в нативные профили v2
+        if let Some(enc) = stream_map.get("encoder").and_then(|v| v.as_str()) {
+            let mapped = match enc {
+                "auto" | "nvenc" | "amf" | "qsv" | "software" => None,
+                "cpu_vp8" => Some("software"),
+                _ => Some("auto"),
+            };
+            if let Some(next_enc) = mapped {
+                stream_map.insert(
+                    "encoder".to_string(),
+                    serde_json::Value::String(next_enc.to_string()),
+                );
+                changed = true;
+            }
+        }
+
+        // Ограничиваем битрейт v1.x (до 35 Мбит/с) в безопасный диапазон нативного энкодера (2..20)
+        if let Some(br) = stream_map.get("bitrateMbps").and_then(|v| v.as_f64()) {
+            if !br.is_finite() || !(2.0..=20.0).contains(&br) {
+                let clamped = if br.is_finite() {
+                    br.clamp(2.0, 20.0)
+                } else {
+                    15.0
+                };
+                if let Some(num) = serde_json::Number::from_f64(clamped) {
+                    stream_map.insert("bitrateMbps".to_string(), serde_json::Value::Number(num));
+                    changed = true;
+                }
+            }
+        }
+
+        // Очищаем устаревшие поля v1.x и неактуальные хэндлы окон/процессов при апгрейде схемы
+        if cfg.schema_version < CURRENT_CONFIG_SCHEMA_VERSION {
+            for obsolete_key in [
+                "hwnd",
+                "hmonitor",
+                "targetPid",
+                "displaySurface",
+                "systemAudioFallback",
+                "browserCapture",
+            ] {
+                if stream_map.remove(obsolete_key).is_some() {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if cfg.schema_version < CURRENT_CONFIG_SCHEMA_VERSION {
+        cfg.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
+        changed = true;
+    }
+
+    changed
+}
+
 fn read_config_from_path(path: &Path) -> Option<PersistedAppConfig> {
     if !path.exists() {
         return None;
     }
     let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<PersistedAppConfig>(&raw).ok()
+    parse_resilient_config(&raw)
 }
 
 pub fn load_persistent_app_config(
@@ -273,18 +504,52 @@ pub fn load_persistent_app_config(
 
     let primary_dir = resolve_persistent_dir(app)?;
     let primary_path = primary_dir.join("config.json");
-    if let Some(cfg) = read_config_from_path(&primary_path) {
+    if let Some(mut cfg) = read_config_from_path(&primary_path) {
+        let was_legacy = cfg.schema_version < CURRENT_CONFIG_SCHEMA_VERSION;
+        if sanitize_and_migrate_config(&mut cfg) {
+            if was_legacy {
+                let legacy_bak = primary_dir.join("config.json.v1.bak");
+                if !legacy_bak.exists() {
+                    if let Ok(orig_bytes) = fs::read(&primary_path) {
+                        let _ = atomic_write_bytes(&legacy_bak, &orig_bytes);
+                    }
+                }
+                crate::diagnostics::log_rust_event(
+                    "APP",
+                    "INFO",
+                    &format!(
+                        "Migrated config.json to schema v{} (profile_preserved={})",
+                        CURRENT_CONFIG_SCHEMA_VERSION,
+                        cfg.profile.is_some()
+                    ),
+                );
+            }
+            if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
+                let _ = atomic_write_bytes(&primary_path, &bytes);
+            }
+        }
         return Ok(Some(cfg));
     }
 
     // Резервное восстановление из config.json.bak при сбое питания/перезаписи
     let backup_path = primary_dir.join("config.json.bak");
     if let Some(mut cfg) = read_config_from_path(&backup_path) {
-        cfg.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
+        let _ = sanitize_and_migrate_config(&mut cfg);
         if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
             let _ = atomic_write_bytes(&primary_path, &bytes);
         }
         return Ok(Some(cfg));
+    }
+
+    // Если config.json существует, но полностью повреждён и не читается — убираем в карантин
+    if primary_path.exists() {
+        let corrupt_path = primary_dir.join("config.json.corrupt");
+        let _ = fs::rename(&primary_path, &corrupt_path);
+        crate::diagnostics::log_rust_event(
+            "APP",
+            "WARN",
+            "Quarantined unreadable config.json to config.json.corrupt",
+        );
     }
 
     // Безопасная миграция с legacy app_config_dir(), если файл был создан старой версией
@@ -292,7 +557,7 @@ pub fn load_persistent_app_config(
         if legacy_dir != primary_dir {
             let legacy_path = legacy_dir.join("config.json");
             if let Some(mut cfg) = read_config_from_path(&legacy_path) {
-                cfg.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
+                let _ = sanitize_and_migrate_config(&mut cfg);
                 if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
                     let _ = atomic_write_bytes(&primary_path, &bytes);
                 }
@@ -350,8 +615,11 @@ pub fn save_persistent_app_config(
 
     deep_merge_json(&mut merged_val, incoming);
 
-    let mut final_cfg: PersistedAppConfig =
-        serde_json::from_value(merged_val).unwrap_or_default();
+    let mut final_cfg: PersistedAppConfig = serde_json::from_value(merged_val.clone())
+        .ok()
+        .or_else(|| parse_resilient_config(&merged_val.to_string()))
+        .unwrap_or_default();
+    let _ = sanitize_and_migrate_config(&mut final_cfg);
     final_cfg.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
     final_cfg.updated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)

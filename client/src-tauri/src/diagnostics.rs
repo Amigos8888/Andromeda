@@ -51,6 +51,7 @@ static DIAGNOSTICS_DIR_CACHE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new()
 static VERSION_SYNC_DONE: OnceLock<()> = OnceLock::new();
 static STARTUP_SNAPSHOT_LOGGED: OnceLock<()> = OnceLock::new();
 static RING_BUFFER: OnceLock<Mutex<VecDeque<RingEntry>>> = OnceLock::new();
+static STATIC_HW_CACHE: OnceLock<HardwareProfileInfo> = OnceLock::new();
 
 fn current_app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -310,33 +311,24 @@ pub fn log_rust_event(tag: &str, level: &str, message: &str) {
     }
 }
 
-/// Единоразовый снимок окружения при старте приложения в `[APP]`.
+/// Единоразовый лёгкий снимок окружения при старте приложения в `[APP]`.
+/// Выполняется в фоновом потоке и НЕ инициализирует WASAPI/COM при старте окна.
 pub fn log_startup_environment_once() {
     if STARTUP_SNAPSHOT_LOGGED.set(()).is_err() {
         return;
     }
-    let hw = get_hardware_profile();
+    let hw = get_hardware_profile_light();
     let gpus = if hw.gpu_adapters.is_empty() {
         "none".to_string()
     } else {
         hw.gpu_adapters.join(" | ")
     };
-    let outputs = if hw.audio_outputs.is_empty() {
-        "none".to_string()
-    } else {
-        hw.audio_outputs.join(", ")
-    };
-    let inputs = if hw.audio_inputs.is_empty() {
-        "none".to_string()
-    } else {
-        hw.audio_inputs.join(", ")
-    };
     log_rust_event(
         "APP",
         "INFO",
         &format!(
-            "Startup snapshot: Andromeda v{} | OS={} | CPU={} ({} cores) | RAM={}MB | GPU=[{}] | AudioOut=[{}] | AudioIn=[{}]",
-            hw.app_version, hw.os_version, hw.cpu_model, hw.cpu_cores, hw.ram_total_mb, gpus, outputs, inputs
+            "Startup snapshot: Andromeda v{} | OS={} | CPU={} ({} cores) | RAM={}MB | GPU=[{}] | Audio=deferred_until_use",
+            hw.app_version, hw.os_version, hw.cpu_model, hw.cpu_cores, hw.ram_total_mb, gpus
         ),
     );
 }
@@ -511,7 +503,12 @@ pub fn update_diagnostics_dir_cache(app: &AppHandle) {
             *guard = Some(dir);
         }
     }
-    log_startup_environment_once();
+    let _ = std::thread::Builder::new()
+        .name("andromeda-startup-diag".to_string())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            log_startup_environment_once();
+        });
 }
 
 #[cfg(windows)]
@@ -723,41 +720,63 @@ mod win_hw {
     }
 }
 
-pub fn get_hardware_profile() -> HardwareProfileInfo {
-    let cpu_cores = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(0);
+/// Лёгкий кэшированный профиль железа (ОС, CPU, ОЗУ, GPU) без инициализации WASAPI/COM.
+pub fn get_hardware_profile_light() -> HardwareProfileInfo {
+    STATIC_HW_CACHE
+        .get_or_init(|| {
+            let cpu_cores = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(0);
 
+            #[cfg(windows)]
+            {
+                HardwareProfileInfo {
+                    os: "windows".to_string(),
+                    os_version: win_hw::query_os_version(),
+                    cpu_model: win_hw::query_cpu_model(),
+                    cpu_cores,
+                    ram_total_mb: win_hw::query_ram_total_mb(),
+                    gpu_adapters: win_hw::query_gpu_adapters(),
+                    audio_outputs: Vec::new(),
+                    audio_inputs: Vec::new(),
+                    app_version: env!("CARGO_PKG_VERSION").to_string(),
+                }
+            }
+
+            #[cfg(not(windows))]
+            {
+                HardwareProfileInfo {
+                    os: std::env::consts::OS.to_string(),
+                    os_version: std::env::consts::ARCH.to_string(),
+                    cpu_model: "unknown".to_string(),
+                    cpu_cores,
+                    ram_total_mb: 0,
+                    gpu_adapters: Vec::new(),
+                    audio_outputs: Vec::new(),
+                    audio_inputs: Vec::new(),
+                    app_version: env!("CARGO_PKG_VERSION").to_string(),
+                }
+            }
+        })
+        .clone()
+}
+
+pub fn get_os_version_fast() -> String {
+    get_hardware_profile_light().os_version
+}
+
+/// Полный профиль железа (включая активные WASAPI-аудиоустройства).
+/// Вызывается строго лениво в фоновом потоке при экспорте отчёта Чёрного ящика,
+/// никогда не блокирует старт окна и экран входа.
+pub fn get_hardware_profile() -> HardwareProfileInfo {
+    let mut profile = get_hardware_profile_light();
     #[cfg(windows)]
     {
         let (audio_outputs, audio_inputs) = win_hw::query_active_audio_devices();
-        HardwareProfileInfo {
-            os: "windows".to_string(),
-            os_version: win_hw::query_os_version(),
-            cpu_model: win_hw::query_cpu_model(),
-            cpu_cores,
-            ram_total_mb: win_hw::query_ram_total_mb(),
-            gpu_adapters: win_hw::query_gpu_adapters(),
-            audio_outputs,
-            audio_inputs,
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
-        }
+        profile.audio_outputs = audio_outputs;
+        profile.audio_inputs = audio_inputs;
     }
-
-    #[cfg(not(windows))]
-    {
-        HardwareProfileInfo {
-            os: std::env::consts::OS.to_string(),
-            os_version: std::env::consts::ARCH.to_string(),
-            cpu_model: "unknown".to_string(),
-            cpu_cores,
-            ram_total_mb: 0,
-            gpu_adapters: Vec::new(),
-            audio_outputs: Vec::new(),
-            audio_inputs: Vec::new(),
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
-        }
-    }
+    profile
 }
 
 fn resolve_primary_diagnostics_dir(app: &AppHandle) -> Result<PathBuf, String> {

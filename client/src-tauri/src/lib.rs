@@ -118,8 +118,13 @@ fn set_screen_share_priority(state: State<'_, Arc<AppRuntimeState>>, streaming: 
 }
 
 #[tauri::command]
-fn list_capture_sources() -> CaptureSourcesResponse {
-    capture::enumerate_capture_sources()
+async fn list_capture_sources() -> CaptureSourcesResponse {
+    tauri::async_runtime::spawn_blocking(capture::enumerate_capture_sources)
+        .await
+        .unwrap_or(CaptureSourcesResponse {
+            monitors: Vec::new(),
+            windows: Vec::new(),
+        })
 }
 
 #[tauri::command]
@@ -204,30 +209,43 @@ fn clear_persistent_avatar(app: AppHandle, pubkey: Option<String>) -> Result<(),
 }
 
 #[tauri::command]
-fn load_persistent_app_config(app: AppHandle) -> Result<Option<PersistedAppConfig>, String> {
-    storage::load_persistent_app_config(&app)
+async fn load_persistent_app_config(app: AppHandle) -> Result<Option<PersistedAppConfig>, String> {
+    tauri::async_runtime::spawn_blocking(move || storage::load_persistent_app_config(&app))
+        .await
+        .map_err(|err| format!("Ошибка фонового чтения конфига: {err}"))?
 }
 
 #[tauri::command]
-fn save_persistent_app_config(app: AppHandle, config: serde_json::Value) -> Result<(), String> {
-    storage::save_persistent_app_config(&app, config)
+async fn save_persistent_app_config(
+    app: AppHandle,
+    config: serde_json::Value,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || storage::save_persistent_app_config(&app, config))
+        .await
+        .map_err(|err| format!("Ошибка фонового сохранения конфига: {err}"))?
 }
 
 #[tauri::command]
-fn load_persistent_history(
+async fn load_persistent_history(
     app: AppHandle,
     pubkey: String,
 ) -> Result<Option<PersistedChatHistory>, String> {
-    storage::load_persistent_history(&app, pubkey)
+    tauri::async_runtime::spawn_blocking(move || storage::load_persistent_history(&app, pubkey))
+        .await
+        .map_err(|err| format!("Ошибка фонового чтения истории: {err}"))?
 }
 
 #[tauri::command]
-fn save_persistent_history(
+async fn save_persistent_history(
     app: AppHandle,
     pubkey: String,
     history: serde_json::Value,
 ) -> Result<(), String> {
-    storage::save_persistent_history(&app, pubkey, history)
+    tauri::async_runtime::spawn_blocking(move || {
+        storage::save_persistent_history(&app, pubkey, history)
+    })
+    .await
+    .map_err(|err| format!("Ошибка фонового сохранения истории: {err}"))?
 }
 
 #[tauri::command]
@@ -236,13 +254,17 @@ fn get_current_game() -> Option<String> {
 }
 
 #[tauri::command]
-fn get_hardware_profile() -> HardwareProfileInfo {
-    diagnostics::get_hardware_profile()
+async fn get_hardware_profile() -> HardwareProfileInfo {
+    tauri::async_runtime::spawn_blocking(diagnostics::get_hardware_profile_light)
+        .await
+        .unwrap_or_else(|_| diagnostics::get_hardware_profile_light())
 }
 
 #[tauri::command]
-fn get_build_runtime_info() -> BuildRuntimeInfo {
-    updater_watch::get_build_runtime_info()
+async fn get_build_runtime_info() -> BuildRuntimeInfo {
+    tauri::async_runtime::spawn_blocking(updater_watch::get_build_runtime_info)
+        .await
+        .unwrap_or_else(|_| updater_watch::get_build_runtime_info())
 }
 
 #[tauri::command]
@@ -256,23 +278,31 @@ async fn resolve_latest_github_release() -> Result<ResolvedLatestRelease, String
 }
 
 #[tauri::command]
-fn append_diagnostic_event(app: AppHandle, entry: serde_json::Value) -> Result<(), String> {
-    diagnostics::append_diagnostic_event(&app, entry)
+async fn append_diagnostic_event(app: AppHandle, entry: serde_json::Value) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || diagnostics::append_diagnostic_event(&app, entry))
+        .await
+        .map_err(|err| format!("Ошибка фоновой записи диагностического события: {err}"))?
 }
 
 #[tauri::command]
-fn append_black_box_log(
+async fn append_black_box_log(
     app: AppHandle,
     tag: String,
     level: String,
     message: String,
 ) -> Result<(), String> {
-    diagnostics::append_black_box_log(&app, tag, level, message)
+    tauri::async_runtime::spawn_blocking(move || {
+        diagnostics::append_black_box_log(&app, tag, level, message)
+    })
+    .await
+    .map_err(|err| format!("Ошибка фоновой записи чёрного ящика: {err}"))?
 }
 
 #[tauri::command]
-fn get_black_box_report() -> String {
-    diagnostics::get_black_box_report()
+async fn get_black_box_report() -> String {
+    tauri::async_runtime::spawn_blocking(diagnostics::get_black_box_report)
+        .await
+        .unwrap_or_else(|_| String::new())
 }
 
 #[tauri::command]
@@ -303,11 +333,15 @@ async fn export_black_box_zip(
 }
 
 #[tauri::command]
-fn start_system_audio_loopback(
+async fn start_system_audio_loopback(
     app: AppHandle,
     target_pid: Option<u32>,
 ) -> Result<SystemAudioStartInfo, String> {
-    system_audio::start_system_audio_loopback(app, target_pid)
+    tauri::async_runtime::spawn_blocking(move || {
+        system_audio::start_system_audio_loopback(app, target_pid)
+    })
+    .await
+    .map_err(|err| format!("Ошибка фонового запуска WASAPI loopback: {err}"))?
 }
 
 #[tauri::command]
@@ -316,11 +350,15 @@ fn stop_system_audio_loopback() -> bool {
 }
 
 #[tauri::command]
-fn start_native_screen_stream(
+async fn start_native_screen_stream(
     config: NativeStreamConfig,
     on_frame: Channel<InvokeResponseBody>,
 ) -> Result<NativeStreamStartInfo, String> {
-    native_stream::start_native_screen_stream(config, on_frame)
+    tauri::async_runtime::spawn_blocking(move || {
+        native_stream::start_native_screen_stream(config, on_frame)
+    })
+    .await
+    .map_err(|err| format!("Ошибка фонового запуска нативного стрима: {err}"))?
 }
 
 #[tauri::command]
@@ -344,8 +382,10 @@ fn force_native_stream_keyframe() -> bool {
 }
 
 #[tauri::command]
-fn list_available_video_encoders() -> Vec<VideoEncoderInfo> {
-    native_stream::list_available_video_encoders()
+async fn list_available_video_encoders() -> Vec<VideoEncoderInfo> {
+    tauri::async_runtime::spawn_blocking(native_stream::list_available_video_encoders)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -430,6 +470,10 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 pub fn run() {
+    // Гарантируем установку криптопровайдера rustls (ring) ДО любых HTTP/HTTPS запросов
+    // апдейтера и плагинов, исключая панику reqwest `No rustls crypto provider is configured`.
+    updater_watch::ensure_rustls_crypto_provider();
+
     let runtime_state = Arc::new(AppRuntimeState::new());
     let hook_state = Arc::clone(&runtime_state);
     let close_state = Arc::clone(&runtime_state);

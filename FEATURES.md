@@ -3,7 +3,7 @@
 > **ОБЯЗАТЕЛЬНЫЙ ДОКУМЕНТ ДЛЯ КАЖДОЙ СЕССИИ РАЗРАБОТКИ.**
 > Перед планированием или написанием нового кода изучите этот паспорт, чтобы не дублировать работающие возможности и не нарушить технические инварианты.
 > Перед каждым релизом обновляйте этот документ в соответствии с реальным состоянием кодовой базы.
-> **Актуальная версия:** `v2.0.0` (**100% Windows Desktop x64**, репозиторий `Amigos8888/Andromeda`, локальный путь `d:\sparta\`).
+> **Актуальная версия:** `v2.0.1` (**100% Windows Desktop x64**, репозиторий `Amigos8888/Andromeda`, локальный путь `d:\sparta\`).
 
 ---
 
@@ -26,7 +26,7 @@
 - **`@tauri-apps/plugin-updater` `2.14.1`** и **`@tauri-apps/plugin-process` `2.4.0`** — проверка, криптопроверка (minisign), скачивание и перезапуск OTA-обновлений на Windows.
 
 ### 1.3. Ключевые крейты Rust (`client/src-tauri/Cargo.toml`)
-- **Ядро и плагины:** `tauri 2.13.0` (`tray-icon`, `image-png`), `serde 1.0.229`, `serde_json 1.0.154`, `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1`, `tauri-plugin-process 2.4.0`, `reqwest 0.13.5` (`json`, `rustls-no-provider`).
+- **Ядро и плагины:** `tauri 2.13.0` (`tray-icon`, `image-png`), `serde 1.0.229`, `serde_json 1.0.154`, `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1`, `tauri-plugin-process 2.4.0`, `rustls 0.23.46` (`ring` провайдер инициализируется на старте), `reqwest 0.13.5` (`json`, `rustls-no-provider`).
 - **Windows API (нативный стриминг и звук):**
   - `windows 0.62` + `windows-core 0.62` — WinRT `Windows.Graphics.Capture`, `Direct3D11`, `DXGI Desktop Duplication`, `MediaFoundation` (аппаратные MFT H.264 NVENC/AMF/QSV + Software fallback, `ICodecAPI`), `WASAPI Process Loopback` (`ActivateAudioInterfaceAsync`, `AUDIOCLIENT_ACTIVATION_PARAMS`), `PropertiesSystem`.
   - `windows-sys 0.59.0` — Win32 UI, `Dwm`, `Gdi`, `Clipboard`, `ProcessStatus`, `Threading`, `Shell`, `WindowsAndMessaging`.
@@ -114,13 +114,14 @@
 ### 4.3. Универсальный «Чёрный ящик v2» (`diagnostics.rs`, `blackBox.ts`)
 - **Единый хронологический формат и 8 слоёв:** `[APP]`, `[UPDATER]`, `[VOICE]`, `[NOSTR]`, `[FRIENDS]`, `[RUST-CAPTURE]`, `[RUST-AUDIO]`, `[WEBRTC-NET]`.
 - **Оптимизация хранения:** 15-минутный кольцевой буфер (до 4000 записей), 5-секундная дедупликация `(xN)`, полное отсутствие шума UI-кликов, изоляция версий по `last_logged_version.txt`, автоматический перехват `window.onerror`, `unhandledrejection` и Rust `panic` (`crash.log`).
-- **Снимок окружения (1 раз при старте):** версия Andromeda (`2.0.0`), Windows, CPU/RAM, GPU-адаптеры, активные WASAPI аудиовходы и аудиовыходы.
+- **Снимок окружения (1 раз при старте в фоне):** версия Andromeda (`2.0.1`), Windows, CPU/RAM, GPU-адаптеры; опрос активных WASAPI аудиоустройств и нативный захват выполняются строго лениво без блокировки старта и экрана входа.
 - **Автоочистка секретов и экспорт:** обязательное маскирование `nsec1...`, `turnCredential`, `password`, `Bearer`-токенов и текстов ЛС. В настройках («Система и диагностика» и рядом с QR-кодом в «Профиле») доступны кнопки:
   - **«Скопировать отчёт Чёрного ящика»** (plain-text в буфер обмена);
   - **«Сохранить отчёт (.txt)»** (UTF-8 без BOM на Рабочий стол + открытие в Проводнике);
   - **«Выгрузить архив (.zip)»** (полный пакет с `blackbox-report.txt`, сессионным `.jsonl` и `crash.log`).
 
-### 4.4. Автообновления Windows (`updater_watch.rs`, `updaterService.ts`, `AboutAppTab.tsx`, `WhatsNewModal.tsx`)
-- Безлимитная проверка релизов (`User-Agent: Andromeda-Updater`, прямой редирект `/releases/latest` → `latest.json` → резервный GitHub API с логированием HTTP-кодов и лимитов 403/429 в `[UPDATER]`).
+### 4.4. Автообновления Windows и безопасная миграция v1.x (`updater_watch.rs`, `updaterService.ts`, `storage.rs`, `storeShared.ts`, `AboutAppTab.tsx`, `WhatsNewModal.tsx`)
+- Безлимитная проверка релизов (`User-Agent: Andromeda-Updater`, прямой редирект `/releases/latest` → `latest.json` → резервный GitHub API с логированием HTTP-кодов и лимитов 403/429 в `[UPDATER]`) с ранней инициализацией `rustls` (`ring`).
+- Безопасная одноразовая миграция и очистка несовместимых данных от v1.x в `localStorage` (`sparta:migration:v201`) и `config.json` (`schemaVersion: 4`, резервная копия `config.json.v1.bak`, карантин повреждённого файла) с полным сохранением валидного профиля и списка друзей.
 - Двухшаговая установка NSIS (`download` → корректный выход из звонка и флашинг `config.json` → `install` → `relaunch`), мгновенный пуш `app:update_available` через Nostr.
-- Релизный пайплайн `.github/workflows/release.yml` собирает и публикует строго **2 ассета Windows Desktop**: `Andromeda-v2.0.0-setup.exe` + `latest.json` (`windows-x86_64`).
+- Релизный пайплайн `.github/workflows/release.yml` собирает и публикует строго **2 ассета Windows Desktop**: `Andromeda-v2.0.1-setup.exe` + `latest.json` (`windows-x86_64`).

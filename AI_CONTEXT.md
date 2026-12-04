@@ -9,9 +9,9 @@
 | Параметр | Текущее значение |
 | --- | --- |
 | **Проект / Репозиторий** | **Andromeda** (`Amigos8888/Andromeda`, корень `d:\sparta\`) — бессерверный P2P-мессенджер (голос, нативный Rust-стрим игр 60 FPS, чат/файлы) |
-| **Актуальная версия** | **`2.0.0`**, `identifier`: **`app.sparta.messenger`** |
-| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v2.0.0-setup.exe`) |
-| **Каркас и Rust-ядро** | Tauri v2 **`2.13.0`** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) · Rust **`1.100.1`** (`edition = 2021`, `serde 1.0.229`, `serde_json 1.0.154`, `reqwest 0.13.5`) |
+| **Актуальная версия** | **`2.0.1`**, `identifier`: **`app.sparta.messenger`** |
+| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v2.0.1-setup.exe`) |
+| **Каркас и Rust-ядро** | Tauri v2 **`2.13.0`** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) · Rust **`1.100.1`** (`edition = 2021`, `serde 1.0.229`, `serde_json 1.0.154`, `rustls 0.23.46` (`ring`), `reqwest 0.13.5`) |
 | **Нативные Windows API** | `windows 0.62` + `windows-core 0.62` (WGC, D3D11, DXGI Duplication, Media Foundation H.264 MFT, WASAPI Process Loopback) · `windows-sys 0.59.0` (Win32 UI/Shell/Clipboard/Hook) |
 | **Плагины Tauri** | `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1`, `tauri-plugin-process 2.4.0` |
 | **Фронтенд UI / Стейт** | React **`18.3.1`**, TypeScript **`5.9.3`**, Vite **`6.4.6`**, Tailwind CSS **`3.4.19`**, Zustand **`5.1.0`**, `lucide-react 0.475.0` |
@@ -80,7 +80,7 @@ d:\sparta\
 | Модуль | Зона ответственности |
 | --- | --- |
 | `types.ts` | Интерфейсы `AppStoreState`, всех 7 слайсов, `ToastNotice`, `StoreGet`, `StoreSet` |
-| `storeShared.ts` | `STORAGE_KEYS`, стартовая гидратация, дебаунс-запись `config.json` (`diskConfigHydrated`, `explicitLogout`) |
+| `storeShared.ts` | `STORAGE_KEYS`, одноразовая миграция/очистка несовместимых данных v1.x (`sparta:migration:v201`), стартовая гидратация, дебаунс-запись `config.json` (`diskConfigHydrated`, `explicitLogout`) |
 | `authProfileSlice.ts` | `initializeApp`, онбординг/вход по `nsec`, выход с очисткой, `kind: 0` профиль/био/аватар, гидратация диска, подписки на события Tauri |
 | `friendsPresenceSlice.ts` | Взаимные заявки в друзья (Lamport CRDT `friendEdges`, офлайн-очередь `pendingFriendActions`, встречные заявки, взаимное удаление), умный поиск без «призраков», контакты (`kind: 3/30000/30078`), `presence` маяки/sweep (`110с` + `15с` grace), логирование `[FRIENDS]` |
 | `voiceAudioSlice.ts` | `AudioSettings`, `RNNoise AI`/DSP, `mute`/`deafen`, громкость пиров (`0–200%`) и стрима, Win32 `PTT`, `speakingPeers`, логирование `[VOICE]` |
@@ -113,7 +113,7 @@ d:\sparta\
 | Компонент | Зона экрана и инварианты |
 | --- | --- |
 | `TitleBar.tsx` | Верхняя полоса ПК (`data-tauri-drag-region`): логотип `Λ Andromeda` + кнопки `_`, `□`, `×` (в трей); без кнопок OTA |
-| `Sidebar.tsx` | Левая панель (`240px`): шапка (`v2.0.0`, релеи `N/6`), умный поиск `FriendSearchBox` + 3 вкладки (`Друзья` / `Входящие` / `Исходящие`), список друзей, нижний профиль + **единственная шестерёнка** настроек |
+| `Sidebar.tsx` | Левая панель (`240px`): шапка (`v2.0.1`, релеи `N/6`), умный поиск `FriendSearchBox` + 3 вкладки (`Друзья` / `Входящие` / `Исходящие`), список друзей, нижний профиль + **единственная шестерёнка** настроек |
 | `CallStage.tsx` | Центр: вне звонка — **неприкосновенный** заголовок `«Andromeda готова к звонкам»`, ID и быстрые звонки; в звонке — сетка до 6 карточек (`speaking-ring`, `P2P/TURN · RTT`, громкость `0–200%`) |
 | `ControlDock.tsx` | Нижний док: **отсутствует в DOM** при `activeRoomId === null`; порядок кнопок фиксирован: Микрофон (`PTT`) · Наушники · «Стрим экрана» · «Выйти» (без шестерёнки!) |
 | `ChatPanel.tsx` + `DesktopInputContextMenu.tsx` | Правая панель (`320px`, сворачиваемая) + единое глобальное portal-меню для всех `<input>`/`<textarea>` строго из 3 пунктов («Вставить», «Копировать», «Вырезать»), `Ctrl+V` скриншоты Win32 `CF_DIB`, оконный рендер, кликабельные URL |
@@ -128,12 +128,12 @@ d:\sparta\
 
 | Модуль | Ответственность |
 | --- | --- |
-| `lib.rs` / `main.rs` | Инициализация Tauri v2, 45 IPC-команд, плагины Desktop, остановка стрима при закрытии, события окна/трея, `open_external_url` (`ShellExecuteW`) |
+| `lib.rs` / `main.rs` | Инициализация `rustls` (`ring`), Tauri v2, 45 IPC-команд (`spawn_blocking` для тяжёлых COM/IO операций), плагины Desktop, остановка стрима при закрытии, события окна/трея, `open_external_url` (`ShellExecuteW`) |
 | `native_stream.rs` | Нативный движок стриминга: WGC (`IGraphicsCaptureItemInterop` + `Direct3D11CaptureFramePool`) + DXGI Desktop Duplication fallback, BGRA→NV12 BT.709 скейлер, Media Foundation H.264 MFT (NVENC/AMF/QSV + Software fallback, `ICodecAPI`, SPS/PPS cache), live ABR, 32B `ANDV` IPC по `Channel`, 5с телеметрия `[RUST-CAPTURE]` |
 | `system_audio.rs` | WASAPI Process Loopback (`ActivateAudioInterfaceAsync`): `INCLUDE_TARGET_PROCESS_TREE` для окна игры / `EXCLUDE_TARGET_PROCESS_TREE(GetCurrentProcessId())` для монитора (0 эха голоса), 48 кГц стерео PCM16 -> `system-audio-pcm`, логи `[RUST-AUDIO]` |
 | `capture.rs` | Перечисление мониторов (`hmonitor`) и окон Windows (`hwnd`, `pid`, с фильтрацией собственного PID `Andromeda`) |
-| `diagnostics.rs` | Универсальный «Чёрный ящик v2»: 15-мин кольцевой буфер, 5с дедупликация `(xN)`, 1x снимок окружения `[APP]` (Windows, CPU, RAM, GPU, WASAPI аудиоустройства), скраббер `nsec`/секретов, `append_black_box_log`, `get_black_box_report`, `export_black_box_txt` (UTF-8 без BOM), `export_black_box_zip`, изоляция `last_logged_version.txt`, паники Rust |
-| `storage.rs` | Атомарная запись (`.tmp` + `sync_all` + `MoveFileExW`): `config.json` + `.bak`, `history_<prefix>.json` + `.bak`, `avatars/`, версионированный `crash.log` + panic-hook |
+| `diagnostics.rs` | Универсальный «Чёрный ящик v2»: 15-мин кольцевой буфер, 5с дедупликация `(xN)`, фоновый 1x снимок окружения `[APP]` (Windows, CPU, RAM, GPU без WASAPI на старте; опрос WASAPI-устройств строго лениво при экспорте отчёта), скраббер `nsec`/секретов, `append_black_box_log`, `get_black_box_report`, `export_black_box_txt`, `export_black_box_zip`, изоляция `last_logged_version.txt`, паники Rust |
+| `storage.rs` | Атомарная запись (`.tmp` + `sync_all` + `MoveFileExW`): `config.json` (`schemaVersion: 4`, миграция v1.x + `config.json.v1.bak` + карантин `config.json.corrupt`) + `.bak`, `history_<prefix>.json` + `.bak`, `avatars/`, версионированный `crash.log` + panic-hook |
 | `clipboard.rs` | Асинхронный (`spawn_blocking`) Win32-буфер (`text_only`, `PNG`, `CF_DIB`/`CF_DIBV5` → BMP, `CF_UNICODETEXT`) и UTF-16 запись с 8 ретраями |
 | `overlay.rs` | Ленивое создание `game-overlay` (`WebviewWindowBuilder`), Win32 `TOPMOST\|TRANSPARENT\|TOOLWINDOW\|NOACTIVATE`, keepalive 2с, HiDPI-высота |
 | `incoming_call.rs` | Ленивое плавающее окно `#/incoming-call` поверх всех окон при свёрнутом/неактивном главном окне |
@@ -151,7 +151,7 @@ d:\sparta\
 
 | Хранилище | Путь (Windows) | Формат, атомарность и содержимое |
 | --- | --- | --- |
-| **Конфиг `config.json`** | `%APPDATA%\app.sparta.messenger\config.json` (+ `.bak`) | JSON (`schemaVersion: 3`), `deep_merge_json`, `#[serde(default)]`, атомарная запись. Хранит `profile`, `friends[]`, `friendEdges`, `pendingFriendActions`, `audioSettings`, `networkSettings`, `streamConfig`, `streamVolume`, `peerVolumes`, `selfStatus`, `overlaySettings`, `showGameActivity` |
+| **Конфиг `config.json`** | `%APPDATA%\app.sparta.messenger\config.json` (+ `.bak`) | JSON (`schemaVersion: 4`), отказоустойчивый разбор + миграция v1.x, `deep_merge_json`, `#[serde(default)]`, атомарная запись. Хранит `profile`, `friends[]`, `friendEdges`, `pendingFriendActions`, `audioSettings`, `networkSettings`, `streamConfig`, `streamVolume`, `peerVolumes`, `selfStatus`, `overlaySettings`, `showGameActivity` |
 | **История `history_*.json`** | `%APPDATA%\app.sparta.messenger\history_<pubkey16>.json` (+ `.bak`) | JSON (`schemaVersion: 1`), лимиты: `300` сообщений/канал, `200–300` `callLogs`, `1500–2000` `syncedEventIds`, `lastSyncedSec` |
 | **Кэш аватаров `avatars/`** | `%APPDATA%\app.sparta.messenger\avatars\avatar_<pk16>.{gif,webp,png,jpg}` | Бинарный кэш до 4 МБ (GIF/WebP до 3 МБ без `<canvas>`, статика `256×256`), выдаётся как `data:` URL |
 | **Диагностика `diagnostics/`** | `app_log_dir()/diagnostics/` (+ `d:\sparta\diagnostics\`) | JSONL `session-<UTC>-<pid>.jsonl` (5 файлов / 15 МБ) + `last_logged_version.txt` + 15-мин кольцевой буфер в памяти + экспорт `.txt` / `.zip` на Рабочий стол |
@@ -239,7 +239,7 @@ d:\sparta\
 
 | Тег слоя | Источники | Фиксируемые события и инварианты |
 | --- | --- | --- |
-| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `clipboardService.ts` | Единоразовый снимок окружения при старте (версия `2.0.0`, Windows, CPU, RAM, GPU, WASAPI аудиоустройства), `window.onerror`, `unhandledrejection`, паники Rust (`crash.log`), системные ошибки IPC и буфера обмена |
+| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `clipboardService.ts` | Единоразовый фоновый снимок окружения при старте (версия `2.0.1`, Windows, CPU, RAM, GPU; WASAPI-устройства опрашиваются лениво при экспорте отчёта), лог миграции v1.x, `window.onerror`, `unhandledrejection`, паники Rust (`crash.log`), системные ошибки IPC и буфера обмена |
 | **`[UPDATER]`** | `updater_watch.rs`, `updaterService.ts`, `settingsUiSlice.ts` | Старт/результат проверки обновлений, HTTP-статусы (вкл. лимиты `403`/`429`), скачивание, размер пакета, установка и ошибки записи |
 | **`[VOICE]`** | `audioEngine.ts`, `voiceAudioSlice.ts`, `callWebRtcSlice.ts`, `meshManager.ts` | Инициация/приём/отклонение/завершение/обрыв звонка, выбранный микрофон и вывод, статус RNNoise AI, горячее отключение/переключение гарнитуры (`devicechange`), 15с статистика голоса (RTT, джиттер, `packet_loss`) |
 | **`[NOSTR]`** | `nostrSignaling.ts` | Подключение к 6 релеям с задержкой `latencyMs`, обрывы сокетов, таймауты и попытки переподключения |
@@ -252,10 +252,10 @@ d:\sparta\
 
 | Файл | Критические настройки |
 | --- | --- |
-| `tauri.conf.json` | Версия `2.0.0`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
+| `tauri.conf.json` | Версия `2.0.1`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
 | `capabilities/default.json` | `platforms: ["windows"]`, `windows: ["main","game-overlay","incoming-call"]`, права `core:window:*`, `core:tray:default`, `updater:default`, `process:default` |
 | `Cargo.toml` (`[profile.release]`) | `panic = "abort"`, `codegen-units = 1`, `lto = "thin"`, `opt-level = 3`, `strip = false` |
-| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v2.0.0-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
+| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v2.0.1-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
 
 ---
 

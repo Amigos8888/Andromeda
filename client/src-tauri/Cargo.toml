@@ -1,6 +1,6 @@
 [package]
 name = "sparta"
-version = "2.0.0"
+version = "2.0.1"
 description = "Andromeda — Ultra-lightweight Windows Desktop P2P Voice, Native Rust Screen Stream & Chat Messenger"
 authors = ["Andromeda Team"]
 edition = "2021"
@@ -23,6 +23,7 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 
 [target.'cfg(windows)'.dependencies]

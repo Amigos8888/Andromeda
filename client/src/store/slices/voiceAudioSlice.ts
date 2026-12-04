@@ -1,6 +1,6 @@
 import { blackBox } from "../../features/diagnostics/blackBox";
 import { setPttConfig, updateCallRuntimeState } from "../../services/tauriBridge";
-import type { AudioSettings, FriendEntry } from "../../types/app";
+import type { AudioSettings } from "../../types/app";
 import { soundFX } from "../../utils/sounds";
 import { audioEngine } from "../../webrtc/audioEngine";
 import { meshManager } from "../../webrtc/meshManager";
@@ -8,8 +8,10 @@ import {
   broadcastMediaStateToRoom,
   initialAudio,
   initialStreamVolume,
+  isPlainObject,
   normKey,
-  readStorage,
+  readStorageArray,
+  readStorageObject,
   sameId,
   STORAGE_KEYS,
   writeStorage,
@@ -17,7 +19,7 @@ import {
 import type { AppSliceCreator, VoiceAudioSlice } from "./types";
 
 function buildInitialPeerVolumes(): Record<string, number> {
-  const storedPeerVolumes = readStorage<Record<string, number>>(
+  const storedPeerVolumes = readStorageObject<Record<string, unknown>>(
     STORAGE_KEYS.peerVolumes,
     {}
   );
@@ -27,14 +29,20 @@ function buildInitialPeerVolumes(): Record<string, number> {
       initialPeerVolumes[normKey(k)] = Math.max(0, Math.min(200, Math.round(v)));
     }
   }
-  const rawFriends = readStorage<FriendEntry[]>(
+  const rawFriends = readStorageArray<unknown>(
     STORAGE_KEYS.friends,
-    readStorage<FriendEntry[]>(STORAGE_KEYS.legacyFriends, [])
+    readStorageArray<unknown>(STORAGE_KEYS.legacyFriends, [])
   );
-  for (const f of rawFriends) {
-    const k = normKey(f.userId);
+  for (const raw of rawFriends) {
+    if (!isPlainObject(raw) || typeof raw.userId !== "string" || !raw.userId.trim()) {
+      continue;
+    }
+    const k = normKey(raw.userId);
     if (initialPeerVolumes[k] === undefined) {
-      initialPeerVolumes[k] = typeof f.volume === "number" ? f.volume : 100;
+      initialPeerVolumes[k] =
+        typeof raw.volume === "number" && Number.isFinite(raw.volume)
+          ? Math.max(0, Math.min(200, Math.round(raw.volume)))
+          : 100;
     }
   }
   return initialPeerVolumes;

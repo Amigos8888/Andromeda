@@ -296,7 +296,7 @@ async function enumerateBrowserAudioDevices(): Promise<{
 
 class UniversalBlackBoxV2 {
   private started = false;
-  private appVersion = "2.0.0";
+  private appVersion = "2.0.1";
   private ringBuffer: RingEntry[] = [];
   private cleanupHooks: Array<() => void> = [];
   private startupSnapshotLogged = false;
@@ -443,15 +443,22 @@ class UniversalBlackBoxV2 {
     if (this.startupSnapshotLogged) return;
     this.startupSnapshotLogged = true;
 
-    this.webglRenderer = detectWebGlRenderer();
-    this.browserAudioSummary = await enumerateBrowserAudioDevices();
-
     if (isTauriRuntime()) {
-      // В Tauri нативный снимок [APP] уже записан в Rust при старте приложения (log_startup_environment_once),
-      // здесь только кэшируем профиль железа для локального заголовка отчёта.
-      this.hwProfile = await getHardwareProfile();
+      // В Tauri нативный лёгкий снимок [APP] пишется в фоновом потоке Rust без инициализации WASAPI.
+      // Не создаём WebGL2-контекст и не дёргаем enumerateDevices на экране входа, чтобы исключить
+      // пробуждение дискретной видеокарты (Optimus) и фризы на старте окна.
+      window.setTimeout(() => {
+        void getHardwareProfile().then((hw) => {
+          if (hw) {
+            this.hwProfile = hw;
+          }
+        });
+      }, 1_200);
       return;
     }
+
+    this.webglRenderer = detectWebGlRenderer();
+    this.browserAudioSummary = await enumerateBrowserAudioDevices();
 
     const osLabel =
       typeof navigator !== "undefined"

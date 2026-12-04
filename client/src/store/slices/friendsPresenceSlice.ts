@@ -29,8 +29,10 @@ import { meshManager } from "../../webrtc/meshManager";
 import { scheduleDmPrewarm } from "./chatHistorySlice";
 import {
   initialNetwork,
+  isPlainObject,
   normKey,
   readStorage,
+  readStorageArray,
   resolvePublishedPresence,
   sameId,
   STORAGE_KEYS,
@@ -225,21 +227,48 @@ export function mergeFriendEdgesMaps(
   return merged;
 }
 
-const rawInitialFriends = readStorage<FriendEntry[]>(
+const rawInitialFriends = readStorageArray<unknown>(
   STORAGE_KEYS.friends,
-  readStorage<FriendEntry[]>(STORAGE_KEYS.legacyFriends, [])
+  readStorageArray<unknown>(STORAGE_KEYS.legacyFriends, [])
 );
-const initialFriends: FriendEntry[] = rawInitialFriends.map((f) => {
-  const startupPresence = resolveStartupFriendPresence(f.userId, f.lastSeenAt);
-  return {
-    ...f,
-    status: startupPresence.status,
-    lastSeenAt: startupPresence.lastSeenAt,
-    roomId: null,
-    currentGame: null,
-    volume: typeof f.volume === "number" ? f.volume : 100,
-  };
-});
+const initialFriends: FriendEntry[] = rawInitialFriends
+  .filter(
+    (item): item is Partial<FriendEntry> & { userId: string } =>
+      isPlainObject(item) &&
+      typeof item.userId === "string" &&
+      item.userId.trim().length > 0
+  )
+  .map((f) => {
+    const uid = f.userId.trim();
+    const startupPresence = resolveStartupFriendPresence(
+      uid,
+      typeof f.lastSeenAt === "number" ? f.lastSeenAt : null
+    );
+    return {
+      userId: uid,
+      nickname:
+        typeof f.nickname === "string" && f.nickname.trim()
+          ? f.nickname.trim()
+          : uid.split("#")[0] || uid,
+      avatarColor:
+        typeof f.avatarColor === "string" && f.avatarColor.trim()
+          ? f.avatarColor
+          : "#3b82f6",
+      avatarUrl: typeof f.avatarUrl === "string" ? f.avatarUrl : undefined,
+      about: typeof f.about === "string" ? f.about : undefined,
+      nostrPubkey:
+        typeof f.nostrPubkey === "string" ? f.nostrPubkey : undefined,
+      known: Boolean(f.known),
+      status: startupPresence.status,
+      lastSeenAt: startupPresence.lastSeenAt,
+      roomId: null,
+      currentGame: null,
+      volume:
+        typeof f.volume === "number" && Number.isFinite(f.volume)
+          ? Math.max(0, Math.min(200, Math.round(f.volume)))
+          : 100,
+    };
+  });
 
 const initialFriendEdges: Record<string, PeerRelationEdges> =
   sanitizePersistedEdgesMap(readStorage<unknown>(STORAGE_KEYS.friendEdges, {}));

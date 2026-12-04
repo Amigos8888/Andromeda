@@ -452,11 +452,11 @@ async function createClient(browser, label, appUrl, relayUrls, opts = {}) {
         contentType: "application/json",
         headers: { "access-control-allow-origin": "*" },
         body: JSON.stringify({
-          version: "2.0.0",
+          version: "2.0.1",
           notes: "Актуальная версия Andromeda для Windows",
           platforms: {
             "windows-x86_64": {
-              url: "https://github.com/Amigos8888/Andromeda/releases/download/v2.0.0/Andromeda-v2.0.0-setup.exe",
+              url: "https://github.com/Amigos8888/Andromeda/releases/download/v2.0.1/Andromeda-v2.0.1-setup.exe",
               signature: "sig",
             },
           },

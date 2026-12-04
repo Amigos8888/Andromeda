@@ -55,8 +55,14 @@ struct AppUpdateAvailablePayload {
     source: String,
 }
 
+pub fn ensure_rustls_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
 pub fn get_build_runtime_info() -> BuildRuntimeInfo {
-    let hw = crate::diagnostics::get_hardware_profile();
+    let os_version = crate::diagnostics::get_os_version_fast();
 
     let webview_version = tauri::webview_version()
         .ok()
@@ -71,7 +77,7 @@ pub fn get_build_runtime_info() -> BuildRuntimeInfo {
             .to_string(),
         webview_version,
         os: std::env::consts::OS.to_string(),
-        os_version: hw.os_version,
+        os_version,
         arch: std::env::consts::ARCH.to_string(),
     }
 }
@@ -124,6 +130,7 @@ fn build_http_client(
     follow_redirects: bool,
     timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
+    ensure_rustls_crypto_provider();
     let policy = if follow_redirects {
         reqwest::redirect::Policy::limited(8)
     } else {

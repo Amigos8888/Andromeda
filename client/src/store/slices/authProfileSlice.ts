@@ -93,9 +93,11 @@ import {
 } from "./settingsUiSlice";
 import {
   flushPersistentAppConfigNow,
+  getLegacyMigrationSummary,
   initialProfile,
   initialSelfStatus,
   initialShowGameActivity,
+  isPlainObject,
   resolvePublishedPresence,
   sameId,
   sanitizeOverlaySettings,
@@ -298,14 +300,24 @@ async function hydratePersistentAppConfigOnStart(
     }
 
     const hasLocalAudio = Boolean(localStorage.getItem(STORAGE_KEYS.audio));
+    const diskAudio = isPlainObject(diskCfg.audioSettings)
+      ? (diskCfg.audioSettings as Partial<AudioSettings>)
+      : {};
     const mergedAudio: AudioSettings = {
       ...DEFAULT_AUDIO_SETTINGS,
-      ...((diskCfg.audioSettings ?? {}) as Partial<AudioSettings>),
+      ...diskAudio,
       ...(hasLocalAudio ? current.audioSettings : {}),
     };
 
     const hasLocalNetwork = Boolean(localStorage.getItem(STORAGE_KEYS.network));
-    const diskNet = (diskCfg.networkSettings ?? {}) as Partial<NetworkSettings>;
+    const diskNet = isPlainObject(diskCfg.networkSettings)
+      ? (diskCfg.networkSettings as Partial<NetworkSettings>)
+      : {};
+    const validDiskRelays = Array.isArray(diskNet.relays)
+      ? diskNet.relays.filter(
+          (r): r is string => typeof r === "string" && r.trim().length > 0
+        )
+      : [];
     const mergedNetwork: NetworkSettings = {
       ...DEFAULT_NETWORK_SETTINGS,
       ...diskNet,
@@ -313,34 +325,49 @@ async function hydratePersistentAppConfigOnStart(
       relays:
         hasLocalNetwork && current.networkSettings.relays.length > 0
           ? current.networkSettings.relays
-          : Array.isArray(diskNet.relays) && diskNet.relays.length > 0
-            ? diskNet.relays
+          : validDiskRelays.length > 0
+            ? validDiskRelays
             : [...DEFAULT_NOSTR_RELAYS],
     };
 
     const hasLocalStream = Boolean(localStorage.getItem(STORAGE_KEYS.stream));
+    const diskStream = isPlainObject(diskCfg.streamConfig)
+      ? (diskCfg.streamConfig as Partial<StreamQualityConfig>)
+      : {};
     const mergedStream = sanitizeStreamConfig({
       ...DEFAULT_STREAM_CONFIG,
-      ...((diskCfg.streamConfig ?? {}) as Partial<StreamQualityConfig>),
+      ...diskStream,
       ...(hasLocalStream ? current.streamConfig : {}),
     });
 
     const hasLocalOverlay = Boolean(localStorage.getItem(STORAGE_KEYS.overlay));
+    const diskOverlay = isPlainObject(diskCfg.overlaySettings)
+      ? (diskCfg.overlaySettings as Partial<OverlaySettings>)
+      : {};
     const mergedOverlay = sanitizeOverlaySettings({
-      ...((diskCfg.overlaySettings ?? {}) as Partial<OverlaySettings>),
+      ...diskOverlay,
       ...(hasLocalOverlay ? current.overlaySettings : {}),
     });
 
+    const diskPeerVolumes: Record<string, number> = {};
+    if (isPlainObject(diskCfg.peerVolumes)) {
+      for (const [k, v] of Object.entries(diskCfg.peerVolumes)) {
+        if (typeof v === "number" && Number.isFinite(v)) {
+          diskPeerVolumes[k] = Math.max(0, Math.min(200, Math.round(v)));
+        }
+      }
+    }
     const mergedPeerVolumes: Record<string, number> = {
-      ...(diskCfg.peerVolumes ?? {}),
+      ...diskPeerVolumes,
       ...current.peerVolumes,
     };
 
     const mergedStreamVolume =
       localStorage.getItem(STORAGE_KEYS.streamVolume) !== null
         ? current.streamVolume
-        : typeof diskCfg.streamVolume === "number"
-          ? diskCfg.streamVolume
+        : typeof diskCfg.streamVolume === "number" &&
+            Number.isFinite(diskCfg.streamVolume)
+          ? Math.max(0, Math.min(200, Math.round(diskCfg.streamVolume)))
           : current.streamVolume;
 
     const mergedSelfStatus: UserSelfStatus =
@@ -360,11 +387,7 @@ async function hydratePersistentAppConfigOnStart(
     // Профиль: если localStorage пустой (например, после очистки кэша WebView), восстанавливаем из app_data_dir()
     let restoredProfile: UserProfile | null = current.profile;
     let profileRestoredFromDisk = false;
-    if (
-      !restoredProfile &&
-      diskCfg.profile &&
-      typeof diskCfg.profile === "object"
-    ) {
+    if (!restoredProfile && isPlainObject(diskCfg.profile)) {
       const candidate = ensureProfileKeys(
         diskCfg.profile as Partial<UserProfile>
       );
@@ -379,6 +402,7 @@ async function hydratePersistentAppConfigOnStart(
     const mergedFriends: FriendEntry[] = [...current.friends];
     if (Array.isArray(diskCfg.friends)) {
       for (const raw of diskCfg.friends) {
+        if (!isPlainObject(raw)) continue;
         const uid = typeof raw.userId === "string" ? raw.userId.trim() : "";
         if (!uid) continue;
         if (mergedFriends.some((f) => sameId(f.userId, uid))) continue;
@@ -404,7 +428,10 @@ async function hydratePersistentAppConfigOnStart(
           currentGame: null,
           known: Boolean(raw.known),
           lastSeenAt: startupPresence.lastSeenAt,
-          volume: typeof raw.volume === "number" ? raw.volume : 100,
+          volume:
+            typeof raw.volume === "number" && Number.isFinite(raw.volume)
+              ? Math.max(0, Math.min(200, Math.round(raw.volume)))
+              : 100,
         });
       }
     }
@@ -536,6 +563,13 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
         return { window: winState, call: callState };
       });
       blackBox.start(version);
+      const migrationSummary = getLegacyMigrationSummary();
+      if (migrationSummary) {
+        blackBox.logApp(
+          "INFO",
+          `Legacy v1.x storage migration applied: ${migrationSummary}`
+        );
+      }
     });
 
     startUpdateCheckTimers(get);

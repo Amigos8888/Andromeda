@@ -52,17 +52,25 @@ export function generateUserProfile(
  * Гарантирует наличие криптографической пары ключей secp256k1 (Nostr / NIP-44)
  * при обновлении локального профиля со старых версий.
  */
-export function ensureProfileKeys(raw: Partial<UserProfile>): UserProfile | null {
-  if (!raw.userId || !raw.nickname) return null;
-  let secretHex = raw.nostrSecretKeyHex;
-  let pubkey = raw.nostrPubkey;
+export function ensureProfileKeys(raw: Partial<UserProfile> | null | undefined): UserProfile | null {
+  if (!raw || typeof raw !== "object") return null;
+  const userId = typeof raw.userId === "string" ? raw.userId.trim() : "";
+  const nickname = typeof raw.nickname === "string" ? raw.nickname.trim() : "";
+  if (!userId || !nickname) return null;
+  let secretHex = typeof raw.nostrSecretKeyHex === "string" ? raw.nostrSecretKeyHex.trim() : "";
+  let pubkey = typeof raw.nostrPubkey === "string" ? raw.nostrPubkey.trim() : "";
 
-  if (!secretHex || secretHex.length !== 64 || !pubkey || pubkey.length !== 64) {
+  if (
+    secretHex.length !== 64 ||
+    !/^[0-9a-f]{64}$/i.test(secretHex) ||
+    pubkey.length !== 64
+  ) {
     const sk = generateSecretKey();
     secretHex = bytesToHex(sk);
     pubkey = getPublicKey(sk);
   } else {
     try {
+      secretHex = secretHex.toLowerCase();
       pubkey = getPublicKey(hexToBytes(secretHex));
     } catch {
       const sk = generateSecretKey();
@@ -72,14 +80,23 @@ export function ensureProfileKeys(raw: Partial<UserProfile>): UserProfile | null
   }
 
   return {
-    userId: raw.userId,
-    nickname: raw.nickname,
-    avatarColor: raw.avatarColor ?? "#3b82f6",
-    avatarUrl: raw.avatarUrl,
+    userId,
+    nickname: nickname.slice(0, 24),
+    avatarColor:
+      typeof raw.avatarColor === "string" && raw.avatarColor.trim()
+        ? raw.avatarColor
+        : "#3b82f6",
+    avatarUrl:
+      typeof raw.avatarUrl === "string" && raw.avatarUrl.trim()
+        ? raw.avatarUrl
+        : undefined,
     about: typeof raw.about === "string" ? raw.about.slice(0, 180) : undefined,
     nostrSecretKeyHex: secretHex,
     nostrPubkey: pubkey,
-    createdAt: raw.createdAt ?? Date.now(),
+    createdAt:
+      typeof raw.createdAt === "number" && Number.isFinite(raw.createdAt)
+        ? raw.createdAt
+        : Date.now(),
   };
 }
 
