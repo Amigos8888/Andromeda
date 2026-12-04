@@ -5,7 +5,6 @@ import {
   Cpu,
   Monitor,
   RefreshCw,
-  Sliders,
   Sparkles,
   Volume2,
 } from "lucide-react";
@@ -22,17 +21,37 @@ import type {
   StreamFps,
   StreamPriority,
   StreamQualityConfig,
+  StreamResolution,
 } from "../../types/app";
 import {
   STREAM_ENCODER_OPTIONS,
-  getDynamicStreamBitrates,
   getPhysicalScreenResolution,
   getResolutionOptions,
   getTargetBitrateMbps,
+  type ResolutionOption,
 } from "../../webrtc/screenCapture";
 
 const CAMERA_STORAGE_KEY = "sparta:preferredCameraId:v1";
 const FPS_OPTIONS: StreamFps[] = [60, 30];
+const STANDARD_RESOLUTION_ORDER: readonly StreamResolution[] = [
+  "1080p",
+  "720p",
+  "2k",
+  "4k",
+];
+
+function formatResolutionSub(option: ResolutionOption): string {
+  if (!option.supported) {
+    return option.sub;
+  }
+  if (option.id === "1080p") {
+    return "Высокая чёткость";
+  }
+  if (option.id === "2k") {
+    return "QHD высокая чёткость";
+  }
+  return option.sub.replace(/\s*\(до\s+\d+\s*Мбит\/с\)/gi, "").trim();
+}
 
 function readSavedCameraId(): string {
   try {
@@ -243,15 +262,11 @@ export function VideoScreenSettingsTab({
   };
 
   const resolutionOptions = getResolutionOptions(screenSize, streamConfig.fps);
-  const dynamicBitrates = getDynamicStreamBitrates(
-    streamConfig.resolution,
-    streamConfig.fps,
-    screenSize
-  );
-  const minBitrateMbps =
-    Math.round((dynamicBitrates.minBitrate / 1_000_000) * 10) / 10;
-  const maxBitrateMbps =
-    Math.round((dynamicBitrates.maxBitrate / 1_000_000) * 10) / 10;
+  const resolutionById = new Map(resolutionOptions.map((r) => [r.id, r]));
+  const standardResolutionOptions = STANDARD_RESOLUTION_ORDER.map((id) =>
+    resolutionById.get(id)
+  ).filter((item): item is ResolutionOption => Boolean(item));
+  const nativeResolutionOption = resolutionById.get("native") ?? null;
   const selectedEncoderMeta =
     STREAM_ENCODER_OPTIONS.find((opt) => opt.id === streamConfig.encoder) ??
     STREAM_ENCODER_OPTIONS[0];
@@ -259,6 +274,49 @@ export function VideoScreenSettingsTab({
     hwProfile && hwProfile.gpuAdapters.length > 0
       ? hwProfile.gpuAdapters.join(" · ")
       : webglGpu || "Аппаратный GPU-конвейер активен";
+
+  const renderResolutionCard = (r: ResolutionOption) => {
+    const isSelected = streamConfig.resolution === r.id;
+    return (
+      <button
+        key={r.id}
+        type="button"
+        disabled={!r.supported}
+        title={r.disabledReason}
+        onClick={() => {
+          if (!r.supported) return;
+          applyStreamPatch(
+            {
+              resolution: r.id,
+              bitrateMbps: r.defaultBitrateMbps,
+            },
+            `Разрешение трансляции: ${r.label}`
+          );
+        }}
+        className={`flex w-full items-center rounded-xl border px-3 py-2 text-left transition ${
+          !r.supported
+            ? "cursor-not-allowed border-white/[0.04] bg-[#14171c]/40 text-zinc-600 opacity-55"
+            : isSelected
+              ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
+              : "border-white/[0.06] bg-[#14171c] text-zinc-300 hover:border-white/[0.14]"
+        }`}
+      >
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold">
+            <span>{r.label}</span>
+            {r.id === "native" && (
+              <span className="rounded bg-[#10b981]/20 px-1.5 py-0.5 text-[9px] font-medium text-[#34d399]">
+                Рек.
+              </span>
+            )}
+          </div>
+          <div className="truncate text-[10px] opacity-75">
+            {formatResolutionSub(r)}
+          </div>
+        </div>
+      </button>
+    );
+  };
 
   return (
     <div className="space-y-4">
@@ -280,187 +338,117 @@ export function VideoScreenSettingsTab({
               </span>
             </div>
 
-            {/* Разрешение трансляции */}
-            <div>
-              <label className="mb-2 block text-xs font-medium text-zinc-300">
-                Разрешение трансляции
-              </label>
-              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                {resolutionOptions.map((r) => {
-                  const isSelected = streamConfig.resolution === r.id;
-                  return (
-                    <button
-                      key={r.id}
-                      type="button"
-                      disabled={!r.supported}
-                      title={r.disabledReason}
-                      onClick={() => {
-                        if (!r.supported) return;
-                        applyStreamPatch(
-                          {
-                            resolution: r.id,
-                            bitrateMbps: r.defaultBitrateMbps,
-                          },
-                          `Разрешение трансляции: ${r.label}`
-                        );
-                      }}
-                      className={`flex items-center justify-between rounded-xl border px-3 py-2 text-left transition ${
-                        !r.supported
-                          ? "cursor-not-allowed border-white/[0.04] bg-[#14171c]/40 text-zinc-600 opacity-55"
-                          : isSelected
-                            ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
-                            : "border-white/[0.06] bg-[#14171c] text-zinc-300 hover:border-white/[0.14]"
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold">
-                          <span>{r.label}</span>
-                          {r.id === "native" && (
-                            <span className="rounded bg-[#10b981]/20 px-1.5 py-0.5 text-[9px] font-medium text-[#34d399]">
-                              Рек.
-                            </span>
-                          )}
-                        </div>
-                        <div className="truncate text-[10px] opacity-75">
-                          {r.sub}
-                        </div>
-                      </div>
-                      <span className="ml-2 shrink-0 font-mono text-[10px] opacity-75">
-                        {r.supported ? `${r.defaultBitrateMbps} Mbps` : "—"}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* FPS и Приоритет энкодера */}
-            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+            {/* Компактная двухколоночная сетка: Разрешение слева, FPS / Приоритет / Системный звук справа */}
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              {/* Левая колонка: Разрешение */}
               <div>
-                <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-                  Частота кадров (FPS)
+                <label className="mb-2 block text-xs font-medium text-zinc-300">
+                  Разрешение
                 </label>
-                <div className="grid grid-cols-2 gap-2">
-                  {FPS_OPTIONS.map((fps) => (
-                    <button
-                      key={fps}
-                      type="button"
-                      onClick={() =>
-                        applyStreamPatch(
-                          {
-                            fps,
-                            bitrateMbps: getTargetBitrateMbps(
-                              streamConfig.resolution,
-                              fps
-                            ),
-                          },
-                          `Частота трансляции: ${fps} FPS`
-                        )
-                      }
-                      className={`rounded-xl border py-2 font-mono text-xs font-semibold transition ${
-                        streamConfig.fps === fps
-                          ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
-                          : "border-white/[0.06] bg-[#14171c] text-zinc-400 hover:border-white/[0.12]"
-                      }`}
-                    >
-                      {fps} FPS
-                    </button>
-                  ))}
+                <div className="flex flex-col gap-1.5">
+                  {standardResolutionOptions.map((r) =>
+                    renderResolutionCard(r)
+                  )}
                 </div>
-              </div>
-
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-                  Приоритет энкодера
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  {(
-                    [
-                      { id: "smoothness", label: "Плавность" },
-                      { id: "clarity", label: "Качество" },
-                    ] as Array<{ id: StreamPriority; label: string }>
-                  ).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() =>
-                        applyStreamPatch(
-                          { priority: item.id },
-                          `Приоритет: ${item.label}`
-                        )
-                      }
-                      className={`rounded-xl border py-2 text-xs font-medium transition ${
-                        streamConfig.priority === item.id
-                          ? "border-[#10b981] bg-[#10b981]/15 text-[#10b981]"
-                          : "border-white/[0.06] bg-[#14171c] text-zinc-400 hover:border-white/[0.12]"
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            {/* Битрейт CBR-Lock */}
-            <div className="border-t border-white/[0.06] pt-3">
-              <div className="mb-1.5 flex items-center justify-between text-xs">
-                <span className="flex items-center gap-1.5 font-medium text-zinc-300">
-                  <Sliders className="h-3.5 w-3.5 text-[#3b82f6]" />
-                  Целевой битрейт пресета ({minBitrateMbps}–{maxBitrateMbps} Мбит/с)
-                </span>
-                <span className="font-mono font-semibold text-[#3b82f6]">
-                  {Math.max(
-                    minBitrateMbps,
-                    Math.min(maxBitrateMbps, streamConfig.bitrateMbps)
-                  ).toFixed(1)}{" "}
-                  Мбит/с
-                </span>
-              </div>
-              <input
-                type="range"
-                min={minBitrateMbps}
-                max={maxBitrateMbps}
-                step={0.5}
-                value={Math.max(
-                  minBitrateMbps,
-                  Math.min(maxBitrateMbps, streamConfig.bitrateMbps)
+                {nativeResolutionOption && (
+                  <div className="mt-2.5 border-t border-white/[0.06] pt-2.5">
+                    {renderResolutionCard(nativeResolutionOption)}
+                  </div>
                 )}
-                onChange={(e) =>
-                  applyStreamPatch({ bitrateMbps: Number(e.target.value) })
-                }
-                className="sparta-range w-full"
-              />
-              <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
-                <span>8 Mbps (720p/60)</span>
-                <span>14 Mbps</span>
-                <span>20 Mbps (1080p+/60)</span>
+              </div>
+
+              {/* Правая колонка: Частота кадров, Приоритет энкодера и Системный звук */}
+              <div className="flex flex-col gap-3.5">
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+                    Частота кадров (FPS)
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {FPS_OPTIONS.map((fps) => (
+                      <button
+                        key={fps}
+                        type="button"
+                        onClick={() =>
+                          applyStreamPatch(
+                            {
+                              fps,
+                              bitrateMbps: getTargetBitrateMbps(
+                                streamConfig.resolution,
+                                fps
+                              ),
+                            },
+                            `Частота трансляции: ${fps} FPS`
+                          )
+                        }
+                        className={`rounded-xl border py-2 font-mono text-xs font-semibold transition ${
+                          streamConfig.fps === fps
+                            ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
+                            : "border-white/[0.06] bg-[#14171c] text-zinc-400 hover:border-white/[0.12]"
+                        }`}
+                      >
+                        {fps} FPS
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+                    Приоритет энкодера
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        { id: "smoothness", label: "Плавность" },
+                        { id: "clarity", label: "Качество" },
+                      ] as Array<{ id: StreamPriority; label: string }>
+                    ).map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() =>
+                          applyStreamPatch(
+                            { priority: item.id },
+                            `Приоритет: ${item.label}`
+                          )
+                        }
+                        className={`rounded-xl border py-2 text-xs font-medium transition ${
+                          streamConfig.priority === item.id
+                            ? "border-[#10b981] bg-[#10b981]/15 text-[#10b981]"
+                            : "border-white/[0.06] bg-[#14171c] text-zinc-400 hover:border-white/[0.12]"
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Системный звук трансляции */}
+                <label className="flex cursor-pointer items-start justify-between gap-2.5 rounded-xl border border-white/[0.06] bg-[#14171c] px-3 py-2.5 text-xs text-zinc-200">
+                  <span className="flex min-w-0 items-start gap-2">
+                    <Volume2 className="mt-0.5 h-4 w-4 shrink-0 text-[#10b981]" />
+                    <span className="min-w-0 leading-snug">
+                      Захватывать системный звук экрана и игр (стерео Opus 192 kbps +
+                      WASAPI Loopback)
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={streamConfig.includeAudio}
+                    onChange={(e) =>
+                      applyStreamPatch(
+                        { includeAudio: e.target.checked },
+                        e.target.checked
+                          ? "Захват системного звука включён"
+                          : "Захват системного звука отключён"
+                      )
+                    }
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-[#10b981]"
+                  />
+                </label>
               </div>
             </div>
-
-            {/* Системный звук трансляции */}
-            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#14171c] px-3 py-2.5 text-xs text-zinc-200">
-              <span className="flex min-w-0 items-center gap-2">
-                <Volume2 className="h-4 w-4 shrink-0 text-[#10b981]" />
-                <span className="min-w-0">
-                  Захватывать системный звук экрана и игр (стерео Opus 192 kbps +
-                  WASAPI Loopback)
-                </span>
-              </span>
-              <input
-                type="checkbox"
-                checked={streamConfig.includeAudio}
-                onChange={(e) =>
-                  applyStreamPatch(
-                    { includeAudio: e.target.checked },
-                    e.target.checked
-                      ? "Захват системного звука включён"
-                      : "Захват системного звука отключён"
-                  )
-                }
-                className="h-4 w-4 shrink-0 accent-[#10b981]"
-              />
-            </label>
           </div>
 
           {/* 2. Аппаратное ускорение видео и кодировщик GPU / CPU */}

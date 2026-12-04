@@ -8,13 +8,11 @@ import {
   Eye,
   EyeOff,
   FileArchive,
-  FileText,
   Gamepad2,
   KeyRound,
   Keyboard,
   Loader2,
   LogOut,
-  QrCode,
   RefreshCw,
   RotateCcw,
   Shield,
@@ -37,7 +35,6 @@ import {
 } from "../features/overlay/overlayMetrics";
 import { CreatorBadge } from "../features/profile/CreatorBadge";
 import { GameActivityCard } from "../features/profile/GameActivityCard";
-import { NsecQrModal } from "../features/profile/NsecQrModal";
 import { AboutAppTab } from "../features/settings/AboutAppTab";
 import {
   findSettingsNavItem,
@@ -147,11 +144,8 @@ export function SettingsModal() {
   const [copiedId, setCopiedId] = useState(false);
   const [showRecoveryKey, setShowRecoveryKey] = useState(false);
   const [copiedRecoveryKey, setCopiedRecoveryKey] = useState(false);
-  const [qrModalOpen, setQrModalOpen] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [exportingBlackBox, setExportingBlackBox] = useState(false);
-  const [savingBlackBoxTxt, setSavingBlackBoxTxt] = useState(false);
-  const [copyingBlackBox, setCopyingBlackBox] = useState(false);
   const [memoryInfo, setMemoryInfo] = useState<ProcessMemoryInfo | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -188,7 +182,6 @@ export function SettingsModal() {
 
   useEffect(() => {
     if (!open) {
-      setQrModalOpen(false);
       setAdvancedNetworkOpen(false);
       return;
     }
@@ -292,57 +285,6 @@ export function SettingsModal() {
     }
     updateProfile(nickname, avatarColor, undefined, undefined, aboutText);
     pushToast("Профиль обновлен", "success");
-  };
-
-  const handleCopyBlackBoxReport = async () => {
-    if (copyingBlackBox) return;
-    setCopyingBlackBox(true);
-    try {
-      const report = await blackBox.buildBlackBoxReport();
-      const res = await writeClipboardText(
-        report,
-        "settings_copy_blackbox_report"
-      );
-      if (res.ok) {
-        pushToast(
-          "Отчёт Чёрного ящика скопирован в буфер обмена (ключи и пароли скрыты)",
-          "success"
-        );
-      } else {
-        pushToast(
-          "Не удалось скопировать отчёт Чёрного ящика в буфер обмена",
-          "error"
-        );
-      }
-    } catch (err) {
-      blackBox.logUiActionError("settings_copy_blackbox_report", err);
-      pushToast("Не удалось сформировать отчёт Чёрного ящика", "error");
-    } finally {
-      setCopyingBlackBox(false);
-    }
-  };
-
-  const handleSaveBlackBoxTxt = async () => {
-    if (savingBlackBoxTxt) return;
-    setSavingBlackBoxTxt(true);
-    try {
-      const savedPath = await blackBox.exportTextReport();
-      const fileName = savedPath.split(/[\\/]/).pop() ?? savedPath;
-      pushToast(
-        `Отчёт Чёрного ящика сохранён: ${fileName}`,
-        "success"
-      );
-    } catch (err) {
-      blackBox.logUiActionError("settings_save_blackbox_txt", err);
-      pushToast(
-        err instanceof Error
-          ? err.message
-          : "Не удалось сохранить отчёт (.txt)",
-        "error"
-      );
-    } finally {
-      setSavingBlackBoxTxt(false);
-    }
   };
 
   const handleExportBlackBox = async () => {
@@ -810,38 +752,6 @@ export function SettingsModal() {
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-500/20 bg-amber-500/[0.06] px-3 py-2.5">
-                          <div className="min-w-0 flex-1 text-[11px] text-zinc-300">
-                            <span className="font-medium text-amber-200">
-                              QR-код ключей профиля:
-                            </span>{" "}
-                            <span className="text-zinc-400">
-                              быстрый показ публичного ключа (npub) или защищённый перенос приватного ключа (nsec)
-                            </span>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setQrModalOpen(true)}
-                              data-testid="open-key-qr-btn"
-                              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25"
-                            >
-                              <QrCode className="h-3.5 w-3.5" />
-                              QR-код ключа
-                            </button>
-                            <button
-                              type="button"
-                              disabled={copyingBlackBox}
-                              onClick={() => void handleCopyBlackBoxReport()}
-                              data-testid="profile-copy-blackbox-btn"
-                              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition hover:bg-[#10b981]/25 disabled:opacity-50"
-                            >
-                              <Copy className="h-3.5 w-3.5" />
-                              Скопировать отчёт Чёрного ящика
-                            </button>
-                          </div>
-                        </div>
-
                         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3">
                           <span className="text-[11px] text-zinc-500">
                             Завершить текущую сессию на этом ПК
@@ -855,17 +765,6 @@ export function SettingsModal() {
                             Выйти из профиля
                           </button>
                         </div>
-
-                        <NsecQrModal
-                          open={qrModalOpen}
-                          nsec={nsec}
-                          npubHex={profile.nostrPubkey}
-                          userId={profile.userId}
-                          onClose={() => setQrModalOpen(false)}
-                          onCopySuccess={(label) =>
-                            pushToast(label || "Ключ скопирован", "success")
-                          }
-                        />
                       </div>
                     );
                   })()}
@@ -1866,46 +1765,6 @@ export function SettingsModal() {
                   </div>
 
                   <div className="flex flex-wrap items-center justify-end gap-2">
-                    <button
-                      type="button"
-                      disabled={copyingBlackBox}
-                      onClick={() => void handleCopyBlackBoxReport()}
-                      data-testid="copy-blackbox-report-btn"
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#10b981]/35 bg-[#10b981]/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition hover:bg-[#10b981]/25 disabled:opacity-50"
-                    >
-                      {copyingBlackBox ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          Сборка...
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3.5 w-3.5" />
-                          Скопировать отчёт Чёрного ящика
-                        </>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={savingBlackBoxTxt}
-                      onClick={() => void handleSaveBlackBoxTxt()}
-                      data-testid="save-blackbox-txt-btn"
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
-                    >
-                      {savingBlackBoxTxt ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          Сохранение...
-                        </>
-                      ) : (
-                        <>
-                          <FileText className="h-3.5 w-3.5" />
-                          Сохранить отчёт (.txt)
-                        </>
-                      )}
-                    </button>
-
                     <button
                       type="button"
                       disabled={exportingBlackBox}

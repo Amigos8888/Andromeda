@@ -38,7 +38,6 @@ export function Sidebar() {
   const selfStatus = useAppStore((s) => s.selfStatus);
   const friends = useAppStore((s) => s.friends);
   const incomingFriendRequests = useAppStore((s) => s.incomingFriendRequests);
-  const outgoingFriendRequests = useAppStore((s) => s.outgoingFriendRequests);
   const connectionState = useAppStore((s) => s.connectionState);
   const relays = useAppStore((s) => s.relays);
   const activeRoomId = useAppStore((s) => s.activeRoomId);
@@ -220,15 +219,12 @@ export function Sidebar() {
           onSelectTab={setFriendsTab}
           friendsCount={friends.length}
           incomingCount={incomingFriendRequests.length}
-          outgoingCount={outgoingFriendRequests.length}
         />
       </div>
 
       <div className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-2">
         {friendsTab === "incoming" ? (
-          <FriendRequestsList mode="incoming" />
-        ) : friendsTab === "outgoing" ? (
-          <FriendRequestsList mode="outgoing" />
+          <FriendRequestsList />
         ) : sortedFriends.length === 0 ? (
           <div className="mt-8 px-3 text-center">
             <p className="text-xs text-zinc-500">Список друзей пуст</p>
