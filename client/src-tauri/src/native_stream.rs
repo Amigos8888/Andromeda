@@ -129,6 +129,9 @@ mod win_stream {
     const WGC_DEGRADE_HOLD_DURATION: Duration = Duration::from_secs(3);
     const WGC_DEGRADE_THRESHOLD_FPS: f64 = 15.0;
     const WGC_DEGRADE_MIN_TARGET_FPS: u32 = 30;
+    const ABR_LOW_BITRATE_WARN_KBPS: u32 = 5_000;
+    const KEYFRAME_LOG_THROTTLE_MS: u32 = 5_000;
+    const NEVER_LOGGED_MS: u32 = u32::MAX;
 
     struct SharedControl {
         stop_flag: AtomicBool,
@@ -137,6 +140,9 @@ mod win_stream {
         target_bitrate_kbps: AtomicU32,
         target_fps: AtomicU32,
         last_abr_adjust_ms: AtomicU32,
+        last_logged_abr_bitrate_kbps: AtomicU32,
+        last_kf_log_ms: AtomicU32,
+        suppressed_kf_requests: AtomicU32,
         started_at: Instant,
     }
 
@@ -828,13 +834,29 @@ mod win_stream {
                         fps,
                         bitrate_kbps,
                     ) {
-                        Ok(enc) => return Ok(enc),
+                        Ok(enc) => {
+                            if matches!(pref.as_str(), "nvenc" | "amf" | "qsv")
+                                && !enc.kind.as_str().eq_ignore_ascii_case(&pref)
+                            {
+                                crate::diagnostics::log_rust_event(
+                                    "RUST-CAPTURE",
+                                    "WARN",
+                                    &format!(
+                                        "Encoder fallback: preferred={} -> active={} ('{}') (reason=preferred_hw_unavailable prev_fps=0.0)",
+                                        pref.to_ascii_uppercase(),
+                                        enc.kind.as_str(),
+                                        enc.friendly_name
+                                    ),
+                                );
+                            }
+                            return Ok(enc);
+                        }
                         Err(err) => {
                             crate::diagnostics::log_rust_event(
                                 "RUST-CAPTURE",
                                 "WARN",
                                 &format!(
-                                    "Hardware H.264 encoder '{}' failed ({err}), trying next candidate",
+                                    "Encoder fallback candidate: hardware H.264 '{}' failed (reason={err} prev_fps=0.0), trying next candidate",
                                     name
                                 ),
                             );
@@ -845,7 +867,10 @@ mod win_stream {
                 crate::diagnostics::log_rust_event(
                     "RUST-CAPTURE",
                     "WARN",
-                    "No hardware GPU encoder (NVENC/AMF/QSV) accepted configuration; falling back to Software H.264 MFT",
+                    &format!(
+                        "Encoder fallback: {} -> Software H.264 MFT (reason=no_hw_encoder_available prev_fps=0.0)",
+                        pref.to_ascii_uppercase()
+                    ),
                 );
             }
 
@@ -1416,10 +1441,33 @@ mod win_stream {
     pub fn force_keyframe() -> bool {
         if let Ok(guard) = stream_lock().lock() {
             if let Some(ref session) = *guard {
-                session
-                    .control
-                    .force_keyframe
-                    .store(true, Ordering::Release);
+                let ctrl = &session.control;
+                ctrl.force_keyframe.store(true, Ordering::Release);
+
+                // Логируем запрос IDR в [RUST-CAPTURE] с 5-секундной дедупликацией
+                let now_ms = ctrl.started_at.elapsed().as_millis().min((u32::MAX - 1) as u128)
+                    as u32;
+                let last_ms = ctrl.last_kf_log_ms.load(Ordering::Acquire);
+                let should_log = last_ms == NEVER_LOGGED_MS
+                    || now_ms.saturating_sub(last_ms) >= KEYFRAME_LOG_THROTTLE_MS;
+                if should_log
+                    && ctrl
+                        .last_kf_log_ms
+                        .compare_exchange(last_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let suppressed = ctrl.suppressed_kf_requests.swap(0, Ordering::AcqRel);
+                    let msg = if suppressed > 0 {
+                        format!(
+                            "IDR keyframe requested by peer/backpressure (suppressed_5s={suppressed})"
+                        )
+                    } else {
+                        "IDR keyframe requested by peer/backpressure".to_string()
+                    };
+                    crate::diagnostics::log_rust_event("RUST-CAPTURE", "INFO", &msg);
+                } else {
+                    ctrl.suppressed_kf_requests.fetch_add(1, Ordering::Relaxed);
+                }
                 return true;
             }
         }
@@ -1467,6 +1515,37 @@ mod win_stream {
 
         if next != current {
             ctrl.target_bitrate_kbps.store(next, Ordering::Release);
+
+            let prev_logged = ctrl
+                .last_logged_abr_bitrate_kbps
+                .load(Ordering::Acquire)
+                .max(1);
+            let step_ratio = (next.abs_diff(current) as f64) / (current.max(1) as f64);
+            let cumul_ratio = (next.abs_diff(prev_logged) as f64) / (prev_logged as f64);
+            let hit_lower = next == MIN_BITRATE_KBPS && current > MIN_BITRATE_KBPS;
+            let hit_upper = next == ceiling && current < ceiling;
+
+            if step_ratio > 0.15 || cumul_ratio > 0.15 || hit_lower || hit_upper {
+                ctrl.last_logged_abr_bitrate_kbps
+                    .store(next, Ordering::Release);
+                let level = if next < ABR_LOW_BITRATE_WARN_KBPS {
+                    "WARN"
+                } else {
+                    "INFO"
+                };
+                crate::diagnostics::log_rust_event(
+                    "RUST-CAPTURE",
+                    level,
+                    &format!(
+                        "ABR bitrate adjusted: {}kbps -> {}kbps (rtt={:.0}ms loss={:.1}% buffered={}B)",
+                        prev_logged,
+                        next,
+                        fb.rtt_ms.max(0.0),
+                        fb.packet_loss_pct.max(0.0),
+                        fb.buffered_bytes
+                    ),
+                );
+            }
         }
         next
     }
@@ -1487,6 +1566,10 @@ mod win_stream {
             session
                 .control
                 .target_bitrate_kbps
+                .store(clamped, Ordering::Release);
+            session
+                .control
+                .last_logged_abr_bitrate_kbps
                 .store(clamped, Ordering::Release);
         }
         if let Some(next_fps) = fps {
@@ -1531,6 +1614,9 @@ mod win_stream {
             target_bitrate_kbps: AtomicU32::new(clamped_br),
             target_fps: AtomicU32::new(clamped_fps),
             last_abr_adjust_ms: AtomicU32::new(0),
+            last_logged_abr_bitrate_kbps: AtomicU32::new(clamped_br),
+            last_kf_log_ms: AtomicU32::new(NEVER_LOGGED_MS),
+            suppressed_kf_requests: AtomicU32::new(0),
             started_at: Instant::now(),
         });
 
@@ -1613,7 +1699,9 @@ mod win_stream {
                 crate::diagnostics::log_rust_event(
                     "RUST-CAPTURE",
                     "WARN",
-                    &format!("WGC monitor capture unavailable ({wgc_err}), switching to DXGI Desktop Duplication"),
+                    &format!(
+                        "Capture fallback WGC_MONITOR -> DXGI_DD (reason=wgc_init_failed prev_fps=0.0): {wgc_err}"
+                    ),
                 );
                 let hmon = resolve_target_hmonitor(&config);
                 match init_dxgi_duplication_fallback(&d3d_device, hmon) {
@@ -1934,12 +2022,15 @@ mod win_stream {
                                 && check_now.duration_since(low_since) >= WGC_DEGRADE_HOLD_DURATION
                             {
                                 dxgi_fallback_attempted = true;
+                                let actual_capture_fps = (window_frames as f64)
+                                    / last_stats_at.elapsed().as_secs_f64().max(0.1);
                                 crate::diagnostics::log_rust_event(
                                     "RUST-CAPTURE",
                                     "WARN",
                                     &format!(
-                                        "WGC_MONITOR degraded (fresh_fps={:.1} < {:.1} for {:.1}s, target={}fps); closing WGC session and switching to DXGI_DD",
+                                        "Capture fallback WGC_MONITOR -> DXGI_DD (reason=wgc_fps_degraded fresh_fps={:.1} actual_fps={:.1} threshold={:.1} hold={:.1}s target={}fps)",
                                         fresh_wgc_fps,
+                                        actual_capture_fps,
                                         WGC_DEGRADE_THRESHOLD_FPS,
                                         check_now.duration_since(low_since).as_secs_f64(),
                                         active_fps

@@ -168,6 +168,8 @@ interface ManagedPeer {
   lastKnownCandidateType: PeerCandidateType;
   lastNetSliceAt: number;
   lastVoiceNetLogAt: number;
+  lastNativeTxBackpressureLogAt: number;
+  lastNativeTxBackpressureAction: string;
   nativeOutboundBytesInSlice: number;
   outboundStatsSnapshot: StatsSnapshot | null;
   inboundStatsSnapshot: StatsSnapshot | null;
@@ -756,10 +758,16 @@ export class WebRtcMeshManager {
       if (dc.bufferedAmount > 512_000) {
         if (!frame.isKeyframe) {
           peer.awaitingNativeKeyframe = true;
+          this.logNativeVideoTxBackpressure(peer, dc.bufferedAmount, "drop_delta");
           continue;
         }
         if (dc.bufferedAmount > 1_536_000) {
           peer.awaitingNativeKeyframe = true;
+          this.logNativeVideoTxBackpressure(
+            peer,
+            dc.bufferedAmount,
+            "drop_keyframe_request_idr"
+          );
           requestNativeStreamKeyframe();
           continue;
         }
@@ -786,6 +794,26 @@ export class WebRtcMeshManager {
         peer.awaitingNativeKeyframe = true;
       }
     }
+  }
+
+  private logNativeVideoTxBackpressure(
+    peer: ManagedPeer,
+    bufferedBytes: number,
+    action: "drop_delta" | "drop_keyframe_request_idr"
+  ): void {
+    const now = Date.now();
+    if (
+      action === peer.lastNativeTxBackpressureAction &&
+      now - peer.lastNativeTxBackpressureLogAt < 5_000
+    ) {
+      return;
+    }
+    peer.lastNativeTxBackpressureLogAt = now;
+    peer.lastNativeTxBackpressureAction = action;
+    blackBox.logWebRtcNet(
+      "WARN",
+      `Native video tx backpressure (${peer.peerId}): buffered=${bufferedBytes}B action=${action}`
+    );
   }
 
   private startNativeAbrFeedbackLoop(): void {
@@ -1566,6 +1594,8 @@ export class WebRtcMeshManager {
       lastKnownCandidateType: "unknown",
       lastNetSliceAt: Date.now(),
       lastVoiceNetLogAt: 0,
+      lastNativeTxBackpressureLogAt: 0,
+      lastNativeTxBackpressureAction: "",
       nativeOutboundBytesInSlice: 0,
       outboundStatsSnapshot: null,
       inboundStatsSnapshot: null,
@@ -1858,16 +1888,22 @@ export class WebRtcMeshManager {
     dc.onmessage = (event: MessageEvent) => {
       if (!(event.data instanceof ArrayBuffer)) return;
       if (!peer.remoteNativeDecoder) {
-        const decoder = new NativeH264CanvasDecoder(1280, 720, 60, () => {
-          const decodedStream = decoder.getStream();
-          peer.remoteScreenStream = decodedStream;
-          this.callbacks?.onRemoteScreenAdded({
-            peerId: peer.peerId,
-            peerName: peer.peerName,
-            stream: decodedStream,
-            hasAudio: Boolean(peer.remoteScreenAudioStreamId),
-          });
-        });
+        const decoder = new NativeH264CanvasDecoder(
+          1280,
+          720,
+          60,
+          () => {
+            const decodedStream = decoder.getStream();
+            peer.remoteScreenStream = decodedStream;
+            this.callbacks?.onRemoteScreenAdded({
+              peerId: peer.peerId,
+              peerName: peer.peerName,
+              stream: decodedStream,
+              hasAudio: Boolean(peer.remoteScreenAudioStreamId),
+            });
+          },
+          peer.peerId
+        );
         peer.remoteNativeDecoder = decoder;
         peer.remoteScreenStream = decoder.getStream();
       }

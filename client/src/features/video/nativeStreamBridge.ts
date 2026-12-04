@@ -9,6 +9,10 @@ import {
   type NativeStreamStartInfo,
 } from "../../services/tauriBridge";
 import type { StreamQualityConfig } from "../../types/app";
+import {
+  startBackgroundInterval,
+  type BackgroundTicker,
+} from "../../utils/backgroundTimer";
 import { blackBox } from "../diagnostics/blackBox";
 
 export interface NativeEncodedFrame {
@@ -48,6 +52,9 @@ export interface NativeStreamSessionResult {
 const RUST_HEADER_LEN = 32;
 const CHUNK_HEADER_LEN = 24;
 const MAX_VIDEO_CHUNK_PAYLOAD = 15_360; // 15 KB per ordered WebRTC DataChannel message
+const AVCH_ASSEMBLY_TIMEOUT_MS = 1_500;
+const RX_TELEMETRY_INTERVAL_MS = 5_000;
+const DECODER_LOG_THROTTLE_MS = 5_000;
 
 function encoderIdToName(id: number): string {
   switch (id) {
@@ -197,6 +204,7 @@ interface PendingFrameAssembly {
   bitrateKbps: number;
   chunkCount: number;
   receivedCount: number;
+  startedAt: number;
   chunks: Array<Uint8Array | null>;
 }
 
@@ -216,8 +224,10 @@ export class NativeH264CanvasDecoder {
   private pendingAssembly: PendingFrameAssembly | null = null;
   private onFirstFrame: (() => void) | null;
   private firstFrameFired = false;
+  private readonly peerId: string | null;
+  private readonly peerLabel: string;
 
-  // Телеметрия приёма
+  // Телеметрия приёма для UI (1-сек окно)
   private lastStats: NativeStreamRuntimeStats = {
     active: false,
     captureMethod: "WGC_MONITOR",
@@ -234,11 +244,24 @@ export class NativeH264CanvasDecoder {
   private bytesInWindow = 0;
   private windowStartedAt = performance.now();
 
+  // Периодическая телеметрия получателя для Чёрного ящика v2 (5-сек окно, [WEBRTC-NET])
+  private rxReportTicker: BackgroundTicker | null = null;
+  private rxWindowStartedAt = performance.now();
+  private rxPacketsInWindow = 0;
+  private rxDecodedInWindow = 0;
+  private rxBytesInWindow = 0;
+  private rxDroppedQueueInWindow = 0;
+  private rxIncompleteFramesInWindow = 0;
+  private rxKeyframeWaitsInWindow = 0;
+  private lastQueueOverflowWarnAt = 0;
+  private lastDecodeErrorLogAt = 0;
+
   constructor(
     initialWidth = 1280,
     initialHeight = 720,
     fps = 60,
-    onFirstFrame?: () => void
+    onFirstFrame?: () => void,
+    peerId?: string
   ) {
     this.canvas = document.createElement("canvas");
     this.canvas.width = Math.max(2, initialWidth);
@@ -249,6 +272,14 @@ export class NativeH264CanvasDecoder {
     });
     this.stream = this.canvas.captureStream(fps);
     this.onFirstFrame = onFirstFrame ?? null;
+    this.peerId = peerId?.trim() || null;
+    this.peerLabel = this.peerId ?? "local-preview";
+
+    if (this.peerId) {
+      this.rxReportTicker = startBackgroundInterval(() => {
+        this.flushRxTelemetrySlice();
+      }, RX_TELEMETRY_INTERVAL_MS);
+    }
   }
 
   public getStream(): MediaStream {
@@ -268,6 +299,80 @@ export class NativeH264CanvasDecoder {
       this.windowStartedAt = now;
     }
     return { ...this.lastStats };
+  }
+
+  private checkAssemblyTimeout(now: number): void {
+    if (
+      this.pendingAssembly &&
+      this.pendingAssembly.receivedCount < this.pendingAssembly.chunkCount &&
+      now - this.pendingAssembly.startedAt >= AVCH_ASSEMBLY_TIMEOUT_MS
+    ) {
+      this.rxIncompleteFramesInWindow += 1;
+      this.lastStats.droppedFrames += 1;
+      this.pendingAssembly = null;
+    }
+  }
+
+  private flushRxTelemetrySlice(): void {
+    if (this.disposed || !this.peerId) return;
+    const now = performance.now();
+    this.checkAssemblyTimeout(now);
+
+    const hasActivity =
+      this.rxPacketsInWindow > 0 ||
+      this.rxDecodedInWindow > 0 ||
+      this.rxDroppedQueueInWindow > 0 ||
+      this.rxIncompleteFramesInWindow > 0 ||
+      this.rxKeyframeWaitsInWindow > 0;
+    if (!hasActivity) {
+      this.rxWindowStartedAt = now;
+      return;
+    }
+
+    const elapsedSec = Math.max(0.1, (now - this.rxWindowStartedAt) / 1000);
+    const rxFps = (this.rxDecodedInWindow / elapsedSec).toFixed(1);
+    const bitrateKbps = Math.round(
+      (this.rxBytesInWindow * 8) / (elapsedSec * 1000)
+    );
+    const resWidth = this.lastStats.width || this.configuredWidth;
+    const resHeight = this.lastStats.height || this.configuredHeight;
+
+    blackBox.logWebRtcNet(
+      "INFO",
+      `Native video rx (${this.peerId}): rx_fps=${rxFps} decoded=${this.rxDecodedInWindow} dropped_queue=${this.rxDroppedQueueInWindow} incomplete_frames=${this.rxIncompleteFramesInWindow} keyframe_waits=${this.rxKeyframeWaitsInWindow} res=${resWidth}x${resHeight} bitrate=${bitrateKbps}kbps`
+    );
+
+    this.rxPacketsInWindow = 0;
+    this.rxDecodedInWindow = 0;
+    this.rxBytesInWindow = 0;
+    this.rxDroppedQueueInWindow = 0;
+    this.rxIncompleteFramesInWindow = 0;
+    this.rxKeyframeWaitsInWindow = 0;
+    this.rxWindowStartedAt = now;
+  }
+
+  private logDecoderQueueOverflow(queueSize: number): void {
+    const now = Date.now();
+    if (now - this.lastQueueOverflowWarnAt < DECODER_LOG_THROTTLE_MS) {
+      return;
+    }
+    this.lastQueueOverflowWarnAt = now;
+    blackBox.logWebRtcNet(
+      "WARN",
+      `Native video decoder queue overflow (${this.peerLabel}): reason=decode_queue_limit_exceeded decodeQueueSize=${queueSize} limit=4`
+    );
+  }
+
+  private logDecoderDecodeError(reason: string, queueSize: number): void {
+    const now = Date.now();
+    if (now - this.lastDecodeErrorLogAt < DECODER_LOG_THROTTLE_MS) {
+      return;
+    }
+    this.lastDecodeErrorLogAt = now;
+    blackBox.logWebRtcNet(
+      "ERROR",
+      `Native video VideoDecoder decode failed (${this.peerLabel}): reason=${reason} decodeQueueSize=${queueSize}`
+    );
   }
 
   public pushChunkPacket(raw: ArrayBuffer): void {
@@ -293,12 +398,30 @@ export class NativeH264CanvasDecoder {
     const actualFps = view.getUint16(20, true) / 10;
     const bitrateKbps = view.getUint16(22, true);
 
-    if (chunkCount === 0 || chunkIdx >= chunkCount) return;
+    if (chunkCount === 0 || chunkIdx >= chunkCount) {
+      this.rxIncompleteFramesInWindow += 1;
+      this.lastStats.droppedFrames += 1;
+      return;
+    }
+
+    const now = performance.now();
+    this.checkAssemblyTimeout(now);
 
     const payload = new Uint8Array(raw, CHUNK_HEADER_LEN);
     this.bytesInWindow += payload.byteLength;
+    this.rxBytesInWindow += payload.byteLength;
+    this.rxPacketsInWindow += 1;
 
     if (chunkCount === 1) {
+      if (
+        this.pendingAssembly &&
+        this.pendingAssembly.frameId !== frameId &&
+        this.pendingAssembly.receivedCount < this.pendingAssembly.chunkCount
+      ) {
+        this.rxIncompleteFramesInWindow += 1;
+        this.lastStats.droppedFrames += 1;
+        this.pendingAssembly = null;
+      }
       this.pushCompleteFrame({
         isKeyframe,
         encoderId,
@@ -322,6 +445,13 @@ export class NativeH264CanvasDecoder {
       this.pendingAssembly.frameId !== frameId ||
       this.pendingAssembly.chunkCount !== chunkCount
     ) {
+      if (
+        this.pendingAssembly &&
+        this.pendingAssembly.receivedCount < this.pendingAssembly.chunkCount
+      ) {
+        this.rxIncompleteFramesInWindow += 1;
+        this.lastStats.droppedFrames += 1;
+      }
       this.pendingAssembly = {
         frameId,
         isKeyframe,
@@ -333,6 +463,7 @@ export class NativeH264CanvasDecoder {
         bitrateKbps,
         chunkCount,
         receivedCount: 0,
+        startedAt: now,
         chunks: new Array<Uint8Array | null>(chunkCount).fill(null),
       };
     }
@@ -395,6 +526,7 @@ export class NativeH264CanvasDecoder {
     }
 
     if (this.awaitingKeyframe && !frame.isKeyframe) {
+      this.rxKeyframeWaitsInWindow += 1;
       return;
     }
 
@@ -407,6 +539,7 @@ export class NativeH264CanvasDecoder {
     if (needConfigure) {
       if (!frame.isKeyframe) {
         this.awaitingKeyframe = true;
+        this.rxKeyframeWaitsInWindow += 1;
         return;
       }
       const codecStr = extractAvcCodecStringFromAnnexB(frame.payload);
@@ -419,7 +552,10 @@ export class NativeH264CanvasDecoder {
 
     // Не перегружаем очередь декодера при микролаговках UI
     if (this.decoder.decodeQueueSize > 4 && !frame.isKeyframe) {
+      const queueSize = this.decoder.decodeQueueSize;
       this.lastStats.droppedFrames += 1;
+      this.rxDroppedQueueInWindow += 1;
+      this.logDecoderQueueOverflow(queueSize);
       return;
     }
 
@@ -433,8 +569,11 @@ export class NativeH264CanvasDecoder {
       if (frame.isKeyframe) {
         this.awaitingKeyframe = false;
       }
-    } catch {
+    } catch (err) {
+      const queueSize = this.decoder?.decodeQueueSize ?? 0;
+      const reason = err instanceof Error ? err.message : String(err);
       this.awaitingKeyframe = true;
+      this.logDecoderDecodeError(reason, queueSize);
     }
   }
 
@@ -464,13 +603,20 @@ export class NativeH264CanvasDecoder {
           this.ctx2d?.drawImage(videoFrame, 0, 0, w, h);
           videoFrame.close();
           this.decodedFramesInWindow += 1;
+          this.rxDecodedInWindow += 1;
           if (!this.firstFrameFired) {
             this.firstFrameFired = true;
             this.onFirstFrame?.();
           }
         },
-        error: () => {
+        error: (err: DOMException) => {
+          const queueSize = this.decoder?.decodeQueueSize ?? 0;
+          const reason = err?.message || err?.name || String(err || "unknown");
           this.awaitingKeyframe = true;
+          blackBox.logWebRtcNet(
+            "ERROR",
+            `Native video VideoDecoder error (${this.peerLabel}): reason=${reason} decodeQueueSize=${queueSize}`
+          );
         },
       });
 
@@ -484,13 +630,22 @@ export class NativeH264CanvasDecoder {
       });
       this.configuredWidth = width;
       this.configuredHeight = height;
-    } catch {
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      blackBox.logWebRtcNet(
+        "ERROR",
+        `Native video VideoDecoder configure failed (${this.peerLabel}): reason=${reason} codec=${codec} res=${width}x${height}`
+      );
       this.decoder = null;
     }
   }
 
   public dispose(): void {
     this.disposed = true;
+    if (this.rxReportTicker) {
+      this.rxReportTicker.stop();
+      this.rxReportTicker = null;
+    }
     this.pendingAssembly = null;
     if (this.decoder) {
       try {

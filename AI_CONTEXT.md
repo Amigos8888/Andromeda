@@ -9,8 +9,8 @@
 | Параметр | Текущее значение |
 | --- | --- |
 | **Проект / Репозиторий** | **Andromeda** (`Amigos8888/Andromeda`, корень `d:\sparta\`) — бессерверный P2P-мессенджер (голос, нативный Rust-стрим игр 60 FPS, чат/файлы) |
-| **Актуальная версия** | **`2.0.2`**, `identifier`: **`app.sparta.messenger`** |
-| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v2.0.2-setup.exe`) |
+| **Актуальная версия** | **`2.0.3`**, `identifier`: **`app.sparta.messenger`** |
+| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v2.0.3-setup.exe`) |
 | **Каркас и Rust-ядро** | Tauri v2 **`2.13.0`** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) · Rust **`1.100.1`** (`edition = 2021`, `serde 1.0.229`, `serde_json 1.0.154`, `rustls 0.23.46` (`ring`), `reqwest 0.13.5`) |
 | **Нативные Windows API** | `windows 0.62` + `windows-core 0.62` (WGC, D3D11, DXGI Duplication, Media Foundation H.264 MFT, WASAPI Process Loopback) · `windows-sys 0.59.0` (Win32 UI/Shell/Clipboard/Hook) |
 | **Плагины Tauri** | `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1`, `tauri-plugin-process 2.4.0` |
@@ -113,7 +113,7 @@ d:\sparta\
 | Компонент | Зона экрана и инварианты |
 | --- | --- |
 | `TitleBar.tsx` | Верхняя полоса ПК (`data-tauri-drag-region`): логотип `Λ Andromeda` + кнопки `_`, `□`, `×` (в трей); без кнопок OTA |
-| `Sidebar.tsx` | Левая панель (`240px`): шапка (`v2.0.2`, релеи `N/6`), умный поиск `FriendSearchBox` + 3 вкладки (`Друзья` / `Входящие` / `Исходящие`), список друзей, нижний профиль + **единственная шестерёнка** настроек |
+| `Sidebar.tsx` | Левая панель (`240px`): шапка (`v2.0.3`, релеи `N/6`), умный поиск `FriendSearchBox` + 3 вкладки (`Друзья` / `Входящие` / `Исходящие`), список друзей, нижний профиль + **единственная шестерёнка** настроек |
 | `CallStage.tsx` | Центр: вне звонка — **неприкосновенный** заголовок `«Andromeda готова к звонкам»`, ID и быстрые звонки; в звонке — сетка до 6 карточек (`speaking-ring`, `P2P/TURN · RTT`, громкость `0–200%`) |
 | `ControlDock.tsx` | Нижний док: **отсутствует в DOM** при `activeRoomId === null`; порядок кнопок фиксирован: Микрофон (`PTT`) · Наушники · «Стрим экрана» · «Выйти» (без шестерёнки!) |
 | `ChatPanel.tsx` + `DesktopInputContextMenu.tsx` | Правая панель (`320px`, сворачиваемая) + единое глобальное portal-меню для всех `<input>`/`<textarea>` строго из 3 пунктов («Вставить», «Копировать», «Вырезать»), `Ctrl+V` скриншоты Win32 `CF_DIB`, оконный рендер, кликабельные URL |
@@ -239,23 +239,23 @@ d:\sparta\
 
 | Тег слоя | Источники | Фиксируемые события и инварианты |
 | --- | --- | --- |
-| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `clipboardService.ts` | Единоразовый фоновый снимок окружения при старте (версия `2.0.2`, Windows, CPU, RAM, GPU; WASAPI-устройства опрашиваются лениво при экспорте отчёта), лог миграции v1.x, `window.onerror`, `unhandledrejection`, паники Rust (`crash.log`), системные ошибки IPC и буфера обмена |
+| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `clipboardService.ts` | Единоразовый фоновый снимок окружения при старте (версия `2.0.3`, Windows, CPU, RAM, GPU; WASAPI-устройства опрашиваются лениво при экспорте отчёта), лог миграции v1.x, `window.onerror`, `unhandledrejection`, паники Rust (`crash.log`), системные ошибки IPC и буфера обмена |
 | **`[UPDATER]`** | `updater_watch.rs`, `updaterService.ts`, `settingsUiSlice.ts` | Старт/результат проверки обновлений, HTTP-статусы (вкл. лимиты `403`/`429`), скачивание, размер пакета, установка и ошибки записи |
 | **`[VOICE]`** | `audioEngine.ts`, `voiceAudioSlice.ts`, `callWebRtcSlice.ts`, `meshManager.ts` | Инициация/приём/отклонение/завершение/обрыв звонка, выбранный микрофон и вывод, статус RNNoise AI, горячее отключение/переключение гарнитуры (`devicechange`), 15с статистика голоса (RTT, джиттер, `packet_loss`) |
 | **`[NOSTR]`** | `nostrSignaling.ts` | Подключение к 6 релеям с задержкой `latencyMs`, обрывы сокетов, таймауты и попытки переподключения |
 | **`[FRIENDS]`** | `friendsPresenceSlice.ts`, `chatHistorySlice.ts` | Поиск по позывному (`Ник#цифры`), отправка/приём/подтверждение/отклонение заявок, офлайн-очередь, доставка ЛС (`p2p`/`nostr`/`queued` без текста сообщений!), `PRESENCE_MISMATCH` |
-| **`[RUST-CAPTURE]`** | `native_stream.rs`, `nativeStreamBridge.ts`, `screenStreamSlice.ts` | Метод захвата (`WGC_WINDOW` / `WGC_MONITOR` / `DXGI_DUPLICATION`), активный энкодер (`NVENC` / `AMF` / `QSV` / `Software`), разрешение, реальный FPS, битрейт и счётчик `dropped_frames` |
+| **`[RUST-CAPTURE]`** | `native_stream.rs`, `nativeStreamBridge.ts`, `screenStreamSlice.ts` | Метод захвата (`WGC_WINDOW`/`WGC_MONITOR`/`DXGI_DD`), фолбэки захвата/энкодера (`WARN` с причиной и FPS), изменения ABR (>15% и пороги; `WARN` при `<5000kbps`), дедуплицированные запросы IDR (<=1/5с), 5с срезы FPS/битрейта/`dropped_frames` |
 | **`[RUST-AUDIO]`** | `system_audio.rs`, `screenCapture.ts` | Привязка WASAPI Process Loopback (`process_loopback_include` по PID игры или `process_loopback_exclude_self` по PID Andromeda), явное подтверждение `self_pid_excluded=true` |
-| **`[WEBRTC-NET]`** | `meshManager.ts` | Тип ICE-маршрута (`host` / `srflx` / `relay` TURN) и 5-секундные срезы во время активного стрима: `rttMs`, `jitterMs`, `packet_loss`, `outboundKbps` |
+| **`[WEBRTC-NET]`** | `meshManager.ts`, `nativeStreamBridge.ts` | Тип ICE-маршрута, 5с срезы отправки (`rttMs`, `jitterMs`, `packet_loss`, `outboundKbps`), TX backpressure сбросы (`drop_delta`/`drop_keyframe_request_idr`), 5с срезы приёма `Native video rx` (`rx_fps`, `decoded`, `dropped_queue`, `incomplete_frames`, `keyframe_waits`), переполнение очереди `decodeQueueSize > 4` и ошибки `VideoDecoder` |
 
 ### 4.6. Конфигурация сборки и capabilities
 
 | Файл | Критические настройки |
 | --- | --- |
-| `tauri.conf.json` | Версия `2.0.2`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
+| `tauri.conf.json` | Версия `2.0.3`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
 | `capabilities/default.json` | `platforms: ["windows"]`, `windows: ["main","game-overlay","incoming-call"]`, права `core:window:*`, `core:tray:default`, `updater:default`, `process:default` |
 | `Cargo.toml` (`[profile.release]`) | `panic = "abort"`, `codegen-units = 1`, `lto = "thin"`, `opt-level = 3`, `strip = false` |
-| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v2.0.2-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
+| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v2.0.3-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
 
 ---
 
@@ -280,7 +280,7 @@ d:\sparta\
 4. **Идентификатор, OTA и TURN:** никогда не менять `identifier: "app.sparta.messenger"`, `pubkey`, URL `latest.json` и вшитые креденшелы Metered TURN (`turnEnabled: true`).
 5. **Звук:** `noiseSuppression: false` в `getUserMedia` всегда (работает только RNNoise AI); WASAPI Process Loopback всегда исключает PID `Andromeda`.
 6. **Безопасность Rust и секреты:** ноль `.unwrap()` / `.expect()` в `client/src-tauri/src/` (строгий `cargo clippy`); приватный `nsec` никогда не попадает в логи, отчёты, сетевые пакеты и не показывается в QR без подтверждения пользователя.
-7. **Релизные заметки:** в `.github/workflows/release.yml` писать простым человеческим русским языком без обратных кавычек, имён файлов и технического жаргона; строго 2 ассета (`Andromeda-vX.Y.Z-setup.exe` + `latest.json`).
+7. **Релизные заметки и `README.md`:** в `.github/workflows/release.yml` писать простым человеческим русским языком без обратных кавычек, имён файлов и технического жаргона; строго 2 ассета (`Andromeda-vX.Y.Z-setup.exe` + `latest.json`). `README.md` предназначен исключительно для конечных пользователей на живом русском языке без версий/технических терминов и запрещён к изменению при выпуске патчей и смене версий.
 
 ---
 
