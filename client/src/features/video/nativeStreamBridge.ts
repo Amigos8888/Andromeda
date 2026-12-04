@@ -55,10 +55,11 @@ const MAX_VIDEO_CHUNK_PAYLOAD = 15_360; // 15 KB per ordered WebRTC DataChannel 
 const AVCH_ASSEMBLY_TIMEOUT_MS = 1_500;
 const RX_TELEMETRY_INTERVAL_MS = 5_000;
 const DECODER_LOG_THROTTLE_MS = 5_000;
-const REMOTE_DECODE_QUEUE_LIMIT = 10;
-const LOCAL_PREVIEW_DECODE_QUEUE_LIMIT = 12;
-const LOCAL_PREVIEW_MAX_FPS = 30;
-const LOCAL_PREVIEW_DRAW_MIN_INTERVAL_MS = 33;
+const CRITICAL_DECODE_QUEUE_LIMIT = 12;
+const OUTPUT_DRAIN_QUEUE_THRESHOLD = 2;
+const LOCAL_PREVIEW_MAX_FPS = 15;
+const LOCAL_PREVIEW_FRAME_INTERVAL_MS = 66;
+const IDR_REQUEST_THROTTLE_MS = 1_000;
 
 function encoderIdToName(id: number): string {
   switch (id) {
@@ -231,8 +232,10 @@ export class NativeH264CanvasDecoder {
   private readonly peerId: string | null;
   private readonly peerLabel: string;
   private readonly isLocalPreview: boolean;
-  private readonly decodeQueueLimit: number;
+  private readonly onRequestKeyframe: (() => void) | null;
+  private lastLocalPreviewFeedAt = 0;
   private lastLocalPreviewDrawAt = 0;
+  private lastKeyframeRequestAt = 0;
 
   // Телеметрия приёма для UI (1-сек окно)
   private lastStats: NativeStreamRuntimeStats = {
@@ -268,7 +271,8 @@ export class NativeH264CanvasDecoder {
     initialHeight = 720,
     fps = 60,
     onFirstFrame?: () => void,
-    peerId?: string
+    peerId?: string,
+    onRequestKeyframe?: () => void
   ) {
     this.canvas = document.createElement("canvas");
     this.canvas.width = Math.max(2, initialWidth);
@@ -283,9 +287,9 @@ export class NativeH264CanvasDecoder {
       !normalizedPeerId || normalizedPeerId === "local-preview";
     this.peerId = this.isLocalPreview ? null : normalizedPeerId;
     this.peerLabel = this.peerId ?? "local-preview";
-    this.decodeQueueLimit = this.isLocalPreview
-      ? LOCAL_PREVIEW_DECODE_QUEUE_LIMIT
-      : REMOTE_DECODE_QUEUE_LIMIT;
+    this.onRequestKeyframe = this.isLocalPreview
+      ? null
+      : (onRequestKeyframe ?? null);
     const captureFps = this.isLocalPreview
       ? Math.min(fps, LOCAL_PREVIEW_MAX_FPS)
       : fps;
@@ -368,6 +372,9 @@ export class NativeH264CanvasDecoder {
   }
 
   private logDecoderQueueOverflow(queueSize: number): void {
+    if (this.isLocalPreview) {
+      return;
+    }
     const now = Date.now();
     if (now - this.lastQueueOverflowWarnAt < DECODER_LOG_THROTTLE_MS) {
       return;
@@ -375,8 +382,20 @@ export class NativeH264CanvasDecoder {
     this.lastQueueOverflowWarnAt = now;
     blackBox.logWebRtcNet(
       "WARN",
-      `Native video decoder queue overflow (${this.peerLabel}): reason=decode_queue_limit_exceeded decodeQueueSize=${queueSize} limit=${this.decodeQueueLimit}`
+      `Native video decoder queue overflow (${this.peerLabel}): reason=decode_queue_limit_exceeded action=reset_request_idr decodeQueueSize=${queueSize} limit=${CRITICAL_DECODE_QUEUE_LIMIT}`
     );
+  }
+
+  private requestKeyframeThrottled(): void {
+    if (this.isLocalPreview || !this.onRequestKeyframe) {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.lastKeyframeRequestAt < IDR_REQUEST_THROTTLE_MS) {
+      return;
+    }
+    this.lastKeyframeRequestAt = now;
+    this.onRequestKeyframe();
   }
 
   private logDecoderDecodeError(reason: string, queueSize: number): void {
@@ -548,7 +567,7 @@ export class NativeH264CanvasDecoder {
 
     const needConfigure =
       !this.decoder ||
-      this.decoder.state === "closed" ||
+      this.decoder.state !== "configured" ||
       this.configuredWidth !== frame.width ||
       this.configuredHeight !== frame.height;
 
@@ -566,13 +585,42 @@ export class NativeH264CanvasDecoder {
       return;
     }
 
-    // Не перегружаем очередь декодера при микролаговках UI (10 кадров для зрителя, 12 для local-preview)
-    if (this.decoder.decodeQueueSize > this.decodeQueueLimit && !frame.isKeyframe) {
+    // Разгрузка local-preview: ограничиваем подачу P-кадров до 15 FPS (1 кадр / 66 мс при непустой очереди),
+    // ключевые кадры декодируем всегда, без WARN-спама в BlackBox.
+    if (this.isLocalPreview && !frame.isKeyframe) {
+      const now = performance.now();
+      if (
+        this.decoder.decodeQueueSize > 0 &&
+        now - this.lastLocalPreviewFeedAt < LOCAL_PREVIEW_FRAME_INTERVAL_MS
+      ) {
+        return;
+      }
+    }
+
+    // Критическое аварийное переполнение очереди (> 12 кадров при реальном зависании декодера):
+    // сбрасываем VideoDecoder и запрашиваем свежий IDR-кадр (у local-preview — тихо, без WARN и без запроса IDR).
+    if (this.decoder.decodeQueueSize > CRITICAL_DECODE_QUEUE_LIMIT) {
       const queueSize = this.decoder.decodeQueueSize;
-      this.lastStats.droppedFrames += 1;
-      this.rxDroppedQueueInWindow += 1;
-      this.logDecoderQueueOverflow(queueSize);
-      return;
+      try {
+        this.decoder.reset();
+      } catch {
+        // Игнорируем ошибку сброса уже закрытого декодера
+      }
+      this.awaitingKeyframe = true;
+      if (!this.isLocalPreview) {
+        this.lastStats.droppedFrames += 1;
+        this.rxDroppedQueueInWindow += 1;
+        this.logDecoderQueueOverflow(queueSize);
+        this.requestKeyframeThrottled();
+      }
+      if (!frame.isKeyframe) {
+        return;
+      }
+      const codecStr = extractAvcCodecStringFromAnnexB(frame.payload);
+      this.reconfigureDecoder(codecStr, frame.width, frame.height);
+      if (!this.decoder || this.decoder.state !== "configured") {
+        return;
+      }
     }
 
     try {
@@ -582,6 +630,9 @@ export class NativeH264CanvasDecoder {
         data: frame.payload,
       });
       this.decoder.decode(chunk);
+      if (this.isLocalPreview) {
+        this.lastLocalPreviewFeedAt = performance.now();
+      }
       if (frame.isKeyframe) {
         this.awaitingKeyframe = false;
       }
@@ -605,17 +656,31 @@ export class NativeH264CanvasDecoder {
 
     try {
       this.lastLocalPreviewDrawAt = 0;
+      this.lastLocalPreviewFeedAt = 0;
       this.decoder = new VideoDecoder({
         output: (videoFrame: VideoFrame) => {
           if (this.disposed) {
             videoFrame.close();
             return;
           }
+          // Дренирование устаревших кадров: если в очереди декодера уже ждут более свежие кадры
+          // (decodeQueueSize >= 2), пропускаем drawImage и сразу закрываем VideoFrame,
+          // чтобы мгновенно догнать реальное время без decoder.reset() и без ожидания IDR.
+          const pendingQueue = this.decoder?.decodeQueueSize ?? 0;
+          if (
+            this.firstFrameFired &&
+            pendingQueue >= OUTPUT_DRAIN_QUEUE_THRESHOLD
+          ) {
+            videoFrame.close();
+            this.decodedFramesInWindow += 1;
+            this.rxDecodedInWindow += 1;
+            return;
+          }
           const now = this.isLocalPreview ? performance.now() : 0;
           const shouldDraw =
             !this.isLocalPreview ||
             !this.firstFrameFired ||
-            now - this.lastLocalPreviewDrawAt >= LOCAL_PREVIEW_DRAW_MIN_INTERVAL_MS;
+            now - this.lastLocalPreviewDrawAt >= LOCAL_PREVIEW_FRAME_INTERVAL_MS;
           if (shouldDraw) {
             const w = videoFrame.displayWidth || width;
             const h = videoFrame.displayHeight || height;

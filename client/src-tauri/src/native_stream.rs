@@ -124,7 +124,6 @@ mod win_stream {
     const MAX_RELAY_BITRATE_KBPS: u32 = 8_000;
     const WGC_MONITOR_POOL_BUFFERS: i32 = 3;
     const WGC_WINDOW_POOL_BUFFERS: i32 = 2;
-    const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(33);
     const WGC_DEGRADE_WINDOW: Duration = Duration::from_secs(3);
     const WGC_DEGRADE_HOLD_DURATION: Duration = Duration::from_secs(3);
     const WGC_DEGRADE_THRESHOLD_FPS: f64 = 15.0;
@@ -1780,9 +1779,10 @@ mod win_stream {
         let mut window_frames = 0u32;
         let mut last_fps_x10 = (config.fps * 10) as u16;
         let mut last_stats_at = Instant::now();
-        let mut last_encoded_at = Instant::now();
         let stream_started = control.started_at;
-        let mut next_tick = Instant::now();
+        let initial_fps = control.target_fps.load(Ordering::Acquire).clamp(15, 60);
+        let mut next_deadline =
+            Instant::now() + Duration::from_nanos(1_000_000_000 / (initial_fps as u64));
 
         // Мониторинг реального FPS свежих кадров WGC_MONITOR для runtime-фолбэка на DXGI_DD
         let wgc_started_at = Instant::now();
@@ -1793,14 +1793,7 @@ mod win_stream {
 
         while !control.stop_flag.load(Ordering::Acquire) {
             let active_fps = control.target_fps.load(Ordering::Acquire).clamp(15, 60);
-            let frame_interval = Duration::from_micros(1_000_000 / (active_fps as u64));
-
-            let now = Instant::now();
-            if now < next_tick {
-                std::thread::sleep(next_tick - now);
-            }
-            let tick_started_at = Instant::now();
-            next_tick = tick_started_at + frame_interval;
+            let frame_interval = Duration::from_nanos(1_000_000_000 / (active_fps as u64));
 
             let target_br = control.target_bitrate_kbps.load(Ordering::Acquire);
             encoder.set_bitrate_kbps(target_br);
@@ -1836,6 +1829,7 @@ mod win_stream {
                             );
                         }
                         std::thread::sleep(Duration::from_millis(80));
+                        next_deadline = Instant::now() + frame_interval;
                         continue;
                     }
                 }
@@ -1921,19 +1915,10 @@ mod win_stream {
                     }
                 }
                 AcquireOutcome::NoNewFrame => {
-                    // Heartbeat для WGC и DXGI_DD (DXGI_ERROR_WAIT_TIMEOUT):
-                    // дублируем кэшированный nv12_buf каждые 33 мс (~30 FPS при active_fps >= 30,
-                    // иначе frame_interval) или по запросу keyframe без инкремента dropped_frames,
-                    // чтобы на паузах и статике поток не проседал ниже 30 FPS.
-                    let heartbeat_interval = if active_fps >= 30 {
-                        HEARTBEAT_INTERVAL
-                    } else {
-                        frame_interval
-                    };
-                    if !nv12_buf.is_empty()
-                        && (control.force_keyframe.load(Ordering::Acquire)
-                            || last_encoded_at.elapsed() >= heartbeat_interval)
-                    {
+                    // На статичном экране (WGC и DXGI_DD / DXGI_ERROR_WAIT_TIMEOUT) дублируем
+                    // кэшированный nv12_buf строго на каждом шаге frame_interval без инкремента
+                    // dropped_frames, чтобы поток стабильно держал 59.0–60.0 FPS даже в покое.
+                    if !nv12_buf.is_empty() {
                         should_encode_nv12 = true;
                     }
                 }
@@ -1965,7 +1950,6 @@ mod win_stream {
 
                 match encoder.encode_frame(&nv12_buf, ts_100ns, force_kf) {
                     Ok(pkts) => {
-                        last_encoded_at = tick_started_at;
                         for (bytes, is_kf) in pkts {
                             frame_id = frame_id.wrapping_add(1);
                             window_frames += 1;
@@ -2134,6 +2118,23 @@ mod win_stream {
                 );
                 window_frames = 0;
                 last_stats_at = Instant::now();
+            }
+
+            if control.stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+
+            // Абсолютный таймер дедлайна: вычитаем время захвата и кодирования NVENC,
+            // чтобы удерживать ровные 59.0–60.0 FPS без накопления дрейфа
+            let sleep_dur = next_deadline.saturating_duration_since(Instant::now());
+            if !sleep_dur.is_zero() {
+                std::thread::sleep(sleep_dur);
+            }
+            let after_sleep = Instant::now();
+            if after_sleep > next_deadline + frame_interval.saturating_mul(2) {
+                next_deadline = after_sleep + frame_interval;
+            } else {
+                next_deadline += frame_interval;
             }
         }
 

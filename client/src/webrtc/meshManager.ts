@@ -1889,6 +1889,13 @@ export class WebRtcMeshManager {
     };
 
     dc.onmessage = (event: MessageEvent) => {
+      if (typeof event.data === "string") {
+        if (event.data === "ANDR_IDR" && this.localScreenStream) {
+          peer.awaitingNativeKeyframe = true;
+          requestNativeStreamKeyframe();
+        }
+        return;
+      }
       if (!(event.data instanceof ArrayBuffer)) return;
       if (!peer.remoteNativeDecoder) {
         const decoder = new NativeH264CanvasDecoder(
@@ -1905,7 +1912,16 @@ export class WebRtcMeshManager {
               hasAudio: Boolean(peer.remoteScreenAudioStreamId),
             });
           },
-          peer.peerId
+          peer.peerId,
+          () => {
+            if (dc.readyState === "open") {
+              try {
+                dc.send("ANDR_IDR");
+              } catch {
+                // Канал закрыт
+              }
+            }
+          }
         );
         peer.remoteNativeDecoder = decoder;
         peer.remoteScreenStream = decoder.getStream();
