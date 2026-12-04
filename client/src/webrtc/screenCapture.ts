@@ -159,12 +159,11 @@ export function resolveStreamPresetTier(
 }
 
 /**
- * Оптимизированная сетка битрейтов для нативного Rust-движка под стабильную работу
- * на каналах ~15–20 Мбит/с отдачи без рассыпания картинки:
+ * Сетка битрейтов для нативного Rust-движка (H.264 High + плавный ABR вниз на слабых каналах):
  * - 720p @ 60 FPS: 4..8 Mbps (30 FPS: 2..5 Mbps)
- * - 1080p @ 60 FPS: 6..15 Mbps (30 FPS: 4..10 Mbps)
- * - 2K @ 60 FPS: 8..20 Mbps (30 FPS: 5..12 Mbps)
- * - 4K @ 60 FPS: 10..20 Mbps (30 FPS: 7..15 Mbps)
+ * - 1080p / FullHD+ @ 60 FPS: 6..25 Mbps (30 FPS: 4..12 Mbps)
+ * - 2K @ 60 FPS: 8..25 Mbps (30 FPS: 5..15 Mbps)
+ * - 4K @ 60 FPS: 10..25 Mbps (30 FPS: 7..18 Mbps)
  */
 export function getDynamicStreamBitrates(
   resolution: StreamResolution,
@@ -179,18 +178,18 @@ export function getDynamicStreamBitrates(
   }
   if (tier === "2k") {
     return fps === 30
-      ? { minBitrate: 5_000_000, startBitrate: 8_000_000, maxBitrate: 12_000_000 }
-      : { minBitrate: 8_000_000, startBitrate: 14_000_000, maxBitrate: 20_000_000 };
+      ? { minBitrate: 5_000_000, startBitrate: 10_000_000, maxBitrate: 15_000_000 }
+      : { minBitrate: 8_000_000, startBitrate: 18_000_000, maxBitrate: 25_000_000 };
   }
   if (tier === "4k") {
     return fps === 30
-      ? { minBitrate: 7_000_000, startBitrate: 10_000_000, maxBitrate: 15_000_000 }
-      : { minBitrate: 10_000_000, startBitrate: 16_000_000, maxBitrate: 20_000_000 };
+      ? { minBitrate: 7_000_000, startBitrate: 12_000_000, maxBitrate: 18_000_000 }
+      : { minBitrate: 10_000_000, startBitrate: 20_000_000, maxBitrate: 25_000_000 };
   }
-  // 1080p / Native FHD
+  // 1080p / Native FHD+
   return fps === 30
-    ? { minBitrate: 4_000_000, startBitrate: 6_000_000, maxBitrate: 10_000_000 }
-    : { minBitrate: 6_000_000, startBitrate: 12_000_000, maxBitrate: 15_000_000 };
+    ? { minBitrate: 4_000_000, startBitrate: 8_000_000, maxBitrate: 12_000_000 }
+    : { minBitrate: 6_000_000, startBitrate: 16_000_000, maxBitrate: 25_000_000 };
 }
 
 export function getTargetBitrateMbps(
@@ -225,7 +224,7 @@ export function getResolutionOptions(
     {
       id: "1080p",
       label: "Full HD (1080p)",
-      sub: can1080 ? "Оптимально для 60 FPS (до 15 Мбит/с)" : UNSUPPORTED_MONITOR_HINT,
+      sub: can1080 ? "Высокая чёткость 60 FPS (до 25 Мбит/с)" : UNSUPPORTED_MONITOR_HINT,
       supported: can1080,
       disabledReason: can1080 ? undefined : UNSUPPORTED_MONITOR_HINT,
       defaultBitrateMbps: getTargetBitrateMbps("1080p", fps),
@@ -233,7 +232,7 @@ export function getResolutionOptions(
     {
       id: "2k",
       label: "2K (1440p)",
-      sub: can2k ? "QHD высокая чёткость (до 20 Мбит/с)" : UNSUPPORTED_MONITOR_HINT,
+      sub: can2k ? "QHD высокая чёткость (до 25 Мбит/с)" : UNSUPPORTED_MONITOR_HINT,
       supported: can2k,
       disabledReason: can2k ? undefined : UNSUPPORTED_MONITOR_HINT,
       defaultBitrateMbps: getTargetBitrateMbps("2k", fps),
@@ -323,7 +322,7 @@ export function sanitizeStreamConfig(
     typeof raw.bitrateMbps === "number" && Number.isFinite(raw.bitrateMbps)
       ? Math.max(
           minAllowedMbps,
-          Math.min(20, Math.round(raw.bitrateMbps * 10) / 10)
+          Math.min(25, Math.round(raw.bitrateMbps * 10) / 10)
         )
       : defaultMbps;
 

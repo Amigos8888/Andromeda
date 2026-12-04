@@ -70,14 +70,26 @@ mod win_stream {
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::SizeInt32;
-    use windows::Win32::Foundation::{HMODULE, HWND, POINT, VARIANT_BOOL};
+    use windows::Win32::Foundation::{HMODULE, HWND, POINT, RECT, TRUE, VARIANT_BOOL};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
+        ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
+        ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
+        D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255,
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+        D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
     };
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
         IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
@@ -87,22 +99,26 @@ mod win_stream {
         MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTOPRIMARY,
     };
     use windows::Win32::Media::MediaFoundation::{
-        eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main, ICodecAPI, IMFActivate,
-        IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
-        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup, MFTEnumEx,
-        CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMaxBitRate,
-        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-        CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVGOPSize,
-        CODECAPI_AVEncVideoForceKeyFrame, METransformHaveOutput, METransformNeedInput,
-        MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_NV12,
-        MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
-        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
-        MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-        MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+        eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
+        ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+        IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFNominalRange_0_255,
+        MFShutdown, MFStartup, MFTEnumEx, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+        MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonLowLatency,
+        CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+        CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode,
+        CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
+        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+        METransformHaveOutput, METransformNeedInput, MFMediaType_Video,
+        MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_NV12, MFSTARTUP_NOSOCKET,
+        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
         MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
         MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-        MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+        MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+        MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
     };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
@@ -120,8 +136,9 @@ mod win_stream {
     const PACKET_VERSION: u8 = 1;
     const PACKET_HEADER_LEN: usize = 32;
     const MIN_BITRATE_KBPS: u32 = 2_000;
-    const MAX_P2P_BITRATE_KBPS: u32 = 20_000;
+    const MAX_P2P_BITRATE_KBPS: u32 = 25_000;
     const MAX_RELAY_BITRATE_KBPS: u32 = 8_000;
+    const NVENC_QUALITY_LEVEL: u32 = 90;
     const WGC_MONITOR_POOL_BUFFERS: i32 = 3;
     const WGC_WINDOW_POOL_BUFFERS: i32 = 2;
     const WGC_DEGRADE_WINDOW: Duration = Duration::from_secs(3);
@@ -132,8 +149,9 @@ mod win_stream {
     const ABR_RTT_EMA_ALPHA: f64 = 0.30;
     const ABR_RTT_CONGESTED_MS: f64 = 180.0;
     const ABR_RTT_HEALTHY_MS: f64 = 85.0;
-    const ABR_BUFFERED_CONGESTED_BYTES: u64 = 1_200_000;
-    const ABR_BUFFERED_HEALTHY_BYTES: u64 = 256_000;
+    const ABR_BUFFERED_CONGESTED_BYTES: u64 = 1_800_000;
+    const ABR_BUFFERED_HEALTHY_BYTES: u64 = 384_000;
+    const HIGH_PRECISION_SPIN_THRESHOLD: Duration = Duration::from_micros(1_500);
     const KEYFRAME_LOG_THROTTLE_MS: u32 = 5_000;
     const NEVER_LOGGED_MS: u32 = u32::MAX;
 
@@ -496,8 +514,9 @@ mod win_stream {
                 Self::Dxgi { duplication } => {
                     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut resource = None;
+                    // Минимальный таймаут 1 мс исключает джиттер шага отправки 16.67 мс между статикой и движением
                     let hr = unsafe {
-                        duplication.AcquireNextFrame(12, &mut frame_info, &mut resource)
+                        duplication.AcquireNextFrame(1, &mut frame_info, &mut resource)
                     };
                     match hr {
                         Ok(()) => {
@@ -545,31 +564,39 @@ mod win_stream {
     fn create_d3d11_device_for_adapter(
         adapter: Option<&IDXGIAdapter>,
     ) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-        let mut device_opt: Option<ID3D11Device> = None;
-        let mut ctx_opt: Option<ID3D11DeviceContext> = None;
         let driver_type = if adapter.is_some() {
             D3D_DRIVER_TYPE_UNKNOWN
         } else {
             D3D_DRIVER_TYPE_HARDWARE
         };
-        unsafe {
-            D3D11CreateDevice(
-                adapter,
-                driver_type,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device_opt),
-                None,
-                Some(&mut ctx_opt),
-            )
-            .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
+        let flag_candidates = [
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        ];
+        let mut last_err = "D3D11CreateDevice failed".to_string();
+        for flags in flag_candidates {
+            let mut device_opt: Option<ID3D11Device> = None;
+            let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+            let hr = unsafe {
+                D3D11CreateDevice(
+                    adapter,
+                    driver_type,
+                    HMODULE::default(),
+                    flags,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device_opt),
+                    None,
+                    Some(&mut ctx_opt),
+                )
+            };
+            match (hr, device_opt, ctx_opt) {
+                (Ok(()), Some(dev), Some(ctx)) => return Ok((dev, ctx)),
+                (Err(e), _, _) => last_err = format!("D3D11CreateDevice failed: {e}"),
+                _ => last_err = "D3D11 device/context returned null".to_string(),
+            }
         }
-        match (device_opt, ctx_opt) {
-            (Some(dev), Some(ctx)) => Ok((dev, ctx)),
-            _ => Err("D3D11 device/context returned null".to_string()),
-        }
+        Err(last_err)
     }
 
     fn resolve_target_hmonitor(config: &NativeStreamConfig) -> HMONITOR {
@@ -923,6 +950,8 @@ mod win_stream {
                             .map_err(|e| format!("MF_TRANSFORM_ASYNC_UNLOCK failed: {e}"))?;
                     }
                 }
+                // Включаем режим минимальной задержки драйвера на уровне MFT до согласования медиатипов
+                let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
             }
 
             let event_gen = if is_async {
@@ -936,7 +965,7 @@ mod win_stream {
 
             let codec_api = mft.cast::<ICodecAPI>().ok();
 
-            // 1. Выходной формат: H.264 Main Profile, Progressive
+            // 1. Выходной формат: H.264 High Profile (CABAC + 8x8 transform, GTX 1060+), BT.709 Full Range (0–255)
             let out_type: IMFMediaType = unsafe { MFCreateMediaType() }
                 .map_err(|e| format!("MFCreateMediaType(out) failed: {e}"))?;
             unsafe {
@@ -961,12 +990,25 @@ mod win_stream {
                 out_type
                     .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
                     .map_err(|e| format!("out PAR: {e}"))?;
-                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
-                mft.SetOutputType(0, &out_type, 0)
-                    .map_err(|e| format!("SetOutputType(H264) failed: {e}"))?;
+                let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                let _ =
+                    out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+                let _ =
+                    out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32);
+
+                if let Err(high_err) = mft.SetOutputType(0, &out_type, 0) {
+                    // Безопасный фолбэк на Main Profile для старых/нестандартных MFT
+                    let _ =
+                        out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
+                    mft.SetOutputType(0, &out_type, 0).map_err(|main_err| {
+                        format!("SetOutputType(H264 High/Main) failed: {high_err} / {main_err}")
+                    })?;
+                }
             }
 
-            // 2. Входной формат: NV12
+            // 2. Входной формат: NV12 BT.709 Full Range (0–255)
             let in_type: IMFMediaType = unsafe { MFCreateMediaType() }
                 .map_err(|e| format!("MFCreateMediaType(in) failed: {e}"))?;
             unsafe {
@@ -988,11 +1030,40 @@ mod win_stream {
                 in_type
                     .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
                     .map_err(|e| format!("in PAR: {e}"))?;
-                mft.SetInputType(0, &in_type, 0)
-                    .map_err(|e| format!("SetInputType(NV12) failed: {e}"))?;
+                let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                let _ = in_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+                let _ =
+                    in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32);
+
+                if mft.SetInputType(0, &in_type, 0).is_err() {
+                    // Фолбэк без опциональных цветовых атрибутов для строгих MFT
+                    let plain_in: IMFMediaType = MFCreateMediaType()
+                        .map_err(|e| format!("MFCreateMediaType(in fallback) failed: {e}"))?;
+                    plain_in
+                        .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                        .map_err(|e| format!("in fallback major type: {e}"))?;
+                    plain_in
+                        .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+                        .map_err(|e| format!("in fallback subtype NV12: {e}"))?;
+                    plain_in
+                        .SetUINT32(&MF_MT_INTERLACE_MODE, 2)
+                        .map_err(|e| format!("in fallback interlace: {e}"))?;
+                    plain_in
+                        .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
+                        .map_err(|e| format!("in fallback frame size: {e}"))?;
+                    plain_in
+                        .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+                        .map_err(|e| format!("in fallback frame rate: {e}"))?;
+                    plain_in
+                        .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
+                        .map_err(|e| format!("in fallback PAR: {e}"))?;
+                    mft.SetInputType(0, &plain_in, 0)
+                        .map_err(|e| format!("SetInputType(NV12) failed: {e}"))?;
+                }
             }
 
-            // 3. Низколатентные параметры ICodecAPI (CBR + LowLatency + GOP = 2 сек)
+            // 3. Параметры ICodecAPI: CBR + Quality 90 + LowLatency + GOP=120 (2с при 60 FPS) + CABAC + 0 B-кадров
             if let Some(ref api) = codec_api {
                 unsafe {
                     let rc_mode = make_variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32);
@@ -1004,11 +1075,25 @@ mod win_stream {
                     let max_br = make_variant_u32(bitrate_kbps.saturating_mul(1200));
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br);
 
+                    let quality = make_variant_u32(NVENC_QUALITY_LEVEL);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &quality);
+
                     let low_lat = make_variant_bool(true);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonLowLatency, &low_lat);
 
-                    let gop = make_variant_u32(fps.saturating_mul(2).max(30));
+                    let low_lat_mode = make_variant_bool(true);
+                    let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat_mode);
+
+                    let gop_frames = if fps >= 60 {
+                        120
+                    } else {
+                        fps.saturating_mul(2).max(30)
+                    };
+                    let gop = make_variant_u32(gop_frames);
                     let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop);
+
+                    let b_frames = make_variant_u32(0);
+                    let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &b_frames);
 
                     let cabac = make_variant_bool(true);
                     let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &cabac);
@@ -1339,7 +1424,345 @@ mod win_stream {
         out
     }
 
-    /// Быстрая конвертация BGRA -> NV12 с масштабированием (BT.709 целочисленная математика).
+    /// Аппаратный конвертер и масштабировщик BGRA -> NV12 на базе D3D11 VideoProcessor
+    /// с явным стандартом BT.709 и полным диапазоном яркости Full Range (0–255).
+    struct GpuNv12Converter {
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        video_ctx: ID3D11VideoContext,
+        processor: ID3D11VideoProcessor,
+        gpu_bgra_in: ID3D11Texture2D,
+        input_view: ID3D11VideoProcessorInputView,
+        gpu_nv12_out: ID3D11Texture2D,
+        output_view: ID3D11VideoProcessorOutputView,
+        nv12_staging: ID3D11Texture2D,
+    }
+
+    impl GpuNv12Converter {
+        fn new(
+            d3d_device: &ID3D11Device,
+            d3d_ctx: &ID3D11DeviceContext,
+            src_size: (u32, u32),
+            dst_size: (u32, u32),
+            fps: u32,
+        ) -> Result<Self, String> {
+            let (src_w, src_h) = src_size;
+            let (dst_w, dst_h) = dst_size;
+            if src_w == 0 || src_h == 0 || dst_w < 2 || dst_h < 2 {
+                return Err("Invalid dimensions for D3D11 VideoProcessor".to_string());
+            }
+
+            let video_device: ID3D11VideoDevice = d3d_device
+                .cast()
+                .map_err(|e| format!("ID3D11VideoDevice unavailable: {e}"))?;
+            let video_ctx: ID3D11VideoContext = d3d_ctx
+                .cast()
+                .map_err(|e| format!("ID3D11VideoContext unavailable: {e}"))?;
+
+            let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL {
+                    Numerator: fps.max(1),
+                    Denominator: 1,
+                },
+                InputWidth: src_w,
+                InputHeight: src_h,
+                OutputFrameRate: DXGI_RATIONAL {
+                    Numerator: fps.max(1),
+                    Denominator: 1,
+                },
+                OutputWidth: dst_w,
+                OutputHeight: dst_h,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            };
+
+            let vp_enum = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc) }
+                .map_err(|e| format!("CreateVideoProcessorEnumerator failed: {e}"))?;
+            let processor = unsafe { video_device.CreateVideoProcessor(&vp_enum, 0) }
+                .map_err(|e| format!("CreateVideoProcessor failed: {e}"))?;
+
+            // Явно задаём BT.709 (YCbCr_Matrix=1) + Full Range 0–255 (RGB_Range=0, Nominal_Range=2)
+            let bt709_full_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1u32 << 2)
+                    | ((D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255.0 as u32) << 4),
+            };
+            let src_rect = RECT {
+                left: 0,
+                top: 0,
+                right: src_w as i32,
+                bottom: src_h as i32,
+            };
+            let dst_rect = RECT {
+                left: 0,
+                top: 0,
+                right: dst_w as i32,
+                bottom: dst_h as i32,
+            };
+
+            unsafe {
+                video_ctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+                video_ctx.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
+                video_ctx.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
+                video_ctx.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
+                video_ctx.VideoProcessorSetStreamColorSpace(&processor, 0, &bt709_full_cs);
+                video_ctx.VideoProcessorSetOutputColorSpace(&processor, &bt709_full_cs);
+            }
+
+            // Для D3D11.1+ дополнительно задаём точные DXGI_COLOR_SPACE_TYPE (BT.709 Full Range)
+            if let Ok(video_ctx1) = d3d_ctx.cast::<ID3D11VideoContext1>() {
+                unsafe {
+                    video_ctx1.VideoProcessorSetStreamColorSpace1(
+                        &processor,
+                        0,
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    );
+                    video_ctx1.VideoProcessorSetOutputColorSpace1(
+                        &processor,
+                        DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+                    );
+                }
+            }
+
+            let in_desc = D3D11_TEXTURE2D_DESC {
+                Width: src_w,
+                Height: src_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut in_tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe { d3d_device.CreateTexture2D(&in_desc, None, Some(&mut in_tex_opt)) }
+                .map_err(|e| format!("VP input BGRA texture failed: {e}"))?;
+            let gpu_bgra_in =
+                in_tex_opt.ok_or_else(|| "VP input BGRA texture returned null".to_string())?;
+            let in_res: ID3D11Resource = gpu_bgra_in
+                .cast()
+                .map_err(|e| format!("VP input ID3D11Resource cast failed: {e}"))?;
+            let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+            let mut in_view_opt: Option<ID3D11VideoProcessorInputView> = None;
+            unsafe {
+                video_device.CreateVideoProcessorInputView(
+                    &in_res,
+                    &vp_enum,
+                    &in_view_desc,
+                    Some(&mut in_view_opt),
+                )
+            }
+            .map_err(|e| format!("CreateVideoProcessorInputView failed: {e}"))?;
+            let input_view =
+                in_view_opt.ok_or_else(|| "VP input view returned null".to_string())?;
+
+            let out_desc = D3D11_TEXTURE2D_DESC {
+                Width: dst_w,
+                Height: dst_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut out_tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe { d3d_device.CreateTexture2D(&out_desc, None, Some(&mut out_tex_opt)) }
+                .map_err(|e| format!("VP output NV12 texture failed: {e}"))?;
+            let gpu_nv12_out =
+                out_tex_opt.ok_or_else(|| "VP output NV12 texture returned null".to_string())?;
+            let out_res: ID3D11Resource = gpu_nv12_out
+                .cast()
+                .map_err(|e| format!("VP output ID3D11Resource cast failed: {e}"))?;
+            let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut out_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+            unsafe {
+                video_device.CreateVideoProcessorOutputView(
+                    &out_res,
+                    &vp_enum,
+                    &out_view_desc,
+                    Some(&mut out_view_opt),
+                )
+            }
+            .map_err(|e| format!("CreateVideoProcessorOutputView failed: {e}"))?;
+            let output_view =
+                out_view_opt.ok_or_else(|| "VP output view returned null".to_string())?;
+
+            let st_desc = D3D11_TEXTURE2D_DESC {
+                Width: dst_w,
+                Height: dst_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut st_tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe { d3d_device.CreateTexture2D(&st_desc, None, Some(&mut st_tex_opt)) }
+                .map_err(|e| format!("VP NV12 staging texture failed: {e}"))?;
+            let nv12_staging =
+                st_tex_opt.ok_or_else(|| "VP NV12 staging texture returned null".to_string())?;
+
+            Ok(Self {
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                video_ctx,
+                processor,
+                gpu_bgra_in,
+                input_view,
+                gpu_nv12_out,
+                output_view,
+                nv12_staging,
+            })
+        }
+
+        fn matches(&self, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
+            self.src_w == src_w
+                && self.src_h == src_h
+                && self.dst_w == dst_w
+                && self.dst_h == dst_h
+        }
+
+        fn copy_source_texture(&self, d3d_ctx: &ID3D11DeviceContext, src_gpu_tex: &ID3D11Texture2D) {
+            unsafe {
+                d3d_ctx.CopyResource(&self.gpu_bgra_in, src_gpu_tex);
+            }
+        }
+
+        fn process_to_nv12(
+            &self,
+            d3d_ctx: &ID3D11DeviceContext,
+            nv12_out: &mut Vec<u8>,
+        ) -> Result<(), String> {
+            let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: TRUE,
+                OutputIndex: 0,
+                InputFrameOrField: 0,
+                PastFrames: 0,
+                FutureFrames: 0,
+                ppPastSurfaces: ptr::null_mut(),
+                pInputSurface: ManuallyDrop::new(Some(self.input_view.clone())),
+                ppFutureSurfaces: ptr::null_mut(),
+                ppPastSurfacesRight: ptr::null_mut(),
+                pInputSurfaceRight: ManuallyDrop::new(None),
+                ppFutureSurfacesRight: ptr::null_mut(),
+            }];
+
+            let blt_res = unsafe {
+                self.video_ctx
+                    .VideoProcessorBlt(&self.processor, &self.output_view, 0, &streams)
+            };
+            // Освобождаем COM-ссылку входного view, чтобы исключить утечку на каждом кадре
+            let _ = unsafe { ManuallyDrop::take(&mut streams[0].pInputSurface) };
+            let _ = unsafe { ManuallyDrop::take(&mut streams[0].pInputSurfaceRight) };
+            blt_res.map_err(|e| format!("VideoProcessorBlt failed: {e}"))?;
+
+            unsafe {
+                d3d_ctx.CopyResource(&self.nv12_staging, &self.gpu_nv12_out);
+            }
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                d3d_ctx.Map(&self.nv12_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            }
+            .map_err(|e| format!("NV12 staging Map failed: {e}"))?;
+
+            if mapped.pData.is_null() {
+                unsafe { d3d_ctx.Unmap(&self.nv12_staging, 0) };
+                return Err("NV12 staging Map returned null pointer".to_string());
+            }
+
+            let dst_w = self.dst_w as usize;
+            let dst_h = self.dst_h as usize;
+            let pitch = mapped.RowPitch as usize;
+            if pitch < dst_w {
+                unsafe { d3d_ctx.Unmap(&self.nv12_staging, 0) };
+                return Err(format!("NV12 staging RowPitch ({pitch}) < width ({dst_w})"));
+            }
+
+            let uv_rows = dst_h / 2;
+            let total_rows = dst_h + uv_rows;
+            let total_mapped_bytes = pitch * total_rows;
+            let src_bytes = unsafe {
+                std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped_bytes)
+            };
+
+            let y_size = dst_w * dst_h;
+            let uv_size = dst_w * uv_rows;
+            nv12_out.resize(y_size + uv_size, 128);
+            let (y_plane, uv_plane) = nv12_out.split_at_mut(y_size);
+
+            for row in 0..dst_h {
+                let src_start = row * pitch;
+                let dst_start = row * dst_w;
+                y_plane[dst_start..dst_start + dst_w]
+                    .copy_from_slice(&src_bytes[src_start..src_start + dst_w]);
+            }
+            for uv_row in 0..uv_rows {
+                let src_start = (dst_h + uv_row) * pitch;
+                let dst_start = uv_row * dst_w;
+                uv_plane[dst_start..dst_start + dst_w]
+                    .copy_from_slice(&src_bytes[src_start..src_start + dst_w]);
+            }
+
+            unsafe { d3d_ctx.Unmap(&self.nv12_staging, 0) };
+            Ok(())
+        }
+    }
+
+    /// Высокоточное ожидание дедлайна (грубый sleep + точное доведение <= 1.5 мс)
+    /// для удержания равномерного шага 16.67 мс (60 FPS) без слипания кадров.
+    fn sleep_until_precise(deadline: Instant, stop_flag: &AtomicBool) {
+        while !stop_flag.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining > HIGH_PRECISION_SPIN_THRESHOLD {
+                std::thread::sleep(remaining.saturating_sub(HIGH_PRECISION_SPIN_THRESHOLD));
+            } else if remaining > Duration::from_micros(300) {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    /// Резервная CPU-конвертация BGRA -> NV12 с масштабированием (BT.709 Full Range 0–255).
     fn convert_bgra_to_nv12_scaled(
         src: &[u8],
         src_w: usize,
@@ -1369,6 +1792,8 @@ mod win_stream {
 
             let write_uv = (dy & 1) == 0;
             let uv_row_start = (dy / 2) * dst_w;
+            let sy_next = ((((dy + 1).min(dst_h - 1) as u64) * y_step) >> 16) as usize;
+            let row_offset_next = sy_next.min(src_h - 1) * src_pitch;
 
             for (dx, y_slot) in y_row.iter_mut().enumerate().take(dst_w) {
                 let sx = (((dx as u64) * x_step) >> 16) as usize;
@@ -1381,14 +1806,43 @@ mod win_stream {
                 let g = src[px + 1] as i32;
                 let r = src[px + 2] as i32;
 
-                // BT.709 limited-range Y = ((47*R + 157*G + 16*B + 128) >> 8) + 16
-                let y = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+                // BT.709 Full Range (0–255): Y = 0.2126*R + 0.7152*G + 0.0722*B
+                let y = ((54 * r + 183 * g + 19 * b + 128) >> 8).clamp(0, 255) as u8;
                 *y_slot = y;
 
                 if write_uv && (dx & 1) == 0 {
-                    // BT.709 limited-range U/V
-                    let u = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
-                    let v = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+                    // Усреднение 2x2 блока для чёткой цветности на мелком тексте
+                    let sx_right = ((((dx + 1).min(dst_w - 1) as u64) * x_step) >> 16) as usize;
+                    let sx_r_clamped = sx_right.min(src_w - 1);
+                    let px_tr = row_offset + sx_r_clamped * 4;
+                    let px_bl = row_offset_next + sx_clamped * 4;
+                    let px_br = row_offset_next + sx_r_clamped * 4;
+
+                    let (avg_r, avg_g, avg_b) =
+                        if px_tr + 3 < src.len() && px_bl + 3 < src.len() && px_br + 3 < src.len()
+                        {
+                            let rr = r
+                                + (src[px_tr + 2] as i32)
+                                + (src[px_bl + 2] as i32)
+                                + (src[px_br + 2] as i32);
+                            let gg = g
+                                + (src[px_tr + 1] as i32)
+                                + (src[px_bl + 1] as i32)
+                                + (src[px_br + 1] as i32);
+                            let bb = b
+                                + (src[px_tr] as i32)
+                                + (src[px_bl] as i32)
+                                + (src[px_br] as i32);
+                            ((rr + 2) >> 2, (gg + 2) >> 2, (bb + 2) >> 2)
+                        } else {
+                            (r, g, b)
+                        };
+
+                    // BT.709 Full Range (0–255) U/V
+                    let u = (((-29 * avg_r - 99 * avg_g + 128 * avg_b + 128) >> 8) + 128)
+                        .clamp(0, 255) as u8;
+                    let v = (((128 * avg_r - 116 * avg_g - 12 * avg_b + 128) >> 8) + 128)
+                        .clamp(0, 255) as u8;
                     let uv_idx = uv_row_start + dx;
                     if uv_idx + 1 < uv_plane.len() {
                         uv_plane[uv_idx] = u;
@@ -1796,6 +2250,8 @@ mod win_stream {
         let _ = ready_tx.send(Ok(start_info));
 
         let mut staging: Option<(ID3D11Texture2D, u32, u32)> = None;
+        let mut gpu_vp: Option<GpuNv12Converter> = None;
+        let mut gpu_vp_disabled = false;
         let mut nv12_buf: Vec<u8> =
             Vec::with_capacity((config.width * config.height * 3 / 2) as usize);
         let mut frame_id = 0u32;
@@ -1807,6 +2263,7 @@ mod win_stream {
         let initial_fps = control.target_fps.load(Ordering::Acquire).clamp(15, 60);
         let mut next_deadline =
             Instant::now() + Duration::from_nanos(1_000_000_000 / (initial_fps as u64));
+        let mut last_frame_sent_at: Option<Instant> = None;
 
         // Мониторинг общего actual_fps (с учётом heartbeat) и ошибок WGC_MONITOR для runtime-фолбэка на DXGI_DD
         let wgc_started_at = Instant::now();
@@ -1832,6 +2289,8 @@ mod win_stream {
                             d3d_ctx = new_ctx;
                         }
                         staging = None;
+                        gpu_vp = None;
+                        gpu_vp_disabled = false;
                         capture = Some(new_dxgi);
                         dxgi_reinit_failures = 0;
                         control.force_keyframe.store(true, Ordering::Release);
@@ -1872,67 +2331,142 @@ mod win_stream {
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe { gpu_tex.GetDesc(&mut desc) };
 
-                    let need_recreate_staging = match staging {
-                        Some((_, w, h)) => w != desc.Width || h != desc.Height,
-                        None => true,
-                    };
-                    if need_recreate_staging {
-                        let st_desc = D3D11_TEXTURE2D_DESC {
-                            Width: desc.Width,
-                            Height: desc.Height,
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            SampleDesc: desc.SampleDesc,
-                            Usage: D3D11_USAGE_STAGING,
-                            BindFlags: 0,
-                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                            MiscFlags: 0,
+                    let mut converted_via_gpu = false;
+                    if !gpu_vp_disabled && desc.SampleDesc.Count <= 1 {
+                        let need_new_vp = match gpu_vp {
+                            Some(ref vp) => {
+                                !vp.matches(desc.Width, desc.Height, config.width, config.height)
+                            }
+                            None => true,
                         };
-                        let mut new_st: Option<ID3D11Texture2D> = None;
-                        if unsafe { d3d_device.CreateTexture2D(&st_desc, None, Some(&mut new_st)) }
-                            .is_ok()
-                        {
-                            if let Some(t) = new_st {
-                                staging = Some((t, desc.Width, desc.Height));
+                        if need_new_vp {
+                            match GpuNv12Converter::new(
+                                &d3d_device,
+                                &d3d_ctx,
+                                (desc.Width, desc.Height),
+                                (config.width, config.height),
+                                active_fps,
+                            ) {
+                                Ok(vp) => {
+                                    crate::diagnostics::log_rust_event(
+                                        "RUST-CAPTURE",
+                                        "INFO",
+                                        &format!(
+                                            "D3D11 VideoProcessor BGRA->NV12 active: {}x{} -> {}x{} BT.709 FullRange(0-255)",
+                                            desc.Width, desc.Height, config.width, config.height
+                                        ),
+                                    );
+                                    gpu_vp = Some(vp);
+                                }
+                                Err(vp_err) => {
+                                    gpu_vp = None;
+                                    gpu_vp_disabled = true;
+                                    crate::diagnostics::log_rust_event(
+                                        "RUST-CAPTURE",
+                                        "WARN",
+                                        &format!(
+                                            "D3D11 VideoProcessor unavailable ({vp_err}); using CPU BT.709 FullRange converter"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+
+                        if let Some(ref vp) = gpu_vp {
+                            vp.copy_source_texture(&d3d_ctx, &gpu_tex);
+                            if let Some(src) = capture.as_mut() {
+                                src.release_if_dxgi(needs_dxgi_release);
+                            }
+                            match vp.process_to_nv12(&d3d_ctx, &mut nv12_buf) {
+                                Ok(()) => {
+                                    should_encode_nv12 = true;
+                                    converted_via_gpu = true;
+                                }
+                                Err(blt_err) => {
+                                    gpu_vp = None;
+                                    gpu_vp_disabled = true;
+                                    dropped_frames = dropped_frames.saturating_add(1);
+                                    crate::diagnostics::log_rust_event(
+                                        "RUST-CAPTURE",
+                                        "WARN",
+                                        &format!(
+                                            "D3D11 VideoProcessor frame error ({blt_err}); switching to CPU BT.709 FullRange converter"
+                                        ),
+                                    );
+                                    converted_via_gpu = true;
+                                }
                             }
                         }
                     }
 
-                    if let Some((ref st_tex, st_w, st_h)) = staging {
-                        unsafe { d3d_ctx.CopyResource(st_tex, &gpu_tex) };
-                        if let Some(src) = capture.as_mut() {
-                            src.release_if_dxgi(needs_dxgi_release);
+                    if !converted_via_gpu {
+                        let need_recreate_staging = match staging {
+                            Some((_, w, h)) => w != desc.Width || h != desc.Height,
+                            None => true,
+                        };
+                        if need_recreate_staging {
+                            let st_desc = D3D11_TEXTURE2D_DESC {
+                                Width: desc.Width,
+                                Height: desc.Height,
+                                MipLevels: 1,
+                                ArraySize: 1,
+                                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                SampleDesc: desc.SampleDesc,
+                                Usage: D3D11_USAGE_STAGING,
+                                BindFlags: 0,
+                                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                                MiscFlags: 0,
+                            };
+                            let mut new_st: Option<ID3D11Texture2D> = None;
+                            if unsafe {
+                                d3d_device.CreateTexture2D(&st_desc, None, Some(&mut new_st))
+                            }
+                            .is_ok()
+                            {
+                                if let Some(t) = new_st {
+                                    staging = Some((t, desc.Width, desc.Height));
+                                }
+                            }
                         }
 
-                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                        let map_res = unsafe {
-                            d3d_ctx.Map(st_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                        };
-                        if map_res.is_ok() && !mapped.pData.is_null() {
-                            let total_bytes = (mapped.RowPitch as usize) * (st_h as usize);
-                            let src_slice = unsafe {
-                                std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes)
+                        if let Some((ref st_tex, st_w, st_h)) = staging {
+                            unsafe { d3d_ctx.CopyResource(st_tex, &gpu_tex) };
+                            if let Some(src) = capture.as_mut() {
+                                src.release_if_dxgi(needs_dxgi_release);
+                            }
+
+                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                            let map_res = unsafe {
+                                d3d_ctx.Map(st_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                             };
-                            convert_bgra_to_nv12_scaled(
-                                src_slice,
-                                st_w as usize,
-                                st_h as usize,
-                                mapped.RowPitch as usize,
-                                config.width as usize,
-                                config.height as usize,
-                                &mut nv12_buf,
-                            );
-                            unsafe { d3d_ctx.Unmap(st_tex, 0) };
-                            should_encode_nv12 = true;
+                            if map_res.is_ok() && !mapped.pData.is_null() {
+                                let total_bytes = (mapped.RowPitch as usize) * (st_h as usize);
+                                let src_slice = unsafe {
+                                    std::slice::from_raw_parts(
+                                        mapped.pData as *const u8,
+                                        total_bytes,
+                                    )
+                                };
+                                convert_bgra_to_nv12_scaled(
+                                    src_slice,
+                                    st_w as usize,
+                                    st_h as usize,
+                                    mapped.RowPitch as usize,
+                                    config.width as usize,
+                                    config.height as usize,
+                                    &mut nv12_buf,
+                                );
+                                unsafe { d3d_ctx.Unmap(st_tex, 0) };
+                                should_encode_nv12 = true;
+                            } else {
+                                dropped_frames = dropped_frames.saturating_add(1);
+                            }
                         } else {
+                            if let Some(src) = capture.as_mut() {
+                                src.release_if_dxgi(needs_dxgi_release);
+                            }
                             dropped_frames = dropped_frames.saturating_add(1);
                         }
-                    } else {
-                        if let Some(src) = capture.as_mut() {
-                            src.release_if_dxgi(needs_dxgi_release);
-                        }
-                        dropped_frames = dropped_frames.saturating_add(1);
                     }
                 }
                 AcquireOutcome::NoNewFrame => {
@@ -1951,6 +2485,8 @@ mod win_stream {
                     );
                     capture = None;
                     staging = None;
+                    gpu_vp = None;
+                    gpu_vp_disabled = false;
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 AcquireOutcome::Error(err) => {
@@ -1974,16 +2510,37 @@ mod win_stream {
 
             if should_encode_nv12 && !nv12_buf.is_empty() {
                 let ts_100ns = (stream_started.elapsed().as_nanos() / 100) as i64;
+                let gop_interval = if active_fps >= 60 {
+                    120
+                } else {
+                    active_fps.saturating_mul(2).max(30)
+                };
                 let force_kf = control.force_keyframe.swap(false, Ordering::AcqRel)
-                    || frame_id.is_multiple_of(active_fps.saturating_mul(2).max(30));
+                    || frame_id.is_multiple_of(gop_interval);
 
                 match encoder.encode_frame(&nv12_buf, ts_100ns, force_kf) {
                     Ok(pkts) => {
+                        let min_send_spacing = frame_interval.saturating_mul(3) / 4;
                         for (bytes, is_kf) in pkts {
+                            if control.stop_flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            // Защита от «слипания» нескольких кадров в одну миллисекунду после спайка
+                            if let Some(prev_sent) = last_frame_sent_at {
+                                let earliest_next = prev_sent + min_send_spacing;
+                                if Instant::now() < earliest_next {
+                                    sleep_until_precise(earliest_next, &control.stop_flag);
+                                    if control.stop_flag.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                }
+                            }
                             frame_id = frame_id.wrapping_add(1);
                             window_frames += 1;
+                            let sent_now = Instant::now();
+                            last_frame_sent_at = Some(sent_now);
                             if method == CaptureMethod::WgcMonitor {
-                                wgc_output_timestamps.push_back(Instant::now());
+                                wgc_output_timestamps.push_back(sent_now);
                             }
                             let ts_ms = stream_started.elapsed().as_millis() as u32;
                             let raw_pkt = build_binary_frame_packet(
@@ -2076,6 +2633,8 @@ mod win_stream {
                         drop(old_wgc);
                     }
                     staging = None;
+                    gpu_vp = None;
+                    gpu_vp_disabled = false;
                     wgc_output_timestamps.clear();
                     wgc_low_fps_since = None;
 
@@ -2160,14 +2719,11 @@ mod win_stream {
                 break;
             }
 
-            // Абсолютный таймер дедлайна: вычитаем время захвата и кодирования NVENC,
-            // чтобы удерживать ровные 59.0–60.0 FPS без накопления дрейфа
-            let sleep_dur = next_deadline.saturating_duration_since(Instant::now());
-            if !sleep_dur.is_zero() {
-                std::thread::sleep(sleep_dur);
-            }
+            // Абсолютный высокоточный дедлайн-таймер: выдерживаем равномерный шаг 16.67 мс (60 FPS)
+            // без накопления дрейфа и без «догоняющего» слипания кадров после кратковременных спайков.
+            sleep_until_precise(next_deadline, &control.stop_flag);
             let after_sleep = Instant::now();
-            if after_sleep > next_deadline + frame_interval.saturating_mul(2) {
+            if after_sleep >= next_deadline + (frame_interval / 2) {
                 next_deadline = after_sleep + frame_interval;
             } else {
                 next_deadline += frame_interval;

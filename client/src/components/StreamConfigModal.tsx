@@ -461,8 +461,8 @@ export function StreamConfigModal() {
             />
             <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
               <span>8 Mbps (720p/60)</span>
-              <span>15 Mbps (1080p/60)</span>
-              <span>20 Mbps (2K/60)</span>
+              <span>16 Mbps</span>
+              <span>25 Mbps (1080p+/60)</span>
             </div>
           </div>
 

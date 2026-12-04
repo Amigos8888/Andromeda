@@ -229,6 +229,8 @@ export class NativeH264CanvasDecoder {
   private awaitingKeyframe = true;
   private disposed = false;
   private pendingAssembly: PendingFrameAssembly | null = null;
+  private pendingFrame: VideoFrame | null = null;
+  private rafId: number | null = null;
   private onFirstFrame: (() => void) | null;
   private firstFrameFired = false;
   private readonly peerId: string | null;
@@ -278,12 +280,10 @@ export class NativeH264CanvasDecoder {
     onRequestKeyframe?: () => void
   ) {
     this.canvas = document.createElement("canvas");
-    this.canvas.width = Math.max(2, initialWidth);
-    this.canvas.height = Math.max(2, initialHeight);
     this.ctx2d = this.canvas.getContext("2d", {
       alpha: false,
-      desynchronized: true,
     });
+    this.syncCanvasBufferSize(initialWidth, initialHeight);
     this.onFirstFrame = onFirstFrame ?? null;
     const normalizedPeerId = peerId?.trim() || null;
     this.isLocalPreview =
@@ -293,15 +293,128 @@ export class NativeH264CanvasDecoder {
     this.onRequestKeyframe = this.isLocalPreview
       ? null
       : (onRequestKeyframe ?? null);
-    const captureFps = this.isLocalPreview
-      ? Math.min(fps, LOCAL_PREVIEW_MAX_FPS)
-      : fps;
-    this.stream = this.canvas.captureStream(captureFps);
+    // Для удалённого зрителя захватываем каждый VSync-отрисованный кадр без второго асинхронного таймера
+    // (исключает биение частот между requestAnimationFrame и captureStream(60)).
+    this.stream = this.isLocalPreview
+      ? this.canvas.captureStream(Math.min(fps, LOCAL_PREVIEW_MAX_FPS))
+      : this.canvas.captureStream();
 
     if (this.peerId) {
       this.rxReportTicker = startBackgroundInterval(() => {
         this.flushRxTelemetrySlice();
       }, RX_TELEMETRY_INTERVAL_MS);
+    }
+  }
+
+  private syncCanvasBufferSize(
+    frameWidth: number,
+    frameHeight: number
+  ): { width: number; height: number } {
+    const dpr =
+      typeof window !== "undefined" &&
+      Number.isFinite(window.devicePixelRatio) &&
+      window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+    const clientW = this.canvas.clientWidth;
+    const clientH = this.canvas.clientHeight;
+    const targetW =
+      clientW > 0 && clientH > 0
+        ? Math.max(2, Math.round(clientW * dpr))
+        : Math.max(2, frameWidth);
+    const targetH =
+      clientW > 0 && clientH > 0
+        ? Math.max(2, Math.round(clientH * dpr))
+        : Math.max(2, frameHeight);
+
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+    }
+    if (this.ctx2d) {
+      this.ctx2d.imageSmoothingEnabled = true;
+      this.ctx2d.imageSmoothingQuality = "high";
+    }
+    return { width: targetW, height: targetH };
+  }
+
+  private clearPendingFrameAndRaf(): void {
+    if (this.rafId !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.pendingFrame) {
+      try {
+        this.pendingFrame.close();
+      } catch {
+        // Игнорируем ошибку повторного закрытия кадра
+      }
+      this.pendingFrame = null;
+    }
+  }
+
+  private scheduleVsyncRender(): void {
+    if (this.disposed) return;
+    if (
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+    ) {
+      if (this.rafId === null) {
+        this.rafId = window.requestAnimationFrame(this.onVsyncFrame);
+      }
+      return;
+    }
+    this.flushPendingFrame(performance.now());
+  }
+
+  private readonly onVsyncFrame = (timestampMs: number): void => {
+    this.rafId = null;
+    if (this.disposed) {
+      this.clearPendingFrameAndRaf();
+      return;
+    }
+    this.flushPendingFrame(timestampMs || performance.now());
+    if (this.pendingFrame && !this.disposed) {
+      this.scheduleVsyncRender();
+    }
+  };
+
+  private flushPendingFrame(nowMs: number): void {
+    const frame = this.pendingFrame;
+    if (!frame) return;
+    this.pendingFrame = null;
+
+    const shouldDraw =
+      !this.isLocalPreview ||
+      !this.firstFrameFired ||
+      nowMs - this.lastLocalPreviewDrawAt >= LOCAL_PREVIEW_FRAME_INTERVAL_MS;
+
+    try {
+      if (shouldDraw) {
+        const frameW =
+          frame.displayWidth || this.configuredWidth || this.canvas.width;
+        const frameH =
+          frame.displayHeight || this.configuredHeight || this.canvas.height;
+        const { width: targetW, height: targetH } = this.syncCanvasBufferSize(
+          frameW,
+          frameH
+        );
+        this.ctx2d?.drawImage(frame, 0, 0, targetW, targetH);
+        if (this.isLocalPreview) {
+          this.lastLocalPreviewDrawAt = nowMs;
+        }
+      }
+    } finally {
+      try {
+        frame.close();
+      } catch {
+        // Игнорируем ошибку закрытия кадра
+      }
+    }
+
+    if (!this.firstFrameFired) {
+      this.firstFrameFired = true;
+      this.onFirstFrame?.();
     }
   }
 
@@ -678,6 +791,7 @@ export class NativeH264CanvasDecoder {
   }
 
   private reconfigureDecoder(codec: string, width: number, height: number): void {
+    this.clearPendingFrameAndRaf();
     if (this.decoder) {
       try {
         this.decoder.close();
@@ -698,7 +812,7 @@ export class NativeH264CanvasDecoder {
             return;
           }
           // Дренирование устаревших кадров: если в очереди декодера уже ждут более свежие кадры
-          // (decodeQueueSize >= 2), пропускаем drawImage и сразу закрываем VideoFrame,
+          // (decodeQueueSize >= 2), пропускаем буферизацию и сразу закрываем VideoFrame,
           // чтобы мгновенно догнать реальное время без decoder.reset() и без ожидания IDR.
           const pendingQueue = this.decoder?.decodeQueueSize ?? 0;
           if (pendingQueue <= SUSTAINED_DECODE_QUEUE_LIMIT) {
@@ -713,30 +827,21 @@ export class NativeH264CanvasDecoder {
             this.rxDecodedInWindow += 1;
             return;
           }
-          const now = this.isLocalPreview ? performance.now() : 0;
-          const shouldDraw =
-            !this.isLocalPreview ||
-            !this.firstFrameFired ||
-            now - this.lastLocalPreviewDrawAt >= LOCAL_PREVIEW_FRAME_INTERVAL_MS;
-          if (shouldDraw) {
-            const w = videoFrame.displayWidth || width;
-            const h = videoFrame.displayHeight || height;
-            if (this.canvas.width !== w || this.canvas.height !== h) {
-              this.canvas.width = w;
-              this.canvas.height = h;
+
+          // Однослотовый Jitter Buffer (1 кадр): складываем свежий кадр для VSync-отрисовки в rAF.
+          // Если старый кадр ещё не успел отрисоваться — закрываем его, чтобы задержка не росла > 1 кадра.
+          if (this.pendingFrame) {
+            try {
+              this.pendingFrame.close();
+            } catch {
+              // Игнорируем ошибку закрытия замещённого кадра
             }
-            this.ctx2d?.drawImage(videoFrame, 0, 0, w, h);
-            if (this.isLocalPreview) {
-              this.lastLocalPreviewDrawAt = now;
-            }
+            this.pendingFrame = null;
           }
-          videoFrame.close();
+          this.pendingFrame = videoFrame;
           this.decodedFramesInWindow += 1;
           this.rxDecodedInWindow += 1;
-          if (!this.firstFrameFired) {
-            this.firstFrameFired = true;
-            this.onFirstFrame?.();
-          }
+          this.scheduleVsyncRender();
         },
         error: (err: DOMException) => {
           const queueSize = this.decoder?.decodeQueueSize ?? 0;
@@ -771,6 +876,7 @@ export class NativeH264CanvasDecoder {
 
   public dispose(): void {
     this.disposed = true;
+    this.clearPendingFrameAndRaf();
     if (this.rxReportTicker) {
       this.rxReportTicker.stop();
       this.rxReportTicker = null;
@@ -846,7 +952,7 @@ export async function startNativeStreamSession(
   const height = Math.max(360, targetDimensions.height - (targetDimensions.height % 2));
   const bitrateKbps = Math.max(
     2_000,
-    Math.min(20_000, Math.round(config.bitrateMbps * 1_000))
+    Math.min(25_000, Math.round(config.bitrateMbps * 1_000))
   );
 
   // Режим автоматических тестов / браузерного предпросмотра (без Tauri)
@@ -1028,7 +1134,7 @@ export function updateActiveNativeStreamLive(
 ): void {
   const bitrateKbps =
     typeof bitrateMbps === "number"
-      ? Math.max(2_000, Math.min(20_000, Math.round(bitrateMbps * 1_000)))
+      ? Math.max(2_000, Math.min(25_000, Math.round(bitrateMbps * 1_000)))
       : undefined;
   if (!isTauriRuntime() && typeof window !== "undefined") {
     window.__ANDROMEDA_NATIVE_STREAM_TEST_HARNESS__?.updateConfig?.(

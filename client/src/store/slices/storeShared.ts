@@ -31,7 +31,10 @@ import {
 } from "../../types/app";
 import type { PresenceStatus } from "../../types/signaling";
 import { ensureProfileKeys } from "../../utils/identity";
-import { sanitizeStreamConfig } from "../../webrtc/screenCapture";
+import {
+  resolveStreamPresetTier,
+  sanitizeStreamConfig,
+} from "../../webrtc/screenCapture";
 import type { AppStoreState } from "./types";
 
 export const STORAGE_KEYS = {
@@ -52,6 +55,7 @@ export const STORAGE_KEYS = {
   showGameActivity: "sparta:showGameActivity:v1",
   presenceCache: "sparta:presenceLastSeen:v1",
   migrationV201: "sparta:migration:v201",
+  migrationV207Bitrate: "sparta:migration:v207_bitrate",
 } as const;
 
 export const MAX_OVERLAY_INLINE_AVATAR_LEN = 350_000;
@@ -512,7 +516,36 @@ const rawLegacyStream = rawStoredStreamV2
       }
     >(STORAGE_KEYS.legacyStream, {});
 
-export const initialStream: StreamQualityConfig = rawStoredStreamV2
+function upgradeLegacyDefaultBitrateOnce(
+  cfg: StreamQualityConfig
+): { config: StreamQualityConfig; upgraded: boolean } {
+  let alreadyMigrated = false;
+  try {
+    alreadyMigrated =
+      localStorage.getItem(STORAGE_KEYS.migrationV207Bitrate) === "1";
+  } catch {
+    alreadyMigrated = true;
+  }
+  if (alreadyMigrated) {
+    return { config: cfg, upgraded: false };
+  }
+  try {
+    localStorage.setItem(STORAGE_KEYS.migrationV207Bitrate, "1");
+  } catch {
+    // ignore storage errors
+  }
+  const tier = resolveStreamPresetTier(cfg.resolution);
+  const isLegacyDefault =
+    cfg.fps === 60 &&
+    ((tier === "1080p" && cfg.bitrateMbps === 15) ||
+      ((tier === "2k" || tier === "4k") && cfg.bitrateMbps === 20));
+  if (isLegacyDefault) {
+    return { config: { ...cfg, bitrateMbps: 25 }, upgraded: true };
+  }
+  return { config: cfg, upgraded: false };
+}
+
+const sanitizedInitialStream: StreamQualityConfig = rawStoredStreamV2
   ? sanitizeStreamConfig({
       ...DEFAULT_STREAM_CONFIG,
       ...rawStoredStreamV2,
@@ -524,8 +557,14 @@ export const initialStream: StreamQualityConfig = rawStoredStreamV2
       bitrateMbps: undefined,
     });
 
+const migratedInitialStream = upgradeLegacyDefaultBitrateOnce(
+  sanitizedInitialStream
+);
+export const initialStream: StreamQualityConfig = migratedInitialStream.config;
+
 if (
   !rawStoredStreamV2 ||
+  migratedInitialStream.upgraded ||
   rawStoredStreamV2.resolution !== initialStream.resolution ||
   rawStoredStreamV2.encoder !== initialStream.encoder ||
   rawStoredStreamV2.fps !== initialStream.fps

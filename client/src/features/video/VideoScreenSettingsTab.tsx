@@ -410,7 +410,11 @@ export function VideoScreenSettingsTab({
                   Целевой битрейт пресета ({minBitrateMbps}–{maxBitrateMbps} Мбит/с)
                 </span>
                 <span className="font-mono font-semibold text-[#3b82f6]">
-                  {maxBitrateMbps} Мбит/с
+                  {Math.max(
+                    minBitrateMbps,
+                    Math.min(maxBitrateMbps, streamConfig.bitrateMbps)
+                  ).toFixed(1)}{" "}
+                  Мбит/с
                 </span>
               </div>
               <input
@@ -429,8 +433,8 @@ export function VideoScreenSettingsTab({
               />
               <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
                 <span>8 Mbps (720p/60)</span>
-                <span>15 Mbps (1080p/60)</span>
-                <span>20 Mbps (2K/60)</span>
+                <span>16 Mbps</span>
+                <span>25 Mbps (1080p+/60)</span>
               </div>
             </div>
 
