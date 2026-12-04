@@ -126,9 +126,14 @@ mod win_stream {
     const WGC_WINDOW_POOL_BUFFERS: i32 = 2;
     const WGC_DEGRADE_WINDOW: Duration = Duration::from_secs(3);
     const WGC_DEGRADE_HOLD_DURATION: Duration = Duration::from_secs(3);
-    const WGC_DEGRADE_THRESHOLD_FPS: f64 = 15.0;
+    const WGC_DEGRADE_THRESHOLD_FPS: f64 = 20.0;
     const WGC_DEGRADE_MIN_TARGET_FPS: u32 = 30;
     const ABR_LOW_BITRATE_WARN_KBPS: u32 = 5_000;
+    const ABR_RTT_EMA_ALPHA: f64 = 0.30;
+    const ABR_RTT_CONGESTED_MS: f64 = 180.0;
+    const ABR_RTT_HEALTHY_MS: f64 = 85.0;
+    const ABR_BUFFERED_CONGESTED_BYTES: u64 = 1_200_000;
+    const ABR_BUFFERED_HEALTHY_BYTES: u64 = 256_000;
     const KEYFRAME_LOG_THROTTLE_MS: u32 = 5_000;
     const NEVER_LOGGED_MS: u32 = u32::MAX;
 
@@ -148,6 +153,7 @@ mod win_stream {
     struct ActiveStreamSession {
         control: Arc<SharedControl>,
         join: Option<JoinHandle<()>>,
+        abr_ema_rtt_ms: Option<f64>,
     }
 
     static ACTIVE_STREAM: OnceLock<Mutex<Option<ActiveStreamSession>>> = OnceLock::new();
@@ -1474,12 +1480,24 @@ mod win_stream {
     }
 
     pub fn update_network_feedback(fb: NetworkFeedbackPayload) -> u32 {
-        let Ok(guard) = stream_lock().lock() else {
+        let Ok(mut guard) = stream_lock().lock() else {
             return 0;
         };
-        let Some(ref session) = *guard else {
+        let Some(ref mut session) = *guard else {
             return 0;
         };
+
+        let raw_rtt_ms = if fb.rtt_ms.is_finite() && fb.rtt_ms >= 0.0 {
+            fb.rtt_ms
+        } else {
+            0.0
+        };
+        let has_prior_rtt = session.abr_ema_rtt_ms.is_some();
+        let ema_rtt_ms = match session.abr_ema_rtt_ms {
+            Some(prev) => prev * (1.0 - ABR_RTT_EMA_ALPHA) + raw_rtt_ms * ABR_RTT_EMA_ALPHA,
+            None => raw_rtt_ms,
+        };
+        session.abr_ema_rtt_ms = Some(ema_rtt_ms);
 
         let ctrl = &session.control;
         let now_ms = ctrl.started_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
@@ -1493,9 +1511,13 @@ mod win_stream {
         .max(MIN_BITRATE_KBPS);
 
         let current = ctrl.target_bitrate_kbps.load(Ordering::Acquire);
-        let congested =
-            fb.packet_loss_pct >= 2.5 || fb.buffered_bytes >= 512_000 || fb.rtt_ms >= 180.0;
-        let healthy = fb.packet_loss_pct < 0.5 && fb.buffered_bytes < 64_000 && fb.rtt_ms < 85.0;
+        let rtt_congested = has_prior_rtt && ema_rtt_ms >= ABR_RTT_CONGESTED_MS;
+        let congested = fb.packet_loss_pct >= 2.5
+            || fb.buffered_bytes > ABR_BUFFERED_CONGESTED_BYTES
+            || rtt_congested;
+        let healthy = fb.packet_loss_pct < 0.5
+            && fb.buffered_bytes < ABR_BUFFERED_HEALTHY_BYTES
+            && ema_rtt_ms < ABR_RTT_HEALTHY_MS;
 
         let next = if congested && now_ms.saturating_sub(last_ms) >= 1_500 {
             let reduced = ((current as f64) * 0.82).round() as u32;
@@ -1536,10 +1558,11 @@ mod win_stream {
                     "RUST-CAPTURE",
                     level,
                     &format!(
-                        "ABR bitrate adjusted: {}kbps -> {}kbps (rtt={:.0}ms loss={:.1}% buffered={}B)",
+                        "ABR bitrate adjusted: {}kbps -> {}kbps (rtt={:.0}ms ema_rtt={:.0}ms loss={:.1}% buffered={}B)",
                         prev_logged,
                         next,
-                        fb.rtt_ms.max(0.0),
+                        raw_rtt_ms,
+                        ema_rtt_ms,
                         fb.packet_loss_pct.max(0.0),
                         fb.buffered_bytes
                     ),
@@ -1639,6 +1662,7 @@ mod win_stream {
                     *guard = Some(ActiveStreamSession {
                         control,
                         join: Some(join),
+                        abr_ema_rtt_ms: None,
                     });
                 }
                 Ok(info)
@@ -1784,9 +1808,9 @@ mod win_stream {
         let mut next_deadline =
             Instant::now() + Duration::from_nanos(1_000_000_000 / (initial_fps as u64));
 
-        // Мониторинг реального FPS свежих кадров WGC_MONITOR для runtime-фолбэка на DXGI_DD
+        // Мониторинг общего actual_fps (с учётом heartbeat) и ошибок WGC_MONITOR для runtime-фолбэка на DXGI_DD
         let wgc_started_at = Instant::now();
-        let mut wgc_fresh_timestamps: VecDeque<Instant> = VecDeque::with_capacity(256);
+        let mut wgc_output_timestamps: VecDeque<Instant> = VecDeque::with_capacity(256);
         let mut wgc_low_fps_since: Option<Instant> = None;
         let mut dxgi_fallback_attempted = method != CaptureMethod::WgcMonitor;
         let mut dxgi_reinit_failures = 0u32;
@@ -1841,13 +1865,10 @@ mod win_stream {
             };
 
             let mut should_encode_nv12 = false;
+            let mut wgc_fallback_reason: Option<String> = None;
 
             match outcome {
                 AcquireOutcome::Frame(gpu_tex, needs_dxgi_release) => {
-                    if method == CaptureMethod::WgcMonitor {
-                        wgc_fresh_timestamps.push_back(Instant::now());
-                    }
-
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe { gpu_tex.GetDesc(&mut desc) };
 
@@ -1939,7 +1960,15 @@ mod win_stream {
                         "WARN",
                         &format!("Capture frame error: {err}"),
                     );
-                    std::thread::sleep(Duration::from_millis(16));
+                    if method == CaptureMethod::WgcMonitor
+                        && !dxgi_fallback_attempted
+                        && capture.is_some()
+                    {
+                        wgc_fallback_reason =
+                            Some(format!("reason=wgc_capture_error error={err}"));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(16));
+                    }
                 }
             }
 
@@ -1953,6 +1982,9 @@ mod win_stream {
                         for (bytes, is_kf) in pkts {
                             frame_id = frame_id.wrapping_add(1);
                             window_frames += 1;
+                            if method == CaptureMethod::WgcMonitor {
+                                wgc_output_timestamps.push_back(Instant::now());
+                            }
                             let ts_ms = stream_started.elapsed().as_millis() as u32;
                             let raw_pkt = build_binary_frame_packet(
                                 &bytes,
@@ -1984,113 +2016,117 @@ mod win_stream {
                 }
             }
 
-            // Автоматический runtime-фолбэк WGC_MONITOR -> DXGI_DD при деградации свежих кадров WGC
-            // (например, MPO-оверлеи YouTube/браузера на ноутбуках с гибридной графикой Optimus)
+            // Автоматический runtime-фолбэк WGC_MONITOR -> DXGI_DD только при реальной ошибке захвата WGC
+            // или падении общего actual_fps (с учётом heartbeat) ниже 20 FPS дольше 3 секунд.
+            // На статичном рабочем столе/паузе WGC_MONITOR удерживает 60 FPS через heartbeat и не переключается.
             if method == CaptureMethod::WgcMonitor && !dxgi_fallback_attempted && capture.is_some()
             {
                 let check_now = Instant::now();
-                while let Some(&front) = wgc_fresh_timestamps.front() {
+                while let Some(&front) = wgc_output_timestamps.front() {
                     if check_now.duration_since(front) > WGC_DEGRADE_WINDOW {
-                        wgc_fresh_timestamps.pop_front();
+                        wgc_output_timestamps.pop_front();
                     } else {
                         break;
                     }
                 }
 
-                if active_fps < WGC_DEGRADE_MIN_TARGET_FPS {
-                    wgc_low_fps_since = None;
-                } else {
-                    let elapsed_since_wgc = check_now.duration_since(wgc_started_at);
-                    if elapsed_since_wgc >= Duration::from_secs(1) {
-                        let window_secs = elapsed_since_wgc
-                            .as_secs_f64()
-                            .min(WGC_DEGRADE_WINDOW.as_secs_f64());
-                        let fresh_wgc_fps = (wgc_fresh_timestamps.len() as f64) / window_secs;
+                if wgc_fallback_reason.is_none() {
+                    if active_fps < WGC_DEGRADE_MIN_TARGET_FPS {
+                        wgc_low_fps_since = None;
+                    } else {
+                        let elapsed_since_wgc = check_now.duration_since(wgc_started_at);
+                        if elapsed_since_wgc >= Duration::from_secs(1) {
+                            let window_secs = elapsed_since_wgc
+                                .as_secs_f64()
+                                .min(WGC_DEGRADE_WINDOW.as_secs_f64());
+                            let actual_wgc_fps =
+                                (wgc_output_timestamps.len() as f64) / window_secs;
 
-                        if fresh_wgc_fps < WGC_DEGRADE_THRESHOLD_FPS {
-                            let low_since = *wgc_low_fps_since.get_or_insert(check_now);
-                            if elapsed_since_wgc >= WGC_DEGRADE_WINDOW
-                                && check_now.duration_since(low_since) >= WGC_DEGRADE_HOLD_DURATION
-                            {
-                                dxgi_fallback_attempted = true;
-                                let actual_capture_fps = (window_frames as f64)
-                                    / last_stats_at.elapsed().as_secs_f64().max(0.1);
-                                crate::diagnostics::log_rust_event(
-                                    "RUST-CAPTURE",
-                                    "WARN",
-                                    &format!(
-                                        "Capture fallback WGC_MONITOR -> DXGI_DD (reason=wgc_fps_degraded fresh_fps={:.1} actual_fps={:.1} threshold={:.1} hold={:.1}s target={}fps)",
-                                        fresh_wgc_fps,
-                                        actual_capture_fps,
+                            if actual_wgc_fps < WGC_DEGRADE_THRESHOLD_FPS {
+                                let low_since = *wgc_low_fps_since.get_or_insert(check_now);
+                                if elapsed_since_wgc >= WGC_DEGRADE_WINDOW
+                                    && check_now.duration_since(low_since)
+                                        >= WGC_DEGRADE_HOLD_DURATION
+                                {
+                                    wgc_fallback_reason = Some(format!(
+                                        "reason=wgc_actual_fps_degraded actual_fps={:.1} threshold={:.1} hold={:.1}s target={}fps",
+                                        actual_wgc_fps,
                                         WGC_DEGRADE_THRESHOLD_FPS,
                                         check_now.duration_since(low_since).as_secs_f64(),
                                         active_fps
-                                    ),
-                                );
-
-                                if let Some(mut old_wgc) = capture.take() {
-                                    old_wgc.close_wgc_session();
-                                    drop(old_wgc);
+                                    ));
                                 }
-                                staging = None;
-                                wgc_fresh_timestamps.clear();
+                            } else {
                                 wgc_low_fps_since = None;
+                            }
+                        }
+                    }
+                }
 
-                                let hmon = resolve_target_hmonitor(&config);
-                                match init_dxgi_duplication_fallback(&d3d_device, hmon) {
-                                    Ok((dxgi_src, swapped_device)) => {
-                                        let adapter_switched = swapped_device.is_some();
-                                        if let Some((new_dev, new_ctx)) = swapped_device {
-                                            d3d_device = new_dev;
-                                            d3d_ctx = new_ctx;
-                                        }
-                                        method = dxgi_src.method();
-                                        capture = Some(dxgi_src);
-                                        control.force_keyframe.store(true, Ordering::Release);
-                                        window_frames = 0;
-                                        last_stats_at = Instant::now();
-                                        crate::diagnostics::log_rust_event(
-                                            "RUST-CAPTURE",
-                                            "INFO",
-                                            &format!(
-                                                "Runtime fallback succeeded: WGC_MONITOR -> {} (adapter_switched={})",
-                                                method.as_str(),
-                                                adapter_switched
-                                            ),
-                                        );
-                                    }
-                                    Err(dxgi_err) => {
-                                        crate::diagnostics::log_rust_event(
-                                            "RUST-CAPTURE",
-                                            "WARN",
-                                            &format!(
-                                                "Runtime fallback WGC_MONITOR -> DXGI_DD failed ({dxgi_err}); restoring WGC_MONITOR"
-                                            ),
-                                        );
-                                        match init_wgc_capture(&d3d_device, &config) {
-                                            Ok(restored) => {
-                                                method = restored.method();
-                                                capture = Some(restored);
-                                                control
-                                                    .force_keyframe
-                                                    .store(true, Ordering::Release);
-                                            }
-                                            Err(re_err) => {
-                                                crate::diagnostics::log_rust_event(
-                                                    "RUST-CAPTURE",
-                                                    "ERROR",
-                                                    &format!(
-                                                        "Failed to restore WGC_MONITOR after DXGI_DD fallback error: {re_err}"
-                                                    ),
-                                                );
-                                                break;
-                                            }
-                                        }
-                                    }
+                if let Some(reason_detail) = wgc_fallback_reason {
+                    dxgi_fallback_attempted = true;
+                    crate::diagnostics::log_rust_event(
+                        "RUST-CAPTURE",
+                        "WARN",
+                        &format!("Capture fallback WGC_MONITOR -> DXGI_DD ({reason_detail})"),
+                    );
+
+                    if let Some(mut old_wgc) = capture.take() {
+                        old_wgc.close_wgc_session();
+                        drop(old_wgc);
+                    }
+                    staging = None;
+                    wgc_output_timestamps.clear();
+                    wgc_low_fps_since = None;
+
+                    let hmon = resolve_target_hmonitor(&config);
+                    match init_dxgi_duplication_fallback(&d3d_device, hmon) {
+                        Ok((dxgi_src, swapped_device)) => {
+                            let adapter_switched = swapped_device.is_some();
+                            if let Some((new_dev, new_ctx)) = swapped_device {
+                                d3d_device = new_dev;
+                                d3d_ctx = new_ctx;
+                            }
+                            method = dxgi_src.method();
+                            capture = Some(dxgi_src);
+                            control.force_keyframe.store(true, Ordering::Release);
+                            window_frames = 0;
+                            last_stats_at = Instant::now();
+                            crate::diagnostics::log_rust_event(
+                                "RUST-CAPTURE",
+                                "INFO",
+                                &format!(
+                                    "Runtime fallback succeeded: WGC_MONITOR -> {} (adapter_switched={})",
+                                    method.as_str(),
+                                    adapter_switched
+                                ),
+                            );
+                        }
+                        Err(dxgi_err) => {
+                            crate::diagnostics::log_rust_event(
+                                "RUST-CAPTURE",
+                                "WARN",
+                                &format!(
+                                    "Runtime fallback WGC_MONITOR -> DXGI_DD failed ({dxgi_err}); restoring WGC_MONITOR"
+                                ),
+                            );
+                            match init_wgc_capture(&d3d_device, &config) {
+                                Ok(restored) => {
+                                    method = restored.method();
+                                    capture = Some(restored);
+                                    control.force_keyframe.store(true, Ordering::Release);
+                                }
+                                Err(re_err) => {
+                                    crate::diagnostics::log_rust_event(
+                                        "RUST-CAPTURE",
+                                        "ERROR",
+                                        &format!(
+                                            "Failed to restore WGC_MONITOR after DXGI_DD fallback error: {re_err}"
+                                        ),
+                                    );
+                                    break;
                                 }
                             }
-                        } else {
-                            wgc_low_fps_since = None;
                         }
                     }
                 }

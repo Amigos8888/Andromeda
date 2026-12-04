@@ -602,7 +602,8 @@ export function handleIncomingSignal(
         `Peer left call: room=${body.roomId} | peer=${fromId}`
       );
       soundFX.playPeerLeft();
-      meshManager.removeCallPeer(fromId);
+
+      const hadLocalScreen = Boolean(get().localScreenStream);
 
       set((prev) => {
         const key = normKey(fromId);
@@ -616,6 +617,27 @@ export function handleIncomingSignal(
           peerMeta: nextMeta,
         };
       });
+
+      meshManager.removeCallPeer(fromId);
+
+      // Если после ухода собеседника в звонке остался только локальный пользователь (peers === 1),
+      // гарантированно останавливаем активный нативный стрим.
+      const after = get();
+      if (after.participants.length <= 1) {
+        if (after.localScreenStream) {
+          blackBox.logRustCapture(
+            "INFO",
+            `Auto-stopping native stream: no remote peers left in room=${body.roomId} (peers=${after.participants.length})`
+          );
+          after.stopScreenShare();
+        }
+        if (hadLocalScreen && !get().localScreenStream) {
+          after.pushToast(
+            "Стрим остановлен — в звонке не осталось собеседников",
+            "info"
+          );
+        }
+      }
       return;
     }
 

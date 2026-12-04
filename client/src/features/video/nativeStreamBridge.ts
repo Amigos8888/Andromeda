@@ -55,7 +55,9 @@ const MAX_VIDEO_CHUNK_PAYLOAD = 15_360; // 15 KB per ordered WebRTC DataChannel 
 const AVCH_ASSEMBLY_TIMEOUT_MS = 1_500;
 const RX_TELEMETRY_INTERVAL_MS = 5_000;
 const DECODER_LOG_THROTTLE_MS = 5_000;
-const CRITICAL_DECODE_QUEUE_LIMIT = 12;
+const CRITICAL_DECODE_QUEUE_LIMIT = 24;
+const SUSTAINED_DECODE_QUEUE_LIMIT = 20;
+const SUSTAINED_DECODE_QUEUE_MS = 500;
 const OUTPUT_DRAIN_QUEUE_THRESHOLD = 2;
 const LOCAL_PREVIEW_MAX_FPS = 15;
 const LOCAL_PREVIEW_FRAME_INTERVAL_MS = 66;
@@ -265,6 +267,7 @@ export class NativeH264CanvasDecoder {
   private rxKeyframeWaitsInWindow = 0;
   private lastQueueOverflowWarnAt = 0;
   private lastDecodeErrorLogAt = 0;
+  private highQueueSince: number | null = null;
 
   constructor(
     initialWidth = 1280,
@@ -371,7 +374,11 @@ export class NativeH264CanvasDecoder {
     this.rxWindowStartedAt = now;
   }
 
-  private logDecoderQueueOverflow(queueSize: number): void {
+  private logDecoderQueueOverflow(
+    queueSize: number,
+    reason: "decode_queue_limit_exceeded" | "decode_queue_sustained_overload",
+    limit: number
+  ): void {
     if (this.isLocalPreview) {
       return;
     }
@@ -382,7 +389,7 @@ export class NativeH264CanvasDecoder {
     this.lastQueueOverflowWarnAt = now;
     blackBox.logWebRtcNet(
       "WARN",
-      `Native video decoder queue overflow (${this.peerLabel}): reason=decode_queue_limit_exceeded action=reset_request_idr decodeQueueSize=${queueSize} limit=${CRITICAL_DECODE_QUEUE_LIMIT}`
+      `Native video decoder queue overflow (${this.peerLabel}): reason=${reason} action=reset_request_idr decodeQueueSize=${queueSize} limit=${limit}`
     );
   }
 
@@ -597,20 +604,46 @@ export class NativeH264CanvasDecoder {
       }
     }
 
-    // Критическое аварийное переполнение очереди (> 12 кадров при реальном зависании декодера):
-    // сбрасываем VideoDecoder и запрашиваем свежий IDR-кадр (у local-preview — тихо, без WARN и без запроса IDR).
-    if (this.decoder.decodeQueueSize > CRITICAL_DECODE_QUEUE_LIMIT) {
-      const queueSize = this.decoder.decodeQueueSize;
+    const queueSize = this.decoder.decodeQueueSize;
+    const nowPerf = performance.now();
+    if (queueSize > SUSTAINED_DECODE_QUEUE_LIMIT) {
+      if (this.highQueueSince === null) {
+        this.highQueueSince = nowPerf;
+      }
+    } else {
+      this.highQueueSince = null;
+    }
+
+    // Дренирование в output() (decodeQueueSize >= 2 -> videoFrame.close()) уже разгружает короткие всплески
+    // очереди (например, burst кадров после спайка RTT) без разрыва картинки и без сброса декодера.
+    // Аварийный reset() + запрос IDR выполняем только при жёстком переполнении (> 24 кадров)
+    // или при устойчивом заторе (> 20 кадров дольше 500 мс); у local-preview — тихо, без WARN и IDR.
+    const hitHardLimit = queueSize > CRITICAL_DECODE_QUEUE_LIMIT;
+    const hitSustainedLimit =
+      queueSize > SUSTAINED_DECODE_QUEUE_LIMIT &&
+      this.highQueueSince !== null &&
+      nowPerf - this.highQueueSince >= SUSTAINED_DECODE_QUEUE_MS;
+
+    if (hitHardLimit || hitSustainedLimit) {
       try {
         this.decoder.reset();
       } catch {
         // Игнорируем ошибку сброса уже закрытого декодера
       }
+      this.highQueueSince = null;
       this.awaitingKeyframe = true;
       if (!this.isLocalPreview) {
         this.lastStats.droppedFrames += 1;
         this.rxDroppedQueueInWindow += 1;
-        this.logDecoderQueueOverflow(queueSize);
+        this.logDecoderQueueOverflow(
+          queueSize,
+          hitHardLimit
+            ? "decode_queue_limit_exceeded"
+            : "decode_queue_sustained_overload",
+          hitHardLimit
+            ? CRITICAL_DECODE_QUEUE_LIMIT
+            : SUSTAINED_DECODE_QUEUE_LIMIT
+        );
         this.requestKeyframeThrottled();
       }
       if (!frame.isKeyframe) {
@@ -657,6 +690,7 @@ export class NativeH264CanvasDecoder {
     try {
       this.lastLocalPreviewDrawAt = 0;
       this.lastLocalPreviewFeedAt = 0;
+      this.highQueueSince = null;
       this.decoder = new VideoDecoder({
         output: (videoFrame: VideoFrame) => {
           if (this.disposed) {
@@ -667,6 +701,9 @@ export class NativeH264CanvasDecoder {
           // (decodeQueueSize >= 2), пропускаем drawImage и сразу закрываем VideoFrame,
           // чтобы мгновенно догнать реальное время без decoder.reset() и без ожидания IDR.
           const pendingQueue = this.decoder?.decodeQueueSize ?? 0;
+          if (pendingQueue <= SUSTAINED_DECODE_QUEUE_LIMIT) {
+            this.highQueueSince = null;
+          }
           if (
             this.firstFrameFired &&
             pendingQueue >= OUTPUT_DRAIN_QUEUE_THRESHOLD

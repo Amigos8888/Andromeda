@@ -546,6 +546,20 @@ export class WebRtcMeshManager {
     audioEngine.detachRemoteVoice(peer.peerId);
     audioEngine.detachRemoteStreamAudio(peer.peerId);
     this.callbacks?.onRemoteScreenRemoved(peer.peerId);
+
+    // Если последний удалённый собеседник вышел из звонка — автоматически останавливаем
+    // активный нативный стрим, чтобы захват экрана и NVENC не работали в пустоту.
+    if (this.callPeers.size === 0 && this.localScreenStream) {
+      blackBox.logRustCapture(
+        "INFO",
+        `Auto-stopping native stream: last remote peer left (${peer.peerId})`
+      );
+      if (this.callbacks) {
+        this.callbacks.onLocalScreenEnded();
+      } else {
+        this.stopScreenShare();
+      }
+    }
   }
 
   public leaveCallRoom(): void {
