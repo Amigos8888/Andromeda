@@ -28,9 +28,17 @@ export interface FriendEntry {
   volume: number; // 0..200 (%)
 }
 
+export interface AudioDeviceDescriptor {
+  deviceId: string;
+  label: string;
+  groupId: string;
+}
+
 export interface AudioSettings {
   inputDeviceId: string;
+  inputDeviceMeta?: AudioDeviceDescriptor | null;
   outputDeviceId: string;
+  outputDeviceMeta?: AudioDeviceDescriptor | null;
   opusBitrateKbps: 64 | 96 | 128;
   noiseSuppression: boolean;
   echoCancellation: boolean;
@@ -260,7 +268,9 @@ export const DEFAULT_NOSTR_RELAYS: string[] = [
 
 export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
   inputDeviceId: "default",
+  inputDeviceMeta: null,
   outputDeviceId: "default",
+  outputDeviceMeta: null,
   opusBitrateKbps: 96,
   noiseSuppression: true,
   echoCancellation: true,

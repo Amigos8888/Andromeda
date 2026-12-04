@@ -1,6 +1,6 @@
 [package]
 name = "sparta"
-version = "2.5.1"
+version = "2.5.2"
 description = "Andromeda — Ultra-lightweight Windows Desktop P2P Voice, Native Rust Screen Stream & Chat Messenger"
 authors = ["Andromeda Team"]
 edition = "2021"

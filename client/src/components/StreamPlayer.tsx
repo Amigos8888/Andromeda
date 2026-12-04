@@ -28,10 +28,17 @@ export function StreamPlayer() {
   const setStreamVolume = useAppStore((s) => s.setStreamVolume);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fallbackVideoRef = useRef<HTMLVideoElement | null>(null);
+  const pipVideoRef = useRef<HTMLVideoElement | null>(null);
+  const pipStreamRef = useRef<MediaStream | null>(null);
+
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPip, setIsPip] = useState(false);
   const [telemetry, setTelemetry] = useState<StreamTelemetry | null>(null);
+  const [docHidden, setDocHidden] = useState(() =>
+    typeof document !== "undefined" ? document.hidden : false
+  );
 
   const remoteList = Object.values(remoteScreens);
   const activeKey =
@@ -48,18 +55,73 @@ export function StreamPlayer() {
     ? localScreenStream
     : activeRemote?.stream ?? null;
 
+  const nativeDecoder = activeKey
+    ? meshManager.getNativeDecoder(activeKey)
+    : null;
+  const isNativeCanvasMode = Boolean(nativeDecoder);
+
+  const cleanupTempPip = () => {
+    if (pipStreamRef.current) {
+      for (const track of pipStreamRef.current.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      pipStreamRef.current = null;
+    }
+    if (pipVideoRef.current) {
+      pipVideoRef.current.pause();
+      pipVideoRef.current.srcObject = null;
+      pipVideoRef.current.remove();
+      pipVideoRef.current = null;
+    }
+    setIsPip(false);
+  };
+
   useEffect(() => {
-    const videoEl = videoRef.current;
+    const onVisChange = () => {
+      setDocHidden(document.hidden);
+    };
+    document.addEventListener("visibilitychange", onVisChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisChange);
+    };
+  }, []);
+
+  // Прямая привязка к нативному WebCodecs <canvas> без промежуточного <video> и captureStream().
+  // При скрытии окна, сворачивании (docHidden) или переключении — декодер и rAF полностью останавливаются.
+  useEffect(() => {
+    if (!nativeDecoder) return;
+    const canvasEl = canvasRef.current;
+    const shouldRender = Boolean(canvasEl) && streamViewerVisible && (!docHidden || isPip);
+
+    if (shouldRender && canvasEl) {
+      nativeDecoder.attachCanvas(canvasEl);
+    } else {
+      nativeDecoder.attachCanvas(null, false);
+    }
+
+    return () => {
+      nativeDecoder.attachCanvas(null, true);
+    };
+  }, [nativeDecoder, streamViewerVisible, docHidden, isPip]);
+
+  // Запасной режим <video> только для браузерного/тестового предпросмотра без нативного декодера
+  useEffect(() => {
+    if (isNativeCanvasMode) return;
+    const videoEl = fallbackVideoRef.current;
     if (!videoEl || !activeStream) return;
 
-    // Если свой предпросмотр скрыт — ставим локальный <video> на паузу, не прерывая стрим для друзей
-    if (isLocal && !streamViewerVisible) {
+    if (!streamViewerVisible || (docHidden && !isPip)) {
       videoEl.pause();
+      videoEl.srcObject = null;
       return;
     }
 
     const ensurePlay = () => {
-      if (isLocal && !streamViewerVisible) return;
+      if (!streamViewerVisible) return;
       videoEl.play().catch((err) => {
         if (!(err instanceof DOMException && err.name === "AbortError")) {
           blackBox.logUiActionError("stream_player_video_play", err);
@@ -68,7 +130,7 @@ export function StreamPlayer() {
     };
 
     videoEl.srcObject = activeStream;
-    videoEl.muted = true; // Звук стрима идет через AudioEngine с отдельной громкостью 0–200%
+    videoEl.muted = true;
     ensurePlay();
 
     const onEnterPip = () => setIsPip(true);
@@ -91,7 +153,16 @@ export function StreamPlayer() {
       videoEl.pause();
       videoEl.srcObject = null;
     };
-  }, [activeStream, isLocal, streamViewerVisible]);
+  }, [isNativeCanvasMode, activeStream, streamViewerVisible, docHidden, isPip]);
+
+  useEffect(() => {
+    return () => {
+      if (document.pictureInPictureElement && pipVideoRef.current === document.pictureInPictureElement) {
+        void document.exitPictureInPicture().catch(() => {});
+      }
+      cleanupTempPip();
+    };
+  }, [activeKey]);
 
   useEffect(() => {
     if (!activeKey) {
@@ -118,20 +189,12 @@ export function StreamPlayer() {
   useEffect(() => {
     const onFsChange = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
-      // Фикс зелёного кадра при входе/выходе из Fullscreen в WebView2
-      const videoEl = videoRef.current;
+      const videoEl = fallbackVideoRef.current;
       if (videoEl && videoEl.srcObject) {
         videoEl.play().catch((err) => {
           if (!(err instanceof DOMException && err.name === "AbortError")) {
             blackBox.logUiActionError("stream_player_fullscreen_play", err);
           }
-        });
-        window.requestAnimationFrame(() => {
-          videoRef.current?.play().catch((err) => {
-            if (!(err instanceof DOMException && err.name === "AbortError")) {
-              blackBox.logUiActionError("stream_player_fullscreen_raf_play", err);
-            }
-          });
         });
       }
     };
@@ -159,18 +222,54 @@ export function StreamPlayer() {
   };
 
   const togglePip = async () => {
-    const videoEl = videoRef.current;
-    if (!videoEl || !("pictureInPictureEnabled" in document)) return;
+    if (!("pictureInPictureEnabled" in document)) return;
     try {
       if (document.pictureInPictureElement) {
         await document.exitPictureInPicture();
-        setIsPip(false);
-      } else {
-        videoEl.disablePictureInPicture = false;
-        await videoEl.requestPictureInPicture();
-        setIsPip(true);
+        cleanupTempPip();
+        return;
       }
+
+      if (isNativeCanvasMode) {
+        const canvasEl = canvasRef.current;
+        if (!canvasEl || typeof canvasEl.captureStream !== "function") return;
+        cleanupTempPip();
+        // Создаём временный captureStream + <video> строго на время активного PiP
+        const tempStream = canvasEl.captureStream(30);
+        const tempVideo = document.createElement("video");
+        tempVideo.muted = true;
+        tempVideo.playsInline = true;
+        tempVideo.autoplay = true;
+        tempVideo.srcObject = tempStream;
+        tempVideo.style.position = "fixed";
+        tempVideo.style.width = "1px";
+        tempVideo.style.height = "1px";
+        tempVideo.style.opacity = "0";
+        tempVideo.style.pointerEvents = "none";
+        document.body.appendChild(tempVideo);
+        pipStreamRef.current = tempStream;
+        pipVideoRef.current = tempVideo;
+
+        tempVideo.addEventListener(
+          "leavepictureinpicture",
+          () => {
+            cleanupTempPip();
+          },
+          { once: true }
+        );
+        await tempVideo.play();
+        await tempVideo.requestPictureInPicture();
+        setIsPip(true);
+        return;
+      }
+
+      const videoEl = fallbackVideoRef.current;
+      if (!videoEl) return;
+      videoEl.disablePictureInPicture = false;
+      await videoEl.requestPictureInPicture();
+      setIsPip(true);
     } catch (err) {
+      cleanupTempPip();
       console.warn("[StreamPlayer] Picture-in-Picture toggle warning:", err);
       blackBox.logUiActionError("stream_player_toggle_pip", err);
     }
@@ -185,41 +284,42 @@ export function StreamPlayer() {
     <div
       ref={containerRef}
       style={{
-        transform: "translateZ(0)",
-        backfaceVisibility: "hidden",
-        willChange: "transform",
         backgroundColor: "#000",
+        contain: "layout paint",
       }}
       className="group relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.06] bg-black"
     >
-      <video
-        ref={videoRef}
-        autoPlay
-        playsInline
-        muted
-        disablePictureInPicture={!isPip}
-        onDoubleClick={() => void toggleFullscreen()}
-        style={{
-          transform: "translateZ(0)",
-          backfaceVisibility: "hidden",
-          willChange: "transform",
-          backgroundColor: "#000",
-        }}
-        className="h-full w-full bg-black object-contain"
-      />
+      {isNativeCanvasMode ? (
+        <canvas
+          ref={canvasRef}
+          data-testid="native-stream-canvas"
+          onDoubleClick={() => void toggleFullscreen()}
+          className="h-full w-full bg-black object-contain"
+        />
+      ) : (
+        <video
+          ref={fallbackVideoRef}
+          autoPlay
+          playsInline
+          muted
+          disablePictureInPicture={!isPip}
+          onDoubleClick={() => void toggleFullscreen()}
+          className="h-full w-full bg-black object-contain"
+        />
+      )}
 
-      {/* Верхняя панель: переключатель стримов, телеметрия и кнопка «Скрыть» (без затемнения поверх видео) */}
-      <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 p-3 transition-opacity duration-200">
+      {/* Верхняя панель: переключатель стримов, телеметрия и кнопка «Скрыть» (без backdrop-blur поверх видео) */}
+      <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 p-3">
         <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
           {allStreamSources.map((src) => (
             <button
               key={src.id}
               type="button"
               onClick={() => setFocusedStreamPeerId(src.id)}
-              className={`flex min-h-[36px] items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium backdrop-blur-md transition ${
+              className={`flex min-h-[36px] items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
                 src.id === activeKey
                   ? "bg-[#3b82f6] text-white"
-                  : "bg-black/60 text-zinc-300 hover:bg-black/80"
+                  : "bg-[#0d0f12]/90 text-zinc-300 hover:bg-[#14171c]"
               }`}
             >
               <Monitor className="h-3.5 w-3.5" />
@@ -233,7 +333,7 @@ export function StreamPlayer() {
             (telemetry.width > 0 ||
               telemetry.fps > 0 ||
               telemetry.bitrateMbps > 0) && (
-              <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 font-mono text-[11px] text-zinc-200 backdrop-blur-md">
+              <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0d0f12]/90 px-2.5 py-1 font-mono text-[11px] text-zinc-200">
                 {telemetry.width > 0 && telemetry.height > 0 && (
                   <>
                     <span>
@@ -274,7 +374,7 @@ export function StreamPlayer() {
             type="button"
             onClick={() => setStreamViewerVisible(false)}
             title="Скрыть окно просмотра стрима"
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 text-xs font-medium text-zinc-200 backdrop-blur-md transition hover:bg-black/90"
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/10 bg-[#0d0f12]/90 px-2.5 py-1 text-xs font-medium text-zinc-200 transition-colors hover:bg-[#14171c]"
           >
             <EyeOff className="h-3.5 w-3.5" />
             Скрыть
@@ -282,14 +382,14 @@ export function StreamPlayer() {
         </div>
       </div>
 
-      {/* Нижняя панель управления стримом: отдельный ползунок громкости, PiP и Fullscreen (без затемнения поверх видео) */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 p-3 transition-opacity duration-200">
+      {/* Нижняя панель управления стримом: отдельный ползунок громкости, PiP и Fullscreen */}
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 p-3">
         <div
           onPointerDown={(e) => {
             e.stopPropagation();
             void audioEngine.resumeContextIfNeeded();
           }}
-          className="pointer-events-auto relative z-30 flex items-center gap-2.5 rounded-xl border border-white/10 bg-black/75 px-3 py-1.5 backdrop-blur-md"
+          className="pointer-events-auto relative z-30 flex items-center gap-2.5 rounded-xl border border-white/10 bg-[#0d0f12]/90 px-3 py-1.5"
         >
           {!isLocal ? (
             <>
@@ -300,7 +400,7 @@ export function StreamPlayer() {
                   setStreamVolume(streamVolume > 0 ? 0 : 100);
                 }}
                 title="Громкость звука стрима"
-                className="flex h-8 w-8 items-center justify-center text-zinc-300 transition hover:text-white"
+                className="flex h-8 w-8 items-center justify-center text-zinc-300 transition-colors hover:text-white"
               >
                 {streamVolume === 0 ? (
                   <VolumeX className="h-4 w-4 text-red-400" />
@@ -338,7 +438,7 @@ export function StreamPlayer() {
                     key={fps}
                     type="button"
                     onClick={() => void updateLiveStreamConfig({ fps })}
-                    className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-semibold transition ${
+                    className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors ${
                       streamConfig.fps === fps
                         ? "bg-[#3b82f6] text-white"
                         : "text-zinc-400 hover:text-zinc-200"
@@ -361,7 +461,7 @@ export function StreamPlayer() {
                     onClick={() =>
                       void updateLiveStreamConfig({ priority: preset.id })
                     }
-                    className={`rounded-md px-2 py-0.5 text-[10px] font-medium transition ${
+                    className={`rounded-md px-2 py-0.5 text-[10px] font-medium transition-colors ${
                       streamConfig.priority === preset.id
                         ? "bg-[#10b981] text-[#06150f] font-semibold"
                         : "text-zinc-400 hover:text-zinc-200"
@@ -380,10 +480,10 @@ export function StreamPlayer() {
             type="button"
             onClick={() => void togglePip()}
             title="Картинка в картинке (PiP)"
-            className={`flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 backdrop-blur-md transition ${
+            className={`flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 transition-colors ${
               isPip
                 ? "bg-[#3b82f6] text-white"
-                : "bg-black/70 text-zinc-200 hover:bg-black/90"
+                : "bg-[#0d0f12]/90 text-zinc-200 hover:bg-[#14171c]"
             }`}
           >
             <PictureInPicture2 className="h-4 w-4" />
@@ -393,7 +493,7 @@ export function StreamPlayer() {
             type="button"
             onClick={() => void toggleFullscreen()}
             title={isFullscreen ? "Выйти из полного экрана" : "На весь экран"}
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/10 bg-black/70 px-3 text-xs font-medium text-zinc-200 backdrop-blur-md transition hover:bg-black/90"
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/10 bg-[#0d0f12]/90 px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-[#14171c]"
           >
             {isFullscreen ? (
               <>

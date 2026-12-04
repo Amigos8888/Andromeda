@@ -13,6 +13,7 @@ import type { AudioSettings } from "../../types/app";
 import {
   VOICE_DSP_CONFIG,
   computeRms,
+  resolveAudioDeviceMatch,
   rmsToDb,
 } from "../../webrtc/audioEngine";
 import { blackBox } from "../diagnostics/blackBox";
@@ -78,7 +79,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
   const monitorGainRef = useRef<GainNode | null>(null);
   const gateGainRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
-  const rafRef = useRef<number | null>(null);
+  const meterTimerRef = useRef<number | null>(null);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordChunksRef = useRef<Blob[]>([]);
@@ -123,9 +124,9 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
   }, []);
 
   const teardownGraph = useCallback(() => {
-    if (rafRef.current !== null) {
-      window.cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
+    if (meterTimerRef.current !== null) {
+      window.clearInterval(meterTimerRef.current);
+      meterTimerRef.current = null;
     }
 
     rnnoiseRef.current?.dispose();
@@ -268,20 +269,58 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
 
   const startAudioGraph = useCallback(async (): Promise<MediaStream> => {
     const s = settingsRef.current;
-    // Браузерный/системный WebRTC NS всегда выключен — работает исключительно RNNoise AI.
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: s.echoCancellation,
-        noiseSuppression: false,
-        autoGainControl: s.autoGainControl,
-        channelCount: 1,
-        sampleRate: 48_000,
-        ...(s.inputDeviceId && s.inputDeviceId !== "default"
-          ? { deviceId: { ideal: s.inputDeviceId } }
-          : {}),
-      },
-      video: false,
+    const effectiveNs = s.noiseSuppression ?? true;
+    let targetInputId: string | undefined =
+      s.inputDeviceId && s.inputDeviceId !== "default"
+        ? s.inputDeviceId
+        : undefined;
+
+    if (
+      (targetInputId || s.inputDeviceMeta?.label) &&
+      typeof navigator !== "undefined" &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.enumerateDevices === "function"
+    ) {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const audioInputs = devices.filter((d) => d.kind === "audioinput");
+        if (audioInputs.some((d) => d.deviceId.length > 0)) {
+          const match = resolveAudioDeviceMatch(
+            s.inputDeviceId,
+            s.inputDeviceMeta,
+            audioInputs
+          );
+          targetInputId = match.device ? match.device.deviceId : undefined;
+        }
+      } catch {
+        // Используем targetInputId как есть
+      }
+    }
+
+    const buildConstraints = (
+      deviceId: string | undefined
+    ): MediaTrackConstraints => ({
+      echoCancellation: s.echoCancellation,
+      noiseSuppression: effectiveNs,
+      autoGainControl: s.autoGainControl,
+      channelCount: 1,
+      sampleRate: 48_000,
+      ...(deviceId ? { deviceId: { ideal: deviceId } } : {}),
     });
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: buildConstraints(targetInputId),
+        video: false,
+      });
+    } catch {
+      // Фолбэк на микрофон по умолчанию с сохранением noiseSuppression и настроек пользователя
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: buildConstraints(undefined),
+        video: false,
+      });
+    }
 
     const ctx = new AudioContext({
       latencyHint: "interactive",
@@ -361,13 +400,19 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
     const samples = new Float32Array(analyser.fftSize);
     let gateOpen = !s.noiseGateEnabled;
     let gateHoldUntil = 0;
+    let lastReportedDb = -100;
 
+    // Обновляем шкалу и Noise Gate на ~16 FPS (60 мс) вместо 60–165 Гц rAF
     const tick = () => {
       if (!analyserRef.current || !ctxRef.current) return;
       analyserRef.current.getFloatTimeDomainData(samples);
       const rms = computeRms(samples);
       const db = rmsToDb(rms);
-      setLevelDb(db);
+      const roundedDb = Math.round(db);
+      if (roundedDb !== lastReportedDb) {
+        lastReportedDb = roundedDb;
+        setLevelDb(roundedDb);
+      }
 
       const curSettings = settingsRef.current;
       const now = performance.now();
@@ -409,11 +454,10 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
           );
         }
       }
-
-      rafRef.current = window.requestAnimationFrame(tick);
     };
 
-    rafRef.current = window.requestAnimationFrame(tick);
+    tick();
+    meterTimerRef.current = window.setInterval(tick, 60);
     return processedDest.stream;
   }, []);
 
@@ -533,7 +577,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
         >
           {recording ? (
             <>
-              <span className="h-2 w-2 animate-pulse rounded-full bg-rose-400" />
+              <span className="h-2 w-2 rounded-full bg-rose-400" />
               <span>Запись... {recordSecondsLeft} сек</span>
             </>
           ) : (
@@ -561,7 +605,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
         </div>
         <div className="h-2 w-full overflow-hidden rounded-full bg-white/[0.07]">
           <div
-            className={`h-full transition-[width] duration-75 ${
+            className={`h-full w-full origin-left transition-transform duration-75 will-change-transform ${
               recording
                 ? levelPercent > 82
                   ? "bg-amber-400"
@@ -570,7 +614,9 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
                     : "bg-rose-400/80"
                 : "bg-zinc-600"
             }`}
-            style={{ width: `${recording ? levelPercent : 0}%` }}
+            style={{
+              transform: `scaleX(${recording ? levelPercent / 100 : 0})`,
+            }}
           />
         </div>
       </div>
@@ -581,7 +627,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
           <div className="flex items-center gap-2 text-xs text-zinc-200">
             <Volume2
               className={`h-3.5 w-3.5 shrink-0 ${
-                playingSample ? "animate-pulse text-[#10b981]" : "text-[#3b82f6]"
+                playingSample ? "text-[#10b981]" : "text-[#3b82f6]"
               }`}
             />
             <span>

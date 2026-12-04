@@ -118,6 +118,6 @@ export function computeOverlayCapsuleMetrics(
     badgePx: Math.max(16, Math.round(20 * effectiveScale)),
     badgeIconPx: Math.max(10, Math.round(12 * effectiveScale)),
     bgAlpha,
-    backdropBlurPx: bgAlpha > 0.05 ? Math.max(2, Math.round(bgAlpha * 10)) : 0,
+    backdropBlurPx: 0,
   };
 }

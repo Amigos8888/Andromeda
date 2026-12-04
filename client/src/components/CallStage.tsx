@@ -167,7 +167,7 @@ export function CallStage() {
                 className={`h-2 w-2 rounded-full ${
                   connectionState === "connected"
                     ? "bg-[#10b981]"
-                    : "animate-pulse bg-amber-400"
+                    : "bg-amber-400"
                 }`}
               />
               <span>
@@ -196,7 +196,7 @@ export function CallStage() {
       <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] px-5">
         <div className="flex min-w-0 items-center gap-3">
           <span className="flex shrink-0 items-center gap-1.5 rounded-full bg-[#10b981]/15 px-2.5 py-1 text-xs font-medium text-[#10b981]">
-            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#10b981]" />
+            <span className="h-1.5 w-1.5 rounded-full bg-[#10b981]" />
             В звонке
           </span>
           <span className="font-mono text-xs text-zinc-400">
@@ -331,19 +331,23 @@ export function CallStage() {
             return (
               <div
                 key={p.userId}
-                className={`relative flex flex-col items-center justify-between rounded-2xl border border-white/[0.06] bg-[#14171c] transition duration-150 ${
-                  isSpeaking ? "speaking-card" : ""
-                } ${
+                className={`relative flex flex-col items-center justify-between rounded-2xl border border-white/[0.06] bg-[#14171c] ${
                   showStreamStage
                     ? "w-56 shrink-0 px-3 py-3"
                     : "min-h-[220px] px-5 py-6"
                 }`}
               >
+                <div
+                  aria-hidden="true"
+                  className={`speaking-layer pointer-events-none absolute inset-0 rounded-2xl border-2 border-[#10b981]/70 transition-opacity duration-150 ${
+                    isSpeaking ? "opacity-100" : "opacity-0"
+                  }`}
+                />
                 <div className="flex w-full items-center justify-between gap-2 text-[11px]">
                   <div className="flex items-center gap-1.5">
                     {isStreaming && (
                       <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
-                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                         В эфире
                       </span>
                     )}
@@ -371,18 +375,32 @@ export function CallStage() {
                 </div>
 
                 <div className="my-2 flex flex-col items-center">
-                  <UserAvatar
-                    nickname={p.nickname}
-                    avatarColor={p.avatarColor}
-                    avatarUrl={
-                      isSelf
-                        ? profile?.avatarUrl
-                        : (p.avatarUrl ?? friendRecord?.avatarUrl)
-                    }
-                    className={`transition-all duration-150 ${
-                      isSpeaking ? "speaking-ring scale-[1.03]" : ""
-                    } ${showStreamStage ? "h-11 w-11 text-sm" : "h-20 w-20 text-xl"}`}
-                  />
+                  <div
+                    className={`speaking-layer relative rounded-full transition-transform duration-150 ${
+                      isSpeaking ? "scale-[1.04]" : "scale-100"
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`speaking-layer pointer-events-none absolute -inset-[3px] rounded-full border-[2.5px] border-[#10b981] transition-opacity duration-150 ${
+                        isSpeaking ? "opacity-100" : "opacity-0"
+                      }`}
+                    />
+                    <UserAvatar
+                      nickname={p.nickname}
+                      avatarColor={p.avatarColor}
+                      avatarUrl={
+                        isSelf
+                          ? profile?.avatarUrl
+                          : (p.avatarUrl ?? friendRecord?.avatarUrl)
+                      }
+                      className={
+                        showStreamStage
+                          ? "h-11 w-11 text-sm"
+                          : "h-20 w-20 text-xl"
+                      }
+                    />
+                  </div>
 
                   <div className="mt-2.5 flex max-w-full flex-col items-center gap-1">
                     <div className="flex max-w-full items-center justify-center gap-1.5">
@@ -417,10 +435,10 @@ export function CallStage() {
                           openStreamViewer(streamTargetKey);
                         }
                       }}
-                      className={`relative z-20 mt-2 inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                      className={`relative z-20 mt-2 inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
                         isWatchingThisStream
                           ? "border border-white/10 bg-white/[0.06] text-zinc-200 hover:bg-white/[0.12]"
-                          : "bg-[#10b981] text-[#06150f] shadow-[0_0_12px_rgba(16,185,129,0.35)] hover:bg-emerald-400"
+                          : "bg-[#10b981] text-[#06150f] hover:bg-emerald-400"
                       }`}
                     >
                       {isWatchingThisStream ? (
@@ -522,7 +540,7 @@ export function CallStage() {
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
-                <div className="flex h-14 w-14 animate-pulse items-center justify-center rounded-full bg-white/[0.06] text-base font-semibold text-zinc-300">
+                <div className="flex h-14 w-14 items-center justify-center rounded-full border border-white/[0.1] bg-white/[0.06] text-base font-semibold text-zinc-300">
                   {getInitials(name)}
                 </div>
                 <span className="mt-2.5 text-sm font-medium text-zinc-300">

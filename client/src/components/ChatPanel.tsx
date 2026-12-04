@@ -569,7 +569,7 @@ const ChatComposerForm = memo(function ChatComposerForm({
               e.stopPropagation();
             }}
             style={{ left: `${inputMenu.x}px`, top: `${inputMenu.y}px` }}
-            className="fixed z-[90] min-w-[176px] overflow-hidden rounded-xl border border-white/[0.1] bg-[#181c23]/95 p-1 shadow-2xl backdrop-blur-md"
+            className="fixed z-[90] min-w-[176px] overflow-hidden rounded-xl border border-white/[0.1] bg-[#181c23] p-1 shadow-xl"
           >
             <button
               type="button"
@@ -1105,7 +1105,7 @@ export function ChatPanel() {
 
         {/* Оверлей Drag & Drop */}
         {dragging && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#0d0f12]/85 backdrop-blur-sm">
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#0d0f12]/90">
             <div className="rounded-xl border border-dashed border-[#3b82f6] px-5 py-4 text-center text-xs font-medium text-blue-300">
               Отпустите файл для прямой P2P-отправки
             </div>
@@ -1131,7 +1131,7 @@ export function ChatPanel() {
               e.stopPropagation();
             }}
             style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
-            className="fixed z-[85] min-w-[184px] overflow-hidden rounded-xl border border-white/[0.1] bg-[#181c23]/95 p-1 shadow-2xl backdrop-blur-md"
+            className="fixed z-[85] min-w-[184px] overflow-hidden rounded-xl border border-white/[0.1] bg-[#181c23] p-1 shadow-xl"
           >
             <button
               type="button"
@@ -1169,7 +1169,7 @@ export function ChatPanel() {
       {lightboxUrl && (
         <div
           onClick={() => setLightboxUrl(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-6 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/90 p-6"
         >
           <img
             src={lightboxUrl}

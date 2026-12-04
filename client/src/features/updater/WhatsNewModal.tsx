@@ -52,7 +52,7 @@ export function WhatsNewModal({
 
   return (
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm sm:p-4"
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 p-3 sm:p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !isBusy) {
           onClose();

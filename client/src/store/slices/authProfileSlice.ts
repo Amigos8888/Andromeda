@@ -598,6 +598,27 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       set({ speakingPeers: speakingMap });
     });
 
+    // Автоматически обновляем deviceId при ротации идентификаторов WebView2,
+    // сохраняя связку { deviceId, label, groupId } для следующего запуска
+    audioEngine.onInputDeviceResolved((meta) => {
+      const current = get().audioSettings;
+      if (
+        current.inputDeviceId === meta.deviceId &&
+        current.inputDeviceMeta?.label === meta.label &&
+        current.inputDeviceMeta?.groupId === meta.groupId
+      ) {
+        return;
+      }
+      const next = {
+        ...current,
+        inputDeviceId: meta.deviceId,
+        inputDeviceMeta: meta,
+      };
+      writeStorage(STORAGE_KEYS.audio, next);
+      set({ audioSettings: next });
+    });
+
+    let hasConnectedRelaysOnce = false;
     nostrSignaling.onHealthChange((state, relays) => {
       const prevState = get().connectionState;
       set({ connectionState: state, relays });
@@ -606,7 +627,12 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
         flushPendingFriendActions(get, set);
         if (prevState !== "connected") {
           markPresenceResumeGrace(15_000);
-          nostrSignaling.requestFriendRelationsSyncNow();
+          // При первом подключении ws.onopen уже шлёт подписку friend_relations — не дублируем REQ;
+          // при повторном переподключении после обрыва сети принудительно досинхронизируемся.
+          if (hasConnectedRelaysOnce) {
+            nostrSignaling.requestFriendRelationsSyncNow();
+          }
+          hasConnectedRelaysOnce = true;
           for (const f of get().friends) {
             if (f.status !== "offline") {
               scheduleDmPrewarm(f.userId, f.nickname, get);
@@ -820,22 +846,46 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     startPresenceSweepTimer(get, set);
 
     // Автоматический запуск бессерверной сети Nostr и восстановление истории, аватарки и конфига из app_data_dir()
-    const { profile, networkSettings, friends, selfStatus, activeRoomId } =
-      get();
+    // Подключение к 6 релеям запускаем строго после первого отрисованного кадра интерфейса (0 UI_LAG на старте).
+    const scheduleAfterFirstPaint = (fn: () => void) => {
+      if (
+        typeof window !== "undefined" &&
+        typeof window.requestAnimationFrame === "function" &&
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible"
+      ) {
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            window.setTimeout(fn, 0);
+          });
+        });
+      } else {
+        window.setTimeout(fn, 0);
+      }
+    };
+
+    const { profile } = get();
     if (profile) {
       nostrSignaling.setHistorySyncSinceSec(getLastHistorySyncSec());
-      void hydrateLocalHistoryForProfile(profile.nostrPubkey, get, set);
       configureMeshForProfile(profile, get, set);
-      nostrSignaling.start(
-        profile,
-        networkSettings.relays,
-        friends,
-        resolvePublishedPresence(selfStatus, activeRoomId),
-        { skipInitialProfilePublish: !profile.avatarUrl }
-      );
-      void hydratePersistentAvatarOnStart(profile, get, set);
+      scheduleAfterFirstPaint(() => {
+        const latest = get();
+        const activeProfile = latest.profile;
+        if (!activeProfile) return;
+        nostrSignaling.start(
+          activeProfile,
+          latest.networkSettings.relays,
+          latest.friends,
+          resolvePublishedPresence(latest.selfStatus, latest.activeRoomId),
+          { skipInitialProfilePublish: !activeProfile.avatarUrl }
+        );
+        void hydrateLocalHistoryForProfile(activeProfile.nostrPubkey, get, set);
+        void hydratePersistentAvatarOnStart(activeProfile, get, set);
+      });
     }
-    void hydratePersistentAppConfigOnStart(get, set);
+    scheduleAfterFirstPaint(() => {
+      void hydratePersistentAppConfigOnStart(get, set);
+    });
   },
 
   completeOnboarding: (nickname, avatarColor) => {

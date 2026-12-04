@@ -162,6 +162,11 @@ fn emit_game_overlay_state(app: AppHandle, payload: serde_json::Value) {
 }
 
 #[tauri::command]
+async fn close_game_overlay(app: AppHandle) {
+    overlay::close_overlay_window(&app);
+}
+
+#[tauri::command]
 async fn set_incoming_call_window_visible(app: AppHandle, visible: bool) -> Result<(), String> {
     incoming_call::set_incoming_call_window_visible(&app, visible)
 }
@@ -609,6 +614,7 @@ pub fn run() {
             configure_game_overlay,
             set_game_overlay_visible,
             emit_game_overlay_state,
+            close_game_overlay,
             set_incoming_call_window_visible,
             emit_incoming_call_state,
             show_system_notification,

@@ -97,7 +97,7 @@ export function FriendProfileModal({
   return (
     <div
       onClick={onClose}
-      className="safe-area-top safe-area-bottom fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      className="safe-area-top safe-area-bottom fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -114,7 +114,7 @@ export function FriendProfileModal({
             type="button"
             onClick={onClose}
             aria-label="Закрыть профиль"
-            className="absolute right-2.5 top-2.5 flex h-10 w-10 items-center justify-center rounded-xl bg-black/45 text-zinc-300 backdrop-blur-sm transition hover:bg-black/70 hover:text-white"
+            className="absolute right-2.5 top-2.5 flex h-10 w-10 items-center justify-center rounded-xl bg-black/65 text-zinc-300 transition-colors hover:bg-black/85 hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>

@@ -162,7 +162,7 @@ export function Sidebar() {
             </>
           ) : connectionState === "connecting" ? (
             <>
-              <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
+              <span className="h-2 w-2 rounded-full bg-amber-400" />
               <span className="text-zinc-400">Сеть...</span>
             </>
           ) : (
@@ -486,7 +486,6 @@ export function Sidebar() {
               <Settings className="h-4 w-4" />
               {(availableUpdate || updateDownloadUrl) && updateVersion && (
                 <span className="pointer-events-none absolute right-1 top-1 flex h-2.5 w-2.5">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#10b981] opacity-75" />
                   <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#10b981] ring-2 ring-[#101318]" />
                 </span>
               )}

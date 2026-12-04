@@ -30,7 +30,7 @@ export function ControlDock() {
   }
 
   return (
-    <footer className="flex h-[72px] shrink-0 items-center justify-center border-t border-white/[0.06] bg-[#14171c]/90 px-4 backdrop-blur-md">
+    <footer className="flex h-[72px] shrink-0 items-center justify-center border-t border-white/[0.06] bg-[#14171c] px-4">
       <div className="flex items-center gap-2.5">
         {/* Микрофон + индикатор Push-to-Talk */}
         <button

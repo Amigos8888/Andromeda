@@ -57,9 +57,9 @@ export function NetworkStatusSummary({
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${
                   isOnline
-                    ? "bg-[#10b981] shadow-[0_0_8px_rgba(16,185,129,0.75)]"
+                    ? "bg-[#10b981]"
                     : isConnecting
-                      ? "animate-pulse bg-amber-400"
+                      ? "bg-amber-400"
                       : "bg-zinc-500"
                 }`}
               />

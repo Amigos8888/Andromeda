@@ -117,7 +117,7 @@ export function App() {
                   key={t.id}
                   type="button"
                   onClick={() => dismissToast(t.id)}
-                  className={`pointer-events-auto rounded-xl border px-3.5 py-2 text-left text-xs font-medium shadow-xl backdrop-blur-md transition ${
+                  className={`pointer-events-auto rounded-xl border px-3.5 py-2 text-left text-xs font-medium shadow-lg transition-opacity ${
                     t.tone === "success"
                       ? "border-[#10b981]/30 bg-[#14171c]/95 text-[#10b981]"
                       : t.tone === "error"

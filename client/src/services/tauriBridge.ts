@@ -244,6 +244,16 @@ export async function emitGameOverlayState(
   }
 }
 
+export async function closeGameOverlay(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("close_game_overlay");
+  } catch (err) {
+    console.warn("[Overlay] closeGameOverlay skipped:", err);
+    reportBridgeError("tauri_close_game_overlay", err);
+  }
+}
+
 export async function setIncomingCallWindowVisible(
   visible: boolean
 ): Promise<void> {

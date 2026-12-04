@@ -64,7 +64,7 @@ import {
 } from "../utils/avatar";
 import { AVATAR_PALETTE, encodeNsec } from "../utils/identity";
 import { soundFX } from "../utils/sounds";
-import { audioEngine } from "../webrtc/audioEngine";
+import { audioEngine, resolveAudioDeviceMatch } from "../webrtc/audioEngine";
 import { UserAvatar } from "./UserAvatar";
 
 const OVERLAY_CORNERS: Array<{
@@ -155,8 +155,67 @@ export function SettingsModal() {
   const loadAudioDevices = async () => {
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
-      setInputs(devices.filter((d) => d.kind === "audioinput"));
-      setOutputs(devices.filter((d) => d.kind === "audiooutput"));
+      const nextInputs = devices.filter((d) => d.kind === "audioinput");
+      const nextOutputs = devices.filter((d) => d.kind === "audiooutput");
+      setInputs(nextInputs);
+      setOutputs(nextOutputs);
+
+      const cur = useAppStore.getState().audioSettings;
+      const patch: Partial<typeof cur> = {};
+
+      if (
+        (cur.inputDeviceId !== "default" || cur.inputDeviceMeta?.label) &&
+        nextInputs.some((d) => d.deviceId.length > 0)
+      ) {
+        const inMatch = resolveAudioDeviceMatch(
+          cur.inputDeviceId,
+          cur.inputDeviceMeta,
+          nextInputs
+        );
+        if (inMatch.device) {
+          if (
+            cur.inputDeviceId !== inMatch.device.deviceId ||
+            cur.inputDeviceMeta?.label !== inMatch.device.label ||
+            cur.inputDeviceMeta?.groupId !== inMatch.device.groupId
+          ) {
+            patch.inputDeviceId = inMatch.device.deviceId;
+            patch.inputDeviceMeta = {
+              deviceId: inMatch.device.deviceId,
+              label: inMatch.device.label,
+              groupId: inMatch.device.groupId,
+            };
+          }
+        }
+      }
+
+      if (
+        (cur.outputDeviceId !== "default" || cur.outputDeviceMeta?.label) &&
+        nextOutputs.some((d) => d.deviceId.length > 0)
+      ) {
+        const outMatch = resolveAudioDeviceMatch(
+          cur.outputDeviceId,
+          cur.outputDeviceMeta,
+          nextOutputs
+        );
+        if (outMatch.device) {
+          if (
+            cur.outputDeviceId !== outMatch.device.deviceId ||
+            cur.outputDeviceMeta?.label !== outMatch.device.label ||
+            cur.outputDeviceMeta?.groupId !== outMatch.device.groupId
+          ) {
+            patch.outputDeviceId = outMatch.device.deviceId;
+            patch.outputDeviceMeta = {
+              deviceId: outMatch.device.deviceId,
+              label: outMatch.device.label,
+              groupId: outMatch.device.groupId,
+            };
+          }
+        }
+      }
+
+      if (Object.keys(patch).length > 0) {
+        void updateAudioSettings(patch, false);
+      }
     } catch (err) {
       console.warn("[Settings] enumerateDevices warning:", err);
       blackBox.logUiActionError("settings_load_audio_devices", err);
@@ -197,12 +256,28 @@ export function SettingsModal() {
 
     void loadAudioDevices();
     void refreshMemory();
+  }, [open, profile?.userId]);
 
-    const unsubLevel = audioEngine.onMicLevel((db) => setMicLevelDb(db));
+  useEffect(() => {
+    if (!open || tab !== "audio") {
+      setMicLevelDb(-100);
+      return;
+    }
+    let lastEmitAt = 0;
+    let lastRounded = -100;
+    const unsubLevel = audioEngine.onMicLevel((db) => {
+      const now = performance.now();
+      if (now - lastEmitAt < 60) return;
+      const rounded = Math.round(db);
+      if (rounded === lastRounded) return;
+      lastEmitAt = now;
+      lastRounded = rounded;
+      setMicLevelDb(rounded);
+    });
     return () => {
       unsubLevel();
     };
-  }, [open, profile?.userId]);
+  }, [open, tab]);
 
   if (!open) return null;
 
@@ -361,7 +436,7 @@ export function SettingsModal() {
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-2 backdrop-blur-sm sm:p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-2 sm:p-4">
       <div className="flex h-[92dvh] w-full max-w-[880px] flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#14171c] shadow-2xl md:h-[660px] md:max-h-[88vh]">
         {/* Шапка окна настроек */}
         <div className="flex shrink-0 items-center justify-between border-b border-white/[0.06] px-4 py-3.5 sm:px-5 sm:py-4">
@@ -429,7 +504,6 @@ export function SettingsModal() {
                         )}
                         {id === "about" && hasAnyUpdate && (
                           <span className="relative flex h-2 w-2 shrink-0">
-                            <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#10b981] opacity-75" />
                             <span className="relative inline-flex h-2 w-2 rounded-full bg-[#10b981]" />
                           </span>
                         )}
@@ -775,12 +849,26 @@ export function SettingsModal() {
                     </div>
                     <select
                       value={audioSettings.inputDeviceId}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        const selected = inputs.find(
+                          (d) => d.deviceId === nextId
+                        );
                         void updateAudioSettings(
-                          { inputDeviceId: e.target.value },
+                          {
+                            inputDeviceId: nextId,
+                            inputDeviceMeta:
+                              nextId !== "default" && selected
+                                ? {
+                                    deviceId: selected.deviceId,
+                                    label: selected.label,
+                                    groupId: selected.groupId,
+                                  }
+                                : null,
+                          },
                           true
-                        )
-                      }
+                        );
+                      }}
                       className="w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
                     >
                       <option value="default">По умолчанию (система)</option>
@@ -798,11 +886,23 @@ export function SettingsModal() {
                     </label>
                     <select
                       value={audioSettings.outputDeviceId}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        const selected = outputs.find(
+                          (d) => d.deviceId === nextId
+                        );
                         void updateAudioSettings({
-                          outputDeviceId: e.target.value,
-                        })
-                      }
+                          outputDeviceId: nextId,
+                          outputDeviceMeta:
+                            nextId !== "default" && selected
+                              ? {
+                                  deviceId: selected.deviceId,
+                                  label: selected.label,
+                                  groupId: selected.groupId,
+                                }
+                              : null,
+                        });
+                      }}
                       className="w-full rounded-xl border border-white/[0.08] bg-[#0d0f12] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
                     >
                       <option value="default">По умолчанию (система)</option>
@@ -990,8 +1090,8 @@ export function SettingsModal() {
                       </div>
                       <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
                         <div
-                          className="h-full bg-[#10b981] transition-all duration-75"
-                          style={{ width: `${micPercent}%` }}
+                          className="h-full w-full origin-left bg-[#10b981] transition-transform duration-75 will-change-transform"
+                          style={{ transform: `scaleX(${micPercent / 100})` }}
                         />
                       </div>
                       <input
@@ -1079,9 +1179,9 @@ export function SettingsModal() {
                           <button
                             type="button"
                             onClick={() => void handleTogglePttCapture()}
-                            className={`rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition ${
+                            className={`rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition-colors ${
                               capturingPttKey
-                                ? "animate-pulse border-[#10b981] bg-[#10b981]/20 text-[#10b981]"
+                                ? "border-[#10b981] bg-[#10b981]/20 text-[#10b981]"
                                 : "border-white/[0.1] bg-[#14171c] text-zinc-100 hover:border-[#3b82f6]"
                             }`}
                           >
@@ -1448,14 +1548,6 @@ export function SettingsModal() {
                               borderWidth: `${m.borderPx}px`,
                               borderColor,
                               backgroundColor: `rgba(11, 24, 22, ${m.bgAlpha})`,
-                              backdropFilter:
-                                m.backdropBlurPx > 0
-                                  ? `blur(${m.backdropBlurPx}px)`
-                                  : "none",
-                              boxShadow: `0 0 14px rgba(16, 185, 129, ${(
-                                0.2 +
-                                0.22 * m.bgAlpha
-                              ).toFixed(3)})`,
                               WebkitFontSmoothing: "antialiased",
                               textRendering: "optimizeLegibility",
                             }}
@@ -1561,7 +1653,7 @@ export function SettingsModal() {
                                     r.status === "connected"
                                       ? "bg-[#10b981]"
                                       : r.status === "connecting"
-                                        ? "animate-pulse bg-amber-400"
+                                        ? "bg-amber-400"
                                         : "bg-zinc-600"
                                   }`}
                                 />

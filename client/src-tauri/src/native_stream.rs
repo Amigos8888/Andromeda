@@ -147,9 +147,12 @@ mod win_stream {
     const PACKET_MAGIC: [u8; 4] = *b"ANDV";
     const PACKET_VERSION: u8 = 1;
     const PACKET_HEADER_LEN: usize = 32;
-    const MIN_BITRATE_KBPS: u32 = 2_000;
+    const MIN_P2P_BITRATE_KBPS: u32 = 1_200;
+    const MIN_RELAY_BITRATE_KBPS: u32 = 750;
     const MAX_P2P_BITRATE_KBPS: u32 = 20_000;
-    const MAX_RELAY_BITRATE_KBPS: u32 = 4_500;
+    const MAX_RELAY_SINGLE_VIEWER_KBPS: u32 = 3_200;
+    const MAX_RELAY_MULTI_VIEWER_PER_PEER_KBPS: u32 = 1_650;
+    const MAX_RELAY_TOTAL_BUDGET_KBPS: u32 = 3_300;
     const NVENC_QUALITY_LEVEL: u32 = 90;
     const WGC_MONITOR_POOL_BUFFERS: i32 = 3;
     const WGC_WINDOW_POOL_BUFFERS: i32 = 2;
@@ -161,10 +164,14 @@ mod win_stream {
     const ABR_RTT_EMA_ALPHA: f64 = 0.30;
     const ABR_RTT_CONGESTED_MS: f64 = 180.0;
     const ABR_RTT_HEALTHY_MS: f64 = 85.0;
-    const ABR_BUFFERED_CONGESTED_BYTES: u64 = 450_000;
-    const ABR_BUFFERED_HEALTHY_BYTES: u64 = 180_000;
+    const ABR_BUFFERED_CONGESTED_BYTES: u64 = 200_000;
+    const ABR_BUFFERED_SEVERE_BYTES: u64 = 380_000;
+    const ABR_BUFFERED_HEALTHY_BYTES: u64 = 64_000;
+    const ABR_STEP_DOWN_INTERVAL_MS: u32 = 900;
     const ABR_RAISE_INTERVAL_MS: u32 = 3_000;
-    const ABR_POST_BACKPRESSURE_RAISE_INTERVAL_MS: u32 = 6_000;
+    const ABR_POST_BACKPRESSURE_RAISE_INTERVAL_MS: u32 = 5_000;
+    const ENCODER_OVERSHOOT_CHECK_WINDOW: Duration = Duration::from_millis(2_500);
+    const ENCODER_REINIT_COOLDOWN: Duration = Duration::from_secs(5);
     const MAX_AUTO_CAPPED_WIDTH: u32 = 1920;
     const MAX_AUTO_CAPPED_HEIGHT: u32 = 1080;
     const FRAME_PIPELINE_OVERLOAD_US: u64 = 20_000;
@@ -188,15 +195,34 @@ mod win_stream {
         started_at: Instant,
     }
 
-    fn compute_bitrate_ceiling_kbps(user_max_kbps: u32, is_relay: bool, viewer_count: u32) -> u32 {
-        let base = if is_relay {
-            user_max_kbps.min(MAX_RELAY_BITRATE_KBPS)
+    pub(super) fn compute_bitrate_floor_kbps(is_relay: bool) -> u32 {
+        if is_relay {
+            MIN_RELAY_BITRATE_KBPS
         } else {
-            user_max_kbps.min(MAX_P2P_BITRATE_KBPS)
-        };
+            MIN_P2P_BITRATE_KBPS
+        }
+    }
+
+    pub(super) fn compute_bitrate_ceiling_kbps(
+        user_max_kbps: u32,
+        is_relay: bool,
+        viewer_count: u32,
+    ) -> u32 {
         let peers = viewer_count.max(1);
+        let floor = compute_bitrate_floor_kbps(is_relay);
+        if is_relay {
+            if peers >= 2 {
+                let per_viewer_budget = (MAX_RELAY_TOTAL_BUDGET_KBPS / peers)
+                    .min(MAX_RELAY_MULTI_VIEWER_PER_PEER_KBPS);
+                return user_max_kbps.min(per_viewer_budget).max(floor);
+            }
+            return user_max_kbps
+                .min(MAX_RELAY_SINGLE_VIEWER_KBPS)
+                .max(floor);
+        }
+        let base = user_max_kbps.min(MAX_P2P_BITRATE_KBPS);
         let budgeted = if peers >= 2 { base / peers } else { base };
-        budgeted.max(MIN_BITRATE_KBPS)
+        budgeted.max(floor)
     }
 
     fn cap_resolution_to_1080p(width: u32, height: u32) -> (u32, u32) {
@@ -2020,11 +2046,15 @@ mod win_stream {
         ctrl.viewer_count.store(viewer_count, Ordering::Release);
 
         let user_max = ctrl.user_max_bitrate_kbps.load(Ordering::Acquire);
+        let floor = compute_bitrate_floor_kbps(fb.is_relay);
         let ceiling = compute_bitrate_ceiling_kbps(user_max, fb.is_relay, viewer_count);
 
         let current = ctrl.target_bitrate_kbps.load(Ordering::Acquire);
         let rtt_congested = has_prior_rtt && ema_rtt_ms >= ABR_RTT_CONGESTED_MS;
-        let congested = fb.packet_loss_pct >= 2.5
+        let severe_congestion = fb.buffered_bytes > ABR_BUFFERED_SEVERE_BYTES
+            || fb.packet_loss_pct >= 5.0;
+        let congested = severe_congestion
+            || fb.packet_loss_pct >= 2.0
             || fb.buffered_bytes > ABR_BUFFERED_CONGESTED_BYTES
             || rtt_congested;
         if congested {
@@ -2038,13 +2068,19 @@ mod win_stream {
         let post_backpressure_ready = last_bp_ms == NEVER_LOGGED_MS
             || now_ms.saturating_sub(last_bp_ms) >= ABR_POST_BACKPRESSURE_RAISE_INTERVAL_MS;
 
-        let next = if congested && now_ms.saturating_sub(last_ms) >= 1_500 {
-            let reduced = ((current as f64) * 0.82).round() as u32;
+        let next = if current > ceiling {
             ctrl.last_abr_adjust_ms.store(now_ms, Ordering::Release);
-            reduced.clamp(MIN_BITRATE_KBPS, ceiling)
-        } else if current > ceiling {
+            if congested {
+                let factor = if severe_congestion { 0.75 } else { 0.85 };
+                (((ceiling as f64) * factor).round() as u32).clamp(floor, ceiling)
+            } else {
+                ceiling
+            }
+        } else if congested && now_ms.saturating_sub(last_ms) >= ABR_STEP_DOWN_INTERVAL_MS {
+            let factor = if severe_congestion { 0.72 } else { 0.78 };
+            let reduced = ((current as f64) * factor).round() as u32;
             ctrl.last_abr_adjust_ms.store(now_ms, Ordering::Release);
-            ceiling
+            reduced.clamp(floor, ceiling)
         } else if healthy
             && current < ceiling
             && now_ms.saturating_sub(last_ms) >= ABR_RAISE_INTERVAL_MS
@@ -2052,7 +2088,7 @@ mod win_stream {
         {
             let raised = ((current as f64) * 1.08).round() as u32;
             ctrl.last_abr_adjust_ms.store(now_ms, Ordering::Release);
-            raised.clamp(MIN_BITRATE_KBPS, ceiling)
+            raised.clamp(floor, ceiling)
         } else {
             current
         };
@@ -2066,7 +2102,7 @@ mod win_stream {
                 .max(1);
             let step_ratio = (next.abs_diff(current) as f64) / (current.max(1) as f64);
             let cumul_ratio = (next.abs_diff(prev_logged) as f64) / (prev_logged as f64);
-            let hit_lower = next == MIN_BITRATE_KBPS && current > MIN_BITRATE_KBPS;
+            let hit_lower = next == floor && current > floor;
             let hit_upper = next == ceiling && current < ceiling;
 
             if next != prev_logged
@@ -2107,8 +2143,9 @@ mod win_stream {
             return false;
         };
         if let Some(br) = bitrate_kbps {
-            let clamped = br.clamp(MIN_BITRATE_KBPS, MAX_P2P_BITRATE_KBPS);
             let is_relay = session.control.is_relay.load(Ordering::Acquire);
+            let floor = compute_bitrate_floor_kbps(is_relay);
+            let clamped = br.clamp(floor, MAX_P2P_BITRATE_KBPS);
             let viewer_count = session.control.viewer_count.load(Ordering::Acquire);
             let effective = compute_bitrate_ceiling_kbps(clamped, is_relay, viewer_count);
             session
@@ -2149,7 +2186,7 @@ mod win_stream {
         let clamped_fps = config.fps.clamp(15, 60);
         let clamped_br = config
             .bitrate_kbps
-            .clamp(MIN_BITRATE_KBPS, MAX_P2P_BITRATE_KBPS);
+            .clamp(compute_bitrate_floor_kbps(config.is_relay), MAX_P2P_BITRATE_KBPS);
         let viewer_count = config.viewer_count.max(1);
         let initial_br = compute_bitrate_ceiling_kbps(clamped_br, config.is_relay, viewer_count);
 
@@ -2425,6 +2462,10 @@ mod win_stream {
         let mut encode_samples = 0u32;
         let mut last_fps_x10 = (config.fps * 10) as u16;
         let mut last_stats_at = Instant::now();
+        let mut window_encoded_bytes = 0u64;
+        let mut br_guard_bytes = 0u64;
+        let mut br_guard_started_at = Instant::now();
+        let mut last_encoder_reinit_at = Instant::now();
         let stream_started = control.started_at;
         let initial_fps = control.target_fps.load(Ordering::Acquire).clamp(15, 60);
         let mut next_deadline =
@@ -2747,6 +2788,9 @@ mod win_stream {
                             }
                             frame_id = frame_id.wrapping_add(1);
                             window_frames += 1;
+                            let pkt_len = bytes.len() as u64;
+                            window_encoded_bytes = window_encoded_bytes.saturating_add(pkt_len);
+                            br_guard_bytes = br_guard_bytes.saturating_add(pkt_len);
                             let sent_now = Instant::now();
                             last_frame_sent_at = Some(sent_now);
                             if method == CaptureMethod::WgcMonitor {
@@ -2907,11 +2951,63 @@ mod win_stream {
                 }
             }
 
+            // Защита от аппаратных MFT (в частности AMD AMF), которые игнорируют runtime SetValue битрейта:
+            // если фактический выходной битрейт устойчиво превышает целевой > 1.45x, пересоздаём энкодер на target_br.
+            let br_guard_elapsed = br_guard_started_at.elapsed();
+            if br_guard_elapsed >= ENCODER_OVERSHOOT_CHECK_WINDOW {
+                let actual_kbps =
+                    (br_guard_bytes as f64) * 8.0 / (br_guard_elapsed.as_secs_f64().max(0.1) * 1000.0);
+                let target_f = target_br.max(MIN_RELAY_BITRATE_KBPS) as f64;
+                if actual_kbps > target_f * 1.45
+                    && actual_kbps > target_f + 450.0
+                    && last_encoder_reinit_at.elapsed() >= ENCODER_REINIT_COOLDOWN
+                {
+                    match H264Encoder::create(
+                        encode_w,
+                        encode_h,
+                        active_fps,
+                        target_br,
+                        &config.encoder_preference,
+                        gpu_vendor_id,
+                    ) {
+                        Ok(new_enc) => {
+                            encoder = new_enc;
+                            last_encoder_reinit_at = Instant::now();
+                            control.force_keyframe.store(true, Ordering::Release);
+                            crate::diagnostics::log_rust_event(
+                                "RUST-CAPTURE",
+                                "WARN",
+                                &format!(
+                                    "Encoder bitrate overshoot ({:.0}kbps > target={}kbps) — reinitialized {} at {}kbps",
+                                    actual_kbps,
+                                    target_br,
+                                    encoder.kind.as_str(),
+                                    target_br
+                                ),
+                            );
+                        }
+                        Err(re_err) => {
+                            last_encoder_reinit_at = Instant::now();
+                            crate::diagnostics::log_rust_event(
+                                "RUST-CAPTURE",
+                                "WARN",
+                                &format!(
+                                    "Encoder reinit for bitrate clamp ({target_br}kbps) failed: {re_err}"
+                                ),
+                            );
+                        }
+                    }
+                }
+                br_guard_bytes = 0;
+                br_guard_started_at = Instant::now();
+            }
+
             // Каждые 5 секунд фиксируем срез метрик захвата/энкодера в Чёрный ящик v2
             let stats_elapsed = last_stats_at.elapsed();
             if stats_elapsed >= Duration::from_secs(5) {
                 let secs = stats_elapsed.as_secs_f64().max(0.1);
                 let measured_fps = (window_frames as f64) / secs;
+                let actual_kbps = ((window_encoded_bytes as f64) * 8.0 / (secs * 1000.0)).round() as u32;
                 last_fps_x10 = (measured_fps * 10.0).round().clamp(0.0, 2400.0) as u16;
                 let convert_avg_ms = if convert_samples > 0 {
                     (convert_time_us_sum as f64) / (convert_samples as f64) / 1000.0
@@ -2929,13 +3025,14 @@ mod win_stream {
                     "RUST-CAPTURE",
                     "INFO",
                     &format!(
-                        "method={} encoder={} capture_fps={:.1} dropped_frames={} overload_skips={} bitrate={}kbps res={}x{} convert_ms={:.1}/{:.1} encode_ms={:.1}/{:.1}",
+                        "method={} encoder={} capture_fps={:.1} dropped_frames={} overload_skips={} bitrate={}kbps actual_kbps={} res={}x{} convert_ms={:.1}/{:.1} encode_ms={:.1}/{:.1}",
                         method.as_str(),
                         encoder.kind.as_str(),
                         measured_fps,
                         dropped_frames,
                         overload_skips,
                         target_br,
+                        actual_kbps,
                         encode_w,
                         encode_h,
                         convert_avg_ms,
@@ -2945,6 +3042,7 @@ mod win_stream {
                     ),
                 );
                 window_frames = 0;
+                window_encoded_bytes = 0;
                 overload_skips = 0;
                 convert_time_us_sum = 0;
                 convert_time_us_max = 0;
@@ -3049,4 +3147,27 @@ pub fn force_native_stream_keyframe() -> bool {
 #[cfg(not(windows))]
 pub fn list_available_video_encoders() -> Vec<VideoEncoderInfo> {
     Vec::new()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win_stream::{compute_bitrate_ceiling_kbps, compute_bitrate_floor_kbps};
+
+    #[test]
+    fn relay_bitrate_caps_scale_with_viewer_count() {
+        assert_eq!(compute_bitrate_floor_kbps(true), 750);
+        assert_eq!(compute_bitrate_floor_kbps(false), 1_200);
+        // 1 зритель через relay: не выше 3200 kbps
+        assert_eq!(compute_bitrate_ceiling_kbps(12_000, true, 1), 3_200);
+        // 2 зрителя через relay: 1650 kbps на зрителя (укладывается в 1500..1800 kbps)
+        assert_eq!(compute_bitrate_ceiling_kbps(12_000, true, 2), 1_650);
+        // 3 зрителя через relay: 1100 kbps на зрителя (общий бюджет ~3300 kbps)
+        assert_eq!(compute_bitrate_ceiling_kbps(12_000, true, 3), 1_100);
+        // 5 зрителей через relay: не падает ниже floor 750 kbps
+        assert_eq!(compute_bitrate_ceiling_kbps(12_000, true, 5), 750);
+        // P2P 1 зритель: пропускает до 20000 kbps
+        assert_eq!(compute_bitrate_ceiling_kbps(15_000, false, 1), 15_000);
+        // P2P 2 зрителя: делит между зрителями
+        assert_eq!(compute_bitrate_ceiling_kbps(15_000, false, 2), 7_500);
+    }
 }

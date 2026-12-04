@@ -48,6 +48,12 @@ import type {
   SignalScope,
   StatusBeaconPayload,
 } from "../types/signaling";
+import NostrCryptoWorker from "./nostrCryptoWorker?worker";
+import type {
+  NostrWorkerInMessage,
+  NostrWorkerOutMessage,
+  NostrWorkerProcessedItem,
+} from "./nostrCryptoWorker";
 import { isValidAvatarUrl } from "../utils/avatar";
 import {
   startBackgroundInterval,
@@ -77,8 +83,12 @@ const RELAY_KEEPALIVE_INTERVAL_MS = 20_000;
 const RELAY_ZOMBIE_TIMEOUT_MS = 65_000;
 const RELAY_PING_PROBE_TIMEOUT_MS = 12_000;
 const RESUME_PROBE_COOLDOWN_MS = 4_000;
-const RELAY_STARTUP_STAGGER_MS = 100;
+const RELAY_STARTUP_STAGGER_MS = 160;
 const RELAY_RESUME_STAGGER_MS = 90;
+const WORKER_RAW_BATCH_DELAY_MS = 4;
+const WORKER_RAW_BATCH_MAX_SIZE = 24;
+const MAIN_THREAD_DISPATCH_BUDGET_MS = 4;
+const PROBE_FRIENDS_CHUNK_SIZE = 2;
 const HISTORY_INITIAL_LOOKBACK_SEC = 30 * 24 * 60 * 60;
 const ICE_BATCH_DELAY_MS = 140;
 const ICE_BATCH_MAX_SIZE = 12;
@@ -241,6 +251,18 @@ export class NostrSignalingTransport {
   private conversationKeyCache = new Map<string, Uint8Array>();
   private historyDecryptQueue: NostrEvent[] = [];
   private historyDecryptTimer: number | null = null;
+  private cryptoWorker: Worker | null = null;
+  private cryptoWorkerFailed = false;
+  private workerSessionGen = 0;
+  private pendingWorkerFrames: Array<{ relayUrl: string; raw: string }> = [];
+  private pendingWorkerBatchTimer: number | null = null;
+  private workerDispatchQueue: NostrWorkerProcessedItem[] = [];
+  private workerDispatchTimer: number | null = null;
+  private fallbackRawQueue: Array<{ raw: string; managed: ManagedRelaySocket }> = [];
+  private fallbackRawTimer: number | null = null;
+  private probeFriendsTimer: number | null = null;
+  private probeFriendsQueue: string[] = [];
+  private lastSignedStatusEvent: { event: NostrEvent; signedAt: number } | null = null;
   private iceBatches = new Map<string, IceBatchBucket>();
   private startupTimers = new Set<number>();
   private beaconTicker: BackgroundTicker | null = null;
@@ -454,7 +476,9 @@ export class NostrSignalingTransport {
       options?.skipDirectoryPublishUntilRestore
     );
     this.lastSignedDirectoryEvent = null;
+    this.lastSignedStatusEvent = null;
     this.running = true;
+    this.workerSessionGen += 1;
 
     const dedupedRelays = deduplicateRelayUrls(relays);
     this.relayUrls =
@@ -463,6 +487,7 @@ export class NostrSignalingTransport {
         : deduplicateRelayUrls([...DEFAULT_NOSTR_RELAYS]);
 
     this.syncFriends(initialFriends, false);
+    this.configureCryptoWorker();
 
     this.relayUrls.forEach((url, index) => {
       const managed: ManagedRelaySocket = {
@@ -713,6 +738,7 @@ export class NostrSignalingTransport {
     this.selfStatusHash = statusTagHash(profile.userId);
     this.selfStatus = status;
     this.selfRoomId = roomId;
+    this.configureCryptoWorker();
     if (publishMetadata) {
       this.skipInitialProfilePublish = false;
       this.skipDirectoryPublishUntilRestore = false;
@@ -780,6 +806,7 @@ export class NostrSignalingTransport {
     }
 
     // Обновляем подписку на статусы и профили (kind: 0) друзей на всех активных релеях
+    this.syncCryptoWorkerFriends();
     for (const managed of this.relays.values()) {
       if (managed.ws && managed.ws.readyState === WebSocket.OPEN) {
         this.subscribeFriendStatuses(managed.ws);
@@ -861,9 +888,31 @@ export class NostrSignalingTransport {
   }
 
   public probeAllFriends(): void {
-    for (const userId of this.friendIds.values()) {
-      this.probeFriend(userId);
+    if (!this.running || !this.profile) return;
+    if (this.probeFriendsTimer !== null) {
+      window.clearTimeout(this.probeFriendsTimer);
+      this.probeFriendsTimer = null;
     }
+    this.probeFriendsQueue = Array.from(this.friendIds.values());
+    if (this.probeFriendsQueue.length === 0) return;
+
+    const drainProbeChunk = () => {
+      this.probeFriendsTimer = null;
+      if (!this.running || !this.profile) {
+        this.probeFriendsQueue.length = 0;
+        return;
+      }
+      const chunk = this.probeFriendsQueue.splice(0, PROBE_FRIENDS_CHUNK_SIZE);
+      for (const userId of chunk) {
+        this.probeFriend(userId);
+      }
+      if (this.probeFriendsQueue.length > 0) {
+        this.probeFriendsTimer = window.setTimeout(drainProbeChunk, 0);
+      }
+    };
+
+    // Отдаём текущий тик UI (0 блокировки главного потока при большом списке друзей)
+    this.probeFriendsTimer = window.setTimeout(drainProbeChunk, 0);
   }
 
   /**
@@ -1434,6 +1483,7 @@ export class NostrSignalingTransport {
       this.secretKey
     );
 
+    this.lastSignedStatusEvent = { event, signedAt: Date.now() };
     this.broadcastEvent(event);
   }
 
@@ -1541,6 +1591,39 @@ export class NostrSignalingTransport {
     }
     this.activeLookups.clear();
     this.lastSignedDirectoryEvent = null;
+    this.lastSignedStatusEvent = null;
+    this.workerSessionGen += 1;
+    this.pendingWorkerFrames.length = 0;
+    if (this.pendingWorkerBatchTimer !== null) {
+      window.clearTimeout(this.pendingWorkerBatchTimer);
+      this.pendingWorkerBatchTimer = null;
+    }
+    this.workerDispatchQueue.length = 0;
+    if (this.workerDispatchTimer !== null) {
+      window.clearTimeout(this.workerDispatchTimer);
+      this.workerDispatchTimer = null;
+    }
+    this.fallbackRawQueue.length = 0;
+    if (this.fallbackRawTimer !== null) {
+      window.clearTimeout(this.fallbackRawTimer);
+      this.fallbackRawTimer = null;
+    }
+    this.probeFriendsQueue.length = 0;
+    if (this.probeFriendsTimer !== null) {
+      window.clearTimeout(this.probeFriendsTimer);
+      this.probeFriendsTimer = null;
+    }
+    if (this.cryptoWorker) {
+      try {
+        const resetMsg: NostrWorkerInMessage = {
+          type: "reset",
+          sessionGen: this.workerSessionGen,
+        };
+        this.cryptoWorker.postMessage(resetMsg);
+      } catch {
+        // ignore
+      }
+    }
 
     this.relays.clear();
     this.seenEventIds.clear();
@@ -1619,23 +1702,47 @@ export class NostrSignalingTransport {
         `Relay connected: ${managed.url} (latency=${managed.latencyMs}ms, totalConnected=${this.getConnectedCount()})`
       );
 
+      // 1) Лёгкие live-подписки отправляем сразу (входящие звонки, статусы и пуши)
       this.subscribeOwnInbox(ws);
       this.subscribeFriendStatuses(ws);
-      this.subscribeFriendProfiles(ws);
-      this.subscribeFriendRelations(ws);
-      this.subscribeSelfRestore(ws);
-      this.subscribeSelfHistorySync(ws);
       this.subscribeAppUpdatePush(ws);
       this.emitHealth();
 
-      // Моментально при подключении ПЕРВОГО же релея (без ожидания остальных 5 и без 250 мс таймера)
-      // шлём широковещательный presence_ping + прямой опрос друзей и публикуем запись справочника
-      if (wasFirstConnected) {
-        this.broadcastPresencePing();
-        this.probeAllFriends();
-        if (!this.skipDirectoryPublishUntilRestore) {
-          this.publishDirectoryRecord();
+      // 2) Тяжёлые исторические подписки разводим по времени, чтобы все 6 релеев не сбрасывали
+      //    сотни событий в один и тот же миллисекундный тик на старте
+      const heavySubDelay = wasFirstConnected ? 180 : 320;
+      const tHeavy = window.setTimeout(() => {
+        this.startupTimers.delete(tHeavy);
+        if (!this.running || managed.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+          return;
         }
+        this.subscribeFriendProfiles(ws);
+        this.subscribeSelfRestore(ws);
+        this.subscribeFriendRelations(ws);
+        const tHist = window.setTimeout(() => {
+          this.startupTimers.delete(tHist);
+          if (!this.running || managed.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+            return;
+          }
+          this.subscribeSelfHistorySync(ws);
+        }, 220);
+        this.startupTimers.add(tHist);
+      }, heavySubDelay);
+      this.startupTimers.add(tHeavy);
+
+      // При подключении первого релея планируем presence_ping + асинхронный опрос друзей
+      // на следующем тике (без синхронной криптографии внутри ws.onopen)
+      if (wasFirstConnected) {
+        const tPing = window.setTimeout(() => {
+          this.startupTimers.delete(tPing);
+          if (!this.running) return;
+          this.broadcastPresencePing();
+          this.probeAllFriends();
+          if (!this.skipDirectoryPublishUntilRestore) {
+            this.publishDirectoryRecord();
+          }
+        }, 40);
+        this.startupTimers.add(tPing);
 
         const t1 = window.setTimeout(() => {
           this.startupTimers.delete(t1);
@@ -1645,7 +1752,7 @@ export class NostrSignalingTransport {
           } else if (!this.skipDirectoryPublishUntilRestore) {
             this.publishDirectoryRecord();
           }
-        }, 250);
+        }, 320);
         this.startupTimers.add(t1);
         // Повторный опрос через 1.8 сек, когда подключатся остальные резервные релеи
         const t2 = window.setTimeout(() => {
@@ -1656,7 +1763,21 @@ export class NostrSignalingTransport {
         }, 1_800);
         this.startupTimers.add(t2);
       } else {
-        this.publishOwnStatus(this.selfStatus, this.selfRoomId);
+        // Для релеев 2..6 переиспользуем недавно подписанное статус-событие без повторной криптографии
+        const cachedStatus = this.lastSignedStatusEvent;
+        if (
+          cachedStatus &&
+          Date.now() - cachedStatus.signedAt < 10_000 &&
+          ws.readyState === WebSocket.OPEN
+        ) {
+          try {
+            ws.send(JSON.stringify(["EVENT", cachedStatus.event]));
+          } catch {
+            // Игнорируем
+          }
+        } else {
+          this.publishOwnStatus(this.selfStatus, this.selfRoomId);
+        }
         if (this.lastSignedDirectoryEvent && ws.readyState === WebSocket.OPEN) {
           try {
             ws.send(JSON.stringify(["EVENT", this.lastSignedDirectoryEvent]));
@@ -1672,7 +1793,7 @@ export class NostrSignalingTransport {
       if (typeof event.data !== "string") return;
       managed.lastActivityAt = Date.now();
       managed.pendingPingSince = 0;
-      this.handleRelayMessage(event.data, managed);
+      this.enqueueIncomingRelayFrame(event.data, managed);
     };
 
     ws.onerror = () => {
@@ -1943,6 +2064,278 @@ export class NostrSignalingTransport {
     return sentCount > 0;
   }
 
+  private ensureCryptoWorker(): Worker | null {
+    if (this.cryptoWorkerFailed) return null;
+    if (this.cryptoWorker) return this.cryptoWorker;
+    if (typeof Worker === "undefined") {
+      this.cryptoWorkerFailed = true;
+      return null;
+    }
+    try {
+      const worker = new NostrCryptoWorker();
+      worker.onmessage = (ev: MessageEvent<NostrWorkerOutMessage>) => {
+        this.handleWorkerOutMessage(ev.data);
+      };
+      worker.onerror = () => {
+        this.cryptoWorkerFailed = true;
+        if (this.cryptoWorker) {
+          try {
+            this.cryptoWorker.terminate();
+          } catch {
+            // ignore
+          }
+          this.cryptoWorker = null;
+        }
+      };
+      this.cryptoWorker = worker;
+      return worker;
+    } catch {
+      this.cryptoWorkerFailed = true;
+      return null;
+    }
+  }
+
+  private configureCryptoWorker(): void {
+    if (!this.profile) return;
+    const worker = this.ensureCryptoWorker();
+    if (!worker) return;
+    const msg: NostrWorkerInMessage = {
+      type: "config",
+      sessionGen: this.workerSessionGen,
+      secretKeyHex: this.profile.nostrSecretKeyHex,
+      selfPubkey: this.profile.nostrPubkey,
+      selfUserId: this.profile.userId,
+      friendHashToId: Array.from(this.friendHashToId.entries()),
+    };
+    try {
+      worker.postMessage(msg);
+    } catch {
+      this.cryptoWorkerFailed = true;
+    }
+  }
+
+  private syncCryptoWorkerFriends(): void {
+    if (!this.cryptoWorker || this.cryptoWorkerFailed) return;
+    const msg: NostrWorkerInMessage = {
+      type: "sync_friends",
+      friendHashToId: Array.from(this.friendHashToId.entries()),
+    };
+    try {
+      this.cryptoWorker.postMessage(msg);
+    } catch {
+      // ignore
+    }
+  }
+
+  private enqueueIncomingRelayFrame(
+    raw: string,
+    managed: ManagedRelaySocket
+  ): void {
+    const worker = this.ensureCryptoWorker();
+    if (worker && !this.cryptoWorkerFailed) {
+      this.pendingWorkerFrames.push({ relayUrl: managed.url, raw });
+      if (this.pendingWorkerFrames.length >= WORKER_RAW_BATCH_MAX_SIZE) {
+        this.flushWorkerFrameBatch();
+      } else if (this.pendingWorkerBatchTimer === null) {
+        this.pendingWorkerBatchTimer = window.setTimeout(() => {
+          this.pendingWorkerBatchTimer = null;
+          this.flushWorkerFrameBatch();
+        }, WORKER_RAW_BATCH_DELAY_MS);
+      }
+      return;
+    }
+
+    // Фолбэк без Web Worker: асинхронная пакетная обработка с уступкой главного потока (<= 4 мс)
+    this.fallbackRawQueue.push({ raw, managed });
+    if (this.fallbackRawTimer === null) {
+      this.fallbackRawTimer = window.setTimeout(() => {
+        this.drainFallbackRawQueue();
+      }, 0);
+    }
+  }
+
+  private flushWorkerFrameBatch(): void {
+    if (this.pendingWorkerBatchTimer !== null) {
+      window.clearTimeout(this.pendingWorkerBatchTimer);
+      this.pendingWorkerBatchTimer = null;
+    }
+    if (this.pendingWorkerFrames.length === 0) return;
+    const frames = this.pendingWorkerFrames.splice(0);
+    if (!this.running || !this.cryptoWorker || this.cryptoWorkerFailed) return;
+    const msg: NostrWorkerInMessage = {
+      type: "raw_batch",
+      sessionGen: this.workerSessionGen,
+      frames,
+    };
+    try {
+      this.cryptoWorker.postMessage(msg);
+    } catch {
+      this.cryptoWorkerFailed = true;
+      for (const frame of frames) {
+        const managed = this.relays.get(frame.relayUrl);
+        if (managed) {
+          this.fallbackRawQueue.push({ raw: frame.raw, managed });
+        }
+      }
+      if (this.fallbackRawTimer === null && this.fallbackRawQueue.length > 0) {
+        this.fallbackRawTimer = window.setTimeout(() => {
+          this.drainFallbackRawQueue();
+        }, 0);
+      }
+    }
+  }
+
+  private drainFallbackRawQueue(): void {
+    this.fallbackRawTimer = null;
+    if (!this.running) {
+      this.fallbackRawQueue.length = 0;
+      return;
+    }
+    const startedAt = performance.now();
+    while (this.fallbackRawQueue.length > 0) {
+      const next = this.fallbackRawQueue.shift();
+      if (next) {
+        this.handleRelayMessage(next.raw, next.managed);
+      }
+      if (performance.now() - startedAt >= MAIN_THREAD_DISPATCH_BUDGET_MS) {
+        break;
+      }
+    }
+    if (this.fallbackRawQueue.length > 0 && this.running) {
+      this.fallbackRawTimer = window.setTimeout(() => {
+        this.drainFallbackRawQueue();
+      }, 0);
+    }
+  }
+
+  private handleWorkerOutMessage(msg: NostrWorkerOutMessage): void {
+    if (!msg || msg.type !== "batch_result") return;
+    if (!this.running || msg.sessionGen !== this.workerSessionGen) return;
+    if (!Array.isArray(msg.items) || msg.items.length === 0) return;
+
+    // Приоритетные live-сигналы (звонки, WebRTC SDP/ICE, ping, поиск) ставим перед историей
+    const urgent: NostrWorkerProcessedItem[] = [];
+    const deferred: NostrWorkerProcessedItem[] = [];
+    for (const item of msg.items) {
+      if (
+        item.type === "direct_signal" ||
+        item.type === "ping_eose" ||
+        item.type === "lookup_eose" ||
+        item.type === "lookup_event" ||
+        item.type === "status_beacon"
+      ) {
+        urgent.push(item);
+      } else {
+        deferred.push(item);
+      }
+    }
+    if (urgent.length > 0) {
+      this.workerDispatchQueue.unshift(...urgent);
+    }
+    if (deferred.length > 0) {
+      this.workerDispatchQueue.push(...deferred);
+    }
+
+    if (this.workerDispatchTimer === null) {
+      this.workerDispatchTimer = window.setTimeout(() => {
+        this.drainWorkerDispatchQueue();
+      }, 0);
+    }
+  }
+
+  private drainWorkerDispatchQueue(): void {
+    this.workerDispatchTimer = null;
+    if (!this.running) {
+      this.workerDispatchQueue.length = 0;
+      return;
+    }
+    const startedAt = performance.now();
+    while (this.workerDispatchQueue.length > 0) {
+      const item = this.workerDispatchQueue.shift();
+      if (item) {
+        this.dispatchWorkerItem(item);
+      }
+      if (performance.now() - startedAt >= MAIN_THREAD_DISPATCH_BUDGET_MS) {
+        break;
+      }
+    }
+    if (this.workerDispatchQueue.length > 0 && this.running) {
+      this.workerDispatchTimer = window.setTimeout(() => {
+        this.drainWorkerDispatchQueue();
+      }, 0);
+    }
+  }
+
+  private dispatchWorkerItem(item: NostrWorkerProcessedItem): void {
+    switch (item.type) {
+      case "ping_eose": {
+        const managed = this.relays.get(item.relayUrl);
+        if (!managed) return;
+        if (managed.lastPingSentAt > 0) {
+          const rtt = Math.max(1, Date.now() - managed.lastPingSentAt);
+          if (rtt < 15_000) {
+            managed.latencyMs = rtt;
+          }
+          managed.lastPingSentAt = 0;
+        }
+        if (managed.ws && managed.ws.readyState === WebSocket.OPEN) {
+          try {
+            managed.ws.send(JSON.stringify(["CLOSE", PING_SUB_ID]));
+          } catch {
+            // Игнорируем
+          }
+        }
+        return;
+      }
+      case "lookup_eose":
+        this.handleLookupEose(item.subId, item.relayUrl);
+        return;
+      case "lookup_event":
+        this.handleLookupRelayEvent(item.subId, item.event, true);
+        return;
+      case "profile_metadata":
+        this.rememberSeenEventId(item.event.id, false);
+        this.handleIncomingProfileMetadata(item.event, item.isSelf);
+        return;
+      case "self_contacts":
+        this.rememberSeenEventId(item.event.id, false);
+        this.handleIncomingSelfContacts(item.event);
+        return;
+      case "friend_relation":
+        this.rememberSeenEventId(item.event.id, false);
+        this.handleIncomingFriendRelationEvent(
+          item.event,
+          item.isSelfAuthor,
+          item.parsedPayload
+        );
+        return;
+      case "history_sync":
+        this.rememberSeenEventId(item.event.id, false);
+        this.handleIncomingHistorySync(item.event, item.parsedPayload);
+        return;
+      case "app_update":
+        this.rememberSeenEventId(item.event.id, false);
+        this.handleIncomingAppUpdatePush(item.event);
+        return;
+      case "status_beacon":
+        this.rememberSeenEventId(item.event.id, false);
+        this.handleIncomingStatusEvent(
+          item.event,
+          item.friendUserId,
+          item.parsedPayload
+        );
+        return;
+      case "direct_signal":
+        this.rememberSeenEventId(item.event.id, false);
+        this.handleIncomingDirectEvent(
+          item.event,
+          item.encMode,
+          item.parsedEnvelope
+        );
+        return;
+    }
+  }
+
   private handleRelayMessage(raw: string, managed?: ManagedRelaySocket): void {
     let parsed: unknown;
     try {
@@ -2108,7 +2501,8 @@ export class NostrSignalingTransport {
 
   private handleIncomingFriendRelationEvent(
     event: NostrEvent,
-    isSelfAuthor: boolean
+    isSelfAuthor: boolean,
+    preDecryptedPayload?: unknown
   ): void {
     if (!this.profile || !this.secretKey) return;
     const myPubkey = this.profile.nostrPubkey.toLowerCase();
@@ -2119,21 +2513,23 @@ export class NostrSignalingTransport {
     if (!isValidHexPubkey(peerPubkey) || peerPubkey === myPubkey) return;
     if (!isSelfAuthor && pTag !== myPubkey) return;
 
-    let plaintext: string;
-    try {
-      const convKey =
-        this.getCachedConversationKey(peerPubkey) ??
-        nip44.getConversationKey(this.secretKey, peerPubkey);
-      plaintext = nip44.decrypt(event.content, convKey);
-    } catch {
-      return;
-    }
+    let parsed: unknown = preDecryptedPayload;
+    if (parsed === undefined) {
+      let plaintext: string;
+      try {
+        const convKey =
+          this.getCachedConversationKey(peerPubkey) ??
+          nip44.getConversationKey(this.secretKey, peerPubkey);
+        plaintext = nip44.decrypt(event.content, convKey);
+      } catch {
+        return;
+      }
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(plaintext);
-    } catch {
-      return;
+      try {
+        parsed = JSON.parse(plaintext);
+      } catch {
+        return;
+      }
     }
 
     if (!isValidFriendActionPayload(parsed)) return;
@@ -2288,11 +2684,15 @@ export class NostrSignalingTransport {
     }
   }
 
-  private handleLookupRelayEvent(subId: string, event: NostrEvent): void {
+  private handleLookupRelayEvent(
+    subId: string,
+    event: NostrEvent,
+    alreadyVerified = false
+  ): void {
     const active = this.activeLookups.get(subId);
     if (!active || active.settled) return;
     if (!isValidHexPubkey(event.pubkey)) return;
-    if (!verifyEvent(event)) return;
+    if (!alreadyVerified && !verifyEvent(event)) return;
 
     const pk = event.pubkey.toLowerCase();
     if (active.queryKind === "pubkey" && active.targetPubkey !== pk) {
@@ -2525,24 +2925,29 @@ export class NostrSignalingTransport {
     this.historyDecryptTimer = window.setTimeout(drainBatch, 0);
   }
 
-  private handleIncomingHistorySync(event: NostrEvent): void {
+  private handleIncomingHistorySync(
+    event: NostrEvent,
+    preDecryptedPayload?: unknown
+  ): void {
     if (!this.profile || !this.secretKey) return;
 
-    let plaintext: string;
-    try {
-      const convKey =
-        this.getCachedConversationKey(this.profile.nostrPubkey) ??
-        nip44.getConversationKey(this.secretKey, this.profile.nostrPubkey);
-      plaintext = nip44.decrypt(event.content, convKey);
-    } catch {
-      return;
-    }
+    let parsed: unknown = preDecryptedPayload;
+    if (parsed === undefined) {
+      let plaintext: string;
+      try {
+        const convKey =
+          this.getCachedConversationKey(this.profile.nostrPubkey) ??
+          nip44.getConversationKey(this.secretKey, this.profile.nostrPubkey);
+        plaintext = nip44.decrypt(event.content, convKey);
+      } catch {
+        return;
+      }
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(plaintext);
-    } catch {
-      return;
+      try {
+        parsed = JSON.parse(plaintext);
+      } catch {
+        return;
+      }
     }
 
     if (!isValidHistorySyncPayload(parsed)) {
@@ -2566,29 +2971,34 @@ export class NostrSignalingTransport {
 
   private handleIncomingDirectEvent(
     event: NostrEvent,
-    encMode: "nip44" | "id"
+    encMode: "nip44" | "id",
+    preDecryptedEnvelope?: unknown
   ): void {
     if (!this.profile || !this.secretKey) return;
     // Защита от эхо-сигналов собственного аккаунта
     if (event.pubkey === this.profile.nostrPubkey) return;
 
-    let plaintext: string;
-    try {
-      const key =
-        encMode === "nip44"
-          ? (this.getCachedConversationKey(event.pubkey) ??
-            nip44.getConversationKey(this.secretKey, event.pubkey))
-          : bootstrapEncryptionKey(this.profile.userId);
-      plaintext = nip44.decrypt(event.content, key);
-    } catch {
-      return;
-    }
-
     let envelope: DirectSignalEnvelope;
-    try {
-      envelope = JSON.parse(plaintext) as DirectSignalEnvelope;
-    } catch {
-      return;
+    if (preDecryptedEnvelope !== undefined) {
+      envelope = preDecryptedEnvelope as DirectSignalEnvelope;
+    } else {
+      let plaintext: string;
+      try {
+        const key =
+          encMode === "nip44"
+            ? (this.getCachedConversationKey(event.pubkey) ??
+              nip44.getConversationKey(this.secretKey, event.pubkey))
+            : bootstrapEncryptionKey(this.profile.userId);
+        plaintext = nip44.decrypt(event.content, key);
+      } catch {
+        return;
+      }
+
+      try {
+        envelope = JSON.parse(plaintext) as DirectSignalEnvelope;
+      } catch {
+        return;
+      }
     }
 
     if (
@@ -2672,26 +3082,36 @@ export class NostrSignalingTransport {
     }
   }
 
-  private handleIncomingStatusEvent(event: NostrEvent): void {
-    const pTag = event.tags.find((t) => t[0] === "p")?.[1];
-    if (!pTag) return;
-
-    const friendUserId = this.friendHashToId.get(pTag);
-    if (!friendUserId) return;
-
-    let plaintext: string;
-    try {
-      const key = statusEncryptionKey(friendUserId);
-      plaintext = nip44.decrypt(event.content, key);
-    } catch {
-      return;
+  private handleIncomingStatusEvent(
+    event: NostrEvent,
+    preResolvedFriendUserId?: string,
+    preDecryptedPayload?: unknown
+  ): void {
+    let friendUserId = preResolvedFriendUserId;
+    if (!friendUserId) {
+      const pTag = event.tags.find((t) => t[0] === "p")?.[1];
+      if (!pTag) return;
+      friendUserId = this.friendHashToId.get(pTag);
+      if (!friendUserId) return;
     }
 
     let payload: StatusBeaconPayload;
-    try {
-      payload = JSON.parse(plaintext) as StatusBeaconPayload;
-    } catch {
-      return;
+    if (preDecryptedPayload !== undefined) {
+      payload = preDecryptedPayload as StatusBeaconPayload;
+    } else {
+      let plaintext: string;
+      try {
+        const key = statusEncryptionKey(friendUserId);
+        plaintext = nip44.decrypt(event.content, key);
+      } catch {
+        return;
+      }
+
+      try {
+        payload = JSON.parse(plaintext) as StatusBeaconPayload;
+      } catch {
+        return;
+      }
     }
 
     if (
@@ -2901,12 +3321,20 @@ export class NostrSignalingTransport {
     }, PRESENCE_BEACON_INTERVAL_MS);
   }
 
-  private rememberSeenEventId(id: string): void {
+  private rememberSeenEventId(id: string, syncWorker = true): void {
     this.seenEventIds.add(id);
     if (this.seenEventIds.size > SEEN_IDS_LIMIT) {
       const first = this.seenEventIds.values().next().value;
       if (first) {
         this.seenEventIds.delete(first);
+      }
+    }
+    if (syncWorker && this.cryptoWorker && !this.cryptoWorkerFailed) {
+      try {
+        const msg: NostrWorkerInMessage = { type: "mark_seen", eventId: id };
+        this.cryptoWorker.postMessage(msg);
+      } catch {
+        // ignore
       }
     }
   }

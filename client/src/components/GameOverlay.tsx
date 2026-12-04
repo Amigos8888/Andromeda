@@ -118,15 +118,13 @@ export function GameOverlay() {
       >
         {isTestMode && (
           <div
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#3b82f6]/45 px-2.5 py-0.5 font-semibold tracking-wide text-blue-200 shadow-lg"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#3b82f6]/45 px-2.5 py-0.5 font-semibold tracking-wide text-blue-200"
             style={{
               fontSize: `${m.testBannerFontPx}px`,
-              backgroundColor: `rgba(15, 23, 42, ${Math.max(0.55, m.bgAlpha)})`,
-              backdropFilter:
-                m.backdropBlurPx > 0 ? `blur(${m.backdropBlurPx}px)` : "none",
+              backgroundColor: `rgba(15, 23, 42, ${Math.max(0.72, m.bgAlpha)})`,
             }}
           >
-            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#10b981]" />
+            <span className="h-1.5 w-1.5 rounded-full bg-[#10b981]" />
             Andromeda · Тест оверлея
           </div>
         )}
@@ -134,21 +132,13 @@ export function GameOverlay() {
         {visibleParticipants.map((p) => {
           const isSpeaking = p.isSpeaking && !p.muted && !p.deafened;
           const borderColor = isSpeaking
-            ? `rgba(16, 185, 129, ${m.bgAlpha > 0.05 ? 0.88 : 0.72})`
-            : `rgba(255, 255, 255, ${(0.14 * m.bgAlpha).toFixed(3)})`;
-          const pillShadow = isSpeaking
-            ? `0 0 ${Math.round(16 * m.effectiveScale)}px rgba(16, 185, 129, ${(
-                0.22 +
-                0.2 * m.bgAlpha
-              ).toFixed(3)})`
-            : m.bgAlpha > 0.05
-              ? `0 4px 14px rgba(0, 0, 0, ${(0.42 * m.bgAlpha).toFixed(3)})`
-              : "none";
+            ? `rgba(16, 185, 129, ${m.bgAlpha > 0.05 ? 0.92 : 0.78})`
+            : `rgba(255, 255, 255, ${(0.16 * m.bgAlpha).toFixed(3)})`;
 
           return (
             <div
               key={p.userId}
-              className="flex shrink-0 items-center rounded-full border-solid transition-colors duration-150"
+              className="flex shrink-0 items-center rounded-full border-solid"
               style={{
                 maxWidth: "var(--ov-max-w)",
                 gap: "var(--ov-gap)",
@@ -158,26 +148,27 @@ export function GameOverlay() {
                 paddingRight: "var(--ov-pad-r)",
                 borderWidth: "var(--ov-border)",
                 borderColor,
-                boxShadow: pillShadow,
                 backgroundColor: isSpeaking
                   ? `rgba(11, 24, 22, ${m.bgAlpha})`
                   : `rgba(14, 17, 23, ${m.bgAlpha})`,
-                backdropFilter:
-                  m.backdropBlurPx > 0 ? `blur(${m.backdropBlurPx}px)` : "none",
               }}
             >
               <div
-                className="shrink-0 rounded-full transition-shadow duration-150"
+                className="speaking-layer relative shrink-0 rounded-full transition-transform duration-150"
                 style={{
                   width: "var(--ov-avatar)",
                   height: "var(--ov-avatar)",
-                  boxShadow: isSpeaking
-                    ? `0 0 0 ${m.ringPx}px #10b981, 0 0 ${Math.round(
-                        12 * m.effectiveScale
-                      )}px rgba(16, 185, 129, 0.78)`
-                    : `0 0 0 1px rgba(255, 255, 255, 0.18)`,
+                  transform: isSpeaking ? "scale(1.04)" : "scale(1)",
                 }}
               >
+                <span
+                  aria-hidden="true"
+                  className="speaking-layer pointer-events-none absolute inset-0 rounded-full transition-opacity duration-150"
+                  style={{
+                    border: `${m.ringPx}px solid #10b981`,
+                    opacity: isSpeaking ? 1 : 0,
+                  }}
+                />
                 <UserAvatar
                   nickname={p.nickname}
                   avatarColor={p.avatarColor}
@@ -194,8 +185,7 @@ export function GameOverlay() {
                 style={{
                   fontSize: "var(--ov-font)",
                   lineHeight: 1.25,
-                  textShadow:
-                    "0 1px 3px rgba(0, 0, 0, 0.95), 0 0 6px rgba(0, 0, 0, 0.65)",
+                  textShadow: "0 1px 2px rgba(0, 0, 0, 0.9)",
                 }}
               >
                 {p.nickname}

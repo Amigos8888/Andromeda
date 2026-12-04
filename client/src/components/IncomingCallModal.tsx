@@ -20,10 +20,9 @@ export function IncomingCallModal() {
     )?.avatarUrl;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
       <div className="w-full max-w-sm rounded-2xl border border-white/[0.08] bg-[#14171c] p-6 text-center shadow-2xl">
         <div className="relative mx-auto flex h-20 w-20 items-center justify-center">
-          <span className="absolute inset-0 animate-ping rounded-full bg-[#10b981]/25" />
           <UserAvatar
             nickname={incomingCall.from.nickname}
             avatarColor={incomingCall.from.avatarColor}

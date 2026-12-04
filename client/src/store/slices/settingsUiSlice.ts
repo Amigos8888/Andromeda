@@ -1,6 +1,7 @@
 import { blackBox } from "../../features/diagnostics/blackBox";
 import { nostrSignaling } from "../../services/nostrSignaling";
 import {
+  closeGameOverlay,
   configureGameOverlay,
   emitGameOverlayState,
   isTauriRuntime,
@@ -46,13 +47,14 @@ import type {
 } from "./types";
 
 const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1_000; // Резервный опрос каждые 15 минут
-const STARTUP_UPDATE_CHECK_DELAY_MS = 3_000; // Через 3 секунды после запуска
+const STARTUP_UPDATE_CHECK_DELAY_MS = 6_000; // После первого кадра и прогрева Nostr-релеев
 const REALTIME_VERIFY_COOLDOWN_MS = 30_000; // Антиспам-окно при входящих WebSocket-пушах
 
 let startupUpdateTimer: number | null = null;
 let updateCheckTimer: number | null = null;
 let overlayTestTimer: number | null = null;
 let lastOverlayVisible = false;
+let overlayWindowAllocated = false;
 let lastOverlayConfigKey = "";
 let lastOverlayPayloadSig = "";
 const realtimeVerifyAttemptAt = new Map<string, number>();
@@ -163,8 +165,20 @@ export function syncGameOverlayNow(state: AppStoreState, force = false): void {
       state.mainWindowObscured);
 
   if (!shouldShow) {
-    // Не вызываем Tauri-команды несуществующего окна game-overlay при старте, пока оно не открывалось
-    if (lastOverlayVisible) {
+    // Вне звонка и тестового режима полностью закрываем окно game-overlay,
+    // чтобы освободить 2 процесса msedgewebview2.exe (~300+ МБ RAM).
+    // Внутри активного звонка при возврате фокуса на главное окно лишь скрываем его.
+    const shouldDestroyWindow =
+      !isTestMode && (state.activeRoomId === null || !state.overlaySettings.enabled);
+    if (shouldDestroyWindow) {
+      if (overlayWindowAllocated || lastOverlayVisible) {
+        overlayWindowAllocated = false;
+        lastOverlayVisible = false;
+        lastOverlayConfigKey = "";
+        lastOverlayPayloadSig = "";
+        void closeGameOverlay();
+      }
+    } else if (lastOverlayVisible) {
       lastOverlayVisible = false;
       lastOverlayConfigKey = "";
       lastOverlayPayloadSig = "";
@@ -200,6 +214,7 @@ export function syncGameOverlayNow(state: AppStoreState, force = false): void {
   const cfgKey = `${windowCfg.corner}|${windowCfg.offsetX}|${windowCfg.offsetY}|${windowCfg.scalePercent ?? 100}|${windowCfg.participantCount}|${windowCfg.hasTestBanner ? 1 : 0}`;
 
   if (force || !lastOverlayVisible) {
+    overlayWindowAllocated = true;
     lastOverlayVisible = true;
     lastOverlayConfigKey = cfgKey;
     void setGameOverlayVisible(true, windowCfg);
@@ -217,11 +232,12 @@ export function clearOverlayRuntimeOnLogout(): void {
     window.clearInterval(overlayTestTimer);
     overlayTestTimer = null;
   }
-  if (lastOverlayVisible) {
+  if (overlayWindowAllocated || lastOverlayVisible) {
+    overlayWindowAllocated = false;
     lastOverlayVisible = false;
     lastOverlayConfigKey = "";
     lastOverlayPayloadSig = "";
-    void setGameOverlayVisible(false);
+    void closeGameOverlay();
   }
 }
 
@@ -237,7 +253,22 @@ export function startUpdateCheckTimers(get: StoreGet): void {
   }
   startupUpdateTimer = window.setTimeout(() => {
     startupUpdateTimer = null;
-    void get().checkForUpdates(true);
+    const runCheck = () => {
+      void get().checkForUpdates(true);
+    };
+    const ric = (
+      window as Window & {
+        requestIdleCallback?: (
+          cb: () => void,
+          opts?: { timeout: number }
+        ) => number;
+      }
+    ).requestIdleCallback;
+    if (typeof ric === "function") {
+      ric(runCheck, { timeout: 2_000 });
+    } else {
+      window.setTimeout(runCheck, 0);
+    }
   }, STARTUP_UPDATE_CHECK_DELAY_MS);
   if (updateCheckTimer !== null) {
     window.clearInterval(updateCheckTimer);

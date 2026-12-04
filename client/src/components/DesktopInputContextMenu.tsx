@@ -320,7 +320,7 @@ export function DesktopInputContextMenu() {
         e.stopPropagation();
       }}
       style={{ left: `${menu.x}px`, top: `${menu.y}px` }}
-      className="fixed z-[95] min-w-[176px] overflow-hidden rounded-xl border border-white/[0.1] bg-[#181c23]/95 p-1 shadow-2xl backdrop-blur-md"
+      className="fixed z-[95] min-w-[176px] overflow-hidden rounded-xl border border-white/[0.1] bg-[#181c23] p-1 shadow-xl"
     >
       <button
         type="button"

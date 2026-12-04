@@ -19,7 +19,7 @@ export function InviteModal() {
   );
 
   return (
-    <div className="safe-area-top safe-area-bottom fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+    <div className="safe-area-top safe-area-bottom fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
       <div className="flex max-h-[85dvh] w-full max-w-sm flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#14171c] shadow-2xl">
         <div className="flex shrink-0 items-center justify-between border-b border-white/[0.06] px-5 py-3.5">
           <h2 className="text-sm font-semibold text-zinc-100">
