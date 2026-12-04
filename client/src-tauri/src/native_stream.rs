@@ -2255,6 +2255,7 @@ mod win_stream {
         );
 
         let _ = ready_tx.send(Ok(start_info));
+        crate::diagnostics::log_memory_snapshot("stream_start");
 
         let mut staging: Option<(ID3D11Texture2D, u32, u32)> = None;
         let mut gpu_vp: Option<GpuNv12Converter> = None;
@@ -2264,6 +2265,12 @@ mod win_stream {
         let mut frame_id = 0u32;
         let mut dropped_frames = 0u32;
         let mut window_frames = 0u32;
+        let mut convert_time_us_sum = 0u64;
+        let mut convert_time_us_max = 0u64;
+        let mut convert_samples = 0u32;
+        let mut encode_time_us_sum = 0u64;
+        let mut encode_time_us_max = 0u64;
+        let mut encode_samples = 0u32;
         let mut last_fps_x10 = (config.fps * 10) as u16;
         let mut last_stats_at = Instant::now();
         let stream_started = control.started_at;
@@ -2380,12 +2387,22 @@ mod win_stream {
                         }
 
                         if let Some(ref vp) = gpu_vp {
+                            let conv_started = Instant::now();
                             vp.copy_source_texture(&d3d_ctx, &gpu_tex);
                             if let Some(src) = capture.as_mut() {
                                 src.release_if_dxgi(needs_dxgi_release);
                             }
                             match vp.process_to_nv12(&d3d_ctx, &mut nv12_buf) {
                                 Ok(()) => {
+                                    let conv_us = conv_started
+                                        .elapsed()
+                                        .as_micros()
+                                        .min(u64::MAX as u128)
+                                        as u64;
+                                    convert_time_us_sum =
+                                        convert_time_us_sum.saturating_add(conv_us);
+                                    convert_time_us_max = convert_time_us_max.max(conv_us);
+                                    convert_samples = convert_samples.saturating_add(1);
                                     should_encode_nv12 = true;
                                     converted_via_gpu = true;
                                 }
@@ -2437,6 +2454,7 @@ mod win_stream {
                         }
 
                         if let Some((ref st_tex, st_w, st_h)) = staging {
+                            let conv_started = Instant::now();
                             unsafe { d3d_ctx.CopyResource(st_tex, &gpu_tex) };
                             if let Some(src) = capture.as_mut() {
                                 src.release_if_dxgi(needs_dxgi_release);
@@ -2464,6 +2482,14 @@ mod win_stream {
                                     &mut nv12_buf,
                                 );
                                 unsafe { d3d_ctx.Unmap(st_tex, 0) };
+                                let conv_us = conv_started
+                                    .elapsed()
+                                    .as_micros()
+                                    .min(u64::MAX as u128)
+                                    as u64;
+                                convert_time_us_sum = convert_time_us_sum.saturating_add(conv_us);
+                                convert_time_us_max = convert_time_us_max.max(conv_us);
+                                convert_samples = convert_samples.saturating_add(1);
                                 should_encode_nv12 = true;
                             } else {
                                 dropped_frames = dropped_frames.saturating_add(1);
@@ -2525,7 +2551,17 @@ mod win_stream {
                 let force_kf = control.force_keyframe.swap(false, Ordering::AcqRel)
                     || frame_id.is_multiple_of(gop_interval);
 
-                match encoder.encode_frame(&nv12_buf, ts_100ns, force_kf) {
+                let enc_started = Instant::now();
+                let encode_res = encoder.encode_frame(&nv12_buf, ts_100ns, force_kf);
+                let enc_us = enc_started
+                    .elapsed()
+                    .as_micros()
+                    .min(u64::MAX as u128) as u64;
+                encode_time_us_sum = encode_time_us_sum.saturating_add(enc_us);
+                encode_time_us_max = encode_time_us_max.max(enc_us);
+                encode_samples = encode_samples.saturating_add(1);
+
+                match encode_res {
                     Ok(pkts) => {
                         let min_send_spacing = frame_interval.saturating_mul(3) / 4;
                         for (bytes, is_kf) in pkts {
@@ -2574,7 +2610,7 @@ mod win_stream {
                         crate::diagnostics::log_rust_event(
                             "RUST-CAPTURE",
                             "WARN",
-                            &format!("Encode error (dropped_frames={dropped_frames}): {enc_err}"),
+                            &format!("Encode error: {enc_err}"),
                         );
                     }
                 }
@@ -2657,6 +2693,12 @@ mod win_stream {
                             capture = Some(dxgi_src);
                             control.force_keyframe.store(true, Ordering::Release);
                             window_frames = 0;
+                            convert_time_us_sum = 0;
+                            convert_time_us_max = 0;
+                            convert_samples = 0;
+                            encode_time_us_sum = 0;
+                            encode_time_us_max = 0;
+                            encode_samples = 0;
                             last_stats_at = Instant::now();
                             crate::diagnostics::log_rust_event(
                                 "RUST-CAPTURE",
@@ -2704,21 +2746,43 @@ mod win_stream {
                 let secs = stats_elapsed.as_secs_f64().max(0.1);
                 let measured_fps = (window_frames as f64) / secs;
                 last_fps_x10 = (measured_fps * 10.0).round().clamp(0.0, 2400.0) as u16;
+                let convert_avg_ms = if convert_samples > 0 {
+                    (convert_time_us_sum as f64) / (convert_samples as f64) / 1000.0
+                } else {
+                    0.0
+                };
+                let convert_max_ms = (convert_time_us_max as f64) / 1000.0;
+                let encode_avg_ms = if encode_samples > 0 {
+                    (encode_time_us_sum as f64) / (encode_samples as f64) / 1000.0
+                } else {
+                    0.0
+                };
+                let encode_max_ms = (encode_time_us_max as f64) / 1000.0;
                 crate::diagnostics::log_rust_event(
                     "RUST-CAPTURE",
                     "INFO",
                     &format!(
-                        "method={} encoder={} capture_fps={:.1} dropped_frames={} bitrate={}kbps res={}x{}",
+                        "method={} encoder={} capture_fps={:.1} dropped_frames={} bitrate={}kbps res={}x{} convert_ms={:.1}/{:.1} encode_ms={:.1}/{:.1}",
                         method.as_str(),
                         encoder.kind.as_str(),
                         measured_fps,
                         dropped_frames,
                         target_br,
                         config.width,
-                        config.height
+                        config.height,
+                        convert_avg_ms,
+                        convert_max_ms,
+                        encode_avg_ms,
+                        encode_max_ms
                     ),
                 );
                 window_frames = 0;
+                convert_time_us_sum = 0;
+                convert_time_us_max = 0;
+                convert_samples = 0;
+                encode_time_us_sum = 0;
+                encode_time_us_max = 0;
+                encode_samples = 0;
                 last_stats_at = Instant::now();
             }
 
@@ -2748,6 +2812,7 @@ mod win_stream {
                 dropped_frames
             ),
         );
+        crate::diagnostics::log_memory_snapshot("stream_stop");
     }
 }
 

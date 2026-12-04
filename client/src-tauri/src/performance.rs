@@ -7,6 +7,15 @@ pub struct ProcessMemoryInfo {
     pub peak_working_set_mb: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessTreeMemoryInfo {
+    pub app_mb: f64,
+    pub webview2_mb: f64,
+    pub total_mb: f64,
+    pub webview2_processes: u32,
+}
+
 /// Высвобождает неиспользуемые страницы памяти процесса (минимальное ОЗУ в трее).
 #[cfg(windows)]
 pub fn trim_working_set() -> bool {
@@ -126,24 +135,33 @@ mod win_perf {
         }
     }
 
-    /// Собирает PID всех дочерних процессов (включая ветку `msedgewebview2.exe`:
-    /// browser -> GPU / Renderer / Network) внутри дерева текущего процесса.
-    fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+    /// Собирает PID и имена исполняемых файлов всех дочерних процессов
+    /// (включая ветку `msedgewebview2.exe`: browser -> GPU / Renderer / Network)
+    /// внутри дерева текущего процесса.
+    fn collect_descendant_processes(root_pid: u32) -> Vec<(u32, String)> {
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
             return Vec::new();
         }
 
-        let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut children_by_parent: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
         let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
         entry.dw_size = size_of::<ProcessEntry32W>() as u32;
 
         if unsafe { Process32FirstW(snapshot, &mut entry) != 0 } {
             loop {
+                let nul_pos = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let exe_name = String::from_utf16_lossy(&entry.sz_exe_file[..nul_pos])
+                    .trim()
+                    .to_string();
                 children_by_parent
                     .entry(entry.th32_parent_process_id)
                     .or_default()
-                    .push(entry.th32_process_id);
+                    .push((entry.th32_process_id, exe_name));
                 if unsafe { Process32NextW(snapshot, &mut entry) == 0 } {
                     break;
                 }
@@ -156,21 +174,73 @@ mod win_perf {
 
         let mut visited: HashSet<u32> = HashSet::new();
         let mut queue: Vec<u32> = vec![root_pid];
-        let mut descendants: Vec<u32> = Vec::new();
+        let mut descendants: Vec<(u32, String)> = Vec::new();
         visited.insert(root_pid);
 
         while let Some(parent_pid) = queue.pop() {
             if let Some(kids) = children_by_parent.get(&parent_pid) {
-                for &kid_pid in kids {
-                    if visited.insert(kid_pid) {
-                        descendants.push(kid_pid);
-                        queue.push(kid_pid);
+                for (kid_pid, exe_name) in kids {
+                    if visited.insert(*kid_pid) {
+                        descendants.push((*kid_pid, exe_name.clone()));
+                        queue.push(*kid_pid);
                     }
                 }
             }
         }
 
         descendants
+    }
+
+    fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+        collect_descendant_processes(root_pid)
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect()
+    }
+
+    pub fn query_webview2_descendants_working_set_bytes() -> (u64, u32) {
+        use windows_sys::Win32::System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::PROCESS_VM_READ,
+        };
+
+        let root_pid = unsafe { GetCurrentProcessId() };
+        let descendants = collect_descendant_processes(root_pid);
+        let mut total_bytes: u64 = 0;
+        let mut count: u32 = 0;
+
+        for (pid, exe_name) in descendants {
+            if !exe_name.eq_ignore_ascii_case("msedgewebview2.exe") {
+                continue;
+            }
+            let mut handle = unsafe {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid)
+            };
+            if handle.is_null() {
+                handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            }
+            if handle.is_null() {
+                continue;
+            }
+            let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+            counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            let ok = unsafe {
+                GetProcessMemoryInfo(
+                    handle,
+                    &mut counters,
+                    size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ) != 0
+            };
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            if ok {
+                total_bytes = total_bytes.saturating_add(counters.WorkingSetSize as u64);
+                count = count.saturating_add(1);
+            }
+        }
+
+        (total_bytes, count)
     }
 
     fn apply_to_webview_descendants(priority_class: u32, disable_throttling: bool) {
@@ -310,5 +380,50 @@ pub fn query_process_memory() -> ProcessMemoryInfo {
     ProcessMemoryInfo {
         working_set_mb: 0.0,
         peak_working_set_mb: 0.0,
+    }
+}
+
+/// Возвращает суммарный Working Set процесса `sparta.exe` и всех дочерних `msedgewebview2.exe` (в МБ).
+#[cfg(windows)]
+pub fn query_process_tree_memory() -> ProcessTreeMemoryInfo {
+    use std::mem::size_of;
+    use windows_sys::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let app_bytes: u64 = if unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ) != 0
+    } {
+        counters.WorkingSetSize as u64
+    } else {
+        0
+    };
+
+    let (webview2_bytes, webview2_processes) = win_perf::query_webview2_descendants_working_set_bytes();
+    let total_bytes = app_bytes.saturating_add(webview2_bytes);
+
+    const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
+    ProcessTreeMemoryInfo {
+        app_mb: ((app_bytes as f64 / BYTES_PER_MB) * 10.0).round() / 10.0,
+        webview2_mb: ((webview2_bytes as f64 / BYTES_PER_MB) * 10.0).round() / 10.0,
+        total_mb: ((total_bytes as f64 / BYTES_PER_MB) * 10.0).round() / 10.0,
+        webview2_processes,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn query_process_tree_memory() -> ProcessTreeMemoryInfo {
+    ProcessTreeMemoryInfo {
+        app_mb: 0.0,
+        webview2_mb: 0.0,
+        total_mb: 0.0,
+        webview2_processes: 0,
     }
 }

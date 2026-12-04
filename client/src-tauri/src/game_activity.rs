@@ -65,7 +65,9 @@ pub fn start_game_activity_monitor(app_handle: AppHandle) {
         });
 
     if let Err(err) = spawn_res {
-        crate::storage::append_crash_log(&format!("Game activity monitor warning: {err}"));
+        let msg = format!("Game activity monitor warning: {err}");
+        crate::storage::append_crash_log(&msg);
+        crate::diagnostics::log_rust_event("APP", "WARN", &msg);
     }
 }
 

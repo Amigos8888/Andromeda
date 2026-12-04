@@ -11,16 +11,21 @@ struct TrayActionPayload {
     action: &'static str,
 }
 
+fn log_tray_warning(message: String) {
+    crate::storage::append_crash_log(&message);
+    crate::diagnostics::log_rust_event("APP", "WARN", &message);
+}
+
 pub fn restore_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         if let Err(err) = window.unminimize() {
-            crate::storage::append_crash_log(&format!("Tray restore unminimize warning: {err}"));
+            log_tray_warning(format!("Tray restore unminimize warning: {err}"));
         }
         if let Err(err) = window.show() {
-            crate::storage::append_crash_log(&format!("Tray restore show warning: {err}"));
+            log_tray_warning(format!("Tray restore show warning: {err}"));
         }
         if let Err(err) = window.set_focus() {
-            crate::storage::append_crash_log(&format!("Tray restore focus warning: {err}"));
+            log_tray_warning(format!("Tray restore focus warning: {err}"));
         }
     }
     if let Err(err) = app.emit_to(
@@ -28,7 +33,7 @@ pub fn restore_main_window(app: &AppHandle) {
         "main-window-visibility",
         serde_json::json!({ "obscured": false }),
     ) {
-        crate::storage::append_crash_log(&format!("Tray visibility emit warning: {err}"));
+        log_tray_warning(format!("Tray visibility emit warning: {err}"));
     }
 }
 

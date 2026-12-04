@@ -509,7 +509,7 @@ export class AudioEngine {
     const now = Date.now();
     if (now - this.lastMicRecoveryAt < MIC_RECOVERY_COOLDOWN_MS) return;
     this.lastMicRecoveryAt = now;
-    blackBox.logEvent("MIC_AUTO_RECOVERY", { reason }, true);
+    blackBox.logEvent("MIC_AUTO_RECOVERY", { reason }, false);
     this.micRecoveryHandler(reason);
   }
 

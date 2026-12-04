@@ -4,8 +4,11 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
 
@@ -18,6 +21,9 @@ pub struct HardwareProfileInfo {
     pub cpu_cores: u32,
     pub ram_total_mb: u64,
     pub gpu_adapters: Vec<String>,
+    pub gpu_drivers: Vec<String>,
+    pub hags_status: String,
+    pub monitors: Vec<String>,
     pub audio_outputs: Vec<String>,
     pub audio_inputs: Vec<String>,
     pub app_version: String,
@@ -38,6 +44,7 @@ const MAX_TOTAL_DIAGNOSTICS_BYTES: u64 = 15 * 1024 * 1024;
 const RING_WINDOW_MS: u64 = 15 * 60 * 1_000; // 15 минут
 const RING_MAX_ENTRIES: usize = 4_000;
 const DEDUP_WINDOW_MS: u64 = 5_000; // 5 секунд (xN)
+const PRUNE_EVERY_N_WRITES: u64 = 50;
 const VERSION_MARKER_FILE: &str = "last_logged_version.txt";
 
 #[cfg(windows)]
@@ -52,6 +59,12 @@ static VERSION_SYNC_DONE: OnceLock<()> = OnceLock::new();
 static STARTUP_SNAPSHOT_LOGGED: OnceLock<()> = OnceLock::new();
 static RING_BUFFER: OnceLock<Mutex<VecDeque<RingEntry>>> = OnceLock::new();
 static STATIC_HW_CACHE: OnceLock<HardwareProfileInfo> = OnceLock::new();
+static DISK_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn next_write_should_prune() -> bool {
+    let count = DISK_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    count.is_multiple_of(PRUNE_EVERY_N_WRITES)
+}
 
 fn current_app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -145,21 +158,80 @@ fn normalize_level(raw: &str) -> String {
     }
 }
 
-/// Автоматически маскирует приватные ключи `nsec1...`, hex-секреты, TURN-пароли и токены.
+const SENSITIVE_KV_KEYS_LOWER: &[&str] = &[
+    "nostrsecretkeyhex",
+    "secretkeyhex",
+    "privatekey",
+    "turncredential",
+    "credential",
+    "password",
+    "token",
+    "authorization",
+    "sharedsecret",
+    "conversationkey",
+    "convkey",
+    "bootstrapkey",
+    "chattext",
+    "messagebody",
+    "plaintext",
+    "bodytext",
+    "ciphertext",
+];
+
+/// Автоматически маскирует приватные ключи `nsec1...`, `Bearer`-токены, hex-секреты,
+/// TURN-пароли, ключи NIP-44 и поля текста переписок (синхронно с фронтендом `blackBox.ts`).
 pub fn scrub_sensitive_secrets(input: &str) -> String {
     let mut text = scrub_nsec_bech32(input);
-    for key in [
-        "nostrSecretKeyHex",
-        "secretKeyHex",
-        "turnCredential",
-        "credential",
-        "password",
-        "authorization",
-        "Authorization",
-    ] {
-        text = redact_kv_field(&text, key);
+    text = scrub_bearer_tokens(&text);
+    for key_lower in SENSITIVE_KV_KEYS_LOWER {
+        text = redact_kv_field_ci(&text, key_lower);
     }
     text
+}
+
+fn is_bearer_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+fn scrub_bearer_tokens(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    if !lower.contains("bearer") {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 6 <= lower_bytes.len() && &lower_bytes[i..i + 6] == b"bearer" {
+            let prev_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if prev_ok {
+                let mut ws = i + 6;
+                while ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
+                    ws += 1;
+                }
+                if ws > i + 6 {
+                    let mut tok_end = ws;
+                    while tok_end < bytes.len() && is_bearer_token_byte(bytes[tok_end]) {
+                        tok_end += 1;
+                    }
+                    if tok_end - ws >= 8 {
+                        out.push_str("Bearer [REDACTED_TOKEN]");
+                        i = tok_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn scrub_nsec_bech32(input: &str) -> String {
@@ -191,52 +263,67 @@ fn scrub_nsec_bech32(input: &str) -> String {
     out
 }
 
-fn redact_kv_field(input: &str, key: &str) -> String {
-    if !input.contains(key) {
+fn redact_kv_field_ci(input: &str, key_lower: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    if !lower.contains(key_lower) {
         return input.to_string();
     }
     let mut result = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(key) {
-        let end_key = pos + key.len();
-        result.push_str(&rest[..end_key]);
-        rest = &rest[end_key..];
+    let mut pos_offset = 0usize;
+    while let Some(rel_pos) = lower[pos_offset..].find(key_lower) {
+        let match_start = pos_offset + rel_pos;
+        let end_key = match_start + key_lower.len();
+        result.push_str(&input[pos_offset..end_key]);
+        pos_offset = end_key;
 
-        // Ищем разделитель `":"` или `=`
+        // Ищем разделитель `:` или `=` после имени поля (в т.ч. JSON `"key": "val"`)
+        let rest = &input[pos_offset..];
         let trimmed = rest.trim_start_matches(['"', '\'', ' ']);
         let consumed_ws = rest.len() - trimmed.len();
         if trimmed.starts_with(':') || trimmed.starts_with('=') {
             result.push_str(&rest[..consumed_ws + 1]);
-            rest = &trimmed[1..];
-            let val_trimmed = rest.trim_start_matches(' ');
-            let ws2 = rest.len() - val_trimmed.len();
-            result.push_str(&rest[..ws2]);
-            rest = val_trimmed;
+            pos_offset += consumed_ws + 1;
 
-            if let Some(after_quote) = rest.strip_prefix('"') {
+            let after_sep = &input[pos_offset..];
+            let val_trimmed = after_sep.trim_start_matches(' ');
+            let ws2 = after_sep.len() - val_trimmed.len();
+            result.push_str(&after_sep[..ws2]);
+            pos_offset += ws2;
+
+            let val_rest = &input[pos_offset..];
+            if let Some(after_quote) = val_rest.strip_prefix('"') {
                 if let Some(close_q) = after_quote.find('"') {
                     result.push_str("\"[REDACTED]\"");
-                    rest = &after_quote[close_q + 1..];
+                    pos_offset += 1 + close_q + 1;
+                    continue;
+                }
+            } else if let Some(after_quote) = val_rest.strip_prefix('\'') {
+                if let Some(close_q) = after_quote.find('\'') {
+                    result.push_str("'[REDACTED]'");
+                    pos_offset += 1 + close_q + 1;
                     continue;
                 }
             } else {
-                let tok_end = rest
-                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | '&' | ';'))
-                    .unwrap_or(rest.len());
+                let tok_end = val_rest
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, ',' | '}' | ']' | '&' | ';')
+                    })
+                    .unwrap_or(val_rest.len());
                 if tok_end > 0 {
                     result.push_str("[REDACTED]");
-                    rest = &rest[tok_end..];
+                    pos_offset += tok_end;
                     continue;
                 }
             }
         }
     }
-    result.push_str(rest);
+    result.push_str(&input[pos_offset..]);
     result
 }
 
 fn push_ring_entry(tag: String, level: String, message: String, ts_ms: u64) -> Option<String> {
-    let safe_msg = scrub_sensitive_secrets(message.trim());
+    let single_line = message.replace(['\r', '\n'], " ");
+    let safe_msg = scrub_sensitive_secrets(single_line.trim());
     if safe_msg.is_empty() {
         return None;
     }
@@ -297,40 +384,103 @@ pub fn log_rust_event(tag: &str, level: &str, message: &str) {
     };
 
     let file_name = session_file_name();
+    let should_prune = next_write_should_prune();
     if let Ok(_guard) = write_mutex().try_lock() {
         let cached_dir = diagnostics_dir_cache()
             .lock()
             .ok()
             .and_then(|g| g.clone());
         if let Some(primary_dir) = cached_dir {
-            let _ = append_line_to_dir(&primary_dir, file_name, &jsonl_line);
+            let _ = append_line_to_dir(&primary_dir, file_name, &jsonl_line, should_prune);
         }
         if let Some(dev_dir) = resolve_dev_mirror_dir() {
-            let _ = append_line_to_dir(&dev_dir, file_name, &jsonl_line);
+            let _ = append_line_to_dir(&dev_dir, file_name, &jsonl_line, should_prune);
         }
     }
 }
 
 /// Единоразовый лёгкий снимок окружения при старте приложения в `[APP]`.
-/// Выполняется в фоновом потоке и НЕ инициализирует WASAPI/COM при старте окна.
+/// Выполняется немедленно при инициализации диагностики (без задержки 900 мс),
+/// НЕ инициализирует WASAPI/COM и НЕ пробуждает дискретный GPU.
 pub fn log_startup_environment_once() {
     if STARTUP_SNAPSHOT_LOGGED.set(()).is_err() {
         return;
     }
     let hw = get_hardware_profile_light();
-    let gpus = if hw.gpu_adapters.is_empty() {
+    let runtime = crate::updater_watch::get_build_runtime_info();
+    let webview_ver = runtime.webview_version.as_deref().unwrap_or("unknown");
+    let gpus = if !hw.gpu_drivers.is_empty() {
+        hw.gpu_drivers.join(" | ")
+    } else if !hw.gpu_adapters.is_empty() {
+        hw.gpu_adapters.join(" | ")
+    } else {
+        "none".to_string()
+    };
+    let monitors = if hw.monitors.is_empty() {
         "none".to_string()
     } else {
-        hw.gpu_adapters.join(" | ")
+        hw.monitors.join(" | ")
     };
     log_rust_event(
         "APP",
         "INFO",
         &format!(
-            "Startup snapshot: Andromeda v{} | OS={} | CPU={} ({} cores) | RAM={}MB | GPU=[{}] | Audio=deferred_until_use",
-            hw.app_version, hw.os_version, hw.cpu_model, hw.cpu_cores, hw.ram_total_mb, gpus
+            "Startup snapshot: Andromeda v{} | OS={} | Runtime=WebView2:{}/Tauri:{}/{} | CPU={} ({} cores) | RAM={}MB | GPU=[{}] | HAGS={} | Monitors=[{}] | Audio=deferred_until_use",
+            hw.app_version,
+            hw.os_version,
+            webview_ver,
+            runtime.tauri_version,
+            runtime.arch,
+            hw.cpu_model,
+            hw.cpu_cores,
+            hw.ram_total_mb,
+            gpus,
+            hw.hags_status,
+            monitors
         ),
     );
+}
+
+/// Фиксирует суммарный Working Set процесса `sparta.exe` и всех дочерних `msedgewebview2.exe`.
+pub fn log_memory_snapshot(context: &str) {
+    let mem = crate::performance::query_process_tree_memory();
+    log_rust_event(
+        "APP",
+        "INFO",
+        &format!(
+            "Memory: app={:.1}MB webview2={:.1}MB total={:.1}MB ({context})",
+            mem.app_mb, mem.webview2_mb, mem.total_mb
+        ),
+    );
+}
+
+/// Фоновый 60-секундный мониторинг памяти `sparta.exe` + `msedgewebview2.exe`
+/// во время активного звонка или трансляции (при простое спит без нагрузки).
+pub fn start_memory_telemetry_monitor(state: Arc<crate::state::AppRuntimeState>) {
+    let _ = std::thread::Builder::new()
+        .name("andromeda-mem-telemetry".to_string())
+        .spawn(move || {
+            let mut active_secs: u64 = 0;
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let in_call = state.is_in_call();
+                let streaming = state.is_streaming();
+                if !in_call && !streaming {
+                    active_secs = 0;
+                    continue;
+                }
+                active_secs = active_secs.saturating_add(5);
+                if active_secs >= 60 {
+                    active_secs = 0;
+                    let ctx = if streaming {
+                        "streaming_60s"
+                    } else {
+                        "in_call_60s"
+                    };
+                    log_memory_snapshot(ctx);
+                }
+            }
+        });
 }
 
 /// Записывает панику Rust-бэкенда напрямую в Чёрный ящик v2 (`[APP]`).
@@ -358,15 +508,16 @@ pub fn append_black_box_log(
     };
 
     let file_name = session_file_name();
+    let should_prune = next_write_should_prune();
     let _guard = write_mutex()
         .lock()
         .map_err(|_| "Diagnostics write lock poisoned".to_string())?;
     let primary_dir = resolve_primary_diagnostics_dir(app)?;
     ensure_version_sync_locked(app, &primary_dir);
-    append_line_to_dir(&primary_dir, file_name, &jsonl_line)?;
+    append_line_to_dir(&primary_dir, file_name, &jsonl_line, should_prune)?;
     if let Some(dev_dir) = resolve_dev_mirror_dir() {
         if dev_dir != primary_dir {
-            let _ = append_line_to_dir(&dev_dir, file_name, &jsonl_line);
+            let _ = append_line_to_dir(&dev_dir, file_name, &jsonl_line, should_prune);
         }
     }
     Ok(())
@@ -375,6 +526,8 @@ pub fn append_black_box_log(
 /// Возвращает хронологический отчёт Чёрного ящика v2 за последние 15 минут с очисткой секретов.
 pub fn get_black_box_report() -> String {
     let hw = get_hardware_profile();
+    let runtime = crate::updater_watch::get_build_runtime_info();
+    let webview_ver = runtime.webview_version.as_deref().unwrap_or("unknown");
     let now_ms = unix_millis_now();
     let cutoff = now_ms.saturating_sub(RING_WINDOW_MS);
 
@@ -386,15 +539,30 @@ pub fn get_black_box_report() -> String {
     out.push_str(&format!("Generated (UTC): {}\n", format_utc_stamp(now_ms / 1_000)));
     out.push_str(&format!("OS: {}\n", hw.os_version));
     out.push_str(&format!(
+        "Runtime: WebView2={} | Tauri={} | Arch={}\n",
+        webview_ver, runtime.tauri_version, runtime.arch
+    ));
+    out.push_str(&format!(
         "CPU: {} ({} cores) | RAM: {} MB\n",
         hw.cpu_model, hw.cpu_cores, hw.ram_total_mb
     ));
     out.push_str(&format!(
         "GPU: {}\n",
-        if hw.gpu_adapters.is_empty() {
+        if !hw.gpu_drivers.is_empty() {
+            hw.gpu_drivers.join(" | ")
+        } else if !hw.gpu_adapters.is_empty() {
+            hw.gpu_adapters.join(" | ")
+        } else {
+            "N/A".to_string()
+        }
+    ));
+    out.push_str(&format!("HAGS: {}\n", hw.hags_status));
+    out.push_str(&format!(
+        "Monitors: {}\n",
+        if hw.monitors.is_empty() {
             "N/A".to_string()
         } else {
-            hw.gpu_adapters.join(" | ")
+            hw.monitors.join(" | ")
         }
     ));
     out.push_str(&format!(
@@ -495,20 +663,22 @@ fn ensure_version_sync_locked(app: &AppHandle, primary_dir: &Path) {
 }
 
 pub fn update_diagnostics_dir_cache(app: &AppHandle) {
+    let file_name = session_file_name();
     if let Ok(dir) = resolve_primary_diagnostics_dir(app) {
         if let Ok(_guard) = write_mutex().lock() {
             ensure_version_sync_locked(app, &dir);
+            prune_diagnostics_dir(&dir, file_name);
+            if let Some(dev_dir) = resolve_dev_mirror_dir() {
+                if dev_dir != dir {
+                    prune_diagnostics_dir(&dev_dir, file_name);
+                }
+            }
         }
         if let Ok(mut guard) = diagnostics_dir_cache().lock() {
             *guard = Some(dir);
         }
     }
-    let _ = std::thread::Builder::new()
-        .name("andromeda-startup-diag".to_string())
-        .spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(900));
-            log_startup_environment_once();
-        });
+    log_startup_environment_once();
 }
 
 #[cfg(windows)]
@@ -563,6 +733,45 @@ mod win_hw {
 
     const HKEY_LOCAL_MACHINE: isize = -2147483646; // 0x80000002
     const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const DISPLAY_CLASS_REG_PREFIX: &str =
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+    #[link(name = "shcore")]
+    extern "system" {
+        fn GetDpiForMonitor(
+            hmonitor: windows_sys::Win32::Graphics::Gdi::HMONITOR,
+            dpi_type: i32,
+            dpi_x: *mut u32,
+            dpi_y: *mut u32,
+        ) -> i32;
+    }
+
+    fn read_hklm_dword(subkey: &str, value_name: &str) -> Option<u32> {
+        let mut sub_w: Vec<u16> = subkey.encode_utf16().collect();
+        sub_w.push(0);
+        let mut val_w: Vec<u16> = value_name.encode_utf16().collect();
+        val_w.push(0);
+
+        let mut data: u32 = 0;
+        let mut cb_data = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                sub_w.as_ptr(),
+                val_w.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                &mut data as *mut u32 as *mut c_void,
+                &mut cb_data,
+            )
+        };
+        if status == 0 {
+            Some(data)
+        } else {
+            None
+        }
+    }
 
     fn read_hklm_string(subkey: &str, value_name: &str) -> Option<String> {
         let mut sub_w: Vec<u16> = subkey.encode_utf16().collect();
@@ -676,6 +885,154 @@ mod win_hw {
         adapters
     }
 
+    pub fn query_hags_status() -> String {
+        match read_hklm_dword(r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode") {
+            Some(2) => "Enabled".to_string(),
+            _ => "Disabled".to_string(),
+        }
+    }
+
+    /// Читает версии видеодрайверов (`DriverDesc` + `DriverVersion`) из ветки реестра
+    /// Display Class без пробуждения дискретной видеокарты.
+    pub fn query_gpu_drivers(adapters: &[String]) -> Vec<String> {
+        let mut reg_entries: Vec<(String, String)> = Vec::new();
+        for idx in 0..32u32 {
+            let subkey = format!("{DISPLAY_CLASS_REG_PREFIX}\\{idx:04}");
+            let Some(desc) = read_hklm_string(&subkey, "DriverDesc") else {
+                continue;
+            };
+            let Some(ver) = read_hklm_string(&subkey, "DriverVersion") else {
+                continue;
+            };
+            let exists = reg_entries
+                .iter()
+                .any(|(d, v)| d.eq_ignore_ascii_case(&desc) && v == &ver);
+            if !exists {
+                reg_entries.push((desc, ver));
+            }
+        }
+
+        if adapters.is_empty() {
+            return reg_entries
+                .into_iter()
+                .map(|(desc, ver)| format!("{desc} (driver {ver})"))
+                .collect();
+        }
+
+        let mut out = Vec::with_capacity(adapters.len());
+        for adapter in adapters {
+            let exact = reg_entries
+                .iter()
+                .find(|(desc, _)| desc.eq_ignore_ascii_case(adapter));
+            let matched = exact.or_else(|| {
+                let low = adapter.to_ascii_lowercase();
+                reg_entries.iter().find(|(desc, _)| {
+                    let dl = desc.to_ascii_lowercase();
+                    dl.contains(&low) || low.contains(&dl)
+                })
+            });
+            match matched {
+                Some((_, ver)) => out.push(format!("{adapter} (driver {ver})")),
+                None => out.push(adapter.clone()),
+            }
+        }
+        out
+    }
+
+    /// Перечисляет подключённые мониторы с физическим разрешением, частотой обновления (Гц)
+    /// и масштабом DPI (`EnumDisplaySettingsW` + `GetDpiForMonitor`).
+    pub fn query_monitors() -> Vec<String> {
+        use windows_sys::Win32::{
+            Foundation::{BOOL, LPARAM, RECT, TRUE},
+            Graphics::Gdi::{
+                EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW,
+                ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+            },
+        };
+
+        const MONITORINFOF_PRIMARY: u32 = 1;
+        const MDT_EFFECTIVE_DPI: i32 = 0;
+
+        unsafe extern "system" fn callback(
+            hmonitor: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            let list = &mut *(lparam as *mut Vec<(bool, String)>);
+            let mut info: MONITORINFOEXW = std::mem::zeroed();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(
+                hmonitor,
+                &mut info as *mut MONITORINFOEXW as *mut MONITORINFO,
+            ) == 0
+            {
+                return TRUE;
+            }
+
+            let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            let mut devmode: DEVMODEW = std::mem::zeroed();
+            devmode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            let has_mode = EnumDisplaySettingsW(
+                info.szDevice.as_ptr(),
+                ENUM_CURRENT_SETTINGS,
+                &mut devmode,
+            ) != 0;
+
+            let rc = info.monitorInfo.rcMonitor;
+            let width = if has_mode && devmode.dmPelsWidth > 0 {
+                devmode.dmPelsWidth
+            } else {
+                (rc.right - rc.left).unsigned_abs()
+            };
+            let height = if has_mode && devmode.dmPelsHeight > 0 {
+                devmode.dmPelsHeight
+            } else {
+                (rc.bottom - rc.top).unsigned_abs()
+            };
+            let hz = if has_mode {
+                devmode.dmDisplayFrequency
+            } else {
+                0
+            };
+
+            let mut dpi_x: u32 = 96;
+            let mut dpi_y: u32 = 96;
+            let dpi_hr = GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+            let rc_w = (rc.right - rc.left).unsigned_abs();
+            let scale_pct = if dpi_hr == 0 && dpi_x > 96 {
+                ((dpi_x as f64 / 96.0) * 100.0).round() as u32
+            } else if has_mode && devmode.dmPelsWidth > 0 && rc_w > 0 && devmode.dmPelsWidth != rc_w
+            {
+                ((devmode.dmPelsWidth as f64 / rc_w as f64) * 100.0).round() as u32
+            } else if dpi_hr == 0 && dpi_x > 0 {
+                ((dpi_x as f64 / 96.0) * 100.0).round() as u32
+            } else {
+                100
+            };
+
+            let label = if hz > 1 {
+                format!("{width}x{height}@{hz}Hz ({scale_pct}%)")
+            } else {
+                format!("{width}x{height} ({scale_pct}%)")
+            };
+            list.push((is_primary, label));
+            TRUE
+        }
+
+        let mut raw: Vec<(bool, String)> = Vec::new();
+        unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(callback),
+                &mut raw as *mut Vec<(bool, String)> as LPARAM,
+            );
+        }
+        raw.sort_by_key(|a| std::cmp::Reverse(a.0));
+        raw.into_iter().map(|(_, label)| label).collect()
+    }
+
     pub fn query_active_audio_devices() -> (Vec<String>, Vec<String>) {
         let co_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
         let mut outputs = Vec::new();
@@ -730,13 +1087,18 @@ pub fn get_hardware_profile_light() -> HardwareProfileInfo {
 
             #[cfg(windows)]
             {
+                let gpu_adapters = win_hw::query_gpu_adapters();
+                let gpu_drivers = win_hw::query_gpu_drivers(&gpu_adapters);
                 HardwareProfileInfo {
                     os: "windows".to_string(),
                     os_version: win_hw::query_os_version(),
                     cpu_model: win_hw::query_cpu_model(),
                     cpu_cores,
                     ram_total_mb: win_hw::query_ram_total_mb(),
-                    gpu_adapters: win_hw::query_gpu_adapters(),
+                    gpu_adapters,
+                    gpu_drivers,
+                    hags_status: win_hw::query_hags_status(),
+                    monitors: win_hw::query_monitors(),
                     audio_outputs: Vec::new(),
                     audio_inputs: Vec::new(),
                     app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -752,6 +1114,9 @@ pub fn get_hardware_profile_light() -> HardwareProfileInfo {
                     cpu_cores,
                     ram_total_mb: 0,
                     gpu_adapters: Vec::new(),
+                    gpu_drivers: Vec::new(),
+                    hags_status: "Disabled".to_string(),
+                    monitors: Vec::new(),
                     audio_outputs: Vec::new(),
                     audio_inputs: Vec::new(),
                     app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -865,7 +1230,12 @@ fn prune_diagnostics_dir(dir: &Path, keep_file_name: &str) {
     }
 }
 
-fn append_line_to_dir(dir: &Path, file_name: &str, line: &str) -> Result<(), String> {
+fn append_line_to_dir(
+    dir: &Path,
+    file_name: &str,
+    line: &str,
+    should_prune: bool,
+) -> Result<(), String> {
     let path = dir.join(file_name);
     let mut file = OpenOptions::new()
         .create(true)
@@ -873,7 +1243,9 @@ fn append_line_to_dir(dir: &Path, file_name: &str, line: &str) -> Result<(), Str
         .open(&path)
         .map_err(|e| format!("Failed to open diagnostic log: {e}"))?;
     writeln!(file, "{line}").map_err(|e| format!("Failed to write diagnostic line: {e}"))?;
-    prune_diagnostics_dir(dir, file_name);
+    if should_prune {
+        prune_diagnostics_dir(dir, file_name);
+    }
     Ok(())
 }
 
@@ -882,6 +1254,7 @@ pub fn append_diagnostic_event(app: &AppHandle, entry: serde_json::Value) -> Res
         serde_json::to_string(&entry).map_err(|e| format!("Failed to serialize log entry: {e}"))?;
     let safe_line = scrub_sensitive_secrets(&raw_line);
     let file_name = session_file_name();
+    let should_prune = next_write_should_prune();
 
     let _guard = write_mutex()
         .lock()
@@ -889,11 +1262,11 @@ pub fn append_diagnostic_event(app: &AppHandle, entry: serde_json::Value) -> Res
 
     let primary_dir = resolve_primary_diagnostics_dir(app)?;
     ensure_version_sync_locked(app, &primary_dir);
-    append_line_to_dir(&primary_dir, file_name, &safe_line)?;
+    append_line_to_dir(&primary_dir, file_name, &safe_line, should_prune)?;
 
     if let Some(dev_dir) = resolve_dev_mirror_dir() {
         if dev_dir != primary_dir {
-            let _ = append_line_to_dir(&dev_dir, file_name, &safe_line);
+            let _ = append_line_to_dir(&dev_dir, file_name, &safe_line, should_prune);
         }
     }
 
@@ -1077,9 +1450,9 @@ fn reveal_file_in_explorer(path: &Path) {
             .arg(select_arg)
             .spawn()
         {
-            crate::storage::append_crash_log(&format!(
-                "Explorer reveal warning for BlackBox export: {err}"
-            ));
+            let msg = format!("Explorer reveal warning for BlackBox export: {err}");
+            crate::storage::append_crash_log(&msg);
+            log_rust_event("APP", "WARN", &msg);
         }
     }
     #[cfg(not(windows))]
@@ -1172,4 +1545,48 @@ pub fn export_black_box_zip(
 
     reveal_file_in_explorer(&zip_path);
     Ok(zip_path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{get_black_box_report, get_hardware_profile_light, scrub_sensitive_secrets};
+
+    #[test]
+    fn scrubs_all_frontend_and_rust_secret_patterns() {
+        let sample = concat!(
+            "nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq ",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig ",
+            "token=abc12345 privateKey=deadbeef sharedSecret=\"s3cr3t\" ",
+            "conversationKey='k123' bootstrapKey=boot99 ",
+            "\"chatText\": \"Привет секрет\" messageBody=\"hello\" plaintext=topsecret"
+        );
+        let cleaned = scrub_sensitive_secrets(sample);
+        assert!(!cleaned.contains("nsec1qqqq"));
+        assert!(cleaned.contains("[REDACTED_NSEC]"));
+        assert!(!cleaned.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(cleaned.contains("Bearer [REDACTED_TOKEN]"));
+        assert!(!cleaned.contains("abc12345"));
+        assert!(!cleaned.contains("deadbeef"));
+        assert!(!cleaned.contains("s3cr3t"));
+        assert!(!cleaned.contains("k123"));
+        assert!(!cleaned.contains("boot99"));
+        assert!(!cleaned.contains("Привет секрет"));
+        assert!(!cleaned.contains("hello"));
+        assert!(!cleaned.contains("topsecret"));
+    }
+
+    #[test]
+    fn hardware_snapshot_and_report_include_runtime_hags_monitors_and_gpu_drivers() {
+        let hw = get_hardware_profile_light();
+        assert_eq!(hw.app_version, "2.0.14");
+        assert!(hw.hags_status == "Enabled" || hw.hags_status == "Disabled");
+        let report = get_black_box_report();
+        assert!(report.contains("Runtime: WebView2="));
+        assert!(report.contains(" | Tauri="));
+        assert!(report.contains(" | Arch="));
+        assert!(report.contains("HAGS: "));
+        assert!(report.contains("Monitors: "));
+        let header: String = report.lines().take(12).collect::<Vec<_>>().join("\n");
+        eprintln!("--- SAMPLE BLACKBOX HEADER ---\n{header}\n------------------------------");
+    }
 }

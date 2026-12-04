@@ -231,6 +231,9 @@ export interface HardwareProfileInfo {
   cpuCores: number;
   ramTotalMb: number;
   gpuAdapters: string[];
+  gpuDrivers?: string[];
+  hagsStatus?: string;
+  monitors?: string[];
   audioOutputs?: string[];
   audioInputs?: string[];
   appVersion: string;

@@ -424,10 +424,6 @@ export async function captureNativeScreenStream(
       previewStream.addTrack(nativeAudio.track);
       audioMode = nativeAudio.info.mode;
       selfPidExcluded = nativeAudio.info.selfPidExcluded;
-      blackBox.logRustAudio(
-        "INFO",
-        `WASAPI Process Loopback attached: mode=${nativeAudio.info.mode} targetPid=${nativeAudio.info.targetPid ?? "all-except-self"} selfPid=${nativeAudio.info.selfPid} selfPidExcluded=${nativeAudio.info.selfPidExcluded}`
-      );
     } else {
       audioFallback = true;
       blackBox.logRustAudio(
@@ -528,6 +524,58 @@ export interface PeerVoiceAndNetMetrics {
   transportType: "p2p" | "turn" | "unknown";
   bytesSent: number;
   bytesReceived: number;
+  rawPacketsLost: number;
+  rawPacketsReceived: number;
+  remoteFractionLostPct: number;
+}
+
+interface PacketCounterSnapshot {
+  packetsLost: number;
+  packetsReceived: number;
+}
+
+const peerPacketSnapshots = new WeakMap<
+  RTCPeerConnection,
+  Map<string, PacketCounterSnapshot>
+>();
+
+/**
+ * Вычисляет мгновенную потерю пакетов по дельте между соседними срезами:
+ * `deltaPacketsLost / (deltaPacketsLost + deltaPacketsReceived)` с учётом `remote-inbound-rtp.fractionLost`.
+ */
+export function computeDeltaPacketLossPct(
+  pc: RTCPeerConnection,
+  deltaScope: string,
+  packetsLost: number,
+  packetsReceived: number,
+  remoteFractionLostPct = 0
+): number {
+  let scopeMap = peerPacketSnapshots.get(pc);
+  if (!scopeMap) {
+    scopeMap = new Map<string, PacketCounterSnapshot>();
+    peerPacketSnapshots.set(pc, scopeMap);
+  }
+  const prev = scopeMap.get(deltaScope);
+  let deltaLost = packetsLost;
+  let deltaReceived = packetsReceived;
+  if (
+    prev &&
+    packetsReceived >= prev.packetsReceived &&
+    packetsLost >= prev.packetsLost
+  ) {
+    deltaLost = packetsLost - prev.packetsLost;
+    deltaReceived = packetsReceived - prev.packetsReceived;
+  }
+  scopeMap.set(deltaScope, { packetsLost, packetsReceived });
+
+  const deltaTotal = deltaLost + deltaReceived;
+  const inboundLossPct =
+    deltaTotal > 0 ? Math.round((deltaLost / deltaTotal) * 1000) / 10 : 0;
+  const remoteLossPct =
+    Number.isFinite(remoteFractionLostPct) && remoteFractionLostPct > 0
+      ? Math.round(remoteFractionLostPct * 10) / 10
+      : 0;
+  return Math.max(inboundLossPct, remoteLossPct);
 }
 
 export function extractActiveCandidatePairMetrics(stats: RTCStatsReport): {
@@ -618,7 +666,8 @@ export function extractActiveCandidatePairMetrics(stats: RTCStatsReport): {
 }
 
 export async function collectPeerLinkMetrics(
-  pc: RTCPeerConnection
+  pc: RTCPeerConnection,
+  deltaScope = "default"
 ): Promise<PeerVoiceAndNetMetrics> {
   if (pc.signalingState === "closed") {
     return {
@@ -629,6 +678,9 @@ export async function collectPeerLinkMetrics(
       transportType: "unknown",
       bytesSent: 0,
       bytesReceived: 0,
+      rawPacketsLost: 0,
+      rawPacketsReceived: 0,
+      remoteFractionLostPct: 0,
     };
   }
   const stats = await pc.getStats();
@@ -637,6 +689,7 @@ export async function collectPeerLinkMetrics(
   let jitterMs = 0;
   let packetsLost = 0;
   let packetsReceived = 0;
+  let remoteFractionLostPct = 0;
   let bytesSent = 0;
   let bytesReceived = 0;
 
@@ -659,8 +712,7 @@ export async function collectPeerLinkMetrics(
       if (typeof r.fractionLost === "number" && Number.isFinite(r.fractionLost)) {
         const pct = r.fractionLost * 100;
         if (pct > 0) {
-          packetsLost += Math.round(pct);
-          packetsReceived += 100;
+          remoteFractionLostPct = Math.max(remoteFractionLostPct, pct);
         }
       }
     } else if (r.type === "transport") {
@@ -669,11 +721,13 @@ export async function collectPeerLinkMetrics(
     }
   });
 
-  const totalPackets = packetsLost + packetsReceived;
-  const packetLossPct =
-    totalPackets > 0
-      ? Math.round((packetsLost / totalPackets) * 1000) / 10
-      : 0;
+  const packetLossPct = computeDeltaPacketLossPct(
+    pc,
+    deltaScope,
+    packetsLost,
+    packetsReceived,
+    remoteFractionLostPct
+  );
 
   return {
     ...base,
@@ -681,6 +735,9 @@ export async function collectPeerLinkMetrics(
     packetLossPct,
     bytesSent,
     bytesReceived,
+    rawPacketsLost: packetsLost,
+    rawPacketsReceived: packetsReceived,
+    remoteFractionLostPct: Math.round(remoteFractionLostPct * 10) / 10,
   };
 }
 

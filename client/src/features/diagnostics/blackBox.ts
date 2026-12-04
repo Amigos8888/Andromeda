@@ -70,7 +70,17 @@ interface RingEntry {
 const RING_WINDOW_MS = 15 * 60 * 1_000; // Кольцевой буфер 15 минут
 const RING_MAX_ENTRIES = 4_000;
 const DEDUP_WINDOW_MS = 5_000; // 5-секундная дедупликация -> (xN)
+const UI_LAG_THRESHOLD_MS = 250;
+const UI_LAG_THROTTLE_MS = 5_000;
 const LAST_LOGGED_VERSION_STORAGE_KEY = "sparta:diag:last_logged_version";
+
+const AUTO_RECOVERY_WARN_EVENTS = new Set([
+  "WEBRTC_ICE_DISCONNECTED",
+  "WEBRTC_ICE_RESTART_TRIGGERED",
+  "WEBRTC_CALL_PEER_RECREATED",
+  "WEBRTC_DM_TURN_FALLBACK",
+  "MIC_AUTO_RECOVERY",
+]);
 
 const NSEC_PATTERN = /nsec1[0-9a-z]{20,}/gi;
 const BEARER_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
@@ -99,7 +109,7 @@ function sanitizeDetailsObject(
     if (SENSITIVE_KEY_PATTERN.test(k)) {
       out[k] = "[REDACTED]";
     } else if (typeof v === "string") {
-      out[k] = scrubSensitiveSecrets(v).slice(0, 240);
+      out[k] = scrubSensitiveSecrets(v.replace(/[\r\n]+/g, " ")).slice(0, 360);
     } else if (
       typeof v === "number" ||
       typeof v === "boolean" ||
@@ -214,6 +224,15 @@ function inferTagFromCategory(category: string): BlackBoxTag {
     return "RUST-AUDIO";
   }
   if (
+    u.includes("MIC") ||
+    u.includes("VAD") ||
+    u.includes("PTT") ||
+    u.includes("RNNOISE") ||
+    u.includes("SOUND_FX")
+  ) {
+    return "VOICE";
+  }
+  if (
     u.includes("CAPTURE") ||
     u.includes("STREAM") ||
     u.includes("VIDEO") ||
@@ -231,14 +250,7 @@ function inferTagFromCategory(category: string): BlackBoxTag {
   ) {
     return "WEBRTC-NET";
   }
-  if (
-    u.includes("VOICE") ||
-    u.includes("MIC") ||
-    u.includes("AUDIO") ||
-    u.includes("RNNOISE") ||
-    u.includes("SOUND_FX") ||
-    u.includes("CALL")
-  ) {
+  if (u.includes("VOICE") || u.includes("AUDIO") || u.includes("CALL")) {
     return "VOICE";
   }
   if (u.includes("NOSTR") || u.includes("RELAY")) return "NOSTR";
@@ -296,10 +308,11 @@ async function enumerateBrowserAudioDevices(): Promise<{
 
 class UniversalBlackBoxV2 {
   private started = false;
-  private appVersion = "2.0.13";
+  private appVersion = "2.0.14";
   private ringBuffer: RingEntry[] = [];
   private cleanupHooks: Array<() => void> = [];
   private startupSnapshotLogged = false;
+  private lastUiLagLogAt = 0;
   private hwProfile: HardwareProfileInfo | null = null;
   private browserAudioSummary: { inputs: string[]; outputs: string[] } = {
     inputs: [],
@@ -326,7 +339,10 @@ class UniversalBlackBoxV2 {
     }
   }
 
-  public start(appVersion: string): void {
+  public start(
+    appVersion?: string,
+    options?: { skipStartupSnapshot?: boolean; windowLabel?: string }
+  ): void {
     try {
       if (appVersion) {
         this.appVersion = appVersion;
@@ -334,6 +350,8 @@ class UniversalBlackBoxV2 {
       this.syncLocalVersionIsolation(this.appVersion);
       if (this.started) return;
       this.started = true;
+
+      const winPrefix = options?.windowLabel ? `[${options.windowLabel}] ` : "";
 
       registerTauriBridgeErrorReporter((action, err, details) => {
         this.logUiActionError(action, err, details);
@@ -354,7 +372,7 @@ class UniversalBlackBoxV2 {
           this.log(
             "APP",
             "ERROR",
-            `Unhandled window error: ${event.message || "Unknown error"}${loc}${
+            `${winPrefix}Unhandled window error: ${event.message || "Unknown error"}${loc}${
               stack ? ` | stack=${stack}` : ""
             }`
           );
@@ -373,7 +391,7 @@ class UniversalBlackBoxV2 {
           this.log(
             "APP",
             "ERROR",
-            `Unhandled promise rejection: ${reason}${
+            `${winPrefix}Unhandled promise rejection: ${reason}${
               stack ? ` | stack=${stack}` : ""
             }`
           );
@@ -392,8 +410,14 @@ class UniversalBlackBoxV2 {
       if (typeof window !== "undefined") {
         window.addEventListener("error", onWindowError);
         window.addEventListener("unhandledrejection", onUnhandledRejection);
-        window.addEventListener("online", onOnline);
-        window.addEventListener("offline", onOffline);
+        if (!options?.skipStartupSnapshot) {
+          window.addEventListener("online", onOnline);
+          window.addEventListener("offline", onOffline);
+          this.cleanupHooks.push(
+            () => window.removeEventListener("online", onOnline),
+            () => window.removeEventListener("offline", onOffline)
+          );
+        }
 
         this.cleanupHooks.push(
           () => window.removeEventListener("error", onWindowError),
@@ -401,16 +425,62 @@ class UniversalBlackBoxV2 {
             window.removeEventListener(
               "unhandledrejection",
               onUnhandledRejection
-            ),
-          () => window.removeEventListener("online", onOnline),
-          () => window.removeEventListener("offline", onOffline)
+            )
         );
       }
 
+      this.installLongTaskObserver(winPrefix);
       this.exposeDiagnosticApi();
-      void this.captureStartupEnvironmentOnce();
+      if (options?.skipStartupSnapshot) {
+        this.startupSnapshotLogged = true;
+      } else {
+        void this.captureStartupEnvironmentOnce();
+      }
     } catch {
       // Изоляция инициализации телеметрии
+    }
+  }
+
+  private installLongTaskObserver(winPrefix: string): void {
+    if (typeof PerformanceObserver === "undefined") return;
+    try {
+      const supported = (
+        PerformanceObserver as unknown as {
+          supportedEntryTypes?: readonly string[];
+        }
+      ).supportedEntryTypes;
+      if (Array.isArray(supported) && !supported.includes("longtask")) {
+        return;
+      }
+      const observer = new PerformanceObserver((list) => {
+        try {
+          for (const entry of list.getEntries()) {
+            const duration = Math.round(entry.duration);
+            if (duration < UI_LAG_THRESHOLD_MS) continue;
+            const now = Date.now();
+            if (now - this.lastUiLagLogAt < UI_LAG_THROTTLE_MS) continue;
+            this.lastUiLagLogAt = now;
+            this.log(
+              "APP",
+              "WARN",
+              `${winPrefix}UI_LAG: main thread blocked for ${duration}ms`
+            );
+            break;
+          }
+        } catch {
+          // Телеметрия никогда не роняет приложение
+        }
+      });
+      observer.observe({ entryTypes: ["longtask"] });
+      this.cleanupHooks.push(() => {
+        try {
+          observer.disconnect();
+        } catch {
+          // Игнорируем
+        }
+      });
+    } catch {
+      // PerformanceObserver("longtask") может быть недоступен в части сред
     }
   }
 
@@ -486,7 +556,9 @@ class UniversalBlackBoxV2 {
     message: string
   ): void {
     try {
-      const safeMsg = scrubSensitiveSecrets(message.trim());
+      const safeMsg = scrubSensitiveSecrets(
+        message.replace(/[\r\n]+/g, " ").trim()
+      );
       if (!safeMsg) return;
 
       const now = Date.now();
@@ -632,13 +704,16 @@ class UniversalBlackBoxV2 {
     anomaly = false
   ): void {
     const tag = inferTagFromCategory(type);
-    const level: BlackBoxLevel =
-      anomaly || type.includes("ERROR") || type.includes("FAILED")
+    const upperType = type.toUpperCase();
+    const isAutoRecovery = AUTO_RECOVERY_WARN_EVENTS.has(upperType);
+    const level: BlackBoxLevel = isAutoRecovery
+      ? "WARN"
+      : anomaly || upperType.includes("ERROR") || upperType.includes("FAILED")
         ? "ERROR"
-        : type.includes("WARN") ||
-            type.includes("DEGRADED") ||
-            type.includes("DISCONNECT") ||
-            type.includes("TIMEOUT")
+        : upperType.includes("WARN") ||
+            upperType.includes("DEGRADED") ||
+            upperType.includes("DISCONNECT") ||
+            upperType.includes("TIMEOUT")
           ? "WARN"
           : "INFO";
     const detailsText = formatDetailsInline(payload);
@@ -647,11 +722,20 @@ class UniversalBlackBoxV2 {
 
   public logError(
     category: string,
-    message: string,
+    errorOrMessage: unknown,
     details?: Record<string, unknown>
   ): void {
     const tag = inferTagFromCategory(category);
-    const detailsText = formatDetailsInline(details);
+    const message = formatDiagnosticError(errorOrMessage);
+    const stack =
+      errorOrMessage instanceof Error
+        ? extractShortStack(errorOrMessage.stack)
+        : undefined;
+    const mergedDetails =
+      stack && (!details || !("stack" in details))
+        ? { ...(details ?? {}), stack }
+        : details;
+    const detailsText = formatDetailsInline(mergedDetails);
     this.log(tag, "ERROR", `${category}: ${message}${detailsText}`);
   }
 
@@ -704,9 +788,14 @@ class UniversalBlackBoxV2 {
       ? `${hw.cpuModel} (${hw.cpuCores} cores) | RAM: ${hw.ramTotalMb} MB`
       : "Windows Desktop Runtime";
     const gpuText =
-      hw && hw.gpuAdapters.length > 0
-        ? hw.gpuAdapters.join(" | ")
-        : this.webglRenderer;
+      hw?.gpuDrivers && hw.gpuDrivers.length > 0
+        ? hw.gpuDrivers.join(" | ")
+        : hw && hw.gpuAdapters.length > 0
+          ? hw.gpuAdapters.join(" | ")
+          : this.webglRenderer;
+    const hagsText = hw?.hagsStatus || null;
+    const monitorsText =
+      hw?.monitors && hw.monitors.length > 0 ? hw.monitors.join(" | ") : null;
     const outs =
       hw?.audioOutputs && hw.audioOutputs.length > 0
         ? hw.audioOutputs.join(", ")
@@ -731,11 +820,14 @@ class UniversalBlackBoxV2 {
       `OS: ${osText}`,
       `CPU: ${cpuText}`,
       `GPU: ${gpuText}`,
+      ...(hagsText ? [`HAGS: ${hagsText}`] : []),
+      ...(monitorsText ? [`Monitors: ${monitorsText}`] : []),
       `Audio Outputs: ${outs}`,
       `Audio Inputs: ${ins}`,
       ...(stateLine ? [stateLine] : []),
       "------------------------------------------------------------",
     ];
+    const headerCount = lines.length;
 
     for (const entry of this.ringBuffer) {
       if (entry.lastTsMs < cutoff) continue;
@@ -746,7 +838,7 @@ class UniversalBlackBoxV2 {
       );
     }
 
-    if (lines.length === 8) {
+    if (lines.length === headerCount) {
       lines.push(
         `${formatUtcHmsMs(now)} [APP] [INFO] No diagnostic events recorded in the last 15 minutes.`
       );

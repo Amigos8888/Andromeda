@@ -141,12 +141,17 @@ fn apply_win32_overlay_styles(overlay: &WebviewWindow) {
     }
 }
 
+fn log_overlay_warning(message: String) {
+    crate::storage::append_crash_log(&message);
+    crate::diagnostics::log_rust_event("APP", "WARN", &message);
+}
+
 fn enforce_click_through_flags(overlay: &WebviewWindow) {
     if let Err(err) = overlay.set_ignore_cursor_events(true) {
-        crate::storage::append_crash_log(&format!("Overlay click-through warning: {err}"));
+        log_overlay_warning(format!("Overlay click-through warning: {err}"));
     }
     if let Err(err) = overlay.set_always_on_top(true) {
-        crate::storage::append_crash_log(&format!("Overlay always-on-top warning: {err}"));
+        log_overlay_warning(format!("Overlay always-on-top warning: {err}"));
     }
     let _ = overlay.set_skip_taskbar(true);
     let _ = overlay.set_focusable(false);
@@ -186,7 +191,7 @@ fn start_overlay_topmost_keepalive(app: &AppHandle) {
 
     if let Err(err) = spawn_res {
         OVERLAY_KEEPALIVE_THREAD_RUNNING.store(false, Ordering::Release);
-        crate::storage::append_crash_log(&format!("Overlay keepalive thread warning: {err}"));
+        log_overlay_warning(format!("Overlay keepalive thread warning: {err}"));
     }
 }
 
@@ -220,7 +225,7 @@ fn apply_overlay_config(app: &AppHandle, overlay: &WebviewWindow, cfg: &OverlayW
     let phys_w = (logical_w * scale).ceil().max(160.0) as u32;
     let phys_h = (logical_h * scale).ceil().max(112.0) as u32;
     if let Err(err) = overlay.set_size(Size::Physical(PhysicalSize::new(phys_w, phys_h))) {
-        crate::storage::append_crash_log(&format!("Overlay set_size warning: {err}"));
+        log_overlay_warning(format!("Overlay set_size warning: {err}"));
     }
 
     let margin_x = (cfg.offset_x.clamp(8, 128) as f64 * scale).round() as i32;
@@ -248,7 +253,7 @@ fn apply_overlay_config(app: &AppHandle, overlay: &WebviewWindow, cfg: &OverlayW
     };
 
     if let Err(err) = overlay.set_position(Position::Physical(PhysicalPosition::new(x, y))) {
-        crate::storage::append_crash_log(&format!("Overlay set_position warning: {err}"));
+        log_overlay_warning(format!("Overlay set_position warning: {err}"));
     }
 
     let _ = app.emit_to(OVERLAY_LABEL, "game-overlay-monitor-metrics", metrics);
@@ -329,7 +334,7 @@ pub fn set_overlay_visible(
             enforce_click_through_flags(&overlay);
         }
         if let Err(err) = overlay.show() {
-            crate::storage::append_crash_log(&format!("Overlay show warning: {err}"));
+            log_overlay_warning(format!("Overlay show warning: {err}"));
         }
         enforce_click_through_flags(&overlay);
         start_overlay_topmost_keepalive(app);
@@ -343,7 +348,7 @@ pub fn set_overlay_visible(
 pub fn emit_overlay_state(app: &AppHandle, payload: serde_json::Value) {
     if app.get_webview_window(OVERLAY_LABEL).is_some() {
         if let Err(err) = app.emit_to(OVERLAY_LABEL, "game-overlay-state", payload) {
-            crate::storage::append_crash_log(&format!("Overlay state emit warning: {err}"));
+            log_overlay_warning(format!("Overlay state emit warning: {err}"));
         }
     }
 }

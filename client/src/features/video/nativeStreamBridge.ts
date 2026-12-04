@@ -1168,11 +1168,6 @@ export async function startNativeStreamSession(
     droppedFrames: 0,
   };
 
-  blackBox.logRustCapture(
-    "INFO",
-    `Native stream active: method=${startInfo.captureMethod} encoder=${startInfo.encoderName} (${startInfo.encoderFriendlyName}) ${startInfo.width}x${startInfo.height}@${startInfo.fps}fps ${startInfo.bitrateKbps}kbps`
-  );
-
   return {
     previewStream: localDecoder.getStream(),
     startInfo,

@@ -13,6 +13,7 @@ const GITHUB_RELEASES_API_LATEST_URL: &str =
     "https://api.github.com/repos/Amigos8888/Andromeda/releases/latest";
 const INITIAL_WATCHER_DELAY_SECS: u64 = 5;
 const WATCHER_POLL_INTERVAL_SECS: u64 = 25;
+const WATCHER_BACKOFF_SECS: [u64; 3] = [25, 60, 300];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,7 +147,7 @@ fn build_http_client(
 
 /// Получает тег последнего релиза через прямой HTTP-редирект `github.com/.../releases/latest`
 /// без обращения к лимитированному `api.github.com` (0 квоты, нет HTTP 403).
-async fn resolve_latest_tag_via_redirect(timeout_secs: u64) -> Option<String> {
+async fn resolve_latest_tag_via_redirect(timeout_secs: u64, log_errors: bool) -> Option<String> {
     let client = build_http_client(false, timeout_secs).ok()?;
     let url = format!("{GITHUB_LATEST_REDIRECT_URL}?t={}", unix_millis_now());
 
@@ -169,18 +170,20 @@ async fn resolve_latest_tag_via_redirect(timeout_secs: u64) -> Option<String> {
         {
             Ok(r) => r,
             Err(err) => {
-                crate::diagnostics::log_rust_event(
-                    "UPDATER",
-                    "WARN",
-                    &format!("GitHub redirect check failed: {err}"),
-                );
+                if log_errors {
+                    crate::diagnostics::log_rust_event(
+                        "UPDATER",
+                        "WARN",
+                        &format!("GitHub redirect check failed: {err}"),
+                    );
+                }
                 return None;
             }
         },
     };
 
     let status_code = resp.status().as_u16();
-    if status_code == 403 || status_code == 429 {
+    if log_errors && (status_code == 403 || status_code == 429) {
         crate::diagnostics::log_rust_event(
             "UPDATER",
             "WARN",
@@ -378,7 +381,7 @@ async fn fetch_release_via_api_fallback(timeout_secs: u64) -> Result<ResolvedLat
 /// 2) прямой статический манифест `/releases/latest/download/latest.json`
 /// 3) резервный fallback на `api.github.com` с заголовком `User-Agent: Andromeda-Updater`.
 pub async fn resolve_latest_github_release() -> Result<ResolvedLatestRelease, String> {
-    if let Some(tag_version) = resolve_latest_tag_via_redirect(10).await {
+    if let Some(tag_version) = resolve_latest_tag_via_redirect(10, true).await {
         let tag_manifest = build_tag_manifest_url(&tag_version);
         if let Some(from_manifest) =
             fetch_manifest_release(&tag_manifest, 10, "redirect_manifest").await
@@ -442,7 +445,7 @@ fn build_nocache_updater(
 }
 
 pub async fn check_update_nocache(webview: Webview) -> Result<Option<UpdateCheckMetadata>, String> {
-    let resolved_tag = resolve_latest_tag_via_redirect(8).await;
+    let resolved_tag = resolve_latest_tag_via_redirect(8, true).await;
     let updater = build_nocache_updater(webview.app_handle(), 15, resolved_tag.as_deref())?;
     let maybe_update = updater.check().await.map_err(|err| {
         let msg = format!("Update check failed: {err}");
@@ -485,8 +488,8 @@ pub async fn check_update_nocache(webview: Webview) -> Result<Option<UpdateCheck
     }))
 }
 
-/// Запускает лёгкий фоновый наблюдатель обновлений в Rust-ядре (раз в 25 сек)
-/// с полным отключением кэша и прямым чтением редиректа/манифеста без лимитов GitHub API.
+/// Запускает лёгкий фоновый наблюдатель обновлений в Rust-ядре (25 с в норме;
+/// экспоненциальный backoff 25 с → 1 мин → 5 мин при сетевых сбоях без повторных WARN).
 /// При обнаружении новой версии немедленно отправляет событие `app:update_available` в окно приложения.
 pub fn start_update_watcher(app: AppHandle) {
     let _ = std::thread::Builder::new()
@@ -494,10 +497,11 @@ pub fn start_update_watcher(app: AppHandle) {
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(INITIAL_WATCHER_DELAY_SECS));
             let mut last_notified_version: Option<String> = None;
+            let mut consecutive_failures: u32 = 0;
 
             loop {
                 let check_res = tauri::async_runtime::block_on(async {
-                    let resolved_tag = resolve_latest_tag_via_redirect(8).await;
+                    let resolved_tag = resolve_latest_tag_via_redirect(8, false).await;
                     let updater = build_nocache_updater(&app, 12, resolved_tag.as_deref())?;
                     updater
                         .check()
@@ -505,8 +509,9 @@ pub fn start_update_watcher(app: AppHandle) {
                         .map_err(|err| format!("Background update check failed: {err}"))
                 });
 
-                match check_res {
+                let sleep_secs = match check_res {
                     Ok(Some(update)) => {
+                        consecutive_failures = 0;
                         let next_ver = update.version.trim().to_string();
                         let already_sent =
                             last_notified_version.as_deref() == Some(next_ver.as_str());
@@ -524,14 +529,27 @@ pub fn start_update_watcher(app: AppHandle) {
                             };
                             let _ = app.emit_to("main", "app:update_available", payload);
                         }
+                        WATCHER_POLL_INTERVAL_SECS
                     }
                     Err(err) => {
-                        crate::diagnostics::log_rust_event("UPDATER", "WARN", &err);
+                        if consecutive_failures == 0 {
+                            crate::diagnostics::log_rust_event(
+                                "UPDATER",
+                                "WARN",
+                                &format!("{err} (backing off 25s->60s->300s while offline)"),
+                            );
+                        }
+                        let idx = (consecutive_failures as usize).min(WATCHER_BACKOFF_SECS.len() - 1);
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        WATCHER_BACKOFF_SECS[idx]
                     }
-                    Ok(None) => {}
-                }
+                    Ok(None) => {
+                        consecutive_failures = 0;
+                        WATCHER_POLL_INTERVAL_SECS
+                    }
+                };
 
-                std::thread::sleep(Duration::from_secs(WATCHER_POLL_INTERVAL_SECS));
+                std::thread::sleep(Duration::from_secs(sleep_secs));
             }
         });
 }

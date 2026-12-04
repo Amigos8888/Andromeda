@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { blackBox } from "../features/diagnostics/blackBox";
 
 interface ErrorBoundaryProps {
   mode?: "app" | "overlay";
@@ -28,6 +29,18 @@ export class ErrorBoundary extends Component<
 
   public componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error("[Andromeda][ErrorBoundary]", error, info.componentStack);
+    const componentStack = info.componentStack
+      ? info.componentStack
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .slice(0, 8)
+          .join(" <- ")
+      : "";
+    blackBox.logError("react_error_boundary", error, {
+      mode: this.props.mode ?? "app",
+      componentStack,
+    });
   }
 
   public render(): ReactNode {

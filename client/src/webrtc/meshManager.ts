@@ -41,6 +41,7 @@ import {
   applyVoiceSenderParameters,
   captureNativeScreenStream,
   collectPeerLinkMetrics,
+  computeDeltaPacketLossPct,
   getDynamicStreamBitrates,
   resolveLockedTargetDimensions,
   type CapturedScreenResult,
@@ -172,6 +173,8 @@ interface ManagedPeer {
   lastVoiceNetLogAt: number;
   lastNativeTxBackpressureLogAt: number;
   lastNativeTxBackpressureAction: string;
+  lastNativeSendErrorLogAt: number;
+  maxRemoteFractionLostInSlice: number;
   nativeOutboundBytesInSlice: number;
   outboundStatsSnapshot: StatsSnapshot | null;
   inboundStatsSnapshot: StatsSnapshot | null;
@@ -807,8 +810,16 @@ export class WebRtcMeshManager {
           dc.send(chunk);
           peer.nativeOutboundBytesInSlice += chunk.byteLength;
         }
-      } catch {
+      } catch (err) {
         peer.awaitingNativeKeyframe = true;
+        const now = Date.now();
+        if (now - peer.lastNativeSendErrorLogAt >= 5_000) {
+          peer.lastNativeSendErrorLogAt = now;
+          blackBox.logWebRtcNet(
+            "WARN",
+            `Native video dc.send failed (${peer.peerId}): label=${dc.label} state=${dc.readyState} buffered=${dc.bufferedAmount}B err=${err instanceof Error ? err.message : String(err)}`
+          );
+        }
       }
     }
   }
@@ -862,7 +873,7 @@ export class WebRtcMeshManager {
     for (const peer of this.callPeers.values()) {
       if (peer.pc.signalingState === "closed") continue;
       try {
-        const metrics = await collectPeerLinkMetrics(peer.pc);
+        const metrics = await collectPeerLinkMetrics(peer.pc, "abr_2s");
         if (metrics.candidateType !== "unknown") {
           peer.lastKnownCandidateType = metrics.candidateType;
         }
@@ -870,6 +881,10 @@ export class WebRtcMeshManager {
         worstRtt = Math.max(worstRtt, metrics.rttMs);
         worstLoss = Math.max(worstLoss, metrics.packetLossPct);
         maxBuffered = Math.max(maxBuffered, buffered);
+        peer.maxRemoteFractionLostInSlice = Math.max(
+          peer.maxRemoteFractionLostInSlice,
+          metrics.remoteFractionLostPct
+        );
         if (metrics.candidateType === "relay") {
           anyRelay = true;
         }
@@ -880,11 +895,19 @@ export class WebRtcMeshManager {
           const outboundKbps = Math.round(
             (peer.nativeOutboundBytesInSlice * 8) / Math.max(1, sliceElapsedMs)
           );
+          const slicePacketLossPct = computeDeltaPacketLossPct(
+            peer.pc,
+            "webrtc_net_5s",
+            metrics.rawPacketsLost,
+            metrics.rawPacketsReceived,
+            peer.maxRemoteFractionLostInSlice
+          );
+          peer.maxRemoteFractionLostInSlice = 0;
           peer.nativeOutboundBytesInSlice = 0;
           peer.lastNetSliceAt = now;
           blackBox.logWebRtcNet(
             "INFO",
-            `peer=${peer.peerId} ice=${metrics.candidateType} rtt=${metrics.rttMs}ms jitter=${metrics.jitterMs}ms packet_loss=${metrics.packetLossPct}% outbound=${outboundKbps}kbps buffered=${buffered}B`
+            `peer=${peer.peerId} ice=${metrics.candidateType} rtt=${metrics.rttMs}ms jitter=${metrics.jitterMs}ms packet_loss=${slicePacketLossPct}% outbound=${outboundKbps}kbps buffered=${buffered}B`
           );
         }
       } catch {
@@ -1235,7 +1258,7 @@ export class WebRtcMeshManager {
       let rttMs = 0;
       let transportType: "p2p" | "turn" | "unknown" = "unknown";
       if (firstPeer && firstPeer.pc.signalingState !== "closed") {
-        const link = await collectPeerLinkMetrics(firstPeer.pc);
+        const link = await collectPeerLinkMetrics(firstPeer.pc, "ui");
         rttMs = link.rttMs;
         transportType = link.transportType;
       }
@@ -1257,7 +1280,7 @@ export class WebRtcMeshManager {
 
     const peer = this.callPeers.get(peerKey(peerId));
     if (!peer) return null;
-    const link = await collectPeerLinkMetrics(peer.pc);
+    const link = await collectPeerLinkMetrics(peer.pc, "ui");
     if (peer.remoteNativeDecoder) {
       const dec = peer.remoteNativeDecoder.getTelemetry();
       return {
@@ -1299,7 +1322,7 @@ export class WebRtcMeshManager {
 
       if (peer.pc.signalingState !== "closed") {
         try {
-          const link = await collectPeerLinkMetrics(peer.pc);
+          const link = await collectPeerLinkMetrics(peer.pc, "ui");
           rttMs = link.rttMs;
           transportType = link.candidateType;
           if (link.candidateType !== "unknown") {
@@ -1613,6 +1636,8 @@ export class WebRtcMeshManager {
       lastVoiceNetLogAt: 0,
       lastNativeTxBackpressureLogAt: 0,
       lastNativeTxBackpressureAction: "",
+      lastNativeSendErrorLogAt: 0,
+      maxRemoteFractionLostInSlice: 0,
       nativeOutboundBytesInSlice: 0,
       outboundStatsSnapshot: null,
       inboundStatsSnapshot: null,
@@ -1771,7 +1796,7 @@ export class WebRtcMeshManager {
             iceState: peer.pc.iceConnectionState,
             connState: peer.pc.connectionState,
           },
-          true
+          false
         );
 
         // Переводим зависшее DM-соединение на гарантированный TURN-релей и делаем ICE Restart
@@ -1884,6 +1909,7 @@ export class WebRtcMeshManager {
     if (peer.nativeVideoChannel && peer.nativeVideoChannel !== dc) {
       peer.nativeVideoChannel.onmessage = null;
       peer.nativeVideoChannel.onopen = null;
+      peer.nativeVideoChannel.onerror = null;
       peer.nativeVideoChannel.onclose = null;
       try {
         peer.nativeVideoChannel.close();
@@ -1931,8 +1957,11 @@ export class WebRtcMeshManager {
             if (dc.readyState === "open") {
               try {
                 dc.send("ANDR_IDR");
-              } catch {
-                // Канал закрыт
+              } catch (err) {
+                blackBox.logWebRtcNet(
+                  "WARN",
+                  `Native video dc.send(ANDR_IDR) failed (${peer.peerId}): label=${dc.label} state=${dc.readyState} err=${err instanceof Error ? err.message : String(err)}`
+                );
               }
             }
           }
@@ -1943,9 +1972,22 @@ export class WebRtcMeshManager {
       peer.remoteNativeDecoder.pushChunkPacket(event.data);
     };
 
+    dc.onerror = (event: Event) => {
+      const rtcErr = (event as RTCErrorEvent).error;
+      const detail = rtcErr?.message || rtcErr?.errorDetail || "channel_error";
+      blackBox.logWebRtcNet(
+        "WARN",
+        `Native video DataChannel error (${peer.peerId}): label=${dc.label} state=${dc.readyState} detail=${detail}`
+      );
+    };
+
     dc.onclose = () => {
       if (peer.nativeVideoChannel === dc) {
         peer.nativeVideoChannel = null;
+        blackBox.logWebRtcNet(
+          "WARN",
+          `Native video DataChannel closed (${peer.peerId}): label=${dc.label} ice=${peer.pc.iceConnectionState}`
+        );
       }
     };
   }
@@ -2474,7 +2516,7 @@ export class WebRtcMeshManager {
         prevIceState,
         prevSignalingState,
       },
-      true
+      false
     );
 
     this.callbacks?.onPeerMetaChange(peerId, {
@@ -2896,7 +2938,7 @@ export class WebRtcMeshManager {
           connectionState: connState,
           reason,
         },
-        true
+        false
       );
 
       if (peer.scope === "call") {
@@ -3110,7 +3152,7 @@ export class WebRtcMeshManager {
             iceState: curIce,
             connectionState: curConn,
           },
-          true
+          false
         );
         if (peer.scope === "call") {
           this.callbacks?.onPeerMetaChange(peer.peerId, {
@@ -3148,7 +3190,7 @@ export class WebRtcMeshManager {
 
   private async pollPeerLinkQuality(peer: ManagedPeer): Promise<void> {
     try {
-      const link = await collectPeerLinkMetrics(peer.pc);
+      const link = await collectPeerLinkMetrics(peer.pc, "voice_poll");
       if (link.candidateType !== "unknown") {
         peer.lastKnownCandidateType = link.candidateType;
       }
@@ -3162,9 +3204,16 @@ export class WebRtcMeshManager {
       const now = Date.now();
       if (now - peer.lastVoiceNetLogAt >= 15_000) {
         peer.lastVoiceNetLogAt = now;
+        const voiceLossPct = computeDeltaPacketLossPct(
+          peer.pc,
+          "voice_15s",
+          link.rawPacketsLost,
+          link.rawPacketsReceived,
+          link.remoteFractionLostPct
+        );
         blackBox.logVoice(
           "INFO",
-          `Voice net stats (${peer.peerId}): ice=${link.candidateType} rtt=${link.rttMs}ms jitter=${link.jitterMs}ms packet_loss=${link.packetLossPct}%`
+          `Voice net stats (${peer.peerId}): ice=${link.candidateType} rtt=${link.rttMs}ms jitter=${link.jitterMs}ms packet_loss=${voiceLossPct}%`
         );
       }
     } catch {
@@ -3185,6 +3234,7 @@ export class WebRtcMeshManager {
     if (peer.nativeVideoChannel) {
       peer.nativeVideoChannel.onmessage = null;
       peer.nativeVideoChannel.onopen = null;
+      peer.nativeVideoChannel.onerror = null;
       peer.nativeVideoChannel.onclose = null;
       try {
         peer.nativeVideoChannel.close();

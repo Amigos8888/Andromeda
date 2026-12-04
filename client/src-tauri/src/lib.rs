@@ -476,6 +476,7 @@ pub fn run() {
 
     let runtime_state = Arc::new(AppRuntimeState::new());
     let hook_state = Arc::clone(&runtime_state);
+    let mem_state = Arc::clone(&runtime_state);
     let close_state = Arc::clone(&runtime_state);
 
     let builder = tauri::Builder::default()
@@ -487,8 +488,11 @@ pub fn run() {
         .setup(move |app| {
             storage::update_crash_logger_dir(app.handle());
             diagnostics::update_diagnostics_dir_cache(app.handle());
+            diagnostics::start_memory_telemetry_monitor(Arc::clone(&mem_state));
             if let Err(err) = tray::init_tray(app) {
-                storage::append_crash_log(&format!("Tray init warning: {err}"));
+                let msg = format!("Tray init warning: {err}");
+                storage::append_crash_log(&msg);
+                diagnostics::log_rust_event("APP", "WARN", &msg);
             }
             ptt::start_ptt_listener(app.handle().clone(), Arc::clone(&hook_state));
             game_activity::start_game_activity_monitor(app.handle().clone());
@@ -508,7 +512,9 @@ pub fn run() {
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     if let Err(err) = window.hide() {
-                        storage::append_crash_log(&format!("Window hide warning: {err}"));
+                        let msg = format!("Window hide warning: {err}");
+                        storage::append_crash_log(&msg);
+                        diagnostics::log_rust_event("APP", "WARN", &msg);
                     }
                     let _ = window.app_handle().emit_to(
                         "main",
@@ -620,6 +626,8 @@ pub fn run() {
         .run(tauri::generate_context!());
 
     if let Err(err) = result {
-        storage::append_crash_log(&format!("Tauri runtime error: {err}"));
+        let msg = format!("Tauri runtime error: {err}");
+        storage::append_crash_log(&msg);
+        diagnostics::log_rust_event("APP", "ERROR", &msg);
     }
 }

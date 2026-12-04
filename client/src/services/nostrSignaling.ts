@@ -1606,7 +1606,7 @@ export class NostrSignalingTransport {
       // Переподключение выполняется в onclose
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event: CloseEvent) => {
       if (managed.ws !== ws) return;
       const wasConnected = managed.status === "connected";
       managed.ws = null;
@@ -1614,11 +1614,18 @@ export class NostrSignalingTransport {
       managed.latencyMs = null;
       this.emitHealth();
 
+      const closeCode = typeof event?.code === "number" ? event.code : 0;
+      const closeReason =
+        typeof event?.reason === "string" ? event.reason.trim() : "";
+
       if (wasConnected && this.running) {
         blackBox.logEvent(
           "NOSTR_RELAY_DISCONNECTED",
           {
             relay: managed.url,
+            code: closeCode,
+            reason: closeReason || "none",
+            wasClean: Boolean(event?.wasClean),
             remainingConnected: this.getConnectedCount(),
             browserOffline: this.isBrowserOffline(),
           },
@@ -1627,12 +1634,16 @@ export class NostrSignalingTransport {
       }
 
       if (this.running && !this.isBrowserOffline()) {
-        this.scheduleRelayReconnect(managed);
+        this.scheduleRelayReconnect(managed, closeCode, closeReason);
       }
     };
   }
 
-  private scheduleRelayReconnect(managed: ManagedRelaySocket): void {
+  private scheduleRelayReconnect(
+    managed: ManagedRelaySocket,
+    closeCode?: number,
+    closeReason?: string
+  ): void {
     if (managed.reconnectTimer !== null) {
       window.clearTimeout(managed.reconnectTimer);
       managed.reconnectTimer = null;
@@ -1651,9 +1662,13 @@ export class NostrSignalingTransport {
     managed.reconnectAttempts += 1;
     const delayMs = Math.round(baseDelay);
     if (managed.reconnectAttempts <= 3 || managed.reconnectAttempts % 5 === 0) {
+      const closeInfo =
+        typeof closeCode === "number"
+          ? `, code=${closeCode}${closeReason ? `, reason=${closeReason}` : ""}`
+          : "";
       blackBox.logNostr(
         "WARN",
-        `Scheduling relay reconnect: ${managed.url} (attempt=${managed.reconnectAttempts}, delay=${delayMs}ms)`
+        `Scheduling relay reconnect: ${managed.url} (attempt=${managed.reconnectAttempts}, delay=${delayMs}ms${closeInfo})`
       );
     }
 

@@ -26,10 +26,14 @@ fn history_io_mutex() -> &'static Mutex<()> {
 
 fn fallback_appdata_dir() -> Option<PathBuf> {
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        return Some(PathBuf::from(appdata).join("Andromeda"));
+        return Some(PathBuf::from(appdata).join("app.sparta.messenger"));
     }
-    std::env::var_os("USERPROFILE")
-        .map(|home| PathBuf::from(home).join("AppData").join("Roaming").join("Andromeda"))
+    std::env::var_os("USERPROFILE").map(|home| {
+        PathBuf::from(home)
+            .join("AppData")
+            .join("Roaming")
+            .join("app.sparta.messenger")
+    })
 }
 
 /// Основная постоянная директория данных приложения (`app_data_dir()`):

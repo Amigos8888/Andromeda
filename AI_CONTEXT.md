@@ -9,8 +9,8 @@
 | Параметр | Текущее значение |
 | --- | --- |
 | **Проект / Репозиторий** | **Andromeda** (`Amigos8888/Andromeda`, корень `d:\sparta\`) — бессерверный P2P-мессенджер (голос, нативный Rust-стрим игр 60 FPS, чат/файлы) |
-| **Актуальная версия** | **`2.0.13`**, `identifier`: **`app.sparta.messenger`** |
-| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v2.0.13-setup.exe`) |
+| **Актуальная версия** | **`2.0.14`**, `identifier`: **`app.sparta.messenger`** |
+| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v2.0.14-setup.exe`) |
 | **Каркас и Rust-ядро** | Tauri v2 **`2.13.0`** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) · Rust **`1.100.1`** (`edition = 2021`, `serde 1.0.229`, `serde_json 1.0.154`, `rustls 0.23.46` (`ring`), `reqwest 0.13.5`) |
 | **Нативные Windows API** | `windows 0.62` + `windows-core 0.62` (WGC, D3D11, DXGI Duplication, Media Foundation H.264 MFT, WASAPI Process Loopback) · `windows-sys 0.59.0` (Win32 UI/Shell/Clipboard/Hook) |
 | **Плагины Tauri** | `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1`, `tauri-plugin-process 2.4.0` |
@@ -104,7 +104,7 @@ d:\sparta\
 | `features/friends/*` | `friendProtocol.ts` (`Ник#цифры`/`npub`/hex, NIP-78, Lamport CRDT), `FriendSearchBox.tsx`, `FriendRequestsPanel.tsx` |
 | `features/voice/*` | `rnnoiseWorklet.ts` + `noiseSuppressor.ts` (WASM 480 сэмплов @ 48 кГц), `MicTestCard.tsx` (7с тест в ОЗУ), `IncomingCallWindow.tsx` (`#/incoming-call`) |
 | `features/profile/*` | `avatarUploader.ts`, `localAvatarCache.ts`, `presenceStatus.ts`, `saoBadges.ts` + `CreatorBadge.tsx`, `FriendProfileModal.tsx`, `GameActivityCard.tsx`, `NsecQrModal.tsx` (QR `npub` + защищённый `nsec` с чекбоксом подтверждения и 60с таймером), `qrCodeEncoder.ts` |
-| `features/diagnostics/blackBox.ts` | `UniversalBlackBoxV2`: 15-мин кольцевой буфер, 5с дедупликация `(xN)`, 8 слоёв, 1x снимок окружения при старте, перехват `window.onerror`/`unhandledrejection`, скраббер секретов, экспорт архива `.zip` (единственная кнопка «Выгрузить архив (.zip)» в UI), `window.__ANDROMEDA_BLACKBOX__` |
+| `features/diagnostics/blackBox.ts` | `UniversalBlackBoxV2`: 15-мин кольцевой буфер, 5с дедупликация `(xN)`, 8 слоёв, точная маршрутизация (`MIC_CAPTURE_ERROR`/`REMOTE_VAD_ATTACH_ERROR`/`settings_toggle_ptt_capture` → `[VOICE]`, штатные авто-восстановления ICE/TURN/MIC → `WARN`), детектор фризов `PerformanceObserver(longtask >= 250мс, 1/5с)` (`UI_LAG`), перехват `window.onerror`/`unhandledrejection` (вкл. `#/overlay` и `#/incoming-call` без дубля снимка) и `ErrorBoundary`, синхронизированный скраббер секретов, экспорт `.zip` («Выгрузить архив (.zip)»), `window.__ANDROMEDA_BLACKBOX__` |
 | `features/video/VideoScreenSettingsTab.tsx`, `settings/*`, `overlay/*`, `updater/*`, `nostr/*` | Вкладка «Видео и экран» (сверху «Обнаруженные мониторы», ниже компактная двухколоночная карточка захвата экрана с `720p/1080p/2K/4K` и `w-fit` «Нативное», ниже умный статус видеокарт `Активна` / `В режиме ожидания` / `CPU (Совместимость)`), `settingsNavigation.ts`, `AboutAppTab.tsx`, `overlayMetrics.ts`, `WhatsNewModal.tsx`, `historySync.ts`, `NetworkStatusSummary.tsx` |
 | `utils/*` | `avatar.ts`, `identity.ts` (`encodeNsec`/`encodeNpub`), `sounds.ts`, `chatLinks.ts`, `desktopClipboard.ts`, `appGuards.ts`, `backgroundTimer.ts` |
 
@@ -113,7 +113,7 @@ d:\sparta\
 | Компонент | Зона экрана и инварианты |
 | --- | --- |
 | `TitleBar.tsx` | Верхняя полоса ПК (`data-tauri-drag-region`): логотип `Λ Andromeda` + кнопки `_`, `□`, `×` (в трей); без кнопок OTA |
-| `Sidebar.tsx` | Левая панель (`240px`): шапка (`v2.0.13`, релеи `N/6`), умный поиск `FriendSearchBox` + 2 вкладки на всю ширину (`Друзья` / `Заявки` со счётчиком входящих и кнопками «Принять» / «Отклонить`), список друзей, нижний профиль + **единственная шестерёнка** настроек |
+| `Sidebar.tsx` | Левая панель (`240px`): шапка (`v2.0.14`, релеи `N/6`), умный поиск `FriendSearchBox` + 2 вкладки на всю ширину (`Друзья` / `Заявки` со счётчиком входящих и кнопками «Принять» / «Отклонить`), список друзей, нижний профиль + **единственная шестерёнка** настроек |
 | `CallStage.tsx` | Центр: вне звонка — **неприкосновенный** заголовок `«Andromeda готова к звонкам»`, ID и быстрые звонки; в звонке — сетка до 6 карточек (`speaking-ring`, `P2P/TURN · RTT`, громкость `0–200%`) |
 | `ControlDock.tsx` | Нижний док: **отсутствует в DOM** при `activeRoomId === null`; порядок кнопок фиксирован: Микрофон (`PTT`) · Наушники · «Стрим экрана» · «Выйти» (без шестерёнки!) |
 | `ChatPanel.tsx` + `DesktopInputContextMenu.tsx` | Правая панель (`320px`, сворачиваемая) + единое глобальное portal-меню для всех `<input>`/`<textarea>` строго из 3 пунктов («Вставить», «Копировать», «Вырезать»), `Ctrl+V` скриншоты Win32 `CF_DIB`, оконный рендер, кликабельные URL |
@@ -132,17 +132,17 @@ d:\sparta\
 | `native_stream.rs` | Нативный движок стриминга: WGC (`IGraphicsCaptureItemInterop` + `Direct3D11CaptureFramePool`, 3 буфера для монитора / 2 для окна) + стартовый и runtime-фолбэк на DXGI Desktop Duplication (только при ошибке WGC или падении `actual_fps` < 20 FPS дольше 3с; Optimus кросс-адаптер, реинит при `ACCESS_LOST`) + высокоточный дедлайн-таймер `16.67 ms` с анти-слипанием отправки (`last_frame_sent_at`) и дублированием `nv12_buf` на статике, аппаратный `D3D11 VideoProcessor` BGRA→NV12 **BT.709 Full Range (0–255)** (+ CPU Full Range фолбэк), MF H.264 MFT (NVENC/AMF/QSV + Software, **`eAVEncH264VProfile_High`**, жёсткий VBV: `MaxBitRate = target_bps`, `AVEncCommonBufferSize = target_bps / 2`, `AVEncCommonQuality=90`, `AVLowLatencyMode=true`, `AVEncMPVGOPSize=120`, 0 B-кадров, `MFNominalRange_0_255`, SPS/PPS), ABR (EMA `rtt`, до `20000kbps` P2P / `8000kbps` TURN, порог `buffered > 1_800_000` Б), `ANDV` `Channel`, 5с `[RUST-CAPTURE]` |
 | `system_audio.rs` | WASAPI Process Loopback (`ActivateAudioInterfaceAsync`): `INCLUDE_TARGET_PROCESS_TREE` для окна игры / `EXCLUDE_TARGET_PROCESS_TREE(GetCurrentProcessId())` для монитора (0 эха голоса), 48 кГц стерео PCM16 -> `system-audio-pcm`, логи `[RUST-AUDIO]` |
 | `capture.rs` | Перечисление мониторов (`hmonitor`) и окон Windows (`hwnd`, `pid`, с фильтрацией собственного PID `Andromeda`) |
-| `diagnostics.rs` | Универсальный «Чёрный ящик v2»: 15-мин кольцевой буфер, 5с дедупликация `(xN)`, фоновый 1x снимок окружения `[APP]` (Windows, CPU, RAM, GPU без WASAPI на старте; опрос WASAPI-устройств строго лениво при экспорте отчёта), скраббер `nsec`/секретов, `append_black_box_log`, `get_black_box_report`, `export_black_box_txt`, `export_black_box_zip`, изоляция `last_logged_version.txt`, паники Rust |
-| `storage.rs` | Атомарная запись (`.tmp` + `sync_all` + `MoveFileExW`): `config.json` (`schemaVersion: 4`, миграция v1.x + `config.json.v1.bak` + карантин `config.json.corrupt`) + `.bak`, `history_<prefix>.json` + `.bak`, `avatars/`, версионированный `crash.log` + panic-hook |
+| `diagnostics.rs` | Универсальный «Чёрный ящик v2»: 15-мин кольцевой буфер, 5с дедупликация `(xN)`, мгновенный 1x стартовый снимок `[APP]` без 900 мс задержки (Windows, `Runtime: WebView2/Tauri/Arch`, CPU, RAM, версии драйверов GPU из реестра без пробуждения dGPU, статус `HAGS`, мониторы `WxH@Hz (DPI%)`; WASAPI-устройства лениво при экспорте), мониторинг ОЗУ `sparta.exe` + `msedgewebview2.exe` (старт/стоп стрима и раз в 60с в звонке/стриме), прунинг диска на старте и раз в 50 записей, синхронизированный скраббер `nsec`/`Bearer`/токенов/ключей/текстов чата, `append_black_box_log`, `get_black_box_report`, `export_black_box_txt`, `export_black_box_zip`, изоляция `last_logged_version.txt`, паники Rust |
+| `storage.rs` | Атомарная запись (`.tmp` + `sync_all` + `MoveFileExW`): `config.json` (`schemaVersion: 4`, миграция v1.x + `config.json.v1.bak` + карантин `config.json.corrupt`) + `.bak`, `history_<prefix>.json` + `.bak`, `avatars/`, единый путь `%APPDATA%\app.sparta.messenger\crash.log` + panic-hook |
 | `clipboard.rs` | Асинхронный (`spawn_blocking`) Win32-буфер (`text_only`, `PNG`, `CF_DIB`/`CF_DIBV5` → BMP, `CF_UNICODETEXT`) и UTF-16 запись с 8 ретраями |
 | `overlay.rs` | Ленивое создание `game-overlay` (`WebviewWindowBuilder`), Win32 `TOPMOST\|TRANSPARENT\|TOOLWINDOW\|NOACTIVATE`, keepalive 2с, HiDPI-высота |
 | `incoming_call.rs` | Ленивое плавающее окно `#/incoming-call` поверх всех окон при свёрнутом/неактивном главном окне |
 | `notifications.rs` | Системные Win32 Toast (`Shell_NotifyIconW` / `NIF_INFO`) + переход в DM по `NIN_BALLOONUSERCLICK` |
 | `tray.rs` | Системный трей ровно на 4 пункта («Открыть Andromeda», «Микрофон», «Наушники», «Выход») |
 | `ptt.rs` | Глобальный Win32-хук клавиатуры и `Mouse4`/`Mouse5` (`ptt-state`, `ptt-key-captured`) |
-| `performance.rs` | `HIGH_PRIORITY_CLASS` + 1мс таймер `timeBeginPeriod(1)` + `SetThreadExecutionState` + анти-EcoQoS для `sparta.exe` и `msedgewebview2.exe`, `trim_working_set` |
+| `performance.rs` | `HIGH_PRIORITY_CLASS` + 1мс таймер `timeBeginPeriod(1)` + `SetThreadExecutionState` + анти-EcoQoS для `sparta.exe` и `msedgewebview2.exe`, `trim_working_set`, суммарный Working Set дерева процессов `query_process_tree_memory` |
 | `game_activity.rs` | 3-уровневый детектор игр раз в 10с (Steam VDF/ACF, PE-метаданные, DX/Vulkan/OpenGL; исключён Wallpaper Engine) -> `game-activity-changed` |
-| `updater_watch.rs` | Рантайм-сводка `get_build_runtime_info`, безлимитный `resolve_latest_github_release` (`/releases/latest` → `latest.json` → резервный API с логом HTTP 403/429 в `[UPDATER]`), `check_update_nocache`, 25с фоновый наблюдатель |
+| `updater_watch.rs` | Рантайм-сводка `get_build_runtime_info`, безлимитный `resolve_latest_github_release` (`/releases/latest` → `latest.json` → резервный API с логом HTTP 403/429 в `[UPDATER]`), `check_update_nocache`, фоновый наблюдатель с экспоненциальным backoff `25с → 1м → 5м` при офлайне без спама `WARN` |
 | `state.rs` | Потокобезопасные атомики рантайма (`in_call`, `streaming`, `muted`, `deafened`, PTT) |
 
 ---
@@ -239,23 +239,23 @@ d:\sparta\
 
 | Тег слоя | Источники | Фиксируемые события и инварианты |
 | --- | --- | --- |
-| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `clipboardService.ts` | Единоразовый фоновый снимок окружения при старте (версия `2.0.13`, Windows, CPU, RAM, GPU; WASAPI-устройства опрашиваются лениво при экспорте отчёта), лог миграции v1.x, `window.onerror`, `unhandledrejection`, паники Rust (`crash.log`), системные ошибки IPC и буфера обмена |
-| **`[UPDATER]`** | `updater_watch.rs`, `updaterService.ts`, `settingsUiSlice.ts` | Старт/результат проверки обновлений, HTTP-статусы (вкл. лимиты `403`/`429`), скачивание, размер пакета, установка и ошибки записи |
-| **`[VOICE]`** | `audioEngine.ts`, `voiceAudioSlice.ts`, `callWebRtcSlice.ts`, `meshManager.ts` | Инициация/приём/отклонение/завершение/обрыв звонка, выбранный микрофон и вывод, статус RNNoise AI, горячее отключение/переключение гарнитуры (`devicechange`), 15с статистика голоса (RTT, джиттер, `packet_loss`) |
-| **`[NOSTR]`** | `nostrSignaling.ts` | Подключение к 6 релеям с задержкой `latencyMs`, обрывы сокетов, таймауты и попытки переподключения |
+| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `ErrorBoundary.tsx`, `clipboardService.ts`, `overlay.rs`, `incoming_call.rs`, `tray.rs`, `game_activity.rs`, `lib.rs` | Мгновенный стартовый снимок (версия `2.0.14`, Windows, `Runtime`, CPU, RAM, драйверы GPU, `HAGS`, мониторы с Гц/DPI; WASAPI лениво при экспорте), `Memory: app/webview2/total` (старт/стоп стрима и раз в 60с в звонке/стриме), `UI_LAG` (`longtask >= 250мс`, 1/5с), `ErrorBoundary` (`react_error_boundary`), `window.onerror`/`unhandledrejection` (вкл. `#/overlay` и `#/incoming-call`), паники Rust (`%APPDATA%\app.sparta.messenger\crash.log`), системные предупреждения, IPC и буфер обмена |
+| **`[UPDATER]`** | `updater_watch.rs`, `updaterService.ts`, `settingsUiSlice.ts` | Старт/результат проверки обновлений, HTTP-статусы (`403`/`429`), скачивание, установка; backoff `25с→1м→5м` без спама `WARN` при офлайне |
+| **`[VOICE]`** | `audioEngine.ts`, `voiceAudioSlice.ts`, `callWebRtcSlice.ts`, `meshManager.ts`, `blackBox.ts` | Звонки, микрофон/вывод, RNNoise AI, `devicechange`, `MIC_CAPTURE_ERROR`/`REMOTE_VAD_ATTACH_ERROR`/`settings_toggle_ptt_capture`, `MIC_AUTO_RECOVERY` (`WARN`), 15с статистика голоса (RTT, джиттер, дельта `packet_loss`) |
+| **`[NOSTR]`** | `nostrSignaling.ts` | Подключение к 6 релеям с `latencyMs`, обрывы сокетов с `CloseEvent.code`/`reason`, таймауты и попытки переподключения |
 | **`[FRIENDS]`** | `friendsPresenceSlice.ts`, `chatHistorySlice.ts` | Поиск по позывному (`Ник#цифры`), отправка/приём/подтверждение/отклонение заявок, офлайн-очередь, доставка ЛС (`p2p`/`nostr`/`queued` без текста сообщений!), `PRESENCE_MISMATCH` |
-| **`[RUST-CAPTURE]`** | `native_stream.rs`, `nativeStreamBridge.ts`, `screenStreamSlice.ts` | Метод захвата (`WGC_WINDOW`/`WGC_MONITOR`/`DXGI_DD`), фолбэки захвата/энкодера (`WARN` с причиной и FPS), изменения ABR (>15% и пороги; `WARN` при `<5000kbps`), дедуплицированные запросы IDR (<=1/5с), 5с срезы FPS/битрейта/`dropped_frames` |
-| **`[RUST-AUDIO]`** | `system_audio.rs`, `screenCapture.ts` | Привязка WASAPI Process Loopback (`process_loopback_include` по PID игры или `process_loopback_exclude_self` по PID Andromeda), явное подтверждение `self_pid_excluded=true` |
-| **`[WEBRTC-NET]`** | `meshManager.ts`, `nativeStreamBridge.ts` | Тип ICE-маршрута, 5с срезы отправки (`rttMs`, `jitterMs`, `packet_loss`, `outboundKbps`), TX backpressure сбросы (`drop_delta`/`drop_keyframe_request_idr`), 5с срезы приёма `Native video rx` + `[NATIVE-RENDER]` (`rx_fps`, `decoded`, `dropped_queue`, `incomplete_frames`, `keyframe_waits`, `rendered_fps`, `dropped_render`, `repeated_render`, `queue_depth`, `decode_queue`), аварийный `reset()`+IDR при `decodeQueueSize > 24` или `> 20` дольше 500 мс (без WARN у `local-preview`) и ошибки `VideoDecoder` |
+| **`[RUST-CAPTURE]`** | `native_stream.rs`, `nativeStreamBridge.ts`, `screenStreamSlice.ts` | Метод захвата (`WGC_WINDOW`/`WGC_MONITOR`/`DXGI_DD`), фолбэки захвата/энкодера (`WARN` с причиной и FPS), шаги ABR, дедуплицированные `Encode error` и IDR, 5с срезы FPS/битрейта/`dropped_frames`/`convert_ms`/`encode_ms` (avg/max) без дублей старта |
+| **`[RUST-AUDIO]`** | `system_audio.rs`, `screenCapture.ts` | Привязка WASAPI Process Loopback (`process_loopback_include` / `process_loopback_exclude_self`, `self_pid_excluded=true`) без дубля успешного старта из JS |
+| **`[WEBRTC-NET]`** | `meshManager.ts`, `screenCapture.ts`, `nativeStreamBridge.ts` | Тип ICE-маршрута, штатные авто-восстановления ICE/TURN как `WARN` (ошибки `ICE_FAILED`/`ICE_RESTART_EXHAUSTED` как `ERROR`), ошибки `dc.send` и `onclose`/`onerror` канала `sparta-native-video`, 5с срезы отправки (`rttMs`, `jitterMs`, мгновенная дельта `packet_loss`, `outboundKbps`), TX backpressure, 5с срезы приёма `Native video rx` + `[NATIVE-RENDER]`, аварийный `reset()`+IDR и ошибки `VideoDecoder` |
 
 ### 4.6. Конфигурация сборки и capabilities
 
 | Файл | Критические настройки |
 | --- | --- |
-| `tauri.conf.json` | Версия `2.0.13`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
+| `tauri.conf.json` | Версия `2.0.14`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
 | `capabilities/default.json` | `platforms: ["windows"]`, `windows: ["main","game-overlay","incoming-call"]`, права `core:window:*`, `core:tray:default`, `updater:default`, `process:default` |
 | `Cargo.toml` (`[profile.release]`) | `panic = "abort"`, `codegen-units = 1`, `lto = "thin"`, `opt-level = 3`, `strip = false` |
-| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v2.0.13-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
+| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v2.0.14-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
 
 ---
 
@@ -268,7 +268,7 @@ d:\sparta\
 | **P2P-чат и файлы** | Чат звонка + DM без серверов, Optimistic UI, прогрев DM DataChannel, гибридная доставка (DataChannel / NIP-44 с дедупликацией по `msgId`), скриншоты `Ctrl+V` (Win32 `CF_DIB`), файлы до 256 МБ, оконный рендер, кликабельные URL (`ShellExecuteW`), portal-меню поля ввода (3 пункта) |
 | **Друзья и профиль** | Взаимные заявки (2 вкладки на всю ширину: `Друзья` / `Заявки` со счётчиком входящих и кнопками «Принять» / «Отклонить`, Lamport CRDT, офлайн-очередь), умный поиск без «призраков», статусы (`В сети`/`Не беспокоить`/`Невидимый`), живые GIF/WebP-аватарки (Blossom/NIP-96 + локальный кэш), SAO-бейджи, 3-уровневый детектор ПК-игр, ключ восстановления `nsec` с показом/копированием |
 | **Windows Shell и Оверлей** | Кастомный `TitleBar`, системный трей (4 пункта), `SingleInstance`, ленивые окна `#/overlay` (HiDPI click-through) и `#/incoming-call`, Win32 Toast-уведомления, `HIGH_PRIORITY_CLASS` + 1мс таймер + анти-EcoQoS, оптимизация ОЗУ |
-| **Чёрный ящик v2 и OTA** | 8 слоёв (`[APP]`, `[UPDATER]`, `[VOICE]`, `[NOSTR]`, `[FRIENDS]`, `[RUST-CAPTURE]`, `[RUST-AUDIO]`, `[WEBRTC-NET]`), 15-мин буфер, 5с дедупликация `(xN)`, 1x снимок ОС/GPU/аудио, скраббинг секретов, единственная кнопка выгрузки **«Выгрузить архив (.zip)»** в «Системе и диагностике»; безлимитный Windows OTA с minisign-подписью и Nostr-пушем `app:update_available` |
+| **Чёрный ящик v2 и OTA** | 8 слоёв (`[APP]`, `[UPDATER]`, `[VOICE]`, `[NOSTR]`, `[FRIENDS]`, `[RUST-CAPTURE]`, `[RUST-AUDIO]`, `[WEBRTC-NET]`), 15-мин буфер, 5с дедупликация `(xN)`, мгновенный стартовый снимок (ОС, `Runtime`, GPU-драйверы, `HAGS`, мониторы с Гц/DPI), `UI_LAG` (`longtask >= 250мс`), память `sparta.exe` + `msedgewebview2.exe`, тайминги `convert_ms`/`encode_ms`, дельта `packet_loss`, `ErrorBoundary` + `#/overlay`/`#/incoming-call`, единый `crash.log`, скраббинг секретов, кнопка **«Выгрузить архив (.zip)»**; безлимитный Windows OTA с backoff `25с→1м→5м` |
 
 ---
 

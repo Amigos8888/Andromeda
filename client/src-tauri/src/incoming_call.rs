@@ -44,6 +44,11 @@ fn apply_win32_floating_call_styles(win: &WebviewWindow) {
     }
 }
 
+fn log_incoming_call_warning(message: String) {
+    crate::storage::append_crash_log(&message);
+    crate::diagnostics::log_rust_event("APP", "WARN", &message);
+}
+
 fn position_floating_call_window(app: &AppHandle, win: &WebviewWindow) {
     let _ = win.set_always_on_top(true);
     let _ = win.set_skip_taskbar(true);
@@ -72,14 +77,14 @@ fn position_floating_call_window(app: &AppHandle, win: &WebviewWindow) {
     let margin = (MARGIN_LOGICAL * scale).round() as i32;
 
     if let Err(err) = win.set_size(Size::Physical(PhysicalSize::new(phys_w, phys_h))) {
-        crate::storage::append_crash_log(&format!("IncomingCall set_size warning: {err}"));
+        log_incoming_call_warning(format!("IncomingCall set_size warning: {err}"));
     }
 
     let x = work.position.x + (work.size.width as i32 - phys_w as i32 - margin).max(0);
     let y = work.position.y + (work.size.height as i32 - phys_h as i32 - margin).max(0);
 
     if let Err(err) = win.set_position(Position::Physical(PhysicalPosition::new(x, y))) {
-        crate::storage::append_crash_log(&format!("IncomingCall set_position warning: {err}"));
+        log_incoming_call_warning(format!("IncomingCall set_position warning: {err}"));
     }
 
     #[cfg(windows)]
@@ -137,7 +142,7 @@ pub fn set_incoming_call_window_visible(app: &AppHandle, visible: bool) -> Resul
         let win = ensure_incoming_call_window(app)?;
         position_floating_call_window(app, &win);
         if let Err(err) = win.show() {
-            crate::storage::append_crash_log(&format!("IncomingCall show warning: {err}"));
+            log_incoming_call_warning(format!("IncomingCall show warning: {err}"));
         }
         #[cfg(windows)]
         apply_win32_floating_call_styles(&win);
@@ -150,7 +155,7 @@ pub fn set_incoming_call_window_visible(app: &AppHandle, visible: bool) -> Resul
 pub fn emit_incoming_call_state(app: &AppHandle, payload: serde_json::Value) {
     if app.get_webview_window(INCOMING_CALL_LABEL).is_some() {
         if let Err(err) = app.emit_to(INCOMING_CALL_LABEL, "incoming-call-state", payload) {
-            crate::storage::append_crash_log(&format!("IncomingCall state emit warning: {err}"));
+            log_incoming_call_warning(format!("IncomingCall state emit warning: {err}"));
         }
     }
 }
