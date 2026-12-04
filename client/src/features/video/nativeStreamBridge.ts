@@ -58,9 +58,8 @@ const DECODER_LOG_THROTTLE_MS = 5_000;
 const CRITICAL_DECODE_QUEUE_LIMIT = 24;
 const SUSTAINED_DECODE_QUEUE_LIMIT = 20;
 const SUSTAINED_DECODE_QUEUE_MS = 500;
-const DECODER_SOFT_QUEUE_LIMIT = 3;
-const RENDER_QUEUE_TARGET_DEPTH = 2;
-const RENDER_QUEUE_MAX_DEPTH = 3;
+const RENDER_QUEUE_MAX_DEPTH = 5;
+const REPEATED_RENDER_THRESHOLD_MS = 22;
 const RENDER_INACTIVITY_STOP_MS = 2_000;
 const LOCAL_PREVIEW_MAX_FPS = 15;
 const LOCAL_PREVIEW_FRAME_INTERVAL_MS = 66;
@@ -234,12 +233,8 @@ export class NativeH264CanvasDecoder {
   private pendingAssembly: PendingFrameAssembly | null = null;
   private frameQueue: VideoFrame[] = [];
   private rafId: number | null = null;
-  private targetStreamFps: number;
-  private lastRafTimestampMs: number | null = null;
-  private estimatedRafStepMs = 16.67;
-  private nextRenderDueMs: number | null = null;
+  private lastRenderedAtMs = 0;
   private lastFrameEnqueuedAtMs = 0;
-  private awaitingInitialBuffer = true;
   private onFirstFrame: (() => void) | null;
   private firstFrameFired = false;
   private readonly peerId: string | null;
@@ -295,7 +290,6 @@ export class NativeH264CanvasDecoder {
     this.ctx2d = this.canvas.getContext("2d", {
       alpha: false,
     });
-    this.targetStreamFps = fps >= 45 ? 60 : Math.max(15, fps);
     this.syncCanvasBufferSize(initialWidth, initialHeight);
     this.onFirstFrame = onFirstFrame ?? null;
     const normalizedPeerId = peerId?.trim() || null;
@@ -366,9 +360,7 @@ export class NativeH264CanvasDecoder {
         }
       }
     }
-    this.lastRafTimestampMs = null;
-    this.nextRenderDueMs = null;
-    this.awaitingInitialBuffer = true;
+    this.lastRenderedAtMs = 0;
   }
 
   private scheduleNextRaf(): void {
@@ -407,6 +399,7 @@ export class NativeH264CanvasDecoder {
         frameH
       );
       this.ctx2d?.drawImage(frame, 0, 0, targetW, targetH);
+      this.lastRenderedAtMs = nowMs;
       this.rxRenderedInWindow += 1;
       if (this.isLocalPreview) {
         this.lastLocalPreviewDrawAt = nowMs;
@@ -436,15 +429,6 @@ export class NativeH264CanvasDecoder {
         ? rafTimestampMs
         : performance.now();
 
-    // Измеряем фактический период VSync экрана (60/75/120/144/165/240 Гц) через EMA
-    if (this.lastRafTimestampMs !== null) {
-      const dt = nowMs - this.lastRafTimestampMs;
-      if (dt >= 1 && dt <= 40) {
-        this.estimatedRafStepMs = this.estimatedRafStepMs * 0.8 + dt * 0.2;
-      }
-    }
-    this.lastRafTimestampMs = nowMs;
-
     if (this.isLocalPreview) {
       if (this.frameQueue.length > 0) {
         const shouldDraw =
@@ -463,78 +447,31 @@ export class NativeH264CanvasDecoder {
       return;
     }
 
-    const streamIntervalMs = 1_000 / Math.max(15, this.targetStreamFps);
-    const clampedRafStep = Math.max(1, Math.min(20, this.estimatedRafStepMs));
-    const vsyncToleranceMs = clampedRafStep * 0.45;
-
-    // 1. Первый кадр рисуем немедленно, чтобы плеер стартовал без задержки
-    if (!this.firstFrameFired) {
-      const first = this.frameQueue.shift();
-      if (first) {
-        this.drawAndCloseFrame(first, nowMs);
-        this.nextRenderDueMs = nowMs + streamIntervalMs;
-        this.awaitingInitialBuffer = true;
-      }
-      if (!this.disposed) {
-        this.scheduleNextRaf();
-      }
-      return;
-    }
-
-    // 2. Авто-остановка цикла rAF при простое (> 2 сек без входящих кадров)
-    if (
-      this.frameQueue.length === 0 &&
-      performance.now() - this.lastFrameEnqueuedAtMs >= RENDER_INACTIVITY_STOP_MS
-    ) {
-      this.nextRenderDueMs = null;
-      this.lastRafTimestampMs = null;
-      return;
-    }
-
-    // 3. Стартовое накопление целевой глубины 2 кадра (~33 мс для поглощения джиттера 10–19 мс)
-    if (this.awaitingInitialBuffer) {
-      const waitedTooLong =
-        this.nextRenderDueMs !== null &&
-        nowMs >= this.nextRenderDueMs + streamIntervalMs;
-      if (this.frameQueue.length >= RENDER_QUEUE_TARGET_DEPTH || waitedTooLong) {
-        this.awaitingInitialBuffer = false;
-        this.nextRenderDueMs = nowMs;
-      } else {
-        this.scheduleNextRaf();
-        return;
-      }
-    }
-
-    if (this.nextRenderDueMs === null) {
-      this.nextRenderDueMs = nowMs;
-    }
-
-    // 4. Пейсинг под интервал потока (~16.67 мс для 60 FPS): на 120/144/165 Гц экранах
-    // пропускаем промежуточные тики, чтобы не опустошать FIFO-очередь раньше времени.
-    if (nowMs + vsyncToleranceMs < this.nextRenderDueMs) {
-      this.scheduleNextRaf();
-      return;
-    }
-
-    // 5. Вычитываем ровно 1 кадр из головы FIFO-очереди и сразу закрываем после drawImage
-    const nextFrame = this.frameQueue.shift();
-    if (nextFrame) {
-      this.drawAndCloseFrame(nextFrame, nowMs);
-      // Если в очереди после выборки ещё >= 2 кадров (было 3), мягко ускоряем шаг на 4% к цели (2)
-      const pacingFactor =
-        this.frameQueue.length >= RENDER_QUEUE_TARGET_DEPTH ? 0.96 : 1.0;
-      const stepMs = streamIntervalMs * pacingFactor;
-      if (nowMs - this.nextRenderDueMs > streamIntervalMs * 2) {
-        this.nextRenderDueMs = nowMs + stepMs;
-      } else {
-        this.nextRenderDueMs += stepMs;
+    // Работаем строго по аппаратному VSync монитора зрителя без программного таймера 16.67 мс:
+    // 1. Если в FIFO-очереди есть готовый кадр — сразу забираем 1 кадр из головы, рисуем на HiDPI
+    //    canvas (devicePixelRatio + imageSmoothingQuality='high') и закрываем VideoFrame.
+    if (this.frameQueue.length > 0) {
+      const nextFrame = this.frameQueue.shift();
+      if (nextFrame) {
+        this.drawAndCloseFrame(nextFrame, nowMs);
       }
     } else {
-      this.rxRepeatedRenderInWindow += 1;
-      if (nowMs - this.nextRenderDueMs > streamIntervalMs * 2) {
-        this.nextRenderDueMs = nowMs + streamIntervalMs;
-      } else {
-        this.nextRenderDueMs += streamIntervalMs;
+      // 2. Авто-остановка цикла rAF при простое (> 2 сек без входящих кадров)
+      if (
+        this.lastFrameEnqueuedAtMs > 0 &&
+        performance.now() - this.lastFrameEnqueuedAtMs >= RENDER_INACTIVITY_STOP_MS
+      ) {
+        this.lastRenderedAtMs = 0;
+        return;
+      }
+      // 3. При пустой очереди фиксируем повтор кадра только если с момента последней реальной
+      //    отрисовки прошло > 22 мс (чтобы штатные промежуточные тики на 120/144/165 Гц
+      //    мониторах между кадрами 60 FPS не засчитывались как ложные фризы).
+      if (
+        this.lastRenderedAtMs > 0 &&
+        nowMs - this.lastRenderedAtMs > REPEATED_RENDER_THRESHOLD_MS
+      ) {
+        this.rxRepeatedRenderInWindow += 1;
       }
     }
 
@@ -801,11 +738,6 @@ export class NativeH264CanvasDecoder {
     this.lastStats.hardwareMode = frame.encoderId === 0 ? "CPU" : "GPU";
     this.lastStats.width = frame.width;
     this.lastStats.height = frame.height;
-    if (frame.actualFps >= 45) {
-      this.targetStreamFps = 60;
-    } else if (frame.actualFps >= 15 && frame.actualFps <= 35) {
-      this.targetStreamFps = 30;
-    }
     if (frame.actualFps > 0 && this.lastStats.fps === 0) {
       this.lastStats.fps = Math.round(frame.actualFps);
     }
@@ -865,8 +797,8 @@ export class NativeH264CanvasDecoder {
       this.highQueueSince = null;
     }
 
-    // Дренирование в output() (decodeQueueSize >= 2 -> videoFrame.close()) уже разгружает короткие всплески
-    // очереди (например, burst кадров после спайка RTT) без разрыва картинки и без сброса декодера.
+    // FIFO-буфер frameQueue (глубина до 5 кадров / ~83 мс) поглощает стартовый всплеск IDR
+    // и короткие пики Wi-Fi jitter без разрыва картинки и без сброса декодера.
     // Аварийный reset() + запрос IDR выполняем только при жёстком переполнении (> 24 кадров)
     // или при устойчивом заторе (> 20 кадров дольше 500 мс); у local-preview — тихо, без WARN и IDR.
     const hitHardLimit = queueSize > CRITICAL_DECODE_QUEUE_LIMIT;
@@ -956,33 +888,17 @@ export class NativeH264CanvasDecoder {
           this.decodedFramesInWindow += 1;
           this.rxDecodedInWindow += 1;
 
-          // Контролируем, чтобы decoder.decodeQueueSize не рос выше 3:
-          // при превышении мягко закрываем устаревший декодированный кадр без сброса декодера.
-          if (
-            this.firstFrameFired &&
-            pendingQueue > DECODER_SOFT_QUEUE_LIMIT
-          ) {
-            try {
-              videoFrame.close();
-            } catch {
-              // Игнорируем ошибку закрытия
-            }
-            if (!this.isLocalPreview) {
-              this.rxDroppedRenderInWindow += 1;
-            }
-            return;
-          }
-
-          // FIFO микро-джиттер буфер (целевая глубина 2 кадра, лимит 3 кадра):
-          // при превышении лимита закрываем самый старый кадр, чтобы не копить задержку.
+          // FIFO джиттер-буфер (максимальная глубина 5 кадров / ~83 мс для удалённого зрителя):
+          // поглощает стартовый всплеск IDR и пики Wi-Fi jitter (20–26 мс), закрывая самый
+          // старый кадр только при превышении лимита (> 5).
           this.frameQueue.push(videoFrame);
           this.lastFrameEnqueuedAtMs = performance.now();
-          const maxDepth = this.isLocalPreview ? 1 : RENDER_QUEUE_MAX_DEPTH;
-          while (this.frameQueue.length > maxDepth) {
-            const oldest = this.frameQueue.shift();
-            if (oldest) {
+          const maxQueueDepth = this.isLocalPreview ? 1 : RENDER_QUEUE_MAX_DEPTH;
+          while (this.frameQueue.length > maxQueueDepth) {
+            const oldFrame = this.frameQueue.shift();
+            if (oldFrame) {
               try {
-                oldest.close();
+                oldFrame.close();
               } catch {
                 // Игнорируем ошибку закрытия устаревшего кадра
               }

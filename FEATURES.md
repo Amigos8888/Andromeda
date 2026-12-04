@@ -3,7 +3,7 @@
 > **ОБЯЗАТЕЛЬНЫЙ ДОКУМЕНТ ДЛЯ КАЖДОЙ СЕССИИ РАЗРАБОТКИ.**
 > Перед планированием или написанием нового кода изучите этот паспорт, чтобы не дублировать работающие возможности и не нарушить технические инварианты.
 > Перед каждым релизом обновляйте этот документ в соответствии с реальным состоянием кодовой базы.
-> **Актуальная версия:** `v2.0.8` (**100% Windows Desktop x64**, репозиторий `Amigos8888/Andromeda`, локальный путь `d:\sparta\`).
+> **Актуальная версия:** `v2.0.9` (**100% Windows Desktop x64**, репозиторий `Amigos8888/Andromeda`, локальный путь `d:\sparta\`).
 
 ---
 
@@ -92,7 +92,7 @@
     - При захвате монитора: режим `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` по собственному `GetCurrentProcessId()` — звук голосов собеседников из `Andromeda` физически исключён из стрима.
   - Передача 48 кГц стерео PCM16 через `system-audio-pcm` в `AudioWorklet` и далее в `screenAudioSender` (Opus 192 kbps).
 - **Транспорт и декодирование (`nativeStreamBridge.ts`, `StreamPlayer.tsx`):**
-  - Бинарная потоковая передача из Rust через Tauri v2 `Channel<InvokeResponseBody>` (32-байтовый заголовок `ANDV` + Annex-B H.264) → чанкирование `AVCH` по `RTCDataChannel` → аппаратный WebCodecs `VideoDecoder` (`prefer-hardware`) с **FIFO микро-джиттер буфером `frameQueue` (целевая глубина 2 кадра / потолок 3 кадра) и VSync-пейсингом `~16.67 ms` (`requestAnimationFrame`) под 60/120/144/165 Гц** (поглощение сетевого джиттера `10–19 ms` без рывков, закрытие всех `VideoFrame` при переполнении/очистке, удержание `decodeQueueSize <= 3`), HiDPI-буфер с учётом `devicePixelRatio` и `imageSmoothingQuality = 'high'`, 5с телеметрия рендеринга `[NATIVE-RENDER]` (`rendered_fps`, `dropped_render`, `repeated_render`, `queue_depth`, `decode_queue`), аварийный `decoder.reset()` + запрос IDR при `decodeQueueSize > 24` или устойчивом `> 20` дольше 500 мс; для `local-preview` — тихий 15 FPS троттлинг без WARN в лог → `<canvas>.captureStream()` для предпросмотра и плеера зрителя; авто-стоп стрима при выходе последнего собеседника из звонка (`peers === 1`).
+  - Бинарная потоковая передача из Rust через Tauri v2 `Channel<InvokeResponseBody>` (32-байтовый заголовок `ANDV` + Annex-B H.264) → чанкирование `AVCH` по `RTCDataChannel` → аппаратный WebCodecs `VideoDecoder` (`prefer-hardware`) с **FIFO джиттер-буфером `frameQueue` глубиной до `5` кадров (~83 мс запаса при стартовом IDR и Wi-Fi jitter 20–26 мс) и строгим аппаратным VSync-циклом `requestAnimationFrame` без искусственного 16.67 мс таймера** (мгновенная выборка 1 кадра при `frameQueue.length > 0`, закрытие `oldFrame.close()` только при `frameQueue.length > 5`, учёт `repeated_render` только при паузе > 22 мс от последней отрисовки для 60/120/144/165 Гц мониторов), HiDPI-буфер с учётом `devicePixelRatio` и `imageSmoothingQuality = 'high'`, 5с телеметрия рендеринга `[NATIVE-RENDER]` (`rendered_fps`, `dropped_render`, `repeated_render`, `queue_depth`, `decode_queue`), аварийный `decoder.reset()` + запрос IDR при `decodeQueueSize > 24` или устойчивом `> 20` дольше 500 мс; для `local-preview` — тихий 15 FPS троттлинг без WARN в лог → `<canvas>.captureStream()` для предпросмотра и плеера зрителя; авто-стоп стрима при выходе последнего собеседника из звонка (`peers === 1`).
 
 ---
 
@@ -114,7 +114,7 @@
 ### 4.3. Универсальный «Чёрный ящик v2» (`diagnostics.rs`, `blackBox.ts`)
 - **Единый хронологический формат и 8 слоёв:** `[APP]`, `[UPDATER]`, `[VOICE]`, `[NOSTR]`, `[FRIENDS]`, `[RUST-CAPTURE]`, `[RUST-AUDIO]`, `[WEBRTC-NET]`, включая сквозные датчики нативного стриминга: фолбэки захвата/энкодера с причиной и FPS, шаги ABR (>15% и пороги, с `ema_rtt`), дедуплицированные запросы IDR и backpressure сбросы TX на стороне отправителя; 5-секундные срезы `Native video rx` + `[NATIVE-RENDER]` (`rx_fps`, `decoded`, `dropped_queue`, `incomplete_frames`, `keyframe_waits`, `rendered_fps`, `dropped_render`, `repeated_render`, `queue_depth`, `decode_queue`), таймауты сборки `AVCH`, аварийный сброс декодера при переполнении очереди (`decodeQueueSize > 24` или `> 20` дольше 500 мс, без WARN для `local-preview`) и ошибки `VideoDecoder` на стороне зрителя.
 - **Оптимизация хранения:** 15-минутный кольцевой буфер (до 4000 записей), 5-секундная дедупликация `(xN)`, полное отсутствие шума UI-кликов, изоляция версий по `last_logged_version.txt`, автоматический перехват `window.onerror`, `unhandledrejection` и Rust `panic` (`crash.log`).
-- **Снимок окружения (1 раз при старте в фоне):** версия Andromeda (`2.0.8`), Windows, CPU/RAM, GPU-адаптеры; опрос активных WASAPI аудиоустройств и нативный захват выполняются строго лениво без блокировки старта и экрана входа.
+- **Снимок окружения (1 раз при старте в фоне):** версия Andromeda (`2.0.9`), Windows, CPU/RAM, GPU-адаптеры; опрос активных WASAPI аудиоустройств и нативный захват выполняются строго лениво без блокировки старта и экрана входа.
 - **Автоочистка секретов и экспорт:** обязательное маскирование `nsec1...`, `turnCredential`, `password`, `Bearer`-токенов и текстов ЛС. В настройках («Система и диагностика» и рядом с QR-кодом в «Профиле») доступны кнопки:
   - **«Скопировать отчёт Чёрного ящика»** (plain-text в буфер обмена);
   - **«Сохранить отчёт (.txt)»** (UTF-8 без BOM на Рабочий стол + открытие в Проводнике);
@@ -124,4 +124,4 @@
 - Безлимитная проверка релизов (`User-Agent: Andromeda-Updater`, прямой редирект `/releases/latest` → `latest.json` → резервный GitHub API с логированием HTTP-кодов и лимитов 403/429 в `[UPDATER]`) с ранней инициализацией `rustls` (`ring`).
 - Безопасная одноразовая миграция и очистка несовместимых данных от v1.x в `localStorage` (`sparta:migration:v201`) и `config.json` (`schemaVersion: 4`, резервная копия `config.json.v1.bak`, карантин повреждённого файла) с полным сохранением валидного профиля и списка друзей.
 - Двухшаговая установка NSIS (`download` → корректный выход из звонка и флашинг `config.json` → `install` → `relaunch`), мгновенный пуш `app:update_available` через Nostr.
-- Релизный пайплайн `.github/workflows/release.yml` собирает и публикует строго **2 ассета Windows Desktop**: `Andromeda-v2.0.8-setup.exe` + `latest.json` (`windows-x86_64`).
+- Релизный пайплайн `.github/workflows/release.yml` собирает и публикует строго **2 ассета Windows Desktop**: `Andromeda-v2.0.9-setup.exe` + `latest.json` (`windows-x86_64`).
