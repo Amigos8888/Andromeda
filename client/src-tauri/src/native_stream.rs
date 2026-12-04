@@ -51,6 +51,7 @@ mod win_stream {
     use super::{
         NativeStreamConfig, NativeStreamStartInfo, NetworkFeedbackPayload, VideoEncoderInfo,
     };
+    use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::mem::ManuallyDrop;
     use std::ptr;
@@ -70,7 +71,7 @@ mod win_stream {
     use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::SizeInt32;
     use windows::Win32::Foundation::{HMODULE, HWND, POINT, VARIANT_BOOL};
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
@@ -78,7 +79,8 @@ mod win_stream {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, DXGI_ERROR_WAIT_TIMEOUT,
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+        IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
         DXGI_OUTDUPL_FRAME_INFO,
     };
     use windows::Win32::Graphics::Gdi::{
@@ -120,6 +122,13 @@ mod win_stream {
     const MIN_BITRATE_KBPS: u32 = 2_000;
     const MAX_P2P_BITRATE_KBPS: u32 = 20_000;
     const MAX_RELAY_BITRATE_KBPS: u32 = 8_000;
+    const WGC_MONITOR_POOL_BUFFERS: i32 = 3;
+    const WGC_WINDOW_POOL_BUFFERS: i32 = 2;
+    const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
+    const WGC_DEGRADE_WINDOW: Duration = Duration::from_secs(3);
+    const WGC_DEGRADE_HOLD_DURATION: Duration = Duration::from_secs(3);
+    const WGC_DEGRADE_THRESHOLD_FPS: f64 = 15.0;
+    const WGC_DEGRADE_MIN_TARGET_FPS: u32 = 30;
 
     struct SharedControl {
         stop_flag: AtomicBool,
@@ -373,6 +382,13 @@ mod win_stream {
         result
     }
 
+    enum AcquireOutcome {
+        Frame(ID3D11Texture2D, bool),
+        NoNewFrame,
+        DxgiAccessLost(String),
+        Error(String),
+    }
+
     enum CaptureSource {
         Wgc {
             _item: GraphicsCaptureItem,
@@ -381,6 +397,8 @@ mod win_stream {
             d3d_rt_device: IDirect3DDevice,
             last_size: SizeInt32,
             method: CaptureMethod,
+            pool_buffers: i32,
+            closed: bool,
         },
         Dxgi {
             duplication: IDXGIOutputDuplication,
@@ -395,12 +413,29 @@ mod win_stream {
             }
         }
 
-        fn acquire_texture(&mut self) -> Result<Option<(ID3D11Texture2D, bool)>, String> {
+        fn close_wgc_session(&mut self) {
+            if let Self::Wgc {
+                pool,
+                session,
+                closed,
+                ..
+            } = self
+            {
+                if !*closed {
+                    *closed = true;
+                    let _ = session.Close();
+                    let _ = pool.Close();
+                }
+            }
+        }
+
+        fn acquire_texture(&mut self) -> AcquireOutcome {
             match self {
                 Self::Wgc {
                     pool,
                     d3d_rt_device,
                     last_size,
+                    pool_buffers,
                     ..
                 } => {
                     // Сливаем накопленные кадры, чтобы брать самый свежий без задержки
@@ -409,7 +444,7 @@ mod win_stream {
                         latest_frame = Some(frame);
                     }
                     let Some(frame) = latest_frame else {
-                        return Ok(None);
+                        return AcquireOutcome::NoNewFrame;
                     };
 
                     if let Ok(content_size) = frame.ContentSize() {
@@ -422,21 +457,30 @@ mod win_stream {
                             let _ = pool.Recreate(
                                 &*d3d_rt_device,
                                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                                2,
+                                *pool_buffers,
                                 content_size,
                             );
                         }
                     }
 
-                    let surface = frame
-                        .Surface()
-                        .map_err(|e| format!("WGC Surface failed: {e}"))?;
-                    let access: IDirect3DDxgiInterfaceAccess = surface
-                        .cast()
-                        .map_err(|e| format!("IDirect3DDxgiInterfaceAccess cast failed: {e}"))?;
-                    let tex: ID3D11Texture2D = unsafe { access.GetInterface() }
-                        .map_err(|e| format!("WGC GetInterface<ID3D11Texture2D> failed: {e}"))?;
-                    Ok(Some((tex, false)))
+                    let surface = match frame.Surface() {
+                        Ok(s) => s,
+                        Err(e) => return AcquireOutcome::Error(format!("WGC Surface failed: {e}")),
+                    };
+                    let access: IDirect3DDxgiInterfaceAccess = match surface.cast() {
+                        Ok(a) => a,
+                        Err(e) => {
+                            return AcquireOutcome::Error(format!(
+                                "IDirect3DDxgiInterfaceAccess cast failed: {e}"
+                            ));
+                        }
+                    };
+                    match unsafe { access.GetInterface::<ID3D11Texture2D>() } {
+                        Ok(tex) => AcquireOutcome::Frame(tex, false),
+                        Err(e) => AcquireOutcome::Error(format!(
+                            "WGC GetInterface<ID3D11Texture2D> failed: {e}"
+                        )),
+                    }
                 }
                 Self::Dxgi { duplication } => {
                     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -448,18 +492,25 @@ mod win_stream {
                         Ok(()) => {
                             let Some(res) = resource else {
                                 let _ = unsafe { duplication.ReleaseFrame() };
-                                return Ok(None);
+                                return AcquireOutcome::NoNewFrame;
                             };
                             match res.cast::<ID3D11Texture2D>() {
-                                Ok(tex) => Ok(Some((tex, true))),
+                                Ok(tex) => AcquireOutcome::Frame(tex, true),
                                 Err(e) => {
                                     let _ = unsafe { duplication.ReleaseFrame() };
-                                    Err(format!("DXGI resource cast failed: {e}"))
+                                    AcquireOutcome::Error(format!("DXGI resource cast failed: {e}"))
                                 }
                             }
                         }
-                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(None),
-                        Err(e) => Err(format!("DXGI AcquireNextFrame failed: {e}")),
+                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => AcquireOutcome::NoNewFrame,
+                        Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                            AcquireOutcome::DxgiAccessLost(format!(
+                                "DXGI_ERROR_ACCESS_LOST: {e}"
+                            ))
+                        }
+                        Err(e) => {
+                            AcquireOutcome::Error(format!("DXGI AcquireNextFrame failed: {e}"))
+                        }
                     }
                 }
             }
@@ -476,10 +527,37 @@ mod win_stream {
 
     impl Drop for CaptureSource {
         fn drop(&mut self) {
-            if let Self::Wgc { pool, session, .. } = self {
-                let _ = session.Close();
-                let _ = pool.Close();
-            }
+            self.close_wgc_session();
+        }
+    }
+
+    fn create_d3d11_device_for_adapter(
+        adapter: Option<&IDXGIAdapter>,
+    ) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+        let mut device_opt: Option<ID3D11Device> = None;
+        let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+        let driver_type = if adapter.is_some() {
+            D3D_DRIVER_TYPE_UNKNOWN
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
+        unsafe {
+            D3D11CreateDevice(
+                adapter,
+                driver_type,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                None,
+                Some(&mut ctx_opt),
+            )
+            .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
+        }
+        match (device_opt, ctx_opt) {
+            (Some(dev), Some(ctx)) => Ok((dev, ctx)),
+            _ => Err("D3D11 device/context returned null".to_string()),
         }
     }
 
@@ -538,10 +616,17 @@ mod win_stream {
             return Err("Окно свёрнуто или имеет нулевой размер".to_string());
         }
 
+        // Для монитора используем пул из 3 буферов (исключает голодание при копировании iGPU <-> dGPU на Optimus)
+        let pool_buffers = if method == CaptureMethod::WgcMonitor {
+            WGC_MONITOR_POOL_BUFFERS
+        } else {
+            WGC_WINDOW_POOL_BUFFERS
+        };
+
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &d3d_rt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            pool_buffers,
             size,
         )
         .map_err(|e| format!("WGC CreateFreeThreaded failed: {e}"))?;
@@ -563,19 +648,17 @@ mod win_stream {
             d3d_rt_device,
             last_size: size,
             method,
+            pool_buffers,
+            closed: false,
         })
     }
 
-    fn init_dxgi_duplication_fallback(
+    fn try_duplicate_on_adapter(
         d3d_device: &ID3D11Device,
+        adapter: &IDXGIAdapter,
         target_hmon: HMONITOR,
+        allow_any_output: bool,
     ) -> Result<CaptureSource, String> {
-        let dxgi_dev: IDXGIDevice = d3d_device
-            .cast()
-            .map_err(|e| format!("DXGI device cast failed: {e}"))?;
-        let adapter: IDXGIAdapter = unsafe { dxgi_dev.GetAdapter() }
-            .map_err(|e| format!("DXGI GetAdapter failed: {e}"))?;
-
         let mut chosen_output: Option<IDXGIOutput1> = None;
         let mut fallback_output: Option<IDXGIOutput1> = None;
         let mut idx = 0u32;
@@ -595,14 +678,101 @@ mod win_stream {
             }
         }
 
-        let output1 = chosen_output
-            .or(fallback_output)
-            .ok_or_else(|| "DXGI не нашёл монитор для Desktop Duplication".to_string())?;
+        let output1 = if allow_any_output {
+            chosen_output.or(fallback_output)
+        } else {
+            chosen_output
+        }
+        .ok_or_else(|| "DXGI не нашёл монитор для Desktop Duplication".to_string())?;
 
         let duplication = unsafe { output1.DuplicateOutput(d3d_device) }
             .map_err(|e| format!("IDXGIOutput1::DuplicateOutput failed: {e}"))?;
 
         Ok(CaptureSource::Dxgi { duplication })
+    }
+
+    type DxgiFallbackResult = (CaptureSource, Option<(ID3D11Device, ID3D11DeviceContext)>);
+
+    fn init_dxgi_duplication_fallback(
+        d3d_device: &ID3D11Device,
+        target_hmon: HMONITOR,
+    ) -> Result<DxgiFallbackResult, String> {
+        let mut last_err = "DXGI не нашёл монитор для Desktop Duplication".to_string();
+
+        // 1. Сначала пробуем точный монитор на текущем D3D11-адаптере
+        if let Ok(dxgi_dev) = d3d_device.cast::<IDXGIDevice>() {
+            if let Ok(adapter) = unsafe { dxgi_dev.GetAdapter() } {
+                match try_duplicate_on_adapter(d3d_device, &adapter, target_hmon, false) {
+                    Ok(src) => return Ok((src, None)),
+                    Err(e) => last_err = e,
+                }
+            }
+        }
+
+        // 2. На ноутбуках с гибридной графикой (Optimus: iGPU + dGPU) выход монитора
+        // часто привязан к iGPU, а текущий D3D11-девайс — к dGPU (или наоборот).
+        // Ищем среди всех DXGI-адаптеров владельца target_hmon и создаём D3D11-девайс на нём.
+        if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+            let mut adapter_idx = 0u32;
+            let mut first_adapter_with_output: Option<IDXGIAdapter> = None;
+            while let Ok(adapter1) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+                adapter_idx += 1;
+                let Ok(adapter) = adapter1.cast::<IDXGIAdapter>() else {
+                    continue;
+                };
+
+                let mut has_target = false;
+                let mut has_any = false;
+                let mut out_idx = 0u32;
+                while let Ok(output) = unsafe { adapter.EnumOutputs(out_idx) } {
+                    out_idx += 1;
+                    has_any = true;
+                    if let Ok(desc) = unsafe { output.GetDesc() } {
+                        if desc.Monitor == target_hmon {
+                            has_target = true;
+                            break;
+                        }
+                    }
+                }
+
+                if has_any && first_adapter_with_output.is_none() {
+                    first_adapter_with_output = Some(adapter.clone());
+                }
+
+                if has_target {
+                    match create_d3d11_device_for_adapter(Some(&adapter)) {
+                        Ok((new_dev, new_ctx)) => {
+                            match try_duplicate_on_adapter(&new_dev, &adapter, target_hmon, false) {
+                                Ok(src) => return Ok((src, Some((new_dev, new_ctx)))),
+                                Err(e) => last_err = e,
+                            }
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+            }
+
+            if let Some(adapter) = first_adapter_with_output {
+                if let Ok((new_dev, new_ctx)) = create_d3d11_device_for_adapter(Some(&adapter)) {
+                    match try_duplicate_on_adapter(&new_dev, &adapter, target_hmon, true) {
+                        Ok(src) => return Ok((src, Some((new_dev, new_ctx)))),
+                        Err(e) => last_err = e,
+                    }
+                }
+            }
+        }
+
+        // 3. Последний резерв: любой выход на исходном адаптере
+        if let Ok(dxgi_dev) = d3d_device.cast::<IDXGIDevice>() {
+            if let Ok(adapter) = unsafe { dxgi_dev.GetAdapter() } {
+                match try_duplicate_on_adapter(d3d_device, &adapter, target_hmon, true) {
+                    Ok(src) => return Ok((src, None)),
+                    Err(e) => last_err = e,
+                }
+            }
+        }
+
+        Err(last_err)
     }
 
     struct H264Encoder {
@@ -1419,38 +1589,20 @@ mod win_stream {
         }
 
         // 1. Создаём D3D11 Device (BGRA support для WGC и DXGI Desktop Duplication)
-        let mut device_opt: Option<ID3D11Device> = None;
-        let mut ctx_opt: Option<ID3D11DeviceContext> = None;
-        if let Err(e) = unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device_opt),
-                None,
-                Some(&mut ctx_opt),
-            )
-        } {
-            let msg = format!("D3D11CreateDevice failed: {e}");
-            crate::diagnostics::log_rust_event("RUST-CAPTURE", "ERROR", &msg);
-            let _ = ready_tx.send(Err(msg));
-            return;
-        }
-
-        let (Some(d3d_device), Some(d3d_ctx)) = (device_opt, ctx_opt) else {
-            let msg = "D3D11 device/context returned null".to_string();
-            let _ = ready_tx.send(Err(msg));
-            return;
+        let (mut d3d_device, mut d3d_ctx) = match create_d3d11_device_for_adapter(None) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                crate::diagnostics::log_rust_event("RUST-CAPTURE", "ERROR", &msg);
+                let _ = ready_tx.send(Err(msg));
+                return;
+            }
         };
 
         let gpu_vendor_id = query_gpu_vendor_id(&d3d_device);
 
         // 2. Инициализируем источник захвата: WGC (окно/монитор) + DXGI Desktop Duplication фолбэк для монитора
-        let mut capture = match init_wgc_capture(&d3d_device, &config) {
-            Ok(src) => src,
+        let mut capture: Option<CaptureSource> = match init_wgc_capture(&d3d_device, &config) {
+            Ok(src) => Some(src),
             Err(wgc_err) => {
                 if config.source_kind == "window" {
                     let msg = format!("Не удалось захватить выбранное окно через WGC: {wgc_err}");
@@ -1465,7 +1617,13 @@ mod win_stream {
                 );
                 let hmon = resolve_target_hmonitor(&config);
                 match init_dxgi_duplication_fallback(&d3d_device, hmon) {
-                    Ok(dxgi) => dxgi,
+                    Ok((dxgi, swapped_device)) => {
+                        if let Some((new_dev, new_ctx)) = swapped_device {
+                            d3d_device = new_dev;
+                            d3d_ctx = new_ctx;
+                        }
+                        Some(dxgi)
+                    }
                     Err(dxgi_err) => {
                         let msg = format!(
                             "Захват монитора недоступен (WGC: {wgc_err}; DXGI: {dxgi_err})"
@@ -1495,7 +1653,10 @@ mod win_stream {
             }
         };
 
-        let method = capture.method();
+        let mut method = capture
+            .as_ref()
+            .map(CaptureSource::method)
+            .unwrap_or(CaptureMethod::DxgiDuplication);
         let start_info = NativeStreamStartInfo {
             capture_method: method.as_str().to_string(),
             encoder_name: encoder.kind.as_str().to_string(),
@@ -1531,8 +1692,16 @@ mod win_stream {
         let mut window_frames = 0u32;
         let mut last_fps_x10 = (config.fps * 10) as u16;
         let mut last_stats_at = Instant::now();
+        let mut last_encoded_at = Instant::now();
         let stream_started = control.started_at;
         let mut next_tick = Instant::now();
+
+        // Мониторинг реального FPS свежих кадров WGC_MONITOR для runtime-фолбэка на DXGI_DD
+        let wgc_started_at = Instant::now();
+        let mut wgc_fresh_timestamps: VecDeque<Instant> = VecDeque::with_capacity(256);
+        let mut wgc_low_fps_since: Option<Instant> = None;
+        let mut dxgi_fallback_attempted = method != CaptureMethod::WgcMonitor;
+        let mut dxgi_reinit_failures = 0u32;
 
         while !control.stop_flag.load(Ordering::Acquire) {
             let active_fps = control.target_fps.load(Ordering::Acquire).clamp(15, 60);
@@ -1547,41 +1716,143 @@ mod win_stream {
             let target_br = control.target_bitrate_kbps.load(Ordering::Acquire);
             encoder.set_bitrate_kbps(target_br);
 
-            let acquired = match capture.acquire_texture() {
-                Ok(Some(v)) => v,
-                Ok(None) => {
-                    // Если источник статичен и уже есть буфер NV12, кодируем keepalive при запросе keyframe
-                    if !nv12_buf.is_empty() && control.force_keyframe.load(Ordering::Acquire) {
-                        let ts_100ns = (stream_started.elapsed().as_nanos() / 100) as i64;
-                        let force_kf = control.force_keyframe.swap(false, Ordering::AcqRel);
-                        if let Ok(pkts) = encoder.encode_frame(&nv12_buf, ts_100ns, force_kf) {
-                            for (bytes, is_kf) in pkts {
-                                frame_id = frame_id.wrapping_add(1);
-                                window_frames += 1;
-                                let ts_ms = stream_started.elapsed().as_millis() as u32;
-                                let raw_pkt = build_binary_frame_packet(
-                                    &bytes,
-                                    is_kf,
-                                    encoder.kind,
-                                    method,
-                                    frame_id,
-                                    ts_ms,
-                                    config.width as u16,
-                                    config.height as u16,
-                                    last_fps_x10,
-                                    target_br.min(u16::MAX as u32) as u16,
-                                    dropped_frames,
-                                );
-                                if on_frame.send(InvokeResponseBody::Raw(raw_pkt)).is_err() {
-                                    control.stop_flag.store(true, Ordering::Release);
-                                    break;
-                                }
+            // Если DXGI_DD временно потерял доступ (например, переход YouTube/игры в полноэкранный режим) — восстанавливаем
+            if capture.is_none() && method == CaptureMethod::DxgiDuplication {
+                let hmon = resolve_target_hmonitor(&config);
+                match init_dxgi_duplication_fallback(&d3d_device, hmon) {
+                    Ok((new_dxgi, swapped_device)) => {
+                        if let Some((new_dev, new_ctx)) = swapped_device {
+                            d3d_device = new_dev;
+                            d3d_ctx = new_ctx;
+                        }
+                        staging = None;
+                        capture = Some(new_dxgi);
+                        dxgi_reinit_failures = 0;
+                        control.force_keyframe.store(true, Ordering::Release);
+                        crate::diagnostics::log_rust_event(
+                            "RUST-CAPTURE",
+                            "INFO",
+                            "DXGI_DD desktop duplication reinitialized after ACCESS_LOST",
+                        );
+                    }
+                    Err(e) => {
+                        dxgi_reinit_failures = dxgi_reinit_failures.saturating_add(1);
+                        if dxgi_reinit_failures == 1 || dxgi_reinit_failures.is_multiple_of(15) {
+                            crate::diagnostics::log_rust_event(
+                                "RUST-CAPTURE",
+                                "WARN",
+                                &format!(
+                                    "DXGI_DD reinit pending (attempt={dxgi_reinit_failures}): {e}"
+                                ),
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(80));
+                        continue;
+                    }
+                }
+            }
+
+            let outcome = match capture.as_mut() {
+                Some(src) => src.acquire_texture(),
+                None => break,
+            };
+
+            let mut should_encode_nv12 = false;
+
+            match outcome {
+                AcquireOutcome::Frame(gpu_tex, needs_dxgi_release) => {
+                    if method == CaptureMethod::WgcMonitor {
+                        wgc_fresh_timestamps.push_back(Instant::now());
+                    }
+
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { gpu_tex.GetDesc(&mut desc) };
+
+                    let need_recreate_staging = match staging {
+                        Some((_, w, h)) => w != desc.Width || h != desc.Height,
+                        None => true,
+                    };
+                    if need_recreate_staging {
+                        let st_desc = D3D11_TEXTURE2D_DESC {
+                            Width: desc.Width,
+                            Height: desc.Height,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: desc.SampleDesc,
+                            Usage: D3D11_USAGE_STAGING,
+                            BindFlags: 0,
+                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                            MiscFlags: 0,
+                        };
+                        let mut new_st: Option<ID3D11Texture2D> = None;
+                        if unsafe { d3d_device.CreateTexture2D(&st_desc, None, Some(&mut new_st)) }
+                            .is_ok()
+                        {
+                            if let Some(t) = new_st {
+                                staging = Some((t, desc.Width, desc.Height));
                             }
                         }
                     }
-                    continue;
+
+                    if let Some((ref st_tex, st_w, st_h)) = staging {
+                        unsafe { d3d_ctx.CopyResource(st_tex, &gpu_tex) };
+                        if let Some(src) = capture.as_mut() {
+                            src.release_if_dxgi(needs_dxgi_release);
+                        }
+
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        let map_res = unsafe {
+                            d3d_ctx.Map(st_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        };
+                        if map_res.is_ok() && !mapped.pData.is_null() {
+                            let total_bytes = (mapped.RowPitch as usize) * (st_h as usize);
+                            let src_slice = unsafe {
+                                std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes)
+                            };
+                            convert_bgra_to_nv12_scaled(
+                                src_slice,
+                                st_w as usize,
+                                st_h as usize,
+                                mapped.RowPitch as usize,
+                                config.width as usize,
+                                config.height as usize,
+                                &mut nv12_buf,
+                            );
+                            unsafe { d3d_ctx.Unmap(st_tex, 0) };
+                            should_encode_nv12 = true;
+                        } else {
+                            dropped_frames = dropped_frames.saturating_add(1);
+                        }
+                    } else {
+                        if let Some(src) = capture.as_mut() {
+                            src.release_if_dxgi(needs_dxgi_release);
+                        }
+                        dropped_frames = dropped_frames.saturating_add(1);
+                    }
                 }
-                Err(err) => {
+                AcquireOutcome::NoNewFrame => {
+                    // Heartbeat для WGC и DXGI_DD (DXGI_ERROR_WAIT_TIMEOUT):
+                    // дублируем кэшированный nv12_buf каждые 100 мс (или по запросу keyframe)
+                    // без инкремента dropped_frames, чтобы на статике поток не падал ниже 10 FPS.
+                    if !nv12_buf.is_empty()
+                        && (control.force_keyframe.load(Ordering::Acquire)
+                            || last_encoded_at.elapsed() >= HEARTBEAT_INTERVAL)
+                    {
+                        should_encode_nv12 = true;
+                    }
+                }
+                AcquireOutcome::DxgiAccessLost(err) => {
+                    crate::diagnostics::log_rust_event(
+                        "RUST-CAPTURE",
+                        "WARN",
+                        &format!("DXGI_DD lost desktop access ({err}); scheduling reinit"),
+                    );
+                    capture = None;
+                    staging = None;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                AcquireOutcome::Error(err) => {
                     dropped_frames = dropped_frames.saturating_add(1);
                     crate::diagnostics::log_rust_event(
                         "RUST-CAPTURE",
@@ -1589,107 +1860,157 @@ mod win_stream {
                         &format!("Capture frame error: {err}"),
                     );
                     std::thread::sleep(Duration::from_millis(16));
-                    continue;
-                }
-            };
-
-            let (gpu_tex, needs_dxgi_release) = acquired;
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe { gpu_tex.GetDesc(&mut desc) };
-
-            let need_recreate_staging = match staging {
-                Some((_, w, h)) => w != desc.Width || h != desc.Height,
-                None => true,
-            };
-            if need_recreate_staging {
-                let st_desc = D3D11_TEXTURE2D_DESC {
-                    Width: desc.Width,
-                    Height: desc.Height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: desc.SampleDesc,
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-                let mut new_st: Option<ID3D11Texture2D> = None;
-                if unsafe { d3d_device.CreateTexture2D(&st_desc, None, Some(&mut new_st)) }.is_ok()
-                {
-                    if let Some(t) = new_st {
-                        staging = Some((t, desc.Width, desc.Height));
-                    }
                 }
             }
 
-            if let Some((ref st_tex, st_w, st_h)) = staging {
-                unsafe { d3d_ctx.CopyResource(st_tex, &gpu_tex) };
-                capture.release_if_dxgi(needs_dxgi_release);
+            if should_encode_nv12 && !nv12_buf.is_empty() {
+                let ts_100ns = (stream_started.elapsed().as_nanos() / 100) as i64;
+                let force_kf = control.force_keyframe.swap(false, Ordering::AcqRel)
+                    || frame_id.is_multiple_of(active_fps.saturating_mul(2).max(30));
 
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                let map_res =
-                    unsafe { d3d_ctx.Map(st_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) };
-                if map_res.is_ok() && !mapped.pData.is_null() {
-                    let total_bytes = (mapped.RowPitch as usize) * (st_h as usize);
-                    let src_slice =
-                        unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes) };
-                    convert_bgra_to_nv12_scaled(
-                        src_slice,
-                        st_w as usize,
-                        st_h as usize,
-                        mapped.RowPitch as usize,
-                        config.width as usize,
-                        config.height as usize,
-                        &mut nv12_buf,
-                    );
-                    unsafe { d3d_ctx.Unmap(st_tex, 0) };
-                } else {
-                    dropped_frames = dropped_frames.saturating_add(1);
-                    continue;
-                }
-            } else {
-                capture.release_if_dxgi(needs_dxgi_release);
-                dropped_frames = dropped_frames.saturating_add(1);
-                continue;
-            }
-
-            let ts_100ns = (stream_started.elapsed().as_nanos() / 100) as i64;
-            let force_kf = control.force_keyframe.swap(false, Ordering::AcqRel)
-                || frame_id.is_multiple_of(active_fps.saturating_mul(2).max(30));
-
-            match encoder.encode_frame(&nv12_buf, ts_100ns, force_kf) {
-                Ok(pkts) => {
-                    for (bytes, is_kf) in pkts {
-                        frame_id = frame_id.wrapping_add(1);
-                        window_frames += 1;
-                        let ts_ms = stream_started.elapsed().as_millis() as u32;
-                        let raw_pkt = build_binary_frame_packet(
-                            &bytes,
-                            is_kf,
-                            encoder.kind,
-                            method,
-                            frame_id,
-                            ts_ms,
-                            config.width as u16,
-                            config.height as u16,
-                            last_fps_x10,
-                            target_br.min(u16::MAX as u32) as u16,
-                            dropped_frames,
-                        );
-                        if on_frame.send(InvokeResponseBody::Raw(raw_pkt)).is_err() {
-                            control.stop_flag.store(true, Ordering::Release);
-                            break;
+                match encoder.encode_frame(&nv12_buf, ts_100ns, force_kf) {
+                    Ok(pkts) => {
+                        last_encoded_at = Instant::now();
+                        for (bytes, is_kf) in pkts {
+                            frame_id = frame_id.wrapping_add(1);
+                            window_frames += 1;
+                            let ts_ms = stream_started.elapsed().as_millis() as u32;
+                            let raw_pkt = build_binary_frame_packet(
+                                &bytes,
+                                is_kf,
+                                encoder.kind,
+                                method,
+                                frame_id,
+                                ts_ms,
+                                config.width as u16,
+                                config.height as u16,
+                                last_fps_x10,
+                                target_br.min(u16::MAX as u32) as u16,
+                                dropped_frames,
+                            );
+                            if on_frame.send(InvokeResponseBody::Raw(raw_pkt)).is_err() {
+                                control.stop_flag.store(true, Ordering::Release);
+                                break;
+                            }
                         }
                     }
+                    Err(enc_err) => {
+                        dropped_frames = dropped_frames.saturating_add(1);
+                        crate::diagnostics::log_rust_event(
+                            "RUST-CAPTURE",
+                            "WARN",
+                            &format!("Encode error (dropped_frames={dropped_frames}): {enc_err}"),
+                        );
+                    }
                 }
-                Err(enc_err) => {
-                    dropped_frames = dropped_frames.saturating_add(1);
-                    crate::diagnostics::log_rust_event(
-                        "RUST-CAPTURE",
-                        "WARN",
-                        &format!("Encode error (dropped_frames={dropped_frames}): {enc_err}"),
-                    );
+            }
+
+            // Автоматический runtime-фолбэк WGC_MONITOR -> DXGI_DD при деградации свежих кадров WGC
+            // (например, MPO-оверлеи YouTube/браузера на ноутбуках с гибридной графикой Optimus)
+            if method == CaptureMethod::WgcMonitor && !dxgi_fallback_attempted && capture.is_some()
+            {
+                let check_now = Instant::now();
+                while let Some(&front) = wgc_fresh_timestamps.front() {
+                    if check_now.duration_since(front) > WGC_DEGRADE_WINDOW {
+                        wgc_fresh_timestamps.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+
+                if active_fps < WGC_DEGRADE_MIN_TARGET_FPS {
+                    wgc_low_fps_since = None;
+                } else {
+                    let elapsed_since_wgc = check_now.duration_since(wgc_started_at);
+                    if elapsed_since_wgc >= Duration::from_secs(1) {
+                        let window_secs = elapsed_since_wgc
+                            .as_secs_f64()
+                            .min(WGC_DEGRADE_WINDOW.as_secs_f64());
+                        let fresh_wgc_fps = (wgc_fresh_timestamps.len() as f64) / window_secs;
+
+                        if fresh_wgc_fps < WGC_DEGRADE_THRESHOLD_FPS {
+                            let low_since = *wgc_low_fps_since.get_or_insert(check_now);
+                            if elapsed_since_wgc >= WGC_DEGRADE_WINDOW
+                                && check_now.duration_since(low_since) >= WGC_DEGRADE_HOLD_DURATION
+                            {
+                                dxgi_fallback_attempted = true;
+                                crate::diagnostics::log_rust_event(
+                                    "RUST-CAPTURE",
+                                    "WARN",
+                                    &format!(
+                                        "WGC_MONITOR degraded (fresh_fps={:.1} < {:.1} for {:.1}s, target={}fps); closing WGC session and switching to DXGI_DD",
+                                        fresh_wgc_fps,
+                                        WGC_DEGRADE_THRESHOLD_FPS,
+                                        check_now.duration_since(low_since).as_secs_f64(),
+                                        active_fps
+                                    ),
+                                );
+
+                                if let Some(mut old_wgc) = capture.take() {
+                                    old_wgc.close_wgc_session();
+                                    drop(old_wgc);
+                                }
+                                staging = None;
+                                wgc_fresh_timestamps.clear();
+                                wgc_low_fps_since = None;
+
+                                let hmon = resolve_target_hmonitor(&config);
+                                match init_dxgi_duplication_fallback(&d3d_device, hmon) {
+                                    Ok((dxgi_src, swapped_device)) => {
+                                        let adapter_switched = swapped_device.is_some();
+                                        if let Some((new_dev, new_ctx)) = swapped_device {
+                                            d3d_device = new_dev;
+                                            d3d_ctx = new_ctx;
+                                        }
+                                        method = dxgi_src.method();
+                                        capture = Some(dxgi_src);
+                                        control.force_keyframe.store(true, Ordering::Release);
+                                        window_frames = 0;
+                                        last_stats_at = Instant::now();
+                                        crate::diagnostics::log_rust_event(
+                                            "RUST-CAPTURE",
+                                            "INFO",
+                                            &format!(
+                                                "Runtime fallback succeeded: WGC_MONITOR -> {} (adapter_switched={})",
+                                                method.as_str(),
+                                                adapter_switched
+                                            ),
+                                        );
+                                    }
+                                    Err(dxgi_err) => {
+                                        crate::diagnostics::log_rust_event(
+                                            "RUST-CAPTURE",
+                                            "WARN",
+                                            &format!(
+                                                "Runtime fallback WGC_MONITOR -> DXGI_DD failed ({dxgi_err}); restoring WGC_MONITOR"
+                                            ),
+                                        );
+                                        match init_wgc_capture(&d3d_device, &config) {
+                                            Ok(restored) => {
+                                                method = restored.method();
+                                                capture = Some(restored);
+                                                control
+                                                    .force_keyframe
+                                                    .store(true, Ordering::Release);
+                                            }
+                                            Err(re_err) => {
+                                                crate::diagnostics::log_rust_event(
+                                                    "RUST-CAPTURE",
+                                                    "ERROR",
+                                                    &format!(
+                                                        "Failed to restore WGC_MONITOR after DXGI_DD fallback error: {re_err}"
+                                                    ),
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            wgc_low_fps_since = None;
+                        }
+                    }
                 }
             }
 
