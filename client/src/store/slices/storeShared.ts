@@ -536,11 +536,9 @@ function upgradeLegacyDefaultBitrateOnce(
   }
   const tier = resolveStreamPresetTier(cfg.resolution);
   const isLegacyDefault =
-    cfg.fps === 60 &&
-    ((tier === "1080p" && cfg.bitrateMbps === 15) ||
-      ((tier === "2k" || tier === "4k") && cfg.bitrateMbps === 20));
+    cfg.fps === 60 && tier === "1080p" && cfg.bitrateMbps === 15;
   if (isLegacyDefault) {
-    return { config: { ...cfg, bitrateMbps: 25 }, upgraded: true };
+    return { config: { ...cfg, bitrateMbps: 20 }, upgraded: true };
   }
   return { config: cfg, upgraded: false };
 }

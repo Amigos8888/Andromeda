@@ -58,7 +58,10 @@ const DECODER_LOG_THROTTLE_MS = 5_000;
 const CRITICAL_DECODE_QUEUE_LIMIT = 24;
 const SUSTAINED_DECODE_QUEUE_LIMIT = 20;
 const SUSTAINED_DECODE_QUEUE_MS = 500;
-const OUTPUT_DRAIN_QUEUE_THRESHOLD = 2;
+const DECODER_SOFT_QUEUE_LIMIT = 3;
+const RENDER_QUEUE_TARGET_DEPTH = 2;
+const RENDER_QUEUE_MAX_DEPTH = 3;
+const RENDER_INACTIVITY_STOP_MS = 2_000;
 const LOCAL_PREVIEW_MAX_FPS = 15;
 const LOCAL_PREVIEW_FRAME_INTERVAL_MS = 66;
 const IDR_REQUEST_THROTTLE_MS = 1_000;
@@ -229,8 +232,14 @@ export class NativeH264CanvasDecoder {
   private awaitingKeyframe = true;
   private disposed = false;
   private pendingAssembly: PendingFrameAssembly | null = null;
-  private pendingFrame: VideoFrame | null = null;
+  private frameQueue: VideoFrame[] = [];
   private rafId: number | null = null;
+  private targetStreamFps: number;
+  private lastRafTimestampMs: number | null = null;
+  private estimatedRafStepMs = 16.67;
+  private nextRenderDueMs: number | null = null;
+  private lastFrameEnqueuedAtMs = 0;
+  private awaitingInitialBuffer = true;
   private onFirstFrame: (() => void) | null;
   private firstFrameFired = false;
   private readonly peerId: string | null;
@@ -258,7 +267,7 @@ export class NativeH264CanvasDecoder {
   private bytesInWindow = 0;
   private windowStartedAt = performance.now();
 
-  // Периодическая телеметрия получателя для Чёрного ящика v2 (5-сек окно, [WEBRTC-NET])
+  // Периодическая телеметрия получателя и рендерера для Чёрного ящика v2 (5-сек окно, [WEBRTC-NET] + [NATIVE-RENDER])
   private rxReportTicker: BackgroundTicker | null = null;
   private rxWindowStartedAt = performance.now();
   private rxPacketsInWindow = 0;
@@ -267,6 +276,9 @@ export class NativeH264CanvasDecoder {
   private rxDroppedQueueInWindow = 0;
   private rxIncompleteFramesInWindow = 0;
   private rxKeyframeWaitsInWindow = 0;
+  private rxRenderedInWindow = 0;
+  private rxDroppedRenderInWindow = 0;
+  private rxRepeatedRenderInWindow = 0;
   private lastQueueOverflowWarnAt = 0;
   private lastDecodeErrorLogAt = 0;
   private highQueueSince: number | null = null;
@@ -283,6 +295,7 @@ export class NativeH264CanvasDecoder {
     this.ctx2d = this.canvas.getContext("2d", {
       alpha: false,
     });
+    this.targetStreamFps = fps >= 45 ? 60 : Math.max(15, fps);
     this.syncCanvasBufferSize(initialWidth, initialHeight);
     this.onFirstFrame = onFirstFrame ?? null;
     const normalizedPeerId = peerId?.trim() || null;
@@ -338,71 +351,65 @@ export class NativeH264CanvasDecoder {
     return { width: targetW, height: targetH };
   }
 
-  private clearPendingFrameAndRaf(): void {
+  private clearFrameQueueAndRaf(): void {
     if (this.rafId !== null && typeof window !== "undefined") {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
-    if (this.pendingFrame) {
-      try {
-        this.pendingFrame.close();
-      } catch {
-        // Игнорируем ошибку повторного закрытия кадра
+    while (this.frameQueue.length > 0) {
+      const frame = this.frameQueue.shift();
+      if (frame) {
+        try {
+          frame.close();
+        } catch {
+          // Игнорируем ошибку повторного закрытия кадра
+        }
       }
-      this.pendingFrame = null;
+    }
+    this.lastRafTimestampMs = null;
+    this.nextRenderDueMs = null;
+    this.awaitingInitialBuffer = true;
+  }
+
+  private scheduleNextRaf(): void {
+    if (this.disposed || this.rafId !== null) return;
+    if (
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+    ) {
+      this.rafId = window.requestAnimationFrame(this.onVsyncFrame);
     }
   }
 
-  private scheduleVsyncRender(): void {
+  private ensureRenderLoopStarted(): void {
     if (this.disposed) return;
     if (
       typeof window !== "undefined" &&
       typeof window.requestAnimationFrame === "function"
     ) {
-      if (this.rafId === null) {
-        this.rafId = window.requestAnimationFrame(this.onVsyncFrame);
-      }
+      this.scheduleNextRaf();
       return;
     }
-    this.flushPendingFrame(performance.now());
+    const frame = this.frameQueue.shift();
+    if (frame) {
+      this.drawAndCloseFrame(frame, performance.now());
+    }
   }
 
-  private readonly onVsyncFrame = (timestampMs: number): void => {
-    this.rafId = null;
-    if (this.disposed) {
-      this.clearPendingFrameAndRaf();
-      return;
-    }
-    this.flushPendingFrame(timestampMs || performance.now());
-    if (this.pendingFrame && !this.disposed) {
-      this.scheduleVsyncRender();
-    }
-  };
-
-  private flushPendingFrame(nowMs: number): void {
-    const frame = this.pendingFrame;
-    if (!frame) return;
-    this.pendingFrame = null;
-
-    const shouldDraw =
-      !this.isLocalPreview ||
-      !this.firstFrameFired ||
-      nowMs - this.lastLocalPreviewDrawAt >= LOCAL_PREVIEW_FRAME_INTERVAL_MS;
-
+  private drawAndCloseFrame(frame: VideoFrame, nowMs: number): void {
     try {
-      if (shouldDraw) {
-        const frameW =
-          frame.displayWidth || this.configuredWidth || this.canvas.width;
-        const frameH =
-          frame.displayHeight || this.configuredHeight || this.canvas.height;
-        const { width: targetW, height: targetH } = this.syncCanvasBufferSize(
-          frameW,
-          frameH
-        );
-        this.ctx2d?.drawImage(frame, 0, 0, targetW, targetH);
-        if (this.isLocalPreview) {
-          this.lastLocalPreviewDrawAt = nowMs;
-        }
+      const frameW =
+        frame.displayWidth || this.configuredWidth || this.canvas.width;
+      const frameH =
+        frame.displayHeight || this.configuredHeight || this.canvas.height;
+      const { width: targetW, height: targetH } = this.syncCanvasBufferSize(
+        frameW,
+        frameH
+      );
+      this.ctx2d?.drawImage(frame, 0, 0, targetW, targetH);
+      this.rxRenderedInWindow += 1;
+      if (this.isLocalPreview) {
+        this.lastLocalPreviewDrawAt = nowMs;
       }
     } finally {
       try {
@@ -417,6 +424,124 @@ export class NativeH264CanvasDecoder {
       this.onFirstFrame?.();
     }
   }
+
+  private readonly onVsyncFrame = (rafTimestampMs: number): void => {
+    this.rafId = null;
+    if (this.disposed) {
+      this.clearFrameQueueAndRaf();
+      return;
+    }
+    const nowMs =
+      Number.isFinite(rafTimestampMs) && rafTimestampMs > 0
+        ? rafTimestampMs
+        : performance.now();
+
+    // Измеряем фактический период VSync экрана (60/75/120/144/165/240 Гц) через EMA
+    if (this.lastRafTimestampMs !== null) {
+      const dt = nowMs - this.lastRafTimestampMs;
+      if (dt >= 1 && dt <= 40) {
+        this.estimatedRafStepMs = this.estimatedRafStepMs * 0.8 + dt * 0.2;
+      }
+    }
+    this.lastRafTimestampMs = nowMs;
+
+    if (this.isLocalPreview) {
+      if (this.frameQueue.length > 0) {
+        const shouldDraw =
+          !this.firstFrameFired ||
+          nowMs - this.lastLocalPreviewDrawAt >= LOCAL_PREVIEW_FRAME_INTERVAL_MS;
+        if (shouldDraw) {
+          const frame = this.frameQueue.shift();
+          if (frame) {
+            this.drawAndCloseFrame(frame, nowMs);
+          }
+        }
+      }
+      if (this.frameQueue.length > 0 && !this.disposed) {
+        this.scheduleNextRaf();
+      }
+      return;
+    }
+
+    const streamIntervalMs = 1_000 / Math.max(15, this.targetStreamFps);
+    const clampedRafStep = Math.max(1, Math.min(20, this.estimatedRafStepMs));
+    const vsyncToleranceMs = clampedRafStep * 0.45;
+
+    // 1. Первый кадр рисуем немедленно, чтобы плеер стартовал без задержки
+    if (!this.firstFrameFired) {
+      const first = this.frameQueue.shift();
+      if (first) {
+        this.drawAndCloseFrame(first, nowMs);
+        this.nextRenderDueMs = nowMs + streamIntervalMs;
+        this.awaitingInitialBuffer = true;
+      }
+      if (!this.disposed) {
+        this.scheduleNextRaf();
+      }
+      return;
+    }
+
+    // 2. Авто-остановка цикла rAF при простое (> 2 сек без входящих кадров)
+    if (
+      this.frameQueue.length === 0 &&
+      performance.now() - this.lastFrameEnqueuedAtMs >= RENDER_INACTIVITY_STOP_MS
+    ) {
+      this.nextRenderDueMs = null;
+      this.lastRafTimestampMs = null;
+      return;
+    }
+
+    // 3. Стартовое накопление целевой глубины 2 кадра (~33 мс для поглощения джиттера 10–19 мс)
+    if (this.awaitingInitialBuffer) {
+      const waitedTooLong =
+        this.nextRenderDueMs !== null &&
+        nowMs >= this.nextRenderDueMs + streamIntervalMs;
+      if (this.frameQueue.length >= RENDER_QUEUE_TARGET_DEPTH || waitedTooLong) {
+        this.awaitingInitialBuffer = false;
+        this.nextRenderDueMs = nowMs;
+      } else {
+        this.scheduleNextRaf();
+        return;
+      }
+    }
+
+    if (this.nextRenderDueMs === null) {
+      this.nextRenderDueMs = nowMs;
+    }
+
+    // 4. Пейсинг под интервал потока (~16.67 мс для 60 FPS): на 120/144/165 Гц экранах
+    // пропускаем промежуточные тики, чтобы не опустошать FIFO-очередь раньше времени.
+    if (nowMs + vsyncToleranceMs < this.nextRenderDueMs) {
+      this.scheduleNextRaf();
+      return;
+    }
+
+    // 5. Вычитываем ровно 1 кадр из головы FIFO-очереди и сразу закрываем после drawImage
+    const nextFrame = this.frameQueue.shift();
+    if (nextFrame) {
+      this.drawAndCloseFrame(nextFrame, nowMs);
+      // Если в очереди после выборки ещё >= 2 кадров (было 3), мягко ускоряем шаг на 4% к цели (2)
+      const pacingFactor =
+        this.frameQueue.length >= RENDER_QUEUE_TARGET_DEPTH ? 0.96 : 1.0;
+      const stepMs = streamIntervalMs * pacingFactor;
+      if (nowMs - this.nextRenderDueMs > streamIntervalMs * 2) {
+        this.nextRenderDueMs = nowMs + stepMs;
+      } else {
+        this.nextRenderDueMs += stepMs;
+      }
+    } else {
+      this.rxRepeatedRenderInWindow += 1;
+      if (nowMs - this.nextRenderDueMs > streamIntervalMs * 2) {
+        this.nextRenderDueMs = nowMs + streamIntervalMs;
+      } else {
+        this.nextRenderDueMs += streamIntervalMs;
+      }
+    }
+
+    if (!this.disposed) {
+      this.scheduleNextRaf();
+    }
+  };
 
   public getStream(): MediaStream {
     return this.stream;
@@ -459,7 +584,10 @@ export class NativeH264CanvasDecoder {
       this.rxDecodedInWindow > 0 ||
       this.rxDroppedQueueInWindow > 0 ||
       this.rxIncompleteFramesInWindow > 0 ||
-      this.rxKeyframeWaitsInWindow > 0;
+      this.rxKeyframeWaitsInWindow > 0 ||
+      this.rxRenderedInWindow > 0 ||
+      this.rxDroppedRenderInWindow > 0 ||
+      this.rxRepeatedRenderInWindow > 0;
     if (!hasActivity) {
       this.rxWindowStartedAt = now;
       return;
@@ -467,15 +595,17 @@ export class NativeH264CanvasDecoder {
 
     const elapsedSec = Math.max(0.1, (now - this.rxWindowStartedAt) / 1000);
     const rxFps = (this.rxDecodedInWindow / elapsedSec).toFixed(1);
+    const renderedFps = (this.rxRenderedInWindow / elapsedSec).toFixed(1);
     const bitrateKbps = Math.round(
       (this.rxBytesInWindow * 8) / (elapsedSec * 1000)
     );
     const resWidth = this.lastStats.width || this.configuredWidth;
     const resHeight = this.lastStats.height || this.configuredHeight;
+    const decodeQueue = this.decoder?.decodeQueueSize ?? 0;
 
     blackBox.logWebRtcNet(
       "INFO",
-      `Native video rx (${this.peerId}): rx_fps=${rxFps} decoded=${this.rxDecodedInWindow} dropped_queue=${this.rxDroppedQueueInWindow} incomplete_frames=${this.rxIncompleteFramesInWindow} keyframe_waits=${this.rxKeyframeWaitsInWindow} res=${resWidth}x${resHeight} bitrate=${bitrateKbps}kbps`
+      `Native video rx (${this.peerId}): rx_fps=${rxFps} decoded=${this.rxDecodedInWindow} dropped_queue=${this.rxDroppedQueueInWindow} incomplete_frames=${this.rxIncompleteFramesInWindow} keyframe_waits=${this.rxKeyframeWaitsInWindow} res=${resWidth}x${resHeight} bitrate=${bitrateKbps}kbps | [NATIVE-RENDER] rendered_fps=${renderedFps} dropped_render=${this.rxDroppedRenderInWindow} repeated_render=${this.rxRepeatedRenderInWindow} queue_depth=${this.frameQueue.length} decode_queue=${decodeQueue}`
     );
 
     this.rxPacketsInWindow = 0;
@@ -484,6 +614,9 @@ export class NativeH264CanvasDecoder {
     this.rxDroppedQueueInWindow = 0;
     this.rxIncompleteFramesInWindow = 0;
     this.rxKeyframeWaitsInWindow = 0;
+    this.rxRenderedInWindow = 0;
+    this.rxDroppedRenderInWindow = 0;
+    this.rxRepeatedRenderInWindow = 0;
     this.rxWindowStartedAt = now;
   }
 
@@ -668,6 +801,11 @@ export class NativeH264CanvasDecoder {
     this.lastStats.hardwareMode = frame.encoderId === 0 ? "CPU" : "GPU";
     this.lastStats.width = frame.width;
     this.lastStats.height = frame.height;
+    if (frame.actualFps >= 45) {
+      this.targetStreamFps = 60;
+    } else if (frame.actualFps >= 15 && frame.actualFps <= 35) {
+      this.targetStreamFps = 30;
+    }
     if (frame.actualFps > 0 && this.lastStats.fps === 0) {
       this.lastStats.fps = Math.round(frame.actualFps);
     }
@@ -791,7 +929,7 @@ export class NativeH264CanvasDecoder {
   }
 
   private reconfigureDecoder(codec: string, width: number, height: number): void {
-    this.clearPendingFrameAndRaf();
+    this.clearFrameQueueAndRaf();
     if (this.decoder) {
       try {
         this.decoder.close();
@@ -811,37 +949,49 @@ export class NativeH264CanvasDecoder {
             videoFrame.close();
             return;
           }
-          // Дренирование устаревших кадров: если в очереди декодера уже ждут более свежие кадры
-          // (decodeQueueSize >= 2), пропускаем буферизацию и сразу закрываем VideoFrame,
-          // чтобы мгновенно догнать реальное время без decoder.reset() и без ожидания IDR.
           const pendingQueue = this.decoder?.decodeQueueSize ?? 0;
           if (pendingQueue <= SUSTAINED_DECODE_QUEUE_LIMIT) {
             this.highQueueSince = null;
           }
+          this.decodedFramesInWindow += 1;
+          this.rxDecodedInWindow += 1;
+
+          // Контролируем, чтобы decoder.decodeQueueSize не рос выше 3:
+          // при превышении мягко закрываем устаревший декодированный кадр без сброса декодера.
           if (
             this.firstFrameFired &&
-            pendingQueue >= OUTPUT_DRAIN_QUEUE_THRESHOLD
+            pendingQueue > DECODER_SOFT_QUEUE_LIMIT
           ) {
-            videoFrame.close();
-            this.decodedFramesInWindow += 1;
-            this.rxDecodedInWindow += 1;
+            try {
+              videoFrame.close();
+            } catch {
+              // Игнорируем ошибку закрытия
+            }
+            if (!this.isLocalPreview) {
+              this.rxDroppedRenderInWindow += 1;
+            }
             return;
           }
 
-          // Однослотовый Jitter Buffer (1 кадр): складываем свежий кадр для VSync-отрисовки в rAF.
-          // Если старый кадр ещё не успел отрисоваться — закрываем его, чтобы задержка не росла > 1 кадра.
-          if (this.pendingFrame) {
-            try {
-              this.pendingFrame.close();
-            } catch {
-              // Игнорируем ошибку закрытия замещённого кадра
+          // FIFO микро-джиттер буфер (целевая глубина 2 кадра, лимит 3 кадра):
+          // при превышении лимита закрываем самый старый кадр, чтобы не копить задержку.
+          this.frameQueue.push(videoFrame);
+          this.lastFrameEnqueuedAtMs = performance.now();
+          const maxDepth = this.isLocalPreview ? 1 : RENDER_QUEUE_MAX_DEPTH;
+          while (this.frameQueue.length > maxDepth) {
+            const oldest = this.frameQueue.shift();
+            if (oldest) {
+              try {
+                oldest.close();
+              } catch {
+                // Игнорируем ошибку закрытия устаревшего кадра
+              }
+              if (!this.isLocalPreview) {
+                this.rxDroppedRenderInWindow += 1;
+              }
             }
-            this.pendingFrame = null;
           }
-          this.pendingFrame = videoFrame;
-          this.decodedFramesInWindow += 1;
-          this.rxDecodedInWindow += 1;
-          this.scheduleVsyncRender();
+          this.ensureRenderLoopStarted();
         },
         error: (err: DOMException) => {
           const queueSize = this.decoder?.decodeQueueSize ?? 0;
@@ -876,7 +1026,7 @@ export class NativeH264CanvasDecoder {
 
   public dispose(): void {
     this.disposed = true;
-    this.clearPendingFrameAndRaf();
+    this.clearFrameQueueAndRaf();
     if (this.rxReportTicker) {
       this.rxReportTicker.stop();
       this.rxReportTicker = null;
@@ -952,7 +1102,7 @@ export async function startNativeStreamSession(
   const height = Math.max(360, targetDimensions.height - (targetDimensions.height % 2));
   const bitrateKbps = Math.max(
     2_000,
-    Math.min(25_000, Math.round(config.bitrateMbps * 1_000))
+    Math.min(20_000, Math.round(config.bitrateMbps * 1_000))
   );
 
   // Режим автоматических тестов / браузерного предпросмотра (без Tauri)
@@ -1134,7 +1284,7 @@ export function updateActiveNativeStreamLive(
 ): void {
   const bitrateKbps =
     typeof bitrateMbps === "number"
-      ? Math.max(2_000, Math.min(25_000, Math.round(bitrateMbps * 1_000)))
+      ? Math.max(2_000, Math.min(20_000, Math.round(bitrateMbps * 1_000)))
       : undefined;
   if (!isTauriRuntime() && typeof window !== "undefined") {
     window.__ANDROMEDA_NATIVE_STREAM_TEST_HARNESS__?.updateConfig?.(

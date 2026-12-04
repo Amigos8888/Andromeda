@@ -103,10 +103,10 @@ mod win_stream {
         ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
         IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFNominalRange_0_255,
         MFShutdown, MFStartup, MFTEnumEx, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-        MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonLowLatency,
-        CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
-        CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode,
-        CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
+        MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
+        CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMaxBitRate,
+        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+        CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
         METransformHaveOutput, METransformNeedInput, MFMediaType_Video,
         MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_NV12, MFSTARTUP_NOSOCKET,
@@ -136,7 +136,7 @@ mod win_stream {
     const PACKET_VERSION: u8 = 1;
     const PACKET_HEADER_LEN: usize = 32;
     const MIN_BITRATE_KBPS: u32 = 2_000;
-    const MAX_P2P_BITRATE_KBPS: u32 = 25_000;
+    const MAX_P2P_BITRATE_KBPS: u32 = 20_000;
     const MAX_RELAY_BITRATE_KBPS: u32 = 8_000;
     const NVENC_QUALITY_LEVEL: u32 = 90;
     const WGC_MONITOR_POOL_BUFFERS: i32 = 3;
@@ -1063,17 +1063,21 @@ mod win_stream {
                 }
             }
 
-            // 3. Параметры ICodecAPI: CBR + Quality 90 + LowLatency + GOP=120 (2с при 60 FPS) + CABAC + 0 B-кадров
+            // 3. Параметры ICodecAPI: CBR + жёсткий VBV (MaxBitRate == target, BufferSize = 0.5с) + Quality 90 + LowLatency + GOP=120 + CABAC + 0 B-кадров
             if let Some(ref api) = codec_api {
                 unsafe {
+                    let target_bps = bitrate_kbps.saturating_mul(1000);
                     let rc_mode = make_variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc_mode);
 
-                    let mean_br = make_variant_u32(bitrate_kbps.saturating_mul(1000));
+                    let mean_br = make_variant_u32(target_bps);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br);
 
-                    let max_br = make_variant_u32(bitrate_kbps.saturating_mul(1200));
+                    let max_br = make_variant_u32(target_bps);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br);
+
+                    let vbv_buf = make_variant_u32(target_bps / 2);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv_buf);
 
                     let quality = make_variant_u32(NVENC_QUALITY_LEVEL);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &quality);
@@ -1136,10 +1140,13 @@ mod win_stream {
             self.current_bitrate_kbps = bitrate_kbps;
             if let Some(ref api) = self.codec_api {
                 unsafe {
-                    let mean_br = make_variant_u32(bitrate_kbps.saturating_mul(1000));
+                    let target_bps = bitrate_kbps.saturating_mul(1000);
+                    let mean_br = make_variant_u32(target_bps);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br);
-                    let max_br = make_variant_u32(bitrate_kbps.saturating_mul(1200));
+                    let max_br = make_variant_u32(target_bps);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br);
+                    let vbv_buf = make_variant_u32(target_bps / 2);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv_buf);
                 }
             }
         }

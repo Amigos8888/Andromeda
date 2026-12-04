@@ -67,7 +67,7 @@ export type StreamEncoderPreference =
 export interface StreamQualityConfig {
   resolution: StreamResolution;
   fps: StreamFps;
-  bitrateMbps: number; // 2..25
+  bitrateMbps: number; // 2..20
   priority: StreamPriority;
   encoder: StreamEncoderPreference;
   includeAudio: boolean;
@@ -290,7 +290,7 @@ export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
 export const DEFAULT_STREAM_CONFIG: StreamQualityConfig = {
   resolution: "native",
   fps: 60,
-  bitrateMbps: 25,
+  bitrateMbps: 20,
   priority: "smoothness",
   encoder: "auto",
   includeAudio: true,
