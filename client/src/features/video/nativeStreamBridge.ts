@@ -924,6 +924,12 @@ export class NativeH264CanvasDecoder {
         codec,
         codedWidth: width,
         codedHeight: height,
+        colorSpace: {
+          primaries: "bt709",
+          transfer: "bt709",
+          matrix: "bt709",
+          fullRange: true,
+        },
         hardwareAcceleration: "prefer-hardware",
         optimizeForLatency: true,
         // Annex-B формат (без description -> WebCodecs принимает start-codes 00 00 00 01)
