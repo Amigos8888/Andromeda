@@ -71,6 +71,8 @@ const POLITE_INITIAL_OFFER_FALLBACK_MS = 1_100;
 const POLITE_RECOVERY_OFFER_FALLBACK_MS = 450;
 const POLITE_DM_OFFER_FALLBACK_MS = 1_500;
 const DM_CONNECT_TIMEOUT_MS = 9_000;
+const NATIVE_VIDEO_TX_DROP_DELTA_BYTES = 1_572_864; // 1.5 MB
+const NATIVE_VIDEO_TX_DROP_KEYFRAME_BYTES = 3_145_728; // 3.0 MB
 
 export type DmConnectionState =
   | "idle"
@@ -754,14 +756,15 @@ export class WebRtcMeshManager {
       const dc = peer.nativeVideoChannel;
       if (!dc || dc.readyState !== "open") continue;
 
-      // GOP-aware backpressure: при перегрузке канала сбрасываем P-кадры и ждём чистый IDR keyframe
-      if (dc.bufferedAmount > 512_000) {
+      // GOP-aware backpressure: при перегрузке канала (> 1.5 МБ) сбрасываем P-кадры и ждём чистый IDR keyframe;
+      // при критической перегрузке (> 3.0 МБ) сбрасываем и keyframe с запросом нового IDR
+      if (dc.bufferedAmount > NATIVE_VIDEO_TX_DROP_DELTA_BYTES) {
         if (!frame.isKeyframe) {
           peer.awaitingNativeKeyframe = true;
           this.logNativeVideoTxBackpressure(peer, dc.bufferedAmount, "drop_delta");
           continue;
         }
-        if (dc.bufferedAmount > 1_536_000) {
+        if (dc.bufferedAmount > NATIVE_VIDEO_TX_DROP_KEYFRAME_BYTES) {
           peer.awaitingNativeKeyframe = true;
           this.logNativeVideoTxBackpressure(
             peer,

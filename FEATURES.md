@@ -3,7 +3,7 @@
 > **ОБЯЗАТЕЛЬНЫЙ ДОКУМЕНТ ДЛЯ КАЖДОЙ СЕССИИ РАЗРАБОТКИ.**
 > Перед планированием или написанием нового кода изучите этот паспорт, чтобы не дублировать работающие возможности и не нарушить технические инварианты.
 > Перед каждым релизом обновляйте этот документ в соответствии с реальным состоянием кодовой базы.
-> **Актуальная версия:** `v2.0.3` (**100% Windows Desktop x64**, репозиторий `Amigos8888/Andromeda`, локальный путь `d:\sparta\`).
+> **Актуальная версия:** `v2.0.4` (**100% Windows Desktop x64**, репозиторий `Amigos8888/Andromeda`, локальный путь `d:\sparta\`).
 
 ---
 
@@ -61,7 +61,7 @@
 - **NAT Traversal:** публичные STUN-серверы + вшитый резервный **Metered TURN** (`turnEnabled: true` в `types/app.ts`) + опция **Force TURN Relay** для Starlink / CGNAT.
 - **Каналы передачи данных:**
   - `sparta-call-data` / `sparta-dm-data` (`dataChannel.ts`) — JSON-команды и бинарные чанки файлов по 16 КБ (до 256 МБ, HWM 1 МБ / LWM 256 КБ).
-  - `sparta-native-video` (`meshManager.ts`, `nativeStreamBridge.ts`) — выделенный упорядоченный бинарный канал доставки H.264 Annex-B кадров от нативного Rust-энкодера (24-байтовый заголовок `AVCH` + чанки по 15 КБ, GOP-aware backpressure при `bufferedAmount > 512 КБ` с мгновенным запросом IDR keyframe).
+  - `sparta-native-video` (`meshManager.ts`, `nativeStreamBridge.ts`) — выделенный упорядоченный бинарный канал доставки H.264 Annex-B кадров от нативного Rust-энкодера (24-байтовый заголовок `AVCH` + чанки по 15 КБ, GOP-aware backpressure: сброс дельта-кадров при `bufferedAmount > 1.5 МБ` и полный сброс GOP с мгновенным запросом IDR keyframe при `> 3.0 МБ`).
 
 ---
 
@@ -80,7 +80,7 @@
 - **Полное удаление браузерного захвата:** старый WebView-захват полностью вырезан.
 - **Захват экрана/окна (`native_stream.rs`, `capture.rs`):**
   - Выбор конкретного окна игры (`hwnd`, `pid`) или всего монитора (`hmonitor`) в `StreamConfigModal.tsx`.
-  - Основной путь — **Windows Graphics Capture (WGC)** (`IGraphicsCaptureItemInterop` + `Direct3D11CaptureFramePool::CreateFreeThreaded`, буфер глубиной 3 кадра для монитора и 2 для окна); для мониторов предусмотрен стартовый и автоматический **runtime-фолбэк на DXGI Desktop Duplication** (`IDXGIOutput1::DuplicateOutput` с кросс-адаптерным поиском монитора на Optimus iGPU+dGPU и автовосстановлением при `DXGI_ERROR_ACCESS_LOST`) при падении реальных свежих кадров WGC ниже 15 FPS в течение 3 секунд подряд (при целевых >= 30 FPS), а также 100 мс heartbeat по кэшированному `nv12_buf` на статичном экране для WGC и `DXGI_DD` (`DXGI_ERROR_WAIT_TIMEOUT`) без инкремента `dropped_frames`.
+  - Основной путь — **Windows Graphics Capture (WGC)** (`IGraphicsCaptureItemInterop` + `Direct3D11CaptureFramePool::CreateFreeThreaded`, буфер глубиной 3 кадра для монитора и 2 для окна); для мониторов предусмотрен стартовый и автоматический **runtime-фолбэк на DXGI Desktop Duplication** (`IDXGIOutput1::DuplicateOutput` с кросс-адаптерным поиском монитора на Optimus iGPU+dGPU и автовосстановлением при `DXGI_ERROR_ACCESS_LOST`) при падении реальных свежих кадров WGC ниже 15 FPS в течение 3 секунд подряд (при целевых >= 30 FPS), а также 33 мс (~30 FPS при `active_fps >= 30`, иначе `frame_interval`) heartbeat по кэшированному `nv12_buf` на статичном экране для WGC и `DXGI_DD` (`DXGI_ERROR_WAIT_TIMEOUT`) без инкремента `dropped_frames`.
   - Встроенный BT.709 integer fixed-point конвертер и масштабировщик BGRA → NV12 под выбранное разрешение (`720p` / `1080p` / `2k` / `4k` / `native`) и частоту (`60` / `30` FPS) с точным подсчётом `dropped_frames`.
 - **Аппаратное кодирование H.264 с автофолбэком:**
   - Поиск и запуск GPU-энкодера через Windows Media Foundation `MFTEnumEx` (**NVENC** / **AMF** / **QuickSync**, поддержка асинхронных MFT `MF_TRANSFORM_ASYNC_UNLOCK`), автоматический откат на **Software H.264 MFT** при недоступности аппаратного энкодера.
@@ -92,7 +92,7 @@
     - При захвате монитора: режим `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` по собственному `GetCurrentProcessId()` — звук голосов собеседников из `Andromeda` физически исключён из стрима.
   - Передача 48 кГц стерео PCM16 через `system-audio-pcm` в `AudioWorklet` и далее в `screenAudioSender` (Opus 192 kbps).
 - **Транспорт и декодирование (`nativeStreamBridge.ts`, `StreamPlayer.tsx`):**
-  - Бинарная потоковая передача из Rust через Tauri v2 `Channel<InvokeResponseBody>` (32-байтовый заголовок `ANDV` + Annex-B H.264) → чанкирование `AVCH` по `RTCDataChannel` → аппаратный WebCodecs `VideoDecoder` (`prefer-hardware`) → `<canvas>.captureStream()` для предпросмотра и плеера зрителя.
+  - Бинарная потоковая передача из Rust через Tauri v2 `Channel<InvokeResponseBody>` (32-байтовый заголовок `ANDV` + Annex-B H.264) → чанкирование `AVCH` по `RTCDataChannel` → аппаратный WebCodecs `VideoDecoder` (`prefer-hardware`, буфер очереди `10` кадров для зрителей; для локального предпросмотра лимит `12` кадров и отрисовка на `<canvas>` не чаще 30 FPS) → `<canvas>.captureStream()` для предпросмотра и плеера зрителя.
 
 ---
 
@@ -112,9 +112,9 @@
 - **Чат (`ChatPanel.tsx`, `DesktopInputContextMenu.tsx`, `clipboardService.ts`, `clipboard.rs`):** Optimistic UI с 0-й мс, скриншоты `Ctrl+V` (Win32 `CF_DIB`), файлы до 256 МБ, кастомное portal-меню из 3 пунктов («Вставить», «Копировать», «Вырезать»), Win32 системные Toast-уведомления (`notifications.rs`).
 
 ### 4.3. Универсальный «Чёрный ящик v2» (`diagnostics.rs`, `blackBox.ts`)
-- **Единый хронологический формат и 8 слоёв:** `[APP]`, `[UPDATER]`, `[VOICE]`, `[NOSTR]`, `[FRIENDS]`, `[RUST-CAPTURE]`, `[RUST-AUDIO]`, `[WEBRTC-NET]`, включая сквозные датчики нативного стриминга: фолбэки захвата/энкодера с причиной и FPS, шаги ABR (>15% и пороги), дедуплицированные запросы IDR и backpressure сбросы TX на стороне отправителя; 5-секундные срезы `Native video rx` (`rx_fps`, `decoded`, `dropped_queue`, `incomplete_frames`, `keyframe_waits`), таймауты сборки `AVCH`, переполнение очереди (`decodeQueueSize > 4`) и ошибки `VideoDecoder` на стороне зрителя.
+- **Единый хронологический формат и 8 слоёв:** `[APP]`, `[UPDATER]`, `[VOICE]`, `[NOSTR]`, `[FRIENDS]`, `[RUST-CAPTURE]`, `[RUST-AUDIO]`, `[WEBRTC-NET]`, включая сквозные датчики нативного стриминга: фолбэки захвата/энкодера с причиной и FPS, шаги ABR (>15% и пороги), дедуплицированные запросы IDR и backpressure сбросы TX на стороне отправителя; 5-секундные срезы `Native video rx` (`rx_fps`, `decoded`, `dropped_queue`, `incomplete_frames`, `keyframe_waits`), таймауты сборки `AVCH`, переполнение очереди (`decodeQueueSize > 10` / `12` для `local-preview`) и ошибки `VideoDecoder` на стороне зрителя.
 - **Оптимизация хранения:** 15-минутный кольцевой буфер (до 4000 записей), 5-секундная дедупликация `(xN)`, полное отсутствие шума UI-кликов, изоляция версий по `last_logged_version.txt`, автоматический перехват `window.onerror`, `unhandledrejection` и Rust `panic` (`crash.log`).
-- **Снимок окружения (1 раз при старте в фоне):** версия Andromeda (`2.0.3`), Windows, CPU/RAM, GPU-адаптеры; опрос активных WASAPI аудиоустройств и нативный захват выполняются строго лениво без блокировки старта и экрана входа.
+- **Снимок окружения (1 раз при старте в фоне):** версия Andromeda (`2.0.4`), Windows, CPU/RAM, GPU-адаптеры; опрос активных WASAPI аудиоустройств и нативный захват выполняются строго лениво без блокировки старта и экрана входа.
 - **Автоочистка секретов и экспорт:** обязательное маскирование `nsec1...`, `turnCredential`, `password`, `Bearer`-токенов и текстов ЛС. В настройках («Система и диагностика» и рядом с QR-кодом в «Профиле») доступны кнопки:
   - **«Скопировать отчёт Чёрного ящика»** (plain-text в буфер обмена);
   - **«Сохранить отчёт (.txt)»** (UTF-8 без BOM на Рабочий стол + открытие в Проводнике);
@@ -124,4 +124,4 @@
 - Безлимитная проверка релизов (`User-Agent: Andromeda-Updater`, прямой редирект `/releases/latest` → `latest.json` → резервный GitHub API с логированием HTTP-кодов и лимитов 403/429 в `[UPDATER]`) с ранней инициализацией `rustls` (`ring`).
 - Безопасная одноразовая миграция и очистка несовместимых данных от v1.x в `localStorage` (`sparta:migration:v201`) и `config.json` (`schemaVersion: 4`, резервная копия `config.json.v1.bak`, карантин повреждённого файла) с полным сохранением валидного профиля и списка друзей.
 - Двухшаговая установка NSIS (`download` → корректный выход из звонка и флашинг `config.json` → `install` → `relaunch`), мгновенный пуш `app:update_available` через Nostr.
-- Релизный пайплайн `.github/workflows/release.yml` собирает и публикует строго **2 ассета Windows Desktop**: `Andromeda-v2.0.3-setup.exe` + `latest.json` (`windows-x86_64`).
+- Релизный пайплайн `.github/workflows/release.yml` собирает и публикует строго **2 ассета Windows Desktop**: `Andromeda-v2.0.4-setup.exe` + `latest.json` (`windows-x86_64`).

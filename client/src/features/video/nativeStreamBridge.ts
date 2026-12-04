@@ -55,6 +55,10 @@ const MAX_VIDEO_CHUNK_PAYLOAD = 15_360; // 15 KB per ordered WebRTC DataChannel 
 const AVCH_ASSEMBLY_TIMEOUT_MS = 1_500;
 const RX_TELEMETRY_INTERVAL_MS = 5_000;
 const DECODER_LOG_THROTTLE_MS = 5_000;
+const REMOTE_DECODE_QUEUE_LIMIT = 10;
+const LOCAL_PREVIEW_DECODE_QUEUE_LIMIT = 12;
+const LOCAL_PREVIEW_MAX_FPS = 30;
+const LOCAL_PREVIEW_DRAW_MIN_INTERVAL_MS = 33;
 
 function encoderIdToName(id: number): string {
   switch (id) {
@@ -226,6 +230,9 @@ export class NativeH264CanvasDecoder {
   private firstFrameFired = false;
   private readonly peerId: string | null;
   private readonly peerLabel: string;
+  private readonly isLocalPreview: boolean;
+  private readonly decodeQueueLimit: number;
+  private lastLocalPreviewDrawAt = 0;
 
   // Телеметрия приёма для UI (1-сек окно)
   private lastStats: NativeStreamRuntimeStats = {
@@ -270,10 +277,19 @@ export class NativeH264CanvasDecoder {
       alpha: false,
       desynchronized: true,
     });
-    this.stream = this.canvas.captureStream(fps);
     this.onFirstFrame = onFirstFrame ?? null;
-    this.peerId = peerId?.trim() || null;
+    const normalizedPeerId = peerId?.trim() || null;
+    this.isLocalPreview =
+      !normalizedPeerId || normalizedPeerId === "local-preview";
+    this.peerId = this.isLocalPreview ? null : normalizedPeerId;
     this.peerLabel = this.peerId ?? "local-preview";
+    this.decodeQueueLimit = this.isLocalPreview
+      ? LOCAL_PREVIEW_DECODE_QUEUE_LIMIT
+      : REMOTE_DECODE_QUEUE_LIMIT;
+    const captureFps = this.isLocalPreview
+      ? Math.min(fps, LOCAL_PREVIEW_MAX_FPS)
+      : fps;
+    this.stream = this.canvas.captureStream(captureFps);
 
     if (this.peerId) {
       this.rxReportTicker = startBackgroundInterval(() => {
@@ -359,7 +375,7 @@ export class NativeH264CanvasDecoder {
     this.lastQueueOverflowWarnAt = now;
     blackBox.logWebRtcNet(
       "WARN",
-      `Native video decoder queue overflow (${this.peerLabel}): reason=decode_queue_limit_exceeded decodeQueueSize=${queueSize} limit=4`
+      `Native video decoder queue overflow (${this.peerLabel}): reason=decode_queue_limit_exceeded decodeQueueSize=${queueSize} limit=${this.decodeQueueLimit}`
     );
   }
 
@@ -550,8 +566,8 @@ export class NativeH264CanvasDecoder {
       return;
     }
 
-    // Не перегружаем очередь декодера при микролаговках UI
-    if (this.decoder.decodeQueueSize > 4 && !frame.isKeyframe) {
+    // Не перегружаем очередь декодера при микролаговках UI (10 кадров для зрителя, 12 для local-preview)
+    if (this.decoder.decodeQueueSize > this.decodeQueueLimit && !frame.isKeyframe) {
       const queueSize = this.decoder.decodeQueueSize;
       this.lastStats.droppedFrames += 1;
       this.rxDroppedQueueInWindow += 1;
@@ -588,19 +604,30 @@ export class NativeH264CanvasDecoder {
     }
 
     try {
+      this.lastLocalPreviewDrawAt = 0;
       this.decoder = new VideoDecoder({
         output: (videoFrame: VideoFrame) => {
           if (this.disposed) {
             videoFrame.close();
             return;
           }
-          const w = videoFrame.displayWidth || width;
-          const h = videoFrame.displayHeight || height;
-          if (this.canvas.width !== w || this.canvas.height !== h) {
-            this.canvas.width = w;
-            this.canvas.height = h;
+          const now = this.isLocalPreview ? performance.now() : 0;
+          const shouldDraw =
+            !this.isLocalPreview ||
+            !this.firstFrameFired ||
+            now - this.lastLocalPreviewDrawAt >= LOCAL_PREVIEW_DRAW_MIN_INTERVAL_MS;
+          if (shouldDraw) {
+            const w = videoFrame.displayWidth || width;
+            const h = videoFrame.displayHeight || height;
+            if (this.canvas.width !== w || this.canvas.height !== h) {
+              this.canvas.width = w;
+              this.canvas.height = h;
+            }
+            this.ctx2d?.drawImage(videoFrame, 0, 0, w, h);
+            if (this.isLocalPreview) {
+              this.lastLocalPreviewDrawAt = now;
+            }
           }
-          this.ctx2d?.drawImage(videoFrame, 0, 0, w, h);
           videoFrame.close();
           this.decodedFramesInWindow += 1;
           this.rxDecodedInWindow += 1;

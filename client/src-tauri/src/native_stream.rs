@@ -124,7 +124,7 @@ mod win_stream {
     const MAX_RELAY_BITRATE_KBPS: u32 = 8_000;
     const WGC_MONITOR_POOL_BUFFERS: i32 = 3;
     const WGC_WINDOW_POOL_BUFFERS: i32 = 2;
-    const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
+    const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(33);
     const WGC_DEGRADE_WINDOW: Duration = Duration::from_secs(3);
     const WGC_DEGRADE_HOLD_DURATION: Duration = Duration::from_secs(3);
     const WGC_DEGRADE_THRESHOLD_FPS: f64 = 15.0;
@@ -1799,7 +1799,8 @@ mod win_stream {
             if now < next_tick {
                 std::thread::sleep(next_tick - now);
             }
-            next_tick = Instant::now() + frame_interval;
+            let tick_started_at = Instant::now();
+            next_tick = tick_started_at + frame_interval;
 
             let target_br = control.target_bitrate_kbps.load(Ordering::Acquire);
             encoder.set_bitrate_kbps(target_br);
@@ -1921,11 +1922,17 @@ mod win_stream {
                 }
                 AcquireOutcome::NoNewFrame => {
                     // Heartbeat для WGC и DXGI_DD (DXGI_ERROR_WAIT_TIMEOUT):
-                    // дублируем кэшированный nv12_buf каждые 100 мс (или по запросу keyframe)
-                    // без инкремента dropped_frames, чтобы на статике поток не падал ниже 10 FPS.
+                    // дублируем кэшированный nv12_buf каждые 33 мс (~30 FPS при active_fps >= 30,
+                    // иначе frame_interval) или по запросу keyframe без инкремента dropped_frames,
+                    // чтобы на паузах и статике поток не проседал ниже 30 FPS.
+                    let heartbeat_interval = if active_fps >= 30 {
+                        HEARTBEAT_INTERVAL
+                    } else {
+                        frame_interval
+                    };
                     if !nv12_buf.is_empty()
                         && (control.force_keyframe.load(Ordering::Acquire)
-                            || last_encoded_at.elapsed() >= HEARTBEAT_INTERVAL)
+                            || last_encoded_at.elapsed() >= heartbeat_interval)
                     {
                         should_encode_nv12 = true;
                     }
@@ -1958,7 +1965,7 @@ mod win_stream {
 
                 match encoder.encode_frame(&nv12_buf, ts_100ns, force_kf) {
                     Ok(pkts) => {
-                        last_encoded_at = Instant::now();
+                        last_encoded_at = tick_started_at;
                         for (bytes, is_kf) in pkts {
                             frame_id = frame_id.wrapping_add(1);
                             window_frames += 1;
