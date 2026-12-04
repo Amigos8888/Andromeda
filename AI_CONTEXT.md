@@ -9,8 +9,8 @@
 | Параметр | Текущее значение |
 | --- | --- |
 | **Проект / Репозиторий** | **Andromeda** (`Amigos8888/Andromeda`, корень `d:\sparta\`) — бессерверный P2P-мессенджер (голос, нативный Rust-стрим игр 60 FPS, чат/файлы) |
-| **Актуальная версия** | **`2.0.10`**, `identifier`: **`app.sparta.messenger`** |
-| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v2.0.10-setup.exe`) |
+| **Актуальная версия** | **`2.0.11`**, `identifier`: **`app.sparta.messenger`** |
+| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v2.0.11-setup.exe`) |
 | **Каркас и Rust-ядро** | Tauri v2 **`2.13.0`** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) · Rust **`1.100.1`** (`edition = 2021`, `serde 1.0.229`, `serde_json 1.0.154`, `rustls 0.23.46` (`ring`), `reqwest 0.13.5`) |
 | **Нативные Windows API** | `windows 0.62` + `windows-core 0.62` (WGC, D3D11, DXGI Duplication, Media Foundation H.264 MFT, WASAPI Process Loopback) · `windows-sys 0.59.0` (Win32 UI/Shell/Clipboard/Hook) |
 | **Плагины Tauri** | `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1`, `tauri-plugin-process 2.4.0` |
@@ -113,11 +113,11 @@ d:\sparta\
 | Компонент | Зона экрана и инварианты |
 | --- | --- |
 | `TitleBar.tsx` | Верхняя полоса ПК (`data-tauri-drag-region`): логотип `Λ Andromeda` + кнопки `_`, `□`, `×` (в трей); без кнопок OTA |
-| `Sidebar.tsx` | Левая панель (`240px`): шапка (`v2.0.10`, релеи `N/6`), умный поиск `FriendSearchBox` + 3 вкладки (`Друзья` / `Входящие` / `Исходящие`), список друзей, нижний профиль + **единственная шестерёнка** настроек |
+| `Sidebar.tsx` | Левая панель (`240px`): шапка (`v2.0.11`, релеи `N/6`), умный поиск `FriendSearchBox` + 3 вкладки (`Друзья` / `Входящие` / `Исходящие`), список друзей, нижний профиль + **единственная шестерёнка** настроек |
 | `CallStage.tsx` | Центр: вне звонка — **неприкосновенный** заголовок `«Andromeda готова к звонкам»`, ID и быстрые звонки; в звонке — сетка до 6 карточек (`speaking-ring`, `P2P/TURN · RTT`, громкость `0–200%`) |
 | `ControlDock.tsx` | Нижний док: **отсутствует в DOM** при `activeRoomId === null`; порядок кнопок фиксирован: Микрофон (`PTT`) · Наушники · «Стрим экрана» · «Выйти» (без шестерёнки!) |
 | `ChatPanel.tsx` + `DesktopInputContextMenu.tsx` | Правая панель (`320px`, сворачиваемая) + единое глобальное portal-меню для всех `<input>`/`<textarea>` строго из 3 пунктов («Вставить», «Копировать», «Вырезать»), `Ctrl+V` скриншоты Win32 `CF_DIB`, оконный рендер, кликабельные URL |
-| `StreamPlayer.tsx` | Плеер стрима: активный Rust-энкодер (`NVENC`/`AMF`/`QSV`/`Software`), телеметрия (`GPU`/`CPU`, `P2P`/`TURN`, RTT), громкость `0–200%`, live `60/30 FPS`, PiP, полноэкранный режим |
+| `StreamPlayer.tsx` | Плеер стрима: 100% чистый видеокадр без затемняющих градиентов/виньеток поверх видео, компактный бейдж телеметрии (активный Rust-энкодер `NVENC`/`AMF`/`QSV`/`Software`, `GPU`/`CPU`, `P2P`/`TURN`, RTT), громкость `0–200%`, live `60/30 FPS`, PiP, полноэкранный режим |
 | `SettingsModal.tsx` | 4 категории / 7 вкладок (`Профиль и аккаунт` с QR-кодом ключа и быстрым копированием отчёта Чёрного ящика, `Звук и голос`, `Видео и экран`, `Игровой оверлей`, `Сеть и релеи`, `Система и диагностика` с кнопками Copy/`.txt`/`.zip`, `О приложении`) |
 | `StreamConfigModal.tsx` | Выбор конкретного окна игры (`hwnd`/`pid`) или монитора (`hmonitor`), обнаруженные GPU-энкодеры (`NVENC`/`AMF`/`QSV`), умный DPI-фильтр разрешений, `60/30 FPS`, битрейт, изолированный звук WASAPI Process Loopback |
 | `OnboardingModal.tsx` | Вход (`profile === null`): 2 вкладки («Создать аккаунт», «Войти по ключу `nsec`») |
@@ -239,7 +239,7 @@ d:\sparta\
 
 | Тег слоя | Источники | Фиксируемые события и инварианты |
 | --- | --- | --- |
-| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `clipboardService.ts` | Единоразовый фоновый снимок окружения при старте (версия `2.0.10`, Windows, CPU, RAM, GPU; WASAPI-устройства опрашиваются лениво при экспорте отчёта), лог миграции v1.x, `window.onerror`, `unhandledrejection`, паники Rust (`crash.log`), системные ошибки IPC и буфера обмена |
+| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `clipboardService.ts` | Единоразовый фоновый снимок окружения при старте (версия `2.0.11`, Windows, CPU, RAM, GPU; WASAPI-устройства опрашиваются лениво при экспорте отчёта), лог миграции v1.x, `window.onerror`, `unhandledrejection`, паники Rust (`crash.log`), системные ошибки IPC и буфера обмена |
 | **`[UPDATER]`** | `updater_watch.rs`, `updaterService.ts`, `settingsUiSlice.ts` | Старт/результат проверки обновлений, HTTP-статусы (вкл. лимиты `403`/`429`), скачивание, размер пакета, установка и ошибки записи |
 | **`[VOICE]`** | `audioEngine.ts`, `voiceAudioSlice.ts`, `callWebRtcSlice.ts`, `meshManager.ts` | Инициация/приём/отклонение/завершение/обрыв звонка, выбранный микрофон и вывод, статус RNNoise AI, горячее отключение/переключение гарнитуры (`devicechange`), 15с статистика голоса (RTT, джиттер, `packet_loss`) |
 | **`[NOSTR]`** | `nostrSignaling.ts` | Подключение к 6 релеям с задержкой `latencyMs`, обрывы сокетов, таймауты и попытки переподключения |
@@ -252,10 +252,10 @@ d:\sparta\
 
 | Файл | Критические настройки |
 | --- | --- |
-| `tauri.conf.json` | Версия `2.0.10`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
+| `tauri.conf.json` | Версия `2.0.11`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
 | `capabilities/default.json` | `platforms: ["windows"]`, `windows: ["main","game-overlay","incoming-call"]`, права `core:window:*`, `core:tray:default`, `updater:default`, `process:default` |
 | `Cargo.toml` (`[profile.release]`) | `panic = "abort"`, `codegen-units = 1`, `lto = "thin"`, `opt-level = 3`, `strip = false` |
-| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v2.0.10-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
+| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v2.0.11-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
 
 ---
 

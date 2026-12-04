@@ -208,8 +208,8 @@ export function StreamPlayer() {
         className="h-full w-full bg-black object-contain"
       />
 
-      {/* Верхняя панель: переключатель стримов, телеметрия и кнопка «Скрыть» */}
-      <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/45 to-transparent p-3 transition-opacity duration-200">
+      {/* Верхняя панель: переключатель стримов, телеметрия и кнопка «Скрыть» (без затемнения поверх видео) */}
+      <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 p-3 transition-opacity duration-200">
         <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
           {allStreamSources.map((src) => (
             <button
@@ -282,8 +282,8 @@ export function StreamPlayer() {
         </div>
       </div>
 
-      {/* Нижняя панель управления стримом: отдельный ползунок громкости, PiP и Fullscreen */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 transition-opacity duration-200">
+      {/* Нижняя панель управления стримом: отдельный ползунок громкости, PiP и Fullscreen (без затемнения поверх видео) */}
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 p-3 transition-opacity duration-200">
         <div
           onPointerDown={(e) => {
             e.stopPropagation();
