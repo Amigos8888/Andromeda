@@ -55,15 +55,15 @@ const MAX_VIDEO_CHUNK_PAYLOAD = 15_360; // 15 KB per ordered WebRTC DataChannel 
 const AVCH_ASSEMBLY_TIMEOUT_MS = 1_500;
 const RX_TELEMETRY_INTERVAL_MS = 5_000;
 const DECODER_LOG_THROTTLE_MS = 5_000;
-const CRITICAL_DECODE_QUEUE_LIMIT = 24;
-const SUSTAINED_DECODE_QUEUE_LIMIT = 20;
-const SUSTAINED_DECODE_QUEUE_MS = 500;
+const SOFT_DECODE_QUEUE_DROP_THRESHOLD = 10;
+const CRITICAL_DECODE_QUEUE_LIMIT = 32;
+const CRITICAL_DECODE_QUEUE_STALL_MS = 1_000;
 const RENDER_QUEUE_MAX_DEPTH = 5;
 const REPEATED_RENDER_THRESHOLD_MS = 22;
 const RENDER_INACTIVITY_STOP_MS = 2_000;
 const LOCAL_PREVIEW_MAX_FPS = 15;
 const LOCAL_PREVIEW_FRAME_INTERVAL_MS = 66;
-const IDR_REQUEST_THROTTLE_MS = 1_000;
+const IDR_REQUEST_THROTTLE_MS = 5_000;
 
 function encoderIdToName(id: number): string {
   switch (id) {
@@ -244,6 +244,8 @@ export class NativeH264CanvasDecoder {
   private lastLocalPreviewFeedAt = 0;
   private lastLocalPreviewDrawAt = 0;
   private lastKeyframeRequestAt = 0;
+  private lastDecoderResetAt = 0;
+  private softDroppingUntilKeyframe = false;
 
   // Телеметрия приёма для UI (1-сек окно)
   private lastStats: NativeStreamRuntimeStats = {
@@ -317,12 +319,9 @@ export class NativeH264CanvasDecoder {
     frameWidth: number,
     frameHeight: number
   ): { width: number; height: number } {
-    const dpr =
-      typeof window !== "undefined" &&
-      Number.isFinite(window.devicePixelRatio) &&
-      window.devicePixelRatio > 0
-        ? window.devicePixelRatio
-        : 1;
+    // Принудительно фиксируем dpr = 1 (не умножаем буфер <canvas> на devicePixelRatio 1.25/1.5)
+    // и низкое качество сглаживания 2D-контекста для снижения GPU/VRAM и ОЗУ WebView2.
+    const dpr = 1;
     const clientW = this.canvas.clientWidth;
     const clientH = this.canvas.clientHeight;
     const targetW =
@@ -340,7 +339,7 @@ export class NativeH264CanvasDecoder {
     }
     if (this.ctx2d) {
       this.ctx2d.imageSmoothingEnabled = true;
-      this.ctx2d.imageSmoothingQuality = "high";
+      this.ctx2d.imageSmoothingQuality = "low";
     }
     return { width: targetW, height: targetH };
   }
@@ -559,7 +558,10 @@ export class NativeH264CanvasDecoder {
 
   private logDecoderQueueOverflow(
     queueSize: number,
-    reason: "decode_queue_limit_exceeded" | "decode_queue_sustained_overload",
+    reason:
+      | "decode_queue_limit_exceeded"
+      | "decode_queue_sustained_overload"
+      | "decode_queue_critical_stall",
     limit: number
   ): void {
     if (this.isLocalPreview) {
@@ -789,7 +791,7 @@ export class NativeH264CanvasDecoder {
 
     const queueSize = this.decoder.decodeQueueSize;
     const nowPerf = performance.now();
-    if (queueSize > SUSTAINED_DECODE_QUEUE_LIMIT) {
+    if (queueSize > CRITICAL_DECODE_QUEUE_LIMIT) {
       if (this.highQueueSince === null) {
         this.highQueueSince = nowPerf;
       }
@@ -797,46 +799,74 @@ export class NativeH264CanvasDecoder {
       this.highQueueSince = null;
     }
 
-    // FIFO-буфер frameQueue (глубина до 5 кадров / ~83 мс) поглощает стартовый всплеск IDR
-    // и короткие пики Wi-Fi jitter без разрыва картинки и без сброса декодера.
-    // Аварийный reset() + запрос IDR выполняем только при жёстком переполнении (> 24 кадров)
-    // или при устойчивом заторе (> 20 кадров дольше 500 мс); у local-preview — тихо, без WARN и IDR.
-    const hitHardLimit = queueSize > CRITICAL_DECODE_QUEUE_LIMIT;
-    const hitSustainedLimit =
-      queueSize > SUSTAINED_DECODE_QUEUE_LIMIT &&
+    // Двухступенчатый контроль очереди декодера WebCodecs:
+    // 2) Критическое зависание (decodeQueueSize > 32 дольше 1000 мс) с общим cooldown >= 5000 мс:
+    //    выполняем decoder.reset() и отправляем "ANDR_IDR".
+    const hitCriticalStall =
+      queueSize > CRITICAL_DECODE_QUEUE_LIMIT &&
       this.highQueueSince !== null &&
-      nowPerf - this.highQueueSince >= SUSTAINED_DECODE_QUEUE_MS;
+      nowPerf - this.highQueueSince >= CRITICAL_DECODE_QUEUE_STALL_MS;
 
-    if (hitHardLimit || hitSustainedLimit) {
-      try {
-        this.decoder.reset();
-      } catch {
-        // Игнорируем ошибку сброса уже закрытого декодера
+    if (hitCriticalStall) {
+      const nowMs = Date.now();
+      const canResetNow =
+        this.isLocalPreview ||
+        nowMs - this.lastDecoderResetAt >= IDR_REQUEST_THROTTLE_MS;
+      if (canResetNow) {
+        this.lastDecoderResetAt = nowMs;
+        try {
+          this.decoder.reset();
+        } catch {
+          // Игнорируем ошибку сброса уже закрытого декодера
+        }
+        this.highQueueSince = null;
+        this.softDroppingUntilKeyframe = false;
+        this.awaitingKeyframe = true;
+        if (!this.isLocalPreview) {
+          this.lastStats.droppedFrames += 1;
+          this.rxDroppedQueueInWindow += 1;
+          this.logDecoderQueueOverflow(
+            queueSize,
+            "decode_queue_critical_stall",
+            CRITICAL_DECODE_QUEUE_LIMIT
+          );
+          this.requestKeyframeThrottled();
+        }
+        if (!frame.isKeyframe) {
+          return;
+        }
+        const codecStr = extractAvcCodecStringFromAnnexB(frame.payload);
+        this.reconfigureDecoder(codecStr, frame.width, frame.height);
+        if (!this.decoder || this.decoder.state !== "configured") {
+          return;
+        }
+      } else if (!frame.isKeyframe) {
+        this.softDroppingUntilKeyframe = true;
+        if (!this.isLocalPreview) {
+          this.lastStats.droppedFrames += 1;
+          this.rxDroppedQueueInWindow += 1;
+        }
+        return;
       }
-      this.highQueueSince = null;
-      this.awaitingKeyframe = true;
+    }
+
+    // 1) Мягкая разгрузка при decodeQueueSize >= 10: пропускаем неключевые кадры (!isKeyframe)
+    //    до прихода следующего опорного кадра без reset(), без потери опорного состояния и без всплеска keyframe_waits.
+    if (
+      !frame.isKeyframe &&
+      (queueSize >= SOFT_DECODE_QUEUE_DROP_THRESHOLD ||
+        this.softDroppingUntilKeyframe)
+    ) {
+      this.softDroppingUntilKeyframe = true;
       if (!this.isLocalPreview) {
         this.lastStats.droppedFrames += 1;
         this.rxDroppedQueueInWindow += 1;
-        this.logDecoderQueueOverflow(
-          queueSize,
-          hitHardLimit
-            ? "decode_queue_limit_exceeded"
-            : "decode_queue_sustained_overload",
-          hitHardLimit
-            ? CRITICAL_DECODE_QUEUE_LIMIT
-            : SUSTAINED_DECODE_QUEUE_LIMIT
-        );
-        this.requestKeyframeThrottled();
       }
-      if (!frame.isKeyframe) {
-        return;
-      }
-      const codecStr = extractAvcCodecStringFromAnnexB(frame.payload);
-      this.reconfigureDecoder(codecStr, frame.width, frame.height);
-      if (!this.decoder || this.decoder.state !== "configured") {
-        return;
-      }
+      return;
+    }
+
+    if (frame.isKeyframe) {
+      this.softDroppingUntilKeyframe = false;
     }
 
     try {
@@ -875,6 +905,7 @@ export class NativeH264CanvasDecoder {
       this.lastLocalPreviewDrawAt = 0;
       this.lastLocalPreviewFeedAt = 0;
       this.highQueueSince = null;
+      this.softDroppingUntilKeyframe = false;
       this.decoder = new VideoDecoder({
         output: (videoFrame: VideoFrame) => {
           if (this.disposed) {
@@ -882,7 +913,7 @@ export class NativeH264CanvasDecoder {
             return;
           }
           const pendingQueue = this.decoder?.decodeQueueSize ?? 0;
-          if (pendingQueue <= SUSTAINED_DECODE_QUEUE_LIMIT) {
+          if (pendingQueue <= CRITICAL_DECODE_QUEUE_LIMIT) {
             this.highQueueSince = null;
           }
           this.decodedFramesInWindow += 1;
@@ -948,6 +979,8 @@ export class NativeH264CanvasDecoder {
 
   public dispose(): void {
     this.disposed = true;
+    this.softDroppingUntilKeyframe = false;
+    this.highQueueSince = null;
     this.clearFrameQueueAndRaf();
     if (this.rxReportTicker) {
       this.rxReportTicker.stop();
@@ -969,6 +1002,9 @@ export class NativeH264CanvasDecoder {
         // Игнорируем
       }
     }
+    // Немедленно освобождаем GPU-буфер <canvas> в памяти WebView2 при остановке/закрытии плеера
+    this.canvas.width = 0;
+    this.canvas.height = 0;
   }
 }
 
@@ -1016,7 +1052,8 @@ export function getActiveNativeStreamStats(): NativeStreamRuntimeStats {
 export async function startNativeStreamSession(
   config: StreamQualityConfig,
   targetDimensions: { width: number; height: number },
-  onEncodedFrame: (frame: NativeEncodedFrame) => void
+  onEncodedFrame: (frame: NativeEncodedFrame) => void,
+  networkContext?: { isRelay?: boolean; viewerCount?: number }
 ): Promise<NativeStreamSessionResult> {
   stopNativeStreamSession();
 
@@ -1125,6 +1162,9 @@ export async function startNativeStreamSession(
         fps: config.fps,
         bitrateKbps,
         encoderPreference: config.encoder,
+        isRelay: Boolean(networkContext?.isRelay),
+        viewerCount: Math.max(1, Math.round(networkContext?.viewerCount ?? 1)),
+        resolutionPreset: config.resolution,
       },
       (rawPacket) => {
         const frame = parseRustVideoPacket(rawPacket);

@@ -4,6 +4,10 @@ import {
   type RnnoiseSuppressorHandle,
 } from "../features/voice/noiseSuppressor";
 import type { AudioSettings } from "../types/app";
+import {
+  startBackgroundInterval,
+  type BackgroundTicker,
+} from "../utils/backgroundTimer";
 
 interface SinkableAudioContext extends AudioContext {
   setSinkId?: (sinkId: string) => Promise<void>;
@@ -57,6 +61,7 @@ const LOCAL_VAD_RMS_THRESHOLD = 0.008; // Мягкий порог для тих�
 const REMOTE_VAD_HANG_MS = 280; // Задержка удержания 280 мс без мерцания между словами
 const ANTISLEEP_CHECK_INTERVAL_MS = 1_000;
 const MIC_RECOVERY_COOLDOWN_MS = 2_000;
+const MIC_RECOVERY_BACKOFF_DELAYS_MS = [400, 1_000, 2_000] as const;
 const RTP_AUDIO_FRESH_MS = 350;
 
 function normalizePeerKey(peerId: string): string {
@@ -109,10 +114,13 @@ export class AudioEngine {
   // Анти-сон осциллятор во время активного звонка (Windows / WebView2 не усыпляют звук в играх)
   private keepaliveOsc: OscillatorNode | null = null;
   private keepaliveGain: GainNode | null = null;
-  private callWatchdogTimer: number | null = null;
+  private callWatchdogTicker: BackgroundTicker | null = null;
   private callWatchdogActive = false;
   private micRecoveryHandler: MicRecoveryHandler | null = null;
   private lastMicRecoveryAt = 0;
+  private micRecoveryAttempt = 0;
+  private micRecoveryScheduleTimer: number | null = null;
+  private pendingMicRecoveryReason: string | null = null;
   private micMuteRecoveryTimer: number | null = null;
   private deviceChangeBound = false;
 
@@ -160,6 +168,14 @@ export class AudioEngine {
       `Windows audio devicechange detected (micTrack=${rawTrack ? `${rawTrack.label || "unnamed"}:${rawTrack.readyState}${rawTrack.muted ? ":muted" : ""}` : "none"}, output=${this.settings?.outputDeviceId || "default"})`
     );
     if (!rawTrack || rawTrack.readyState !== "live" || rawTrack.muted) {
+      // Новое событие переключения устройств Windows (например, подключение гарнитуры обратно)
+      // начинает свежий цикл backoff 400 -> 1000 -> 2000 мс, если прошлый цикл уже завершился.
+      if (
+        this.micRecoveryScheduleTimer === null &&
+        Date.now() - this.lastMicRecoveryAt >= MIC_RECOVERY_COOLDOWN_MS
+      ) {
+        this.micRecoveryAttempt = 0;
+      }
       this.requestMicRecovery("devicechange_mic_lost");
     }
     void this.resumeContextIfNeeded();
@@ -390,10 +406,11 @@ export class AudioEngine {
       this.startSilentKeepalive(ctx);
     });
 
-    if (this.callWatchdogTimer !== null) {
-      window.clearInterval(this.callWatchdogTimer);
+    if (this.callWatchdogTicker !== null) {
+      this.callWatchdogTicker.stop();
+      this.callWatchdogTicker = null;
     }
-    this.callWatchdogTimer = window.setInterval(() => {
+    this.callWatchdogTicker = startBackgroundInterval(() => {
       if (!this.callWatchdogActive) return;
       if (this.ctx && this.ctx.state !== "running") {
         void this.ctx.resume().catch((err) => {
@@ -410,11 +427,14 @@ export class AudioEngine {
   public stopCallAudioWatchdog(): void {
     this.callWatchdogActive = false;
     this.micRecoveryHandler = null;
+    this.micRecoveryAttempt = 0;
+    this.pendingMicRecoveryReason = null;
+    this.clearMicRecoveryScheduleTimer();
     this.clearMicMuteRecoveryTimer();
 
-    if (this.callWatchdogTimer !== null) {
-      window.clearInterval(this.callWatchdogTimer);
-      this.callWatchdogTimer = null;
+    if (this.callWatchdogTicker !== null) {
+      this.callWatchdogTicker.stop();
+      this.callWatchdogTicker = null;
     }
 
     this.stopSilentKeepalive();
@@ -504,13 +524,75 @@ export class AudioEngine {
     }
   }
 
+  private clearMicRecoveryScheduleTimer(): void {
+    if (this.micRecoveryScheduleTimer !== null) {
+      window.clearTimeout(this.micRecoveryScheduleTimer);
+      this.micRecoveryScheduleTimer = null;
+    }
+  }
+
+  /**
+   * Запланированное автовосстановление микрофона с задержкой >= 400 мс и экспоненциальным
+   * backoff (400 мс -> 1000 мс -> 2000 мс), чтобы не вызывать getUserMedia синхронно
+   * в том же тике при переключении аудиоустройств Windows / Steam Streaming.
+   */
   private requestMicRecovery(reason: string): void {
     if (!this.callWatchdogActive || !this.micRecoveryHandler) return;
-    const now = Date.now();
-    if (now - this.lastMicRecoveryAt < MIC_RECOVERY_COOLDOWN_MS) return;
-    this.lastMicRecoveryAt = now;
-    blackBox.logEvent("MIC_AUTO_RECOVERY", { reason }, false);
-    this.micRecoveryHandler(reason);
+    if (this.micRecoveryScheduleTimer !== null) {
+      this.pendingMicRecoveryReason = reason;
+      return;
+    }
+    if (this.micRecoveryAttempt >= MIC_RECOVERY_BACKOFF_DELAYS_MS.length) {
+      return;
+    }
+
+    const attemptIndex = this.micRecoveryAttempt;
+    const delayMs =
+      MIC_RECOVERY_BACKOFF_DELAYS_MS[attemptIndex] ??
+      MIC_RECOVERY_BACKOFF_DELAYS_MS[MIC_RECOVERY_BACKOFF_DELAYS_MS.length - 1];
+    this.micRecoveryAttempt = attemptIndex + 1;
+    this.pendingMicRecoveryReason = reason;
+
+    this.micRecoveryScheduleTimer = window.setTimeout(() => {
+      this.micRecoveryScheduleTimer = null;
+      const triggerReason = this.pendingMicRecoveryReason ?? reason;
+      this.pendingMicRecoveryReason = null;
+      if (!this.callWatchdogActive || !this.micRecoveryHandler) return;
+
+      const currentTrack = this.rawMicStream?.getAudioTracks()[0];
+      if (
+        currentTrack &&
+        currentTrack.readyState === "live" &&
+        !currentTrack.muted
+      ) {
+        this.micRecoveryAttempt = 0;
+        return;
+      }
+
+      this.lastMicRecoveryAt = Date.now();
+      blackBox.logEvent(
+        "MIC_AUTO_RECOVERY",
+        { reason: triggerReason, attempt: attemptIndex + 1, delayMs },
+        false
+      );
+      this.micRecoveryHandler(triggerReason);
+    }, delayMs);
+  }
+
+  /**
+   * Запланировать следующий шаг backoff (1000 мс -> 2000 мс) после неудачной попытки getUserMedia.
+   * Возвращает true, если повторная попытка поставлена в расписание, и false, если лимит исчерпан.
+   */
+  public scheduleMicRecoveryRetry(reason: string): boolean {
+    if (
+      !this.callWatchdogActive ||
+      !this.micRecoveryHandler ||
+      this.micRecoveryAttempt >= MIC_RECOVERY_BACKOFF_DELAYS_MS.length
+    ) {
+      return false;
+    }
+    this.requestMicRecovery(reason);
+    return this.micRecoveryScheduleTimer !== null;
   }
 
   private clearMicMuteRecoveryTimer(): void {
@@ -571,32 +653,91 @@ export class AudioEngine {
 
     this.stopMicrophone();
 
+    // Перед вызовом getUserMedia сверяем сохранённый inputDeviceId со свежим enumerateDevices():
+    // при отключении/переключении виртуальных устройств (например, Steam Streaming) откатываемся
+    // на системное устройство по умолчанию (deviceId: undefined) с сохранением noiseSuppression: false.
+    let resolvedInputDeviceId: string | undefined =
+      settings.inputDeviceId && settings.inputDeviceId !== "default"
+        ? settings.inputDeviceId
+        : undefined;
+
+    if (
+      resolvedInputDeviceId &&
+      typeof navigator !== "undefined" &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.enumerateDevices === "function"
+    ) {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const audioInputs = devices.filter((d) => d.kind === "audioinput");
+        const hasPopulatedIds = audioInputs.some((d) => d.deviceId.length > 0);
+        const devicePresent = audioInputs.some(
+          (d) => d.deviceId === resolvedInputDeviceId
+        );
+        if (hasPopulatedIds && !devicePresent) {
+          blackBox.logVoice(
+            "WARN",
+            `Saved inputDeviceId="${resolvedInputDeviceId}" is missing in enumerateDevices (${audioInputs.length} inputs) — falling back to default device (noiseSuppression=false)`
+          );
+          resolvedInputDeviceId = undefined;
+        }
+      } catch (enumErr) {
+        console.warn("[AudioEngine] enumerateDevices warning:", enumErr);
+      }
+    }
+
     // Всегда отключаем встроенный браузерный WebRTC NS — шумоподавление выполняет только RNNoise AI.
-    const audioConstraints: MediaTrackConstraints = {
+    const buildAudioConstraints = (
+      deviceId: string | undefined
+    ): MediaTrackConstraints => ({
       echoCancellation: settings.echoCancellation,
       noiseSuppression: false,
       autoGainControl: settings.autoGainControl,
       channelCount: 1,
       sampleRate: 48_000,
-      ...(settings.inputDeviceId && settings.inputDeviceId !== "default"
-        ? { deviceId: { ideal: settings.inputDeviceId } }
-        : {}),
-    };
+      deviceId: deviceId ? { ideal: deviceId } : undefined,
+    });
 
     let rawStream: MediaStream;
     try {
       rawStream = await navigator.mediaDevices.getUserMedia({
-        audio: audioConstraints,
+        audio: buildAudioConstraints(resolvedInputDeviceId),
         video: false,
       });
     } catch (err) {
-      blackBox.logError(
-        "MIC_CAPTURE_ERROR",
-        err instanceof Error ? err.message : String(err),
-        { deviceId: settings.inputDeviceId }
-      );
-      throw err;
+      if (resolvedInputDeviceId !== undefined) {
+        blackBox.logVoice(
+          "WARN",
+          `getUserMedia failed for inputDeviceId="${resolvedInputDeviceId}" (${err instanceof Error ? err.message : String(err)}) — retrying with system default device (noiseSuppression=false)`
+        );
+        try {
+          rawStream = await navigator.mediaDevices.getUserMedia({
+            audio: buildAudioConstraints(undefined),
+            video: false,
+          });
+          resolvedInputDeviceId = undefined;
+        } catch (fallbackErr) {
+          blackBox.logError(
+            "MIC_CAPTURE_ERROR",
+            fallbackErr instanceof Error
+              ? fallbackErr.message
+              : String(fallbackErr),
+            { deviceId: "default_fallback" }
+          );
+          throw fallbackErr;
+        }
+      } else {
+        blackBox.logError(
+          "MIC_CAPTURE_ERROR",
+          err instanceof Error ? err.message : String(err),
+          { deviceId: settings.inputDeviceId }
+        );
+        throw err;
+      }
     }
+
+    // Успешный захват микрофона сбрасывает счётчик backoff автовосстановления
+    this.micRecoveryAttempt = 0;
 
     const rawTrack = rawStream.getAudioTracks()[0];
     // Отдаём кадр главному потоку перед инициализацией WASAPI AudioContext и загрузкой WASM RNNoise (0 UI_LAG фризов)

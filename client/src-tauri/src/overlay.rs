@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+    },
     time::Duration,
 };
 use tauri::{
@@ -12,6 +15,20 @@ pub const OVERLAY_LABEL: &str = "game-overlay";
 
 static OVERLAY_KEEPALIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OVERLAY_KEEPALIVE_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
+static OVERLAY_INIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static OVERLAY_WINDOW_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn overlay_window_lock() -> &'static Mutex<()> {
+    OVERLAY_WINDOW_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct InitFlagResetGuard;
+
+impl Drop for InitFlagResetGuard {
+    fn drop(&mut self) {
+        OVERLAY_INIT_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
 
 fn default_scale_percent() -> u32 {
     100
@@ -259,17 +276,49 @@ fn apply_overlay_config(app: &AppHandle, overlay: &WebviewWindow, cfg: &OverlayW
     let _ = app.emit_to(OVERLAY_LABEL, "game-overlay-monitor-metrics", metrics);
 }
 
+fn is_already_exists_error(err: &tauri::Error) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("already exists") || lower.contains("webview with label")
+}
+
 /**
  * Ленивое создание прозрачного click-through окна game-overlay по требованию
  * (только во время активного звонка или 5-сек теста).
  * Копирует точные additionalBrowserArgs главного окна, чтобы WebView2 на Windows
  * разделял общую среду без ошибки ERROR_INVALID_STATE (0x8007139F).
+ * Вызывается строго под OVERLAY_WINDOW_LOCK для исключения гонки параллельных syncGameOverlayNow.
  */
-fn ensure_overlay_window(
+fn ensure_overlay_window_locked(
     app: &AppHandle,
     cfg: Option<&OverlayWindowConfig>,
 ) -> Result<WebviewWindow, String> {
     if let Some(existing) = app.get_webview_window(OVERLAY_LABEL) {
+        enforce_click_through_flags(&existing);
+        return Ok(existing);
+    }
+
+    if OVERLAY_INIT_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+        // Если инициализация уже идёт в другом потоке, ждём её завершения и переиспользуем окно
+        for _ in 0..10 {
+            if let Some(existing) = app.get_webview_window(OVERLAY_LABEL) {
+                enforce_click_through_flags(&existing);
+                return Ok(existing);
+            }
+            if !OVERLAY_INIT_IN_PROGRESS.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if let Some(existing) = app.get_webview_window(OVERLAY_LABEL) {
+            enforce_click_through_flags(&existing);
+            return Ok(existing);
+        }
+        OVERLAY_INIT_IN_PROGRESS.store(true, Ordering::Release);
+    }
+    let _init_guard = InitFlagResetGuard;
+
+    if let Some(existing) = app.get_webview_window(OVERLAY_LABEL) {
+        enforce_click_through_flags(&existing);
         return Ok(existing);
     }
 
@@ -306,15 +355,32 @@ fn ensure_overlay_window(
         builder = builder.additional_browser_args(args);
     }
 
-    let overlay = builder
-        .build()
-        .map_err(|e| format!("Failed to create game-overlay window: {e}"))?;
+    let overlay = match builder.build() {
+        Ok(win) => win,
+        Err(err) => {
+            if let Some(existing) = app.get_webview_window(OVERLAY_LABEL) {
+                enforce_click_through_flags(&existing);
+                return Ok(existing);
+            }
+            if is_already_exists_error(&err) {
+                std::thread::sleep(Duration::from_millis(25));
+                if let Some(existing) = app.get_webview_window(OVERLAY_LABEL) {
+                    enforce_click_through_flags(&existing);
+                    return Ok(existing);
+                }
+            }
+            return Err(format!("Failed to create game-overlay window: {err}"));
+        }
+    };
 
     enforce_click_through_flags(&overlay);
     Ok(overlay)
 }
 
 pub fn configure_overlay(app: &AppHandle, cfg: &OverlayWindowConfig) -> Result<(), String> {
+    let _guard = overlay_window_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
         apply_overlay_config(app, &overlay, cfg);
     }
@@ -326,8 +392,12 @@ pub fn set_overlay_visible(
     visible: bool,
     cfg: Option<OverlayWindowConfig>,
 ) -> Result<(), String> {
+    let _guard = overlay_window_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     if visible {
-        let overlay = ensure_overlay_window(app, cfg.as_ref())?;
+        let overlay = ensure_overlay_window_locked(app, cfg.as_ref())?;
         if let Some(ref config) = cfg {
             apply_overlay_config(app, &overlay, config);
         } else {
@@ -340,7 +410,12 @@ pub fn set_overlay_visible(
         start_overlay_topmost_keepalive(app);
     } else {
         stop_overlay_topmost_keepalive();
-        close_overlay_window(app);
+        if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
+            if let Err(err) = overlay.hide() {
+                log_overlay_warning(format!("Overlay hide warning: {err}"));
+            }
+            enforce_click_through_flags(&overlay);
+        }
     }
     Ok(())
 }
@@ -354,6 +429,9 @@ pub fn emit_overlay_state(app: &AppHandle, payload: serde_json::Value) {
 }
 
 pub fn close_overlay_window(app: &AppHandle) {
+    let _guard = overlay_window_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     stop_overlay_topmost_keepalive();
     if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
         if overlay.close().is_err() {

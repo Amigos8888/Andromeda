@@ -17,7 +17,8 @@ export type BlackBoxTag =
   | "FRIENDS"
   | "RUST-CAPTURE"
   | "RUST-AUDIO"
-  | "WEBRTC-NET";
+  | "WEBRTC-NET"
+  | "PERF";
 
 export type BlackBoxLevel = "INFO" | "WARN" | "ERROR";
 
@@ -213,6 +214,8 @@ function normalizeTag(raw: string): BlackBoxTag {
     case "WEBRTC-NET":
     case "WEBRTC_NET":
       return "WEBRTC-NET";
+    case "PERF":
+      return "PERF";
     default:
       return "APP";
   }
@@ -220,6 +223,9 @@ function normalizeTag(raw: string): BlackBoxTag {
 
 function inferTagFromCategory(category: string): BlackBoxTag {
   const u = category.toUpperCase();
+  if (u.includes("PERF") || u.includes("ECO_QOS") || u.includes("BOTTLENECK")) {
+    return "PERF";
+  }
   if (u.includes("UPDATER") || u.includes("UPDATE")) return "UPDATER";
   if (u.includes("LOOPBACK") || u.includes("WASAPI") || u.includes("RUST_AUDIO")) {
     return "RUST-AUDIO";
@@ -309,7 +315,7 @@ async function enumerateBrowserAudioDevices(): Promise<{
 
 class UniversalBlackBoxV2 {
   private started = false;
-  private appVersion = "2.5.0";
+  private appVersion = "2.5.1";
   private ringBuffer: RingEntry[] = [];
   private cleanupHooks: Array<() => void> = [];
   private startupSnapshotLogged = false;
@@ -657,6 +663,10 @@ class UniversalBlackBoxV2 {
 
   public logWebRtcNet(level: BlackBoxLevel, message: string): void {
     this.log("WEBRTC-NET", level, message);
+  }
+
+  public logPerf(level: BlackBoxLevel, message: string): void {
+    this.log("PERF", level, message);
   }
 
   public setAppStateProvider(

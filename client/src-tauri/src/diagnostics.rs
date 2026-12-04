@@ -146,6 +146,7 @@ fn normalize_tag(raw: &str) -> String {
         "RUST-CAPTURE" | "RUST_CAPTURE" => "RUST-CAPTURE".to_string(),
         "RUST-AUDIO" | "RUST_AUDIO" => "RUST-AUDIO".to_string(),
         "WEBRTC-NET" | "WEBRTC_NET" => "WEBRTC-NET".to_string(),
+        "PERF" => "PERF".to_string(),
         _ => "APP".to_string(),
     }
 }
@@ -373,13 +374,32 @@ fn push_ring_entry(tag: String, level: String, message: String, ts_ms: u64) -> O
     serde_json::to_string(&json).ok()
 }
 
-/// Записывает событие из любого Rust-модуля (`[APP]`, `[UPDATER]`, `[RUST-CAPTURE]`, `[RUST-AUDIO]`)
+/// Записывает событие из любого Rust-модуля (`[APP]`, `[UPDATER]`, `[RUST-CAPTURE]`, `[RUST-AUDIO]`, `[PERF]`)
 /// в единый 15-минутный кольцевой буфер с 5-секундной дедупликацией и в сессионный JSONL.
 pub fn log_rust_event(tag: &str, level: &str, message: &str) {
     let norm_tag = normalize_tag(tag);
     let norm_level = normalize_level(level);
     let ts_ms = unix_millis_now();
-    let Some(jsonl_line) = push_ring_entry(norm_tag, norm_level, message.to_string(), ts_ms) else {
+    let is_error = norm_level == "ERROR" && norm_tag != "PERF";
+    let is_idr_reset = norm_tag != "PERF" && message.contains("reset_request_idr");
+
+    let enriched_msg = if is_error {
+        if let Some(perf_snap) = crate::performance::get_latest_system_load_summary() {
+            format!("{message} | perf_snapshot={{{perf_snap}}}")
+        } else {
+            message.to_string()
+        }
+    } else {
+        message.to_string()
+    };
+
+    if is_error {
+        crate::performance::trigger_immediate_perf_snapshot("error_event");
+    } else if is_idr_reset {
+        crate::performance::trigger_immediate_perf_snapshot("reset_request_idr");
+    }
+
+    let Some(jsonl_line) = push_ring_entry(norm_tag, norm_level, enriched_msg, ts_ms) else {
         return;
     };
 
@@ -503,7 +523,26 @@ pub fn append_black_box_log(
     let norm_tag = normalize_tag(&tag);
     let norm_level = normalize_level(&level);
     let ts_ms = unix_millis_now();
-    let Some(jsonl_line) = push_ring_entry(norm_tag, norm_level, message, ts_ms) else {
+    let is_error = norm_level == "ERROR" && norm_tag != "PERF";
+    let is_idr_reset = norm_tag != "PERF" && message.contains("reset_request_idr");
+
+    let enriched_msg = if is_error {
+        if let Some(perf_snap) = crate::performance::get_latest_system_load_summary() {
+            format!("{message} | perf_snapshot={{{perf_snap}}}")
+        } else {
+            message
+        }
+    } else {
+        message
+    };
+
+    if is_error {
+        crate::performance::trigger_immediate_perf_snapshot("error_event");
+    } else if is_idr_reset {
+        crate::performance::trigger_immediate_perf_snapshot("reset_request_idr");
+    }
+
+    let Some(jsonl_line) = push_ring_entry(norm_tag, norm_level, enriched_msg, ts_ms) else {
         return Ok(());
     };
 
@@ -1578,7 +1617,7 @@ mod tests {
     #[test]
     fn hardware_snapshot_and_report_include_runtime_hags_monitors_and_gpu_drivers() {
         let hw = get_hardware_profile_light();
-        assert_eq!(hw.app_version, "2.5.0");
+        assert_eq!(hw.app_version, "2.5.1");
         assert!(hw.hags_status == "Enabled" || hw.hags_status == "Disabled");
         let report = get_black_box_report();
         assert!(report.contains("Runtime: WebView2="));

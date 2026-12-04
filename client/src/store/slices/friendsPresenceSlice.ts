@@ -24,6 +24,10 @@ import type {
   IncomingSelfContactsBackup,
   IncomingStatusBeacon,
 } from "../../types/signaling";
+import {
+  startBackgroundInterval,
+  type BackgroundTicker,
+} from "../../utils/backgroundTimer";
 import { soundFX } from "../../utils/sounds";
 import { meshManager } from "../../webrtc/meshManager";
 import { scheduleDmPrewarm } from "./chatHistorySlice";
@@ -52,7 +56,9 @@ const OPTIMISTIC_ONLINE_WINDOW_MS = 90_000;
 const PRESENCE_PONG_DEDUP_MS = 1_500;
 const PRESENCE_SWEEP_INTERVAL_MS = 5_000;
 const DEFAULT_RESUME_GRACE_MS = 15_000;
+const PRESENCE_MISMATCH_STARTUP_GRACE_MS = 5_000;
 
+let presenceSessionStartedAt = Date.now();
 let presenceResumeGraceUntil = 0;
 let ownRelaysDisconnectedSince: number | null = null;
 const notifiedFriendActionIds = new Set<string>();
@@ -89,7 +95,7 @@ const presenceLastSeenCache: Record<string, number> = (() => {
 let presenceCachePersistTimer: number | null = null;
 const friendLastHeartbeatAt = new Map<string, number>();
 const lastPresencePongSentAt = new Map<string, number>();
-let presenceSweepTimer: number | null = null;
+let presenceSweepTicker: BackgroundTicker | null = null;
 
 export function flushPresenceLastSeenCache(): void {
   if (presenceCachePersistTimer !== null) {
@@ -835,16 +841,16 @@ export function runPresenceStalenessSweep(get: StoreGet, set: StoreSet): void {
     // Собеседник в нашем текущем активном звонке всегда считается онлайн
     if (
       st.activeRoomId &&
-      st.participants.some((p) => sameId(p.userId, f.userId))
+      st.participants.some((p) => normKey(p.userId) === key)
     ) {
       friendLastHeartbeatAt.set(key, now);
       return f;
     }
 
     // Если открыт живой прямой P2P DataChannel с другом — друг точно в сети
-    if (meshManager.isDmConnected(f.userId)) {
+    if (meshManager.isDmConnected(key)) {
       friendLastHeartbeatAt.set(key, now);
-      updatePresenceLastSeenCache(f.userId, now);
+      updatePresenceLastSeenCache(key, now);
       return f;
     }
 
@@ -874,13 +880,20 @@ export function touchFriendHeartbeat(
   options?: { promoteIfOffline?: boolean; roomId?: string | null }
 ): void {
   const key = normKey(userId);
+  if (!key) return;
   const now = Date.now();
   friendLastHeartbeatAt.set(key, now);
-  updatePresenceLastSeenCache(userId, now);
+  updatePresenceLastSeenCache(key, now);
 
   const st = get();
-  const existing = st.friends.find((f) => sameId(f.userId, userId));
+  const existing = st.friends.find((f) => normKey(f.userId) === key);
   if (!existing) return;
+
+  const existingKey = normKey(existing.userId);
+  if (existingKey !== key) {
+    friendLastHeartbeatAt.set(existingKey, now);
+    updatePresenceLastSeenCache(existingKey, now);
+  }
 
   const shouldPromote =
     Boolean(options?.promoteIfOffline) && existing.status === "offline";
@@ -891,7 +904,10 @@ export function touchFriendHeartbeat(
     : existing.status;
 
   if (shouldPromote) {
+    const withinStartupGrace =
+      now - presenceSessionStartedAt < PRESENCE_MISMATCH_STARTUP_GRACE_MS;
     if (
+      !withinStartupGrace &&
       existing.known &&
       existing.lastSeenAt !== null &&
       now - existing.lastSeenAt < PRESENCE_STALE_MS * 2
@@ -899,7 +915,7 @@ export function touchFriendHeartbeat(
       blackBox.logPresenceMismatch("live_traffic_while_marked_offline", {
         friendId: key,
         silentMs: now - existing.lastSeenAt,
-        dmConnected: meshManager.isDmConnected(existing.userId),
+        dmConnected: meshManager.isDmConnected(key),
       });
     }
     scheduleDmPrewarm(existing.userId, existing.nickname, get);
@@ -915,7 +931,7 @@ export function touchFriendHeartbeat(
 
   set((prev) => ({
     friends: prev.friends.map((f) =>
-      sameId(f.userId, userId)
+      normKey(f.userId) === key
         ? {
             ...f,
             status: nextStatus,
@@ -1142,10 +1158,12 @@ export function handleSelfContactsRestore(
 }
 
 export function startPresenceSweepTimer(get: StoreGet, set: StoreSet): void {
-  if (presenceSweepTimer !== null) {
-    window.clearInterval(presenceSweepTimer);
+  presenceSessionStartedAt = Date.now();
+  if (presenceSweepTicker !== null) {
+    presenceSweepTicker.stop();
+    presenceSweepTicker = null;
   }
-  presenceSweepTimer = window.setInterval(() => {
+  presenceSweepTicker = startBackgroundInterval(() => {
     runPresenceStalenessSweep(get, set);
   }, PRESENCE_SWEEP_INTERVAL_MS);
 }
@@ -1155,6 +1173,11 @@ export function clearFriendHeartbeatsOnly(): void {
 }
 
 export function clearPresenceRuntimeOnLogout(): void {
+  presenceSessionStartedAt = Date.now();
+  if (presenceSweepTicker !== null) {
+    presenceSweepTicker.stop();
+    presenceSweepTicker = null;
+  }
   friendLastHeartbeatAt.clear();
   lastPresencePongSentAt.clear();
   notifiedFriendActionIds.clear();

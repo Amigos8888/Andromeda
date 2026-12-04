@@ -12,6 +12,8 @@ pub struct SystemAudioStartInfo {
     pub self_pid: u32,
     pub target_pid: Option<u32>,
     pub self_pid_excluded: bool,
+    pub excluded_webview2_pids: Vec<u32>,
+    pub echo_risk: String,
 }
 
 #[cfg(windows)]
@@ -32,12 +34,12 @@ mod win_wasapi {
     use windows::Win32::Media::Audio::{
         eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
         IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-        IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-        AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-        AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
-        AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
+        IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
+        AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
         PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
         WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
     };
@@ -348,26 +350,153 @@ mod win_wasapi {
         }
     }
 
+    struct ProcessLoopbackActivation {
+        client: IAudioClient,
+        mode_label: String,
+        bound_pid: Option<u32>,
+        excluded_root_pid: Option<u32>,
+        excluded_webview2_pids: Vec<u32>,
+        echo_risk: String,
+    }
+
+    /// Перечисляет PID процессов, имеющих открытую WASAPI render-сессию на устройстве вывода по умолчанию.
+    fn query_active_render_session_pids() -> Vec<u32> {
+        let mut pids = Vec::new();
+        unsafe {
+            let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return pids;
+            };
+            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+                return pids;
+            };
+            let Ok(session_mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                return pids;
+            };
+            let Ok(session_enum) = session_mgr.GetSessionEnumerator() else {
+                return pids;
+            };
+            let count = session_enum.GetCount().unwrap_or(0);
+            for idx in 0..count {
+                let Ok(ctrl) = session_enum.GetSession(idx) else {
+                    continue;
+                };
+                let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                if let Ok(pid) = ctrl2.GetProcessId() {
+                    if pid != 0 && !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
+                }
+            }
+        }
+        pids.sort_unstable();
+        pids
+    }
+
     /// Активирует WASAPI Process Loopback (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`):
-    /// - Если передан `target_pid` игры (!= PID Andromeda) — захватывает ТОЛЬКО дерево процессов игры.
-    /// - Иначе (захват монитора) — захватывает весь системный звук, ИСКЛЮЧАЯ дерево процессов Andromeda (эхо голоса собеседников невозможно).
+    /// - Если передан `target_pid` игры (!= PID Andromeda и не из пула WebView2) — захватывает ТОЛЬКО дерево процессов игры (`INCLUDE`).
+    /// - Иначе (захват монитора) — определяет все `msedgewebview2.exe` текущего экземпляра Andromeda
+    ///   (включая `AudioService` и активную аудиосессию WebRTC) и исключает пул WebView2 из захвата,
+    ///   устраняя эхо голосов собеседников в системном звуке стрима.
     fn activate_process_loopback_client(
         self_pid: u32,
         target_pid: Option<u32>,
-    ) -> Result<(IAudioClient, String, Option<u32>), String> {
-        let (process_id, loopback_mode, mode_label, bound_pid) = match target_pid {
-            Some(pid) if pid != 0 && pid != self_pid => (
+    ) -> Result<ProcessLoopbackActivation, String> {
+        let wv_tree = crate::performance::collect_andromeda_webview2_tree();
+
+        let (
+            process_id,
+            loopback_mode,
+            mode_label,
+            bound_pid,
+            excluded_root_pid,
+            excluded_webview2_pids,
+            echo_risk,
+        ) = match target_pid {
+            Some(pid) if pid != 0 && pid != self_pid && !wv_tree.all_pids.contains(&pid) => (
                 pid,
                 PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
                 "process_loopback_include".to_string(),
                 Some(pid),
-            ),
-            _ => (
-                self_pid,
-                PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-                "process_loopback_exclude_self".to_string(),
                 None,
+                wv_tree.all_pids,
+                "none".to_string(),
             ),
+            _ => {
+                let active_render_pids = query_active_render_session_pids();
+                let active_wv_audio_pids: Vec<u32> = active_render_pids
+                    .into_iter()
+                    .filter(|pid| wv_tree.all_pids.contains(pid))
+                    .collect();
+
+                let exclude_pid = if active_wv_audio_pids.len() == 1 {
+                    active_wv_audio_pids[0]
+                } else if active_wv_audio_pids.len() > 1 {
+                    wv_tree
+                        .browser_root_pids
+                        .iter()
+                        .copied()
+                        .find(|&root| {
+                            active_wv_audio_pids
+                                .iter()
+                                .all(|&apid| wv_tree.is_pid_in_subtree(apid, root))
+                        })
+                        .or_else(|| wv_tree.audio_service_pids.first().copied())
+                        .unwrap_or(active_wv_audio_pids[0])
+                } else if let Some(&audio_pid) = wv_tree.audio_service_pids.first() {
+                    audio_pid
+                } else if let Some(&browser_pid) = wv_tree.browser_root_pids.first() {
+                    browser_pid
+                } else if let Some(&any_wv_pid) = wv_tree.all_pids.first() {
+                    any_wv_pid
+                } else {
+                    self_pid
+                };
+
+                let covered_wv_pids = wv_tree.covered_pids_for_root(exclude_pid);
+                let is_audio_service = wv_tree.audio_service_pids.contains(&exclude_pid);
+                let is_browser_root = wv_tree.browser_root_pids.contains(&exclude_pid);
+
+                let risk = if exclude_pid == self_pid && covered_wv_pids.is_empty() {
+                    "high"
+                } else if !active_wv_audio_pids.is_empty() {
+                    if active_wv_audio_pids
+                        .iter()
+                        .all(|pid| covered_wv_pids.contains(pid))
+                    {
+                        "none"
+                    } else {
+                        "medium"
+                    }
+                } else if is_audio_service {
+                    "none"
+                } else if is_browser_root {
+                    "low"
+                } else {
+                    "medium"
+                };
+
+                let label = if exclude_pid != self_pid && is_audio_service {
+                    "process_loopback_exclude_webview2_audio"
+                } else if exclude_pid != self_pid {
+                    "process_loopback_exclude_webview2_tree"
+                } else {
+                    "process_loopback_exclude_self"
+                };
+
+                (
+                    exclude_pid,
+                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                    label.to_string(),
+                    None,
+                    Some(exclude_pid),
+                    covered_wv_pids,
+                    risk.to_string(),
+                )
+            }
         };
 
         let mut activation_params = AUDIOCLIENT_ACTIVATION_PARAMS {
@@ -420,7 +549,14 @@ mod win_wasapi {
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| "Таймаут активации WASAPI Process Loopback".to_string())??;
 
-        Ok((client, mode_label, bound_pid))
+        Ok(ProcessLoopbackActivation {
+            client,
+            mode_label,
+            bound_pid,
+            excluded_root_pid,
+            excluded_webview2_pids,
+            echo_risk,
+        })
     }
 
     fn activate_default_render_loopback_client() -> Result<(IAudioClient, *mut WAVEFORMATEX), String> {
@@ -510,12 +646,20 @@ mod win_wasapi {
 
         let self_pid = unsafe { GetCurrentProcessId() };
 
-        // 1. Основной путь: Windows 10/11 WASAPI Process Loopback с гарантированным исключением PID Andromeda
+        // 1. Основной путь: Windows 10/11 WASAPI Process Loopback с исключением пула WebView2 / включением игры
         let init_result: Result<
             (IAudioClient, u32, u16, SampleEncoding, SystemAudioStartInfo),
             String,
         > = match activate_process_loopback_client(self_pid, target_pid) {
-            Ok((client, mode_label, bound_pid)) => {
+            Ok(activation) => {
+                let ProcessLoopbackActivation {
+                    client,
+                    mode_label,
+                    bound_pid,
+                    excluded_root_pid,
+                    excluded_webview2_pids,
+                    echo_risk,
+                } = activation;
                 let desired_fmt = WAVEFORMATEX {
                     wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
                     nChannels: TARGET_CHANNELS,
@@ -549,13 +693,21 @@ mod win_wasapi {
                         self_pid,
                         target_pid: bound_pid,
                         self_pid_excluded: true,
+                        excluded_webview2_pids: excluded_webview2_pids.clone(),
+                        echo_risk: echo_risk.clone(),
                     };
+                    let log_level = if echo_risk == "high" { "WARN" } else { "INFO" };
                     crate::diagnostics::log_rust_event(
                         "RUST-AUDIO",
-                        "INFO",
+                        log_level,
                         &format!(
-                            "WASAPI Process Loopback active: mode={} target_pid={:?} self_pid={} self_pid_excluded=true (echo protection ON)",
-                            mode_label, bound_pid, self_pid
+                            "WASAPI Process Loopback active: mode={} target_pid={:?} exclude_pid={:?} self_pid={} self_pid_excluded=true excluded_webview2_pids={:?} echo_risk={} (echo protection ON)",
+                            mode_label,
+                            bound_pid,
+                            excluded_root_pid,
+                            self_pid,
+                            excluded_webview2_pids,
+                            echo_risk
                         ),
                     );
                     Ok((
@@ -738,12 +890,14 @@ mod win_wasapi {
             self_pid,
             target_pid,
             self_pid_excluded: false,
+            excluded_webview2_pids: Vec::new(),
+            echo_risk: "high".to_string(),
         };
         crate::diagnostics::log_rust_event(
             "RUST-AUDIO",
             "WARN",
             &format!(
-                "WASAPI shared fallback active ({src_rate}Hz {src_channels}ch) self_pid={self_pid} self_pid_excluded=false"
+                "WASAPI shared fallback active ({src_rate}Hz {src_channels}ch) self_pid={self_pid} self_pid_excluded=false excluded_webview2_pids=[] echo_risk=high"
             ),
         );
 

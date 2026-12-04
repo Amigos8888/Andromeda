@@ -48,7 +48,7 @@ import {
   type PeerCandidateType,
   type StatsSnapshot,
 } from "./screenCapture";
-import { tuneSdpForSparta } from "./sdpUtils";
+import { hasActiveMediaSection, tuneSdpForSparta } from "./sdpUtils";
 
 const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
   {
@@ -223,7 +223,7 @@ export class WebRtcMeshManager {
   private lockedScreenDimensions: { width: number; height: number } | null = null;
   private screenWatchdogTicker: BackgroundTicker | null = null;
   private micRecoveryInFlight = false;
-  private statsTimer: number | null = null;
+  private statsTicker: BackgroundTicker | null = null;
   private networkChangeSettleTimer: number | null = null;
   private relayRecoveryTimer: number | null = null;
   private pendingOnlineRecovery = false;
@@ -266,8 +266,8 @@ export class WebRtcMeshManager {
     if (isRelay) {
       return {
         minBitrate: Math.min(base.minBitrate, 2_000_000),
-        startBitrate: Math.min(base.startBitrate, 5_000_000),
-        maxBitrate: Math.min(base.maxBitrate, 8_000_000),
+        startBitrate: Math.min(base.startBitrate, 3_500_000),
+        maxBitrate: Math.min(base.maxBitrate, 4_500_000),
       };
     }
     return base;
@@ -675,11 +675,19 @@ export class WebRtcMeshManager {
         }
       }
     } catch (err) {
-      blackBox.logError(
-        "MIC_RECOVERY_FAILED",
-        err instanceof Error ? err.message : String(err),
-        { reason }
-      );
+      const retryScheduled = audioEngine.scheduleMicRecoveryRetry(reason);
+      if (retryScheduled) {
+        blackBox.logVoice(
+          "WARN",
+          `Mic recovery attempt failed (${reason}): ${err instanceof Error ? err.message : String(err)} — scheduled backoff retry`
+        );
+      } else {
+        blackBox.logError(
+          "MIC_RECOVERY_FAILED",
+          err instanceof Error ? err.message : String(err),
+          { reason }
+        );
+      }
     } finally {
       this.micRecoveryInFlight = false;
     }
@@ -719,9 +727,26 @@ export class WebRtcMeshManager {
 
     this.stopScreenShare();
 
-    const captureRes = await captureNativeScreenStream(config, (frame) => {
-      this.broadcastNativeVideoFrame(frame);
-    });
+    let initialIsRelay = false;
+    let initialViewerCount = 0;
+    for (const peer of this.callPeers.values()) {
+      if (peer.pc.signalingState === "closed") continue;
+      initialViewerCount += 1;
+      if (peer.usingRelayOnly || peer.lastKnownCandidateType === "relay") {
+        initialIsRelay = true;
+      }
+    }
+
+    const captureRes = await captureNativeScreenStream(
+      config,
+      (frame) => {
+        this.broadcastNativeVideoFrame(frame);
+      },
+      {
+        isRelay: initialIsRelay,
+        viewerCount: Math.max(1, initialViewerCount),
+      }
+    );
     const { stream } = captureRes;
     this.localScreenStream = stream;
     this.localScreenConfig = { ...config };
@@ -916,10 +941,12 @@ export class WebRtcMeshManager {
     let worstLoss = 0;
     let maxBuffered = 0;
     let anyRelay = false;
+    let viewerCount = 0;
     const now = Date.now();
 
     for (const peer of this.callPeers.values()) {
       if (peer.pc.signalingState === "closed") continue;
+      viewerCount += 1;
       try {
         const metrics = await collectPeerLinkMetrics(peer.pc, "abr_2s");
         if (metrics.candidateType !== "unknown") {
@@ -933,7 +960,11 @@ export class WebRtcMeshManager {
           peer.maxRemoteFractionLostInSlice,
           metrics.remoteFractionLostPct
         );
-        if (metrics.candidateType === "relay") {
+        if (
+          peer.usingRelayOnly ||
+          metrics.candidateType === "relay" ||
+          peer.lastKnownCandidateType === "relay"
+        ) {
           anyRelay = true;
         }
 
@@ -963,12 +994,13 @@ export class WebRtcMeshManager {
       }
     }
 
-    if (this.callPeers.size > 0) {
+    if (viewerCount > 0) {
       await sendNativeStreamNetworkFeedback({
         rttMs: worstRtt,
         packetLossPct: worstLoss,
         bufferedBytes: maxBuffered,
         isRelay: anyRelay,
+        viewerCount,
       });
     }
   }
@@ -1545,8 +1577,12 @@ export class WebRtcMeshManager {
 
   private enqueueSignaling(
     peer: ManagedPeer,
-    task: () => Promise<void>
+    task: () => Promise<void>,
+    options?: { blockIfUnstable?: boolean }
   ): Promise<void> {
+    if (options?.blockIfUnstable && peer.pc.signalingState !== "stable") {
+      return peer.signalingChain;
+    }
     const run = peer.signalingChain
       .catch((err) => {
         blackBox.logUiActionError("webrtc_signaling_chain", err, {
@@ -1555,10 +1591,73 @@ export class WebRtcMeshManager {
       })
       .then(async () => {
         if (peer.pc.signalingState === "closed") return;
+        if (options?.blockIfUnstable && peer.pc.signalingState !== "stable") {
+          return;
+        }
         await task();
       });
     peer.signalingChain = run;
     return run;
+  }
+
+  /**
+   * Гарантирует, что перед вызовом createOffer() / setLocalDescription() в RTCPeerConnection
+   * присутствует хотя бы одна активная m=-секция (DataChannel `sparta-dm-data` / `sparta-call-data`
+   * или audio-трансивер), чтобы при `bundlePolicy: "max-bundle"` никогда не возникала ошибка
+   * `OperationError: Failed to set local offer sdp: max-bundle configured but session description has no BUNDLE group`.
+   */
+  private ensurePeerHasMediaOrDataSection(peer: ManagedPeer): void {
+    if (peer.pc.signalingState === "closed") return;
+
+    if (peer.scope === "call") {
+      this.ensureLocalAudioTrackAttached(peer);
+      const hasActiveTransceiver = peer.pc
+        .getTransceivers()
+        .some((t) => t.direction !== "stopped" && t.currentDirection !== "stopped");
+      const hasActiveDc =
+        peer.dataChannel !== null && peer.dataChannel.readyState !== "closed";
+      if (!hasActiveTransceiver && !hasActiveDc) {
+        const prevSuppress = peer.suppressNegotiation;
+        peer.suppressNegotiation = true;
+        try {
+          const dc = peer.pc.createDataChannel("sparta-call-data", {
+            ordered: true,
+          });
+          this.bindDataChannel(peer, dc);
+          if (
+            !peer.nativeVideoChannel ||
+            peer.nativeVideoChannel.readyState === "closed"
+          ) {
+            const videoDc = peer.pc.createDataChannel("sparta-native-video", {
+              ordered: true,
+            });
+            this.bindNativeVideoChannel(peer, videoDc);
+          }
+        } finally {
+          peer.suppressNegotiation = prevSuppress;
+        }
+      }
+      return;
+    }
+
+    // DM scope: гарантируем живой DataChannel `sparta-dm-data` до createOffer()
+    const hasActiveDmDc =
+      peer.dataChannel !== null && peer.dataChannel.readyState !== "closed";
+    const hasActiveTransceiver = peer.pc
+      .getTransceivers()
+      .some((t) => t.direction !== "stopped" && t.currentDirection !== "stopped");
+    if (!hasActiveDmDc && !hasActiveTransceiver) {
+      const prevSuppress = peer.suppressNegotiation;
+      peer.suppressNegotiation = true;
+      try {
+        const dc = peer.pc.createDataChannel("sparta-dm-data", {
+          ordered: true,
+        });
+        this.bindDataChannel(peer, dc);
+      } finally {
+        peer.suppressNegotiation = prevSuppress;
+      }
+    }
   }
 
   /**
@@ -1707,6 +1806,14 @@ export class WebRtcMeshManager {
       this.dmPeers.set(key, managed);
     }
 
+    pc.ondatachannel = (event) => {
+      if (event.channel.label === "sparta-native-video") {
+        this.bindNativeVideoChannel(managed, event.channel);
+      } else {
+        this.bindDataChannel(managed, event.channel);
+      }
+    };
+
     if (!polite) {
       const dcLabel =
         scope === "call" ? "sparta-call-data" : "sparta-dm-data";
@@ -1718,14 +1825,6 @@ export class WebRtcMeshManager {
         });
         this.bindNativeVideoChannel(managed, videoDc);
       }
-    } else {
-      pc.ondatachannel = (event) => {
-        if (event.channel.label === "sparta-native-video") {
-          this.bindNativeVideoChannel(managed, event.channel);
-        } else {
-          this.bindDataChannel(managed, event.channel);
-        }
-      };
     }
 
     if (scope === "call") {
@@ -1892,9 +1991,12 @@ export class WebRtcMeshManager {
       appliedInPlace = false;
     }
 
-    if (appliedInPlace) {
+    if (appliedInPlace && peer.pc.signalingState === "stable") {
+      this.ensurePeerHasMediaOrDataSection(peer);
       peer.lastIceRestartAt = Date.now();
-      void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true));
+      void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true), {
+        blockIfUnstable: true,
+      });
       this.scheduleIceRestart(
         peer,
         TURN_FALLBACK_FOLLOWUP_DELAY_MS,
@@ -1913,6 +2015,10 @@ export class WebRtcMeshManager {
     reason: "timeout" | "ice_failed"
   ): void {
     if (peer.scope !== "dm" || peer.pc.signalingState === "closed") return;
+    // Блокируем повторный запуск DM TURN fallback при нестабильном signalingState
+    if (peer.pc.signalingState !== "stable" || peer.makingOffer) {
+      return;
+    }
     peer.dmRelayFallbackTried = true;
     this.clearDmConnectTimeout(peer);
 
@@ -1943,6 +2049,9 @@ export class WebRtcMeshManager {
       }
     }
 
+    // Гарантируем наличие DataChannel `sparta-dm-data` до createOffer(), даже если этот пир polite
+    this.ensurePeerHasMediaOrDataSection(peer);
+
     if (!peer.pc.remoteDescription) {
       nostrSignaling.sendDirect(peer.peerId, {
         type: "dm_peer_request",
@@ -1954,7 +2063,9 @@ export class WebRtcMeshManager {
         },
       });
     }
-    void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true));
+    void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true), {
+      blockIfUnstable: true,
+    });
     this.armDmConnectTimeout(peer);
   }
 
@@ -1987,7 +2098,49 @@ export class WebRtcMeshManager {
       }
 
       if (!peer.dmRelayFallbackTried) {
-        this.triggerDmTurnFallback(peer, "timeout");
+        if (peer.pc.signalingState === "stable" && !peer.makingOffer) {
+          this.triggerDmTurnFallback(peer, "timeout");
+        } else if (Date.now() - peer.lastOfferSentAt < 4_000) {
+          // Свежий SDP-обмен ещё идёт — даём ему завершиться без коллизии
+          this.armDmConnectTimeout(peer);
+        } else {
+          // Зависший DM-пир в нестабильном signalingState: чисто пересоздаём в TURN relay
+          // (новое соединение стартует в stable с гарантированным DataChannel `sparta-dm-data`)
+          const { peerId: targetId, peerName: targetName, backgroundPrewarm } = peer;
+          const mapKey = peerKey(targetId);
+          this.sessionTurnPreferred.add(mapKey);
+          blackBox.logEvent(
+            "WEBRTC_DM_TURN_FALLBACK",
+            {
+              peerId: targetId,
+              reason: "timeout_recreate_unstable",
+              signalingState: peer.pc.signalingState,
+              iceState: peer.pc.iceConnectionState,
+            },
+            false
+          );
+          this.teardownPeer(peer);
+          if (this.dmPeers.get(mapKey) === peer) {
+            this.dmPeers.delete(mapKey);
+          }
+          const fresh = this.createPeerConnection(
+            "dm",
+            targetId,
+            targetName,
+            undefined,
+            true,
+            true
+          );
+          fresh.backgroundPrewarm = backgroundPrewarm;
+          this.ensurePeerHasMediaOrDataSection(fresh);
+          if (fresh.polite) {
+            void this.enqueueSignaling(
+              fresh,
+              () => this.negotiateOffer(fresh, false),
+              { blockIfUnstable: true }
+            );
+          }
+        }
       } else if (!this.isDmConnected(peer.peerId)) {
         if (peer.backgroundPrewarm) {
           // Тихий сброс фонового прогрева — при открытии чата пользователь сразу получит свежую попытку
@@ -2151,6 +2304,16 @@ export class WebRtcMeshManager {
     dc.onclose = () => {
       if (peer.nativeVideoChannel === dc) {
         peer.nativeVideoChannel = null;
+        if (peer.remoteNativeDecoder) {
+          peer.remoteNativeDecoder.dispose();
+          peer.remoteNativeDecoder = null;
+          peer.remoteScreenStream = null;
+          peer.remoteScreenAudioStreamId = null;
+          peer.inboundStatsSnapshot = null;
+          audioEngine.detachRemoteStreamAudio(peer.peerId);
+          blackBox.clearActiveVideoTelemetry();
+          this.callbacks?.onRemoteScreenRemoved(peer.peerId);
+        }
         blackBox.logWebRtcNet(
           "WARN",
           `Native video DataChannel closed (${peer.peerId}): label=${dc.label} ice=${peer.pc.iceConnectionState}`
@@ -2277,8 +2440,9 @@ export class WebRtcMeshManager {
       peer.needsRenegotiation = false;
       peer.pendingIceRestart = false;
 
-      // Проверяем, что локальный аудиотрек привязан с направлением sendrecv до createOffer()
-      this.ensureLocalAudioTrackAttached(peer);
+      // Гарантируем хотя бы одну активную m=-секцию (audio transceiver или DataChannel)
+      // строго ДО createOffer() / setLocalDescription(), исключая ошибку max-bundle без BUNDLE-группы.
+      this.ensurePeerHasMediaOrDataSection(peer);
 
       if (iceRestart && typeof peer.pc.restartIce === "function") {
         try {
@@ -2294,6 +2458,13 @@ export class WebRtcMeshManager {
       const offer = await peer.pc.createOffer(
         iceRestart ? { iceRestart: true } : undefined
       );
+      if (!offer.sdp || !hasActiveMediaSection(offer.sdp)) {
+        blackBox.logWebRtcNet(
+          "WARN",
+          `Skipping empty local offer without m= section (${peer.peerId}, scope=${peer.scope})`
+        );
+        return;
+      }
       const targets = this.resolveEffectiveScreenTargets(
         peer.lastKnownCandidateType === "relay"
       );
@@ -2968,6 +3139,7 @@ export class WebRtcMeshManager {
     bypassCooldown = false
   ): void {
     if (peer.pc.signalingState === "closed") return;
+    if (peer.pc.signalingState !== "stable") return;
     if (peer.scope === "call" && !this.activeRoomId) return;
 
     // Разделение DM и Call:
@@ -3110,6 +3282,10 @@ export class WebRtcMeshManager {
         return;
       }
 
+      if (peer.pc.signalingState !== "stable" || peer.makingOffer) {
+        return;
+      }
+
       peer.iceRestartAttempts += 1;
       peer.lastIceRestartAt = Date.now();
       if (peer.iceRestartStartedAt === null) {
@@ -3138,7 +3314,9 @@ export class WebRtcMeshManager {
         });
       }
 
-      void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true));
+      void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true), {
+        blockIfUnstable: true,
+      });
 
       if (peer.iceRestartAttempts < MAX_ICE_RESTART_ATTEMPTS) {
         const nextDelay = computeIceRestartBackoffMs(peer.iceRestartAttempts);
@@ -3384,7 +3562,7 @@ export class WebRtcMeshManager {
 
   private startConnectionStatsMonitor(): void {
     this.stopConnectionStatsMonitor();
-    this.statsTimer = window.setInterval(() => {
+    this.statsTicker = startBackgroundInterval(() => {
       for (const peer of this.callPeers.values()) {
         if (
           peer.pc.iceConnectionState !== "connected" &&
@@ -3398,9 +3576,9 @@ export class WebRtcMeshManager {
   }
 
   private stopConnectionStatsMonitor(): void {
-    if (this.statsTimer !== null) {
-      window.clearInterval(this.statsTimer);
-      this.statsTimer = null;
+    if (this.statsTicker !== null) {
+      this.statsTicker.stop();
+      this.statsTicker = null;
     }
   }
 

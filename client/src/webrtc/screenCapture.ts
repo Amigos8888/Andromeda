@@ -398,7 +398,8 @@ export function resolveLockedTargetDimensions(
  */
 export async function captureNativeScreenStream(
   config: StreamQualityConfig,
-  onEncodedFrame: (frame: NativeEncodedFrame) => void
+  onEncodedFrame: (frame: NativeEncodedFrame) => void,
+  networkContext?: { isRelay?: boolean; viewerCount?: number }
 ): Promise<CapturedScreenResult> {
   const safeConfig = sanitizeStreamConfig(config);
   const targetDimensions = resolveLockedTargetDimensions(safeConfig.resolution);
@@ -409,7 +410,8 @@ export async function captureNativeScreenStream(
   const { previewStream, startInfo } = await startNativeStreamSession(
     safeConfig,
     targetDimensions,
-    onEncodedFrame
+    onEncodedFrame,
+    networkContext
   );
 
   let audioFallback = false;

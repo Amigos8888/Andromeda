@@ -459,6 +459,8 @@ export interface SystemAudioStartInfo {
   selfPid: number;
   targetPid: number | null;
   selfPidExcluded: boolean;
+  excludedWebview2Pids?: number[];
+  echoRisk?: string;
 }
 
 export async function startSystemAudioLoopback(
@@ -787,6 +789,9 @@ export interface NativeStreamConfigPayload {
   fps: number;
   bitrateKbps: number;
   encoderPreference: string;
+  isRelay?: boolean;
+  viewerCount?: number;
+  resolutionPreset?: string;
 }
 
 export interface NativeStreamStartInfo {
@@ -810,6 +815,7 @@ export interface NativeNetworkFeedback {
   packetLossPct: number;
   bufferedBytes: number;
   isRelay: boolean;
+  viewerCount: number;
 }
 
 export async function startNativeScreenStream(

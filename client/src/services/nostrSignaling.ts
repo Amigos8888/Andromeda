@@ -77,6 +77,8 @@ const RELAY_KEEPALIVE_INTERVAL_MS = 20_000;
 const RELAY_ZOMBIE_TIMEOUT_MS = 65_000;
 const RELAY_PING_PROBE_TIMEOUT_MS = 12_000;
 const RESUME_PROBE_COOLDOWN_MS = 4_000;
+const RELAY_STARTUP_STAGGER_MS = 100;
+const RELAY_RESUME_STAGGER_MS = 90;
 const HISTORY_INITIAL_LOOKBACK_SEC = 30 * 24 * 60 * 60;
 const ICE_BATCH_DELAY_MS = 140;
 const ICE_BATCH_MAX_SIZE = 12;
@@ -153,6 +155,40 @@ interface IceBatchBucket {
 
 function normalizeId(userId: string): string {
   return userId.trim().toLowerCase();
+}
+
+function normalizeRelayUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    if (protocol !== "wss:" && protocol !== "ws:") {
+      return null;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (!hostname) return null;
+    const isDefaultPort =
+      (protocol === "wss:" && (parsed.port === "" || parsed.port === "443")) ||
+      (protocol === "ws:" && (parsed.port === "" || parsed.port === "80"));
+    const portPart = isDefaultPort ? "" : `:${parsed.port}`;
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return `${protocol}//${hostname}${portPart}${pathname}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+function deduplicateRelayUrls(relays: string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const raw of relays) {
+    const normalized = normalizeRelayUrl(raw);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    unique.push(normalized);
+  }
+  return unique;
 }
 
 function sha256Bytes(text: string): Uint8Array {
@@ -420,15 +456,15 @@ export class NostrSignalingTransport {
     this.lastSignedDirectoryEvent = null;
     this.running = true;
 
-    const cleanRelays = relays
-      .map((u) => u.trim())
-      .filter((u) => u.startsWith("wss://") || u.startsWith("ws://"));
+    const dedupedRelays = deduplicateRelayUrls(relays);
     this.relayUrls =
-      cleanRelays.length > 0 ? Array.from(new Set(cleanRelays)) : [...DEFAULT_NOSTR_RELAYS];
+      dedupedRelays.length > 0
+        ? dedupedRelays
+        : deduplicateRelayUrls([...DEFAULT_NOSTR_RELAYS]);
 
     this.syncFriends(initialFriends, false);
 
-    for (const url of this.relayUrls) {
+    this.relayUrls.forEach((url, index) => {
       const managed: ManagedRelaySocket = {
         url,
         ws: null,
@@ -442,8 +478,19 @@ export class NostrSignalingTransport {
         pendingPingSince: 0,
       };
       this.relays.set(url, managed);
-      this.connectRelay(managed);
-    }
+
+      // Ступенчатое открытие WebSocket-сокетов (шаг 100 мс) снимает пик UI_LAG на старте
+      if (index === 0) {
+        this.connectRelay(managed);
+      } else {
+        const delayMs = index * RELAY_STARTUP_STAGGER_MS;
+        managed.reconnectTimer = window.setTimeout(() => {
+          managed.reconnectTimer = null;
+          if (!this.running || this.relays.get(url) !== managed) return;
+          this.connectRelay(managed);
+        }, delayMs);
+      }
+    });
 
     this.bindResumeListeners();
     this.startKeepAliveLoop();
@@ -574,9 +621,14 @@ export class NostrSignalingTransport {
   public reconnectDisconnectedRelaysImmediately(): void {
     if (!this.running || this.isBrowserOffline()) return;
     let reconnectedAny = false;
+    let reconnectStaggerIndex = 0;
     let openRelaysCount = 0;
     for (const managed of this.relays.values()) {
       const ws = managed.ws;
+      // Релей уже ждёт ступенчатого стартового открытия — не дублируем сокет
+      if (managed.status === "connecting" && !ws && managed.reconnectTimer !== null) {
+        continue;
+      }
       const isBroken =
         managed.status === "disconnected" ||
         !ws ||
@@ -584,7 +636,21 @@ export class NostrSignalingTransport {
         ws.readyState === WebSocket.CLOSING;
       if (isBroken) {
         reconnectedAny = true;
-        this.forceReconnectRelay(managed);
+        const delayMs = reconnectStaggerIndex * RELAY_RESUME_STAGGER_MS;
+        reconnectStaggerIndex += 1;
+        if (delayMs === 0) {
+          this.forceReconnectRelay(managed);
+        } else {
+          if (managed.reconnectTimer !== null) {
+            window.clearTimeout(managed.reconnectTimer);
+          }
+          managed.reconnectTimer = window.setTimeout(() => {
+            managed.reconnectTimer = null;
+            if (!this.running || this.isBrowserOffline()) return;
+            if (this.relays.get(managed.url) !== managed) return;
+            this.forceReconnectRelay(managed);
+          }, delayMs);
+        }
       } else if (ws.readyState === WebSocket.OPEN) {
         openRelaysCount += 1;
         // Быстрая проверка «живости» и принудительное восстановление подписок после сна/сети
@@ -1508,6 +1574,13 @@ export class NostrSignalingTransport {
 
   private connectRelay(managed: ManagedRelaySocket): void {
     if (!this.running) return;
+    if (
+      managed.ws &&
+      (managed.ws.readyState === WebSocket.CONNECTING ||
+        managed.ws.readyState === WebSocket.OPEN)
+    ) {
+      return;
+    }
     if (this.isBrowserOffline()) {
       managed.status = "disconnected";
       this.emitHealth();

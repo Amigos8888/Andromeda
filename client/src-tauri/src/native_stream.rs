@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
 
+fn default_viewer_count() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeStreamConfig {
@@ -15,6 +19,12 @@ pub struct NativeStreamConfig {
     pub bitrate_kbps: u32,
     /// `"auto"` | `"nvenc"` | `"amf"` | `"qsv"` | `"software"`
     pub encoder_preference: String,
+    #[serde(default)]
+    pub is_relay: bool,
+    #[serde(default = "default_viewer_count")]
+    pub viewer_count: u32,
+    #[serde(default)]
+    pub resolution_preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,6 +54,8 @@ pub struct NetworkFeedbackPayload {
     pub packet_loss_pct: f64,
     pub buffered_bytes: u64,
     pub is_relay: bool,
+    #[serde(default = "default_viewer_count")]
+    pub viewer_count: u32,
 }
 
 #[cfg(windows)]
@@ -137,7 +149,7 @@ mod win_stream {
     const PACKET_HEADER_LEN: usize = 32;
     const MIN_BITRATE_KBPS: u32 = 2_000;
     const MAX_P2P_BITRATE_KBPS: u32 = 20_000;
-    const MAX_RELAY_BITRATE_KBPS: u32 = 8_000;
+    const MAX_RELAY_BITRATE_KBPS: u32 = 4_500;
     const NVENC_QUALITY_LEVEL: u32 = 90;
     const WGC_MONITOR_POOL_BUFFERS: i32 = 3;
     const WGC_WINDOW_POOL_BUFFERS: i32 = 2;
@@ -149,8 +161,13 @@ mod win_stream {
     const ABR_RTT_EMA_ALPHA: f64 = 0.30;
     const ABR_RTT_CONGESTED_MS: f64 = 180.0;
     const ABR_RTT_HEALTHY_MS: f64 = 85.0;
-    const ABR_BUFFERED_CONGESTED_BYTES: u64 = 1_800_000;
-    const ABR_BUFFERED_HEALTHY_BYTES: u64 = 384_000;
+    const ABR_BUFFERED_CONGESTED_BYTES: u64 = 450_000;
+    const ABR_BUFFERED_HEALTHY_BYTES: u64 = 180_000;
+    const ABR_RAISE_INTERVAL_MS: u32 = 3_000;
+    const ABR_POST_BACKPRESSURE_RAISE_INTERVAL_MS: u32 = 6_000;
+    const MAX_AUTO_CAPPED_WIDTH: u32 = 1920;
+    const MAX_AUTO_CAPPED_HEIGHT: u32 = 1080;
+    const FRAME_PIPELINE_OVERLOAD_US: u64 = 20_000;
     const HIGH_PRECISION_SPIN_THRESHOLD: Duration = Duration::from_micros(1_500);
     const KEYFRAME_LOG_THROTTLE_MS: u32 = 5_000;
     const NEVER_LOGGED_MS: u32 = u32::MAX;
@@ -158,14 +175,49 @@ mod win_stream {
     struct SharedControl {
         stop_flag: AtomicBool,
         force_keyframe: AtomicBool,
+        is_relay: AtomicBool,
+        viewer_count: AtomicU32,
         user_max_bitrate_kbps: AtomicU32,
         target_bitrate_kbps: AtomicU32,
         target_fps: AtomicU32,
         last_abr_adjust_ms: AtomicU32,
+        last_backpressure_ms: AtomicU32,
         last_logged_abr_bitrate_kbps: AtomicU32,
         last_kf_log_ms: AtomicU32,
         suppressed_kf_requests: AtomicU32,
         started_at: Instant,
+    }
+
+    fn compute_bitrate_ceiling_kbps(user_max_kbps: u32, is_relay: bool, viewer_count: u32) -> u32 {
+        let base = if is_relay {
+            user_max_kbps.min(MAX_RELAY_BITRATE_KBPS)
+        } else {
+            user_max_kbps.min(MAX_P2P_BITRATE_KBPS)
+        };
+        let peers = viewer_count.max(1);
+        let budgeted = if peers >= 2 { base / peers } else { base };
+        budgeted.max(MIN_BITRATE_KBPS)
+    }
+
+    fn cap_resolution_to_1080p(width: u32, height: u32) -> (u32, u32) {
+        if width <= MAX_AUTO_CAPPED_WIDTH && height <= MAX_AUTO_CAPPED_HEIGHT {
+            return ((width & !1).max(640), (height & !1).max(360));
+        }
+        let scale_w = (MAX_AUTO_CAPPED_WIDTH as f64) / (width.max(1) as f64);
+        let scale_h = (MAX_AUTO_CAPPED_HEIGHT as f64) / (height.max(1) as f64);
+        let scale = scale_w.min(scale_h).min(1.0);
+        let out_w = ((((width as f64) * scale).round() as u32) & !1)
+            .clamp(640, MAX_AUTO_CAPPED_WIDTH);
+        let out_h = ((((height as f64) * scale).round() as u32) & !1)
+            .clamp(360, MAX_AUTO_CAPPED_HEIGHT);
+        (out_w, out_h)
+    }
+
+    fn is_explicit_high_res_preset(preset: Option<&str>) -> bool {
+        matches!(
+            preset.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("1440p" | "2k" | "2160p" | "4k")
+        )
     }
 
     struct ActiveStreamSession {
@@ -1961,24 +2013,30 @@ mod win_stream {
         session.abr_ema_rtt_ms = Some(ema_rtt_ms);
 
         let ctrl = &session.control;
-        let now_ms = ctrl.started_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        let now_ms = ctrl.started_at.elapsed().as_millis().min((u32::MAX - 1) as u128) as u32;
         let last_ms = ctrl.last_abr_adjust_ms.load(Ordering::Acquire);
+        let viewer_count = fb.viewer_count.max(1);
+        ctrl.is_relay.store(fb.is_relay, Ordering::Release);
+        ctrl.viewer_count.store(viewer_count, Ordering::Release);
+
         let user_max = ctrl.user_max_bitrate_kbps.load(Ordering::Acquire);
-        let ceiling = if fb.is_relay {
-            user_max.min(MAX_RELAY_BITRATE_KBPS)
-        } else {
-            user_max.min(MAX_P2P_BITRATE_KBPS)
-        }
-        .max(MIN_BITRATE_KBPS);
+        let ceiling = compute_bitrate_ceiling_kbps(user_max, fb.is_relay, viewer_count);
 
         let current = ctrl.target_bitrate_kbps.load(Ordering::Acquire);
         let rtt_congested = has_prior_rtt && ema_rtt_ms >= ABR_RTT_CONGESTED_MS;
         let congested = fb.packet_loss_pct >= 2.5
             || fb.buffered_bytes > ABR_BUFFERED_CONGESTED_BYTES
             || rtt_congested;
+        if congested {
+            ctrl.last_backpressure_ms.store(now_ms, Ordering::Release);
+        }
+
         let healthy = fb.packet_loss_pct < 0.5
             && fb.buffered_bytes < ABR_BUFFERED_HEALTHY_BYTES
             && ema_rtt_ms < ABR_RTT_HEALTHY_MS;
+        let last_bp_ms = ctrl.last_backpressure_ms.load(Ordering::Acquire);
+        let post_backpressure_ready = last_bp_ms == NEVER_LOGGED_MS
+            || now_ms.saturating_sub(last_bp_ms) >= ABR_POST_BACKPRESSURE_RAISE_INTERVAL_MS;
 
         let next = if congested && now_ms.saturating_sub(last_ms) >= 1_500 {
             let reduced = ((current as f64) * 0.82).round() as u32;
@@ -1987,7 +2045,11 @@ mod win_stream {
         } else if current > ceiling {
             ctrl.last_abr_adjust_ms.store(now_ms, Ordering::Release);
             ceiling
-        } else if healthy && current < ceiling && now_ms.saturating_sub(last_ms) >= 3_000 {
+        } else if healthy
+            && current < ceiling
+            && now_ms.saturating_sub(last_ms) >= ABR_RAISE_INTERVAL_MS
+            && post_backpressure_ready
+        {
             let raised = ((current as f64) * 1.08).round() as u32;
             ctrl.last_abr_adjust_ms.store(now_ms, Ordering::Release);
             raised.clamp(MIN_BITRATE_KBPS, ceiling)
@@ -2007,7 +2069,9 @@ mod win_stream {
             let hit_lower = next == MIN_BITRATE_KBPS && current > MIN_BITRATE_KBPS;
             let hit_upper = next == ceiling && current < ceiling;
 
-            if step_ratio > 0.15 || cumul_ratio > 0.15 || hit_lower || hit_upper {
+            if next != prev_logged
+                && (step_ratio > 0.15 || cumul_ratio > 0.15 || hit_lower || hit_upper)
+            {
                 ctrl.last_logged_abr_bitrate_kbps
                     .store(next, Ordering::Release);
                 let level = if next < ABR_LOW_BITRATE_WARN_KBPS {
@@ -2019,13 +2083,15 @@ mod win_stream {
                     "RUST-CAPTURE",
                     level,
                     &format!(
-                        "ABR bitrate adjusted: {}kbps -> {}kbps (rtt={:.0}ms ema_rtt={:.0}ms loss={:.1}% buffered={}B)",
+                        "ABR bitrate adjusted: {}kbps -> {}kbps (rtt={:.0}ms ema_rtt={:.0}ms loss={:.1}% buffered={}B relay={} viewers={})",
                         prev_logged,
                         next,
                         raw_rtt_ms,
                         ema_rtt_ms,
                         fb.packet_loss_pct.max(0.0),
-                        fb.buffered_bytes
+                        fb.buffered_bytes,
+                        fb.is_relay,
+                        viewer_count
                     ),
                 );
             }
@@ -2042,6 +2108,9 @@ mod win_stream {
         };
         if let Some(br) = bitrate_kbps {
             let clamped = br.clamp(MIN_BITRATE_KBPS, MAX_P2P_BITRATE_KBPS);
+            let is_relay = session.control.is_relay.load(Ordering::Acquire);
+            let viewer_count = session.control.viewer_count.load(Ordering::Acquire);
+            let effective = compute_bitrate_ceiling_kbps(clamped, is_relay, viewer_count);
             session
                 .control
                 .user_max_bitrate_kbps
@@ -2049,11 +2118,11 @@ mod win_stream {
             session
                 .control
                 .target_bitrate_kbps
-                .store(clamped, Ordering::Release);
+                .store(effective, Ordering::Release);
             session
                 .control
                 .last_logged_abr_bitrate_kbps
-                .store(clamped, Ordering::Release);
+                .store(effective, Ordering::Release);
         }
         if let Some(next_fps) = fps {
             let clamped = next_fps.clamp(15, 60);
@@ -2081,23 +2150,29 @@ mod win_stream {
         let clamped_br = config
             .bitrate_kbps
             .clamp(MIN_BITRATE_KBPS, MAX_P2P_BITRATE_KBPS);
+        let viewer_count = config.viewer_count.max(1);
+        let initial_br = compute_bitrate_ceiling_kbps(clamped_br, config.is_relay, viewer_count);
 
         let sanitized = NativeStreamConfig {
             width: clamped_w,
             height: clamped_h,
             fps: clamped_fps,
-            bitrate_kbps: clamped_br,
+            bitrate_kbps: initial_br,
+            viewer_count,
             ..config
         };
 
         let control = Arc::new(SharedControl {
             stop_flag: AtomicBool::new(false),
             force_keyframe: AtomicBool::new(true),
+            is_relay: AtomicBool::new(sanitized.is_relay),
+            viewer_count: AtomicU32::new(viewer_count),
             user_max_bitrate_kbps: AtomicU32::new(clamped_br),
-            target_bitrate_kbps: AtomicU32::new(clamped_br),
+            target_bitrate_kbps: AtomicU32::new(initial_br),
             target_fps: AtomicU32::new(clamped_fps),
             last_abr_adjust_ms: AtomicU32::new(0),
-            last_logged_abr_bitrate_kbps: AtomicU32::new(clamped_br),
+            last_backpressure_ms: AtomicU32::new(NEVER_LOGGED_MS),
+            last_logged_abr_bitrate_kbps: AtomicU32::new(initial_br),
             last_kf_log_ms: AtomicU32::new(NEVER_LOGGED_MS),
             suppressed_kf_requests: AtomicU32::new(0),
             started_at: Instant::now(),
@@ -2208,10 +2283,44 @@ mod win_stream {
             }
         };
 
-        // 3. Инициализируем H.264 энкодер (NVENC / AMF / QSV -> автофолбэк на Software)
+        // 3. Определяем целевое разрешение кодирования и инициализируем H.264 энкодер (NVENC / AMF / QSV -> Software).
+        // При AMD AMF или источнике выше 1920x1080 автоматически ограничиваем выход до 1920x1080,
+        // если пользователь явно не форсировал 2K при P2P без высокой системной нагрузки.
+        let predicted_amf = config.encoder_preference.eq_ignore_ascii_case("amf")
+            || (config.encoder_preference.eq_ignore_ascii_case("auto") && gpu_vendor_id == 0x1002);
+        let explicit_2k_p2p_unloaded =
+            is_explicit_high_res_preset(config.resolution_preset.as_deref())
+                && !config.is_relay
+                && config.viewer_count <= 1
+                && !crate::performance::is_system_under_high_load();
+        let (mut encode_w, mut encode_h) = if (config.width > MAX_AUTO_CAPPED_WIDTH
+            || config.height > MAX_AUTO_CAPPED_HEIGHT)
+            && (predicted_amf || !explicit_2k_p2p_unloaded)
+        {
+            let capped = cap_resolution_to_1080p(config.width, config.height);
+            crate::diagnostics::log_rust_event(
+                "RUST-CAPTURE",
+                "INFO",
+                &format!(
+                    "Auto-capped stream resolution {}x{} -> {}x{} (amf_hint={} preset={} relay={} viewers={})",
+                    config.width,
+                    config.height,
+                    capped.0,
+                    capped.1,
+                    predicted_amf,
+                    config.resolution_preset.as_deref().unwrap_or("unspecified"),
+                    config.is_relay,
+                    config.viewer_count
+                ),
+            );
+            capped
+        } else {
+            (config.width, config.height)
+        };
+
         let mut encoder = match H264Encoder::create(
-            config.width,
-            config.height,
+            encode_w,
+            encode_h,
             config.fps,
             config.bitrate_kbps,
             &config.encoder_preference,
@@ -2225,6 +2334,45 @@ mod win_stream {
             }
         };
 
+        // Если реально активировался AMD AMF при разрешении выше 1080p — пересоздаём энкодер в 1080p
+        if encoder.kind == EncoderKind::Amf
+            && (encode_w > MAX_AUTO_CAPPED_WIDTH || encode_h > MAX_AUTO_CAPPED_HEIGHT)
+        {
+            let (capped_w, capped_h) = cap_resolution_to_1080p(encode_w, encode_h);
+            match H264Encoder::create(
+                capped_w,
+                capped_h,
+                config.fps,
+                config.bitrate_kbps,
+                &config.encoder_preference,
+                gpu_vendor_id,
+            ) {
+                Ok(capped_enc) => {
+                    crate::diagnostics::log_rust_event(
+                        "RUST-CAPTURE",
+                        "INFO",
+                        &format!(
+                            "Auto-capped AMD AMF output resolution {}x{} -> {}x{}",
+                            encode_w, encode_h, capped_w, capped_h
+                        ),
+                    );
+                    encode_w = capped_w;
+                    encode_h = capped_h;
+                    encoder = capped_enc;
+                }
+                Err(err) => {
+                    crate::diagnostics::log_rust_event(
+                        "RUST-CAPTURE",
+                        "WARN",
+                        &format!(
+                            "Failed to recreate AMD AMF encoder at {}x{} ({err}); continuing at {}x{}",
+                            capped_w, capped_h, encode_w, encode_h
+                        ),
+                    );
+                }
+            }
+        }
+
         let mut method = capture
             .as_ref()
             .map(CaptureSource::method)
@@ -2233,8 +2381,8 @@ mod win_stream {
             capture_method: method.as_str().to_string(),
             encoder_name: encoder.kind.as_str().to_string(),
             encoder_friendly_name: encoder.friendly_name.clone(),
-            width: config.width,
-            height: config.height,
+            width: encode_w,
+            height: encode_h,
             fps: config.fps,
             bitrate_kbps: config.bitrate_kbps,
         };
@@ -2243,14 +2391,16 @@ mod win_stream {
             "RUST-CAPTURE",
             "INFO",
             &format!(
-                "Native Rust stream started: method={} encoder={} ('{}') {}x{} @ {}fps target={}kbps",
+                "Native Rust stream started: method={} encoder={} ('{}') {}x{} @ {}fps target={}kbps relay={} viewers={}",
                 start_info.capture_method,
                 start_info.encoder_name,
                 start_info.encoder_friendly_name,
                 start_info.width,
                 start_info.height,
                 start_info.fps,
-                start_info.bitrate_kbps
+                start_info.bitrate_kbps,
+                config.is_relay,
+                config.viewer_count
             ),
         );
 
@@ -2261,9 +2411,11 @@ mod win_stream {
         let mut gpu_vp: Option<GpuNv12Converter> = None;
         let mut gpu_vp_disabled = false;
         let mut nv12_buf: Vec<u8> =
-            Vec::with_capacity((config.width * config.height * 3 / 2) as usize);
+            Vec::with_capacity((encode_w * encode_h * 3 / 2) as usize);
         let mut frame_id = 0u32;
         let mut dropped_frames = 0u32;
+        let mut overload_skips = 0u32;
+        let mut skip_next_capture = false;
         let mut window_frames = 0u32;
         let mut convert_time_us_sum = 0u64;
         let mut convert_time_us_max = 0u64;
@@ -2332,211 +2484,222 @@ mod win_stream {
                 }
             }
 
-            let outcome = match capture.as_mut() {
-                Some(src) => src.acquire_texture(),
-                None => break,
-            };
-
             let mut should_encode_nv12 = false;
             let mut wgc_fallback_reason: Option<String> = None;
+            let mut frame_convert_us: u64 = 0;
 
-            match outcome {
-                AcquireOutcome::Frame(gpu_tex, needs_dxgi_release) => {
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    unsafe { gpu_tex.GetDesc(&mut desc) };
+            if skip_next_capture {
+                // Предыдущий кадр превысил бюджет convert_ms + encode_ms > 20 ms:
+                // пропускаем один слот захвата/обработки, чтобы не накапливать очередь в D3D11 VideoProcessor.
+                skip_next_capture = false;
+                overload_skips = overload_skips.saturating_add(1);
+            } else {
+                let outcome = match capture.as_mut() {
+                    Some(src) => src.acquire_texture(),
+                    None => break,
+                };
 
-                    let mut converted_via_gpu = false;
-                    if !gpu_vp_disabled && desc.SampleDesc.Count <= 1 {
-                        let need_new_vp = match gpu_vp {
-                            Some(ref vp) => {
-                                !vp.matches(desc.Width, desc.Height, config.width, config.height)
-                            }
-                            None => true,
-                        };
-                        if need_new_vp {
-                            match GpuNv12Converter::new(
-                                &d3d_device,
-                                &d3d_ctx,
-                                (desc.Width, desc.Height),
-                                (config.width, config.height),
-                                active_fps,
-                            ) {
-                                Ok(vp) => {
-                                    crate::diagnostics::log_rust_event(
-                                        "RUST-CAPTURE",
-                                        "INFO",
-                                        &format!(
-                                            "D3D11 VideoProcessor BGRA->NV12 active: {}x{} -> {}x{} BT.709 FullRange(0-255)",
-                                            desc.Width, desc.Height, config.width, config.height
-                                        ),
-                                    );
-                                    gpu_vp = Some(vp);
+                match outcome {
+                    AcquireOutcome::Frame(gpu_tex, needs_dxgi_release) => {
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        unsafe { gpu_tex.GetDesc(&mut desc) };
+
+                        let mut converted_via_gpu = false;
+                        if !gpu_vp_disabled && desc.SampleDesc.Count <= 1 {
+                            let need_new_vp = match gpu_vp {
+                                Some(ref vp) => {
+                                    !vp.matches(desc.Width, desc.Height, encode_w, encode_h)
                                 }
-                                Err(vp_err) => {
-                                    gpu_vp = None;
-                                    gpu_vp_disabled = true;
-                                    crate::diagnostics::log_rust_event(
-                                        "RUST-CAPTURE",
-                                        "WARN",
-                                        &format!(
-                                            "D3D11 VideoProcessor unavailable ({vp_err}); using CPU BT.709 FullRange converter"
-                                        ),
-                                    );
+                                None => true,
+                            };
+                            if need_new_vp {
+                                match GpuNv12Converter::new(
+                                    &d3d_device,
+                                    &d3d_ctx,
+                                    (desc.Width, desc.Height),
+                                    (encode_w, encode_h),
+                                    active_fps,
+                                ) {
+                                    Ok(vp) => {
+                                        crate::diagnostics::log_rust_event(
+                                            "RUST-CAPTURE",
+                                            "INFO",
+                                            &format!(
+                                                "D3D11 VideoProcessor BGRA->NV12 active: {}x{} -> {}x{} BT.709 FullRange(0-255)",
+                                                desc.Width, desc.Height, encode_w, encode_h
+                                            ),
+                                        );
+                                        gpu_vp = Some(vp);
+                                    }
+                                    Err(vp_err) => {
+                                        gpu_vp = None;
+                                        gpu_vp_disabled = true;
+                                        crate::diagnostics::log_rust_event(
+                                            "RUST-CAPTURE",
+                                            "WARN",
+                                            &format!(
+                                                "D3D11 VideoProcessor unavailable ({vp_err}); using CPU BT.709 FullRange converter"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+
+                            if let Some(ref vp) = gpu_vp {
+                                let conv_started = Instant::now();
+                                vp.copy_source_texture(&d3d_ctx, &gpu_tex);
+                                if let Some(src) = capture.as_mut() {
+                                    src.release_if_dxgi(needs_dxgi_release);
+                                }
+                                match vp.process_to_nv12(&d3d_ctx, &mut nv12_buf) {
+                                    Ok(()) => {
+                                        let conv_us = conv_started
+                                            .elapsed()
+                                            .as_micros()
+                                            .min(u64::MAX as u128)
+                                            as u64;
+                                        frame_convert_us = conv_us;
+                                        convert_time_us_sum =
+                                            convert_time_us_sum.saturating_add(conv_us);
+                                        convert_time_us_max = convert_time_us_max.max(conv_us);
+                                        convert_samples = convert_samples.saturating_add(1);
+                                        should_encode_nv12 = true;
+                                        converted_via_gpu = true;
+                                    }
+                                    Err(blt_err) => {
+                                        gpu_vp = None;
+                                        gpu_vp_disabled = true;
+                                        dropped_frames = dropped_frames.saturating_add(1);
+                                        crate::diagnostics::log_rust_event(
+                                            "RUST-CAPTURE",
+                                            "WARN",
+                                            &format!(
+                                                "D3D11 VideoProcessor frame error ({blt_err}); switching to CPU BT.709 FullRange converter"
+                                            ),
+                                        );
+                                        converted_via_gpu = true;
+                                    }
                                 }
                             }
                         }
 
-                        if let Some(ref vp) = gpu_vp {
-                            let conv_started = Instant::now();
-                            vp.copy_source_texture(&d3d_ctx, &gpu_tex);
-                            if let Some(src) = capture.as_mut() {
-                                src.release_if_dxgi(needs_dxgi_release);
+                        if !converted_via_gpu {
+                            let need_recreate_staging = match staging {
+                                Some((_, w, h)) => w != desc.Width || h != desc.Height,
+                                None => true,
+                            };
+                            if need_recreate_staging {
+                                let st_desc = D3D11_TEXTURE2D_DESC {
+                                    Width: desc.Width,
+                                    Height: desc.Height,
+                                    MipLevels: 1,
+                                    ArraySize: 1,
+                                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    SampleDesc: desc.SampleDesc,
+                                    Usage: D3D11_USAGE_STAGING,
+                                    BindFlags: 0,
+                                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                                    MiscFlags: 0,
+                                };
+                                let mut new_st: Option<ID3D11Texture2D> = None;
+                                if unsafe {
+                                    d3d_device.CreateTexture2D(&st_desc, None, Some(&mut new_st))
+                                }
+                                .is_ok()
+                                {
+                                    if let Some(t) = new_st {
+                                        staging = Some((t, desc.Width, desc.Height));
+                                    }
+                                }
                             }
-                            match vp.process_to_nv12(&d3d_ctx, &mut nv12_buf) {
-                                Ok(()) => {
+
+                            if let Some((ref st_tex, st_w, st_h)) = staging {
+                                let conv_started = Instant::now();
+                                unsafe { d3d_ctx.CopyResource(st_tex, &gpu_tex) };
+                                if let Some(src) = capture.as_mut() {
+                                    src.release_if_dxgi(needs_dxgi_release);
+                                }
+
+                                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                let map_res = unsafe {
+                                    d3d_ctx.Map(st_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                };
+                                if map_res.is_ok() && !mapped.pData.is_null() {
+                                    let total_bytes = (mapped.RowPitch as usize) * (st_h as usize);
+                                    let src_slice = unsafe {
+                                        std::slice::from_raw_parts(
+                                            mapped.pData as *const u8,
+                                            total_bytes,
+                                        )
+                                    };
+                                    convert_bgra_to_nv12_scaled(
+                                        src_slice,
+                                        st_w as usize,
+                                        st_h as usize,
+                                        mapped.RowPitch as usize,
+                                        encode_w as usize,
+                                        encode_h as usize,
+                                        &mut nv12_buf,
+                                    );
+                                    unsafe { d3d_ctx.Unmap(st_tex, 0) };
                                     let conv_us = conv_started
                                         .elapsed()
                                         .as_micros()
                                         .min(u64::MAX as u128)
                                         as u64;
+                                    frame_convert_us = conv_us;
                                     convert_time_us_sum =
                                         convert_time_us_sum.saturating_add(conv_us);
                                     convert_time_us_max = convert_time_us_max.max(conv_us);
                                     convert_samples = convert_samples.saturating_add(1);
                                     should_encode_nv12 = true;
-                                    converted_via_gpu = true;
-                                }
-                                Err(blt_err) => {
-                                    gpu_vp = None;
-                                    gpu_vp_disabled = true;
+                                } else {
                                     dropped_frames = dropped_frames.saturating_add(1);
-                                    crate::diagnostics::log_rust_event(
-                                        "RUST-CAPTURE",
-                                        "WARN",
-                                        &format!(
-                                            "D3D11 VideoProcessor frame error ({blt_err}); switching to CPU BT.709 FullRange converter"
-                                        ),
-                                    );
-                                    converted_via_gpu = true;
                                 }
-                            }
-                        }
-                    }
-
-                    if !converted_via_gpu {
-                        let need_recreate_staging = match staging {
-                            Some((_, w, h)) => w != desc.Width || h != desc.Height,
-                            None => true,
-                        };
-                        if need_recreate_staging {
-                            let st_desc = D3D11_TEXTURE2D_DESC {
-                                Width: desc.Width,
-                                Height: desc.Height,
-                                MipLevels: 1,
-                                ArraySize: 1,
-                                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                SampleDesc: desc.SampleDesc,
-                                Usage: D3D11_USAGE_STAGING,
-                                BindFlags: 0,
-                                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                                MiscFlags: 0,
-                            };
-                            let mut new_st: Option<ID3D11Texture2D> = None;
-                            if unsafe {
-                                d3d_device.CreateTexture2D(&st_desc, None, Some(&mut new_st))
-                            }
-                            .is_ok()
-                            {
-                                if let Some(t) = new_st {
-                                    staging = Some((t, desc.Width, desc.Height));
-                                }
-                            }
-                        }
-
-                        if let Some((ref st_tex, st_w, st_h)) = staging {
-                            let conv_started = Instant::now();
-                            unsafe { d3d_ctx.CopyResource(st_tex, &gpu_tex) };
-                            if let Some(src) = capture.as_mut() {
-                                src.release_if_dxgi(needs_dxgi_release);
-                            }
-
-                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                            let map_res = unsafe {
-                                d3d_ctx.Map(st_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                            };
-                            if map_res.is_ok() && !mapped.pData.is_null() {
-                                let total_bytes = (mapped.RowPitch as usize) * (st_h as usize);
-                                let src_slice = unsafe {
-                                    std::slice::from_raw_parts(
-                                        mapped.pData as *const u8,
-                                        total_bytes,
-                                    )
-                                };
-                                convert_bgra_to_nv12_scaled(
-                                    src_slice,
-                                    st_w as usize,
-                                    st_h as usize,
-                                    mapped.RowPitch as usize,
-                                    config.width as usize,
-                                    config.height as usize,
-                                    &mut nv12_buf,
-                                );
-                                unsafe { d3d_ctx.Unmap(st_tex, 0) };
-                                let conv_us = conv_started
-                                    .elapsed()
-                                    .as_micros()
-                                    .min(u64::MAX as u128)
-                                    as u64;
-                                convert_time_us_sum = convert_time_us_sum.saturating_add(conv_us);
-                                convert_time_us_max = convert_time_us_max.max(conv_us);
-                                convert_samples = convert_samples.saturating_add(1);
-                                should_encode_nv12 = true;
                             } else {
+                                if let Some(src) = capture.as_mut() {
+                                    src.release_if_dxgi(needs_dxgi_release);
+                                }
                                 dropped_frames = dropped_frames.saturating_add(1);
                             }
-                        } else {
-                            if let Some(src) = capture.as_mut() {
-                                src.release_if_dxgi(needs_dxgi_release);
-                            }
-                            dropped_frames = dropped_frames.saturating_add(1);
                         }
                     }
-                }
-                AcquireOutcome::NoNewFrame => {
-                    // На статичном экране (WGC и DXGI_DD / DXGI_ERROR_WAIT_TIMEOUT) дублируем
-                    // кэшированный nv12_buf строго на каждом шаге frame_interval без инкремента
-                    // dropped_frames, чтобы поток стабильно держал 59.0–60.0 FPS даже в покое.
-                    if !nv12_buf.is_empty() {
-                        should_encode_nv12 = true;
+                    AcquireOutcome::NoNewFrame => {
+                        // На статичном экране (WGC и DXGI_DD / DXGI_ERROR_WAIT_TIMEOUT) дублируем
+                        // кэшированный nv12_buf строго на каждом шаге frame_interval без инкремента
+                        // dropped_frames, чтобы поток стабильно держал 59.0–60.0 FPS даже в покое.
+                        if !nv12_buf.is_empty() {
+                            should_encode_nv12 = true;
+                        }
                     }
-                }
-                AcquireOutcome::DxgiAccessLost(err) => {
-                    crate::diagnostics::log_rust_event(
-                        "RUST-CAPTURE",
-                        "WARN",
-                        &format!("DXGI_DD lost desktop access ({err}); scheduling reinit"),
-                    );
-                    capture = None;
-                    staging = None;
-                    gpu_vp = None;
-                    gpu_vp_disabled = false;
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                AcquireOutcome::Error(err) => {
-                    dropped_frames = dropped_frames.saturating_add(1);
-                    crate::diagnostics::log_rust_event(
-                        "RUST-CAPTURE",
-                        "WARN",
-                        &format!("Capture frame error: {err}"),
-                    );
-                    if method == CaptureMethod::WgcMonitor
-                        && !dxgi_fallback_attempted
-                        && capture.is_some()
-                    {
-                        wgc_fallback_reason =
-                            Some(format!("reason=wgc_capture_error error={err}"));
-                    } else {
-                        std::thread::sleep(Duration::from_millis(16));
+                    AcquireOutcome::DxgiAccessLost(err) => {
+                        crate::diagnostics::log_rust_event(
+                            "RUST-CAPTURE",
+                            "WARN",
+                            &format!("DXGI_DD lost desktop access ({err}); scheduling reinit"),
+                        );
+                        capture = None;
+                        staging = None;
+                        gpu_vp = None;
+                        gpu_vp_disabled = false;
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    AcquireOutcome::Error(err) => {
+                        dropped_frames = dropped_frames.saturating_add(1);
+                        crate::diagnostics::log_rust_event(
+                            "RUST-CAPTURE",
+                            "WARN",
+                            &format!("Capture frame error: {err}"),
+                        );
+                        if method == CaptureMethod::WgcMonitor
+                            && !dxgi_fallback_attempted
+                            && capture.is_some()
+                        {
+                            wgc_fallback_reason =
+                                Some(format!("reason=wgc_capture_error error={err}"));
+                        } else {
+                            std::thread::sleep(Duration::from_millis(16));
+                        }
                     }
                 }
             }
@@ -2560,6 +2723,10 @@ mod win_stream {
                 encode_time_us_sum = encode_time_us_sum.saturating_add(enc_us);
                 encode_time_us_max = encode_time_us_max.max(enc_us);
                 encode_samples = encode_samples.saturating_add(1);
+
+                if frame_convert_us.saturating_add(enc_us) > FRAME_PIPELINE_OVERLOAD_US {
+                    skip_next_capture = true;
+                }
 
                 match encode_res {
                     Ok(pkts) => {
@@ -2593,8 +2760,8 @@ mod win_stream {
                                 method,
                                 frame_id,
                                 ts_ms,
-                                config.width as u16,
-                                config.height as u16,
+                                encode_w as u16,
+                                encode_h as u16,
                                 last_fps_x10,
                                 target_br.min(u16::MAX as u32) as u16,
                                 dropped_frames,
@@ -2762,14 +2929,15 @@ mod win_stream {
                     "RUST-CAPTURE",
                     "INFO",
                     &format!(
-                        "method={} encoder={} capture_fps={:.1} dropped_frames={} bitrate={}kbps res={}x{} convert_ms={:.1}/{:.1} encode_ms={:.1}/{:.1}",
+                        "method={} encoder={} capture_fps={:.1} dropped_frames={} overload_skips={} bitrate={}kbps res={}x{} convert_ms={:.1}/{:.1} encode_ms={:.1}/{:.1}",
                         method.as_str(),
                         encoder.kind.as_str(),
                         measured_fps,
                         dropped_frames,
+                        overload_skips,
                         target_br,
-                        config.width,
-                        config.height,
+                        encode_w,
+                        encode_h,
                         convert_avg_ms,
                         convert_max_ms,
                         encode_avg_ms,
@@ -2777,6 +2945,7 @@ mod win_stream {
                     ),
                 );
                 window_frames = 0;
+                overload_skips = 0;
                 convert_time_us_sum = 0;
                 convert_time_us_max = 0;
                 convert_samples = 0;

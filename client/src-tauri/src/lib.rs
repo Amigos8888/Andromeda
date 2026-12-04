@@ -477,7 +477,10 @@ pub fn run() {
     let runtime_state = Arc::new(AppRuntimeState::new());
     let hook_state = Arc::clone(&runtime_state);
     let mem_state = Arc::clone(&runtime_state);
+    let perf_state = Arc::clone(&runtime_state);
     let close_state = Arc::clone(&runtime_state);
+    let was_minimized = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let resize_was_minimized = Arc::clone(&was_minimized);
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -488,7 +491,9 @@ pub fn run() {
         .setup(move |app| {
             storage::update_crash_logger_dir(app.handle());
             diagnostics::update_diagnostics_dir_cache(app.handle());
+            let _ = performance::disable_eco_qos_for_process_tree();
             diagnostics::start_memory_telemetry_monitor(Arc::clone(&mem_state));
+            performance::start_system_load_monitor(Arc::clone(&perf_state));
             if let Err(err) = tray::init_tray(app) {
                 let msg = format!("Tray init warning: {err}");
                 storage::append_crash_log(&msg);
@@ -499,7 +504,7 @@ pub fn run() {
             updater_watch::start_update_watcher(app.handle().clone());
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(2500));
-                performance::disable_webview_background_throttling();
+                let _ = performance::disable_eco_qos_for_process_tree();
             });
             Ok(())
         })
@@ -530,7 +535,7 @@ pub fn run() {
                     } else {
                         performance::trim_working_set();
                         std::thread::spawn(|| {
-                            performance::disable_webview_background_throttling();
+                            let _ = performance::disable_eco_qos_for_process_tree();
                         });
                     }
                 }
@@ -543,24 +548,39 @@ pub fn run() {
                         "main-window-visibility",
                         MainWindowVisibilityPayload { obscured },
                     );
-                    if obscured && close_state.is_streaming() {
-                        std::thread::spawn(|| {
+                    let is_streaming = close_state.is_streaming();
+                    let is_in_call = close_state.is_in_call();
+                    std::thread::spawn(move || {
+                        let _ = performance::disable_eco_qos_for_process_tree();
+                        if obscured && is_streaming {
                             performance::apply_runtime_priority(true, true);
-                        });
-                    }
+                        } else if is_in_call || is_streaming {
+                            performance::apply_runtime_priority(is_in_call, is_streaming);
+                        }
+                    });
                 }
                 WindowEvent::Resized(_) => {
-                    if window.is_minimized().unwrap_or(false) {
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    let prev_minimized = resize_was_minimized
+                        .swap(minimized, std::sync::atomic::Ordering::AcqRel);
+                    if minimized {
                         let _ = window.app_handle().emit_to(
                             "main",
                             "main-window-visibility",
                             MainWindowVisibilityPayload { obscured: true },
                         );
-                        if close_state.is_streaming() {
-                            std::thread::spawn(|| {
+                    }
+                    if minimized != prev_minimized {
+                        let is_streaming = close_state.is_streaming();
+                        let is_in_call = close_state.is_in_call();
+                        std::thread::spawn(move || {
+                            let _ = performance::disable_eco_qos_for_process_tree();
+                            if minimized && is_streaming {
                                 performance::apply_runtime_priority(true, true);
-                            });
-                        }
+                            } else if is_in_call || is_streaming {
+                                performance::apply_runtime_priority(is_in_call, is_streaming);
+                            }
+                        });
                     }
                 }
                 WindowEvent::Destroyed => {
