@@ -5,13 +5,14 @@ import {
   Cpu,
   Monitor,
   RefreshCw,
-  Sparkles,
   Volume2,
 } from "lucide-react";
 import { blackBox } from "../diagnostics/blackBox";
 import {
   getHardwareProfile,
+  listAvailableVideoEncoders,
   listCaptureSources,
+  type VideoEncoderInfo,
 } from "../../services/tauriBridge";
 import { useAppStore } from "../../store/useAppStore";
 import type {
@@ -24,7 +25,6 @@ import type {
   StreamResolution,
 } from "../../types/app";
 import {
-  STREAM_ENCODER_OPTIONS,
   getPhysicalScreenResolution,
   getResolutionOptions,
   getTargetBitrateMbps,
@@ -34,11 +34,179 @@ import {
 const CAMERA_STORAGE_KEY = "sparta:preferredCameraId:v1";
 const FPS_OPTIONS: StreamFps[] = [60, 30];
 const STANDARD_RESOLUTION_ORDER: readonly StreamResolution[] = [
-  "1080p",
   "720p",
+  "1080p",
   "2k",
   "4k",
 ];
+
+type GpuKindLabel = "Дискретная" | "Встроенная";
+type GpuVendor = "nvenc" | "amf" | "qsv" | "unknown";
+
+interface DetectedGpuItem {
+  name: string;
+  kind: GpuKindLabel;
+  vendor: GpuVendor;
+}
+
+const VIRTUAL_OR_SOFTWARE_GPU_RE =
+  /microsoft basic|basic render|swiftshader|llvmpipe|parsec virtual|virtual display|virtual desktop|indirect display|spacedesk|meta virtual|citrix|rdpdd|mirage|luminoncore|iddsample|\bwarp\b/i;
+
+function cleanWebGlGpuName(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || VIRTUAL_OR_SOFTWARE_GPU_RE.test(trimmed)) return null;
+  const angleMatch = /^ANGLE\s*\([^,]+,\s*(.+)\)$/i.exec(trimmed);
+  let candidate = angleMatch ? angleMatch[1].trim() : trimmed;
+  candidate = candidate
+    .replace(/\s*\(0x[0-9a-f]+\)/gi, "")
+    .replace(/\s+Direct3D\d+.*$/i, "")
+    .replace(/\s+OpenGL.*$/i, "")
+    .replace(/\s+Vulkan.*$/i, "")
+    .replace(/,\s*D3D\d+.*$/i, "")
+    .trim();
+  if (!candidate || VIRTUAL_OR_SOFTWARE_GPU_RE.test(candidate)) return null;
+  return candidate;
+}
+
+function detectGpuVendor(name: string): GpuVendor {
+  const lower = name.toLowerCase();
+  if (
+    lower.includes("nvidia") ||
+    lower.includes("geforce") ||
+    /\b(rtx|gtx|quadro|tesla|titan)\b/i.test(lower)
+  ) {
+    return "nvenc";
+  }
+  if (
+    lower.includes("amd") ||
+    lower.includes("radeon") ||
+    lower.includes("firepro")
+  ) {
+    return "amf";
+  }
+  if (
+    lower.includes("intel") ||
+    lower.includes("uhd") ||
+    lower.includes("iris") ||
+    /\barc\b/i.test(lower)
+  ) {
+    return "qsv";
+  }
+  return "unknown";
+}
+
+function classifyGpuKind(name: string, vendor: GpuVendor): GpuKindLabel {
+  if (vendor === "nvenc") {
+    return "Дискретная";
+  }
+  if (vendor === "qsv") {
+    if (/\barc\b/i.test(name) && (/\b[ab]\d{3}/i.test(name) || /\bpro\b/i.test(name))) {
+      return "Дискретная";
+    }
+    return "Встроенная";
+  }
+  if (vendor === "amf") {
+    if (
+      /\brx\s*\d{3,4}/i.test(name) ||
+      /\bradeon\s+pro\b/i.test(name) ||
+      /\bfirepro\b/i.test(name) ||
+      /\bradeon\s+vii\b/i.test(name) ||
+      /\bvega\s*(56|64|frontier)\b/i.test(name) ||
+      /\br[79]\s*\d{3}/i.test(name) ||
+      /\bw[567]\d{3}\b/i.test(name)
+    ) {
+      return "Дискретная";
+    }
+    if (
+      /\bvega\b/i.test(name) ||
+      /\b\d{3}m\b/i.test(name) ||
+      /\b8060s\b/i.test(name) ||
+      /\br[2345]\s+graphics\b/i.test(name) ||
+      /radeon(?:\(tm\))?\s+graphics$/i.test(name.trim())
+    ) {
+      return "Встроенная";
+    }
+    return /\b\d{3,4}\b/.test(name) ? "Дискретная" : "Встроенная";
+  }
+  return "Дискретная";
+}
+
+function resolveGpuAccelerationView(
+  hwProfile: HardwareProfileInfo | null,
+  webglGpu: string | null,
+  detectedEncoders: VideoEncoderInfo[],
+  encodersLoaded: boolean,
+  encoderPreference: StreamEncoderPreference
+):
+  | { mode: "cpu"; cpuName: string }
+  | { mode: "gpu"; adapters: DetectedGpuItem[] } {
+  const cpuName = hwProfile?.cpuModel?.trim() || "Процессор (CPU)";
+  const hasHardwareEncoder = detectedEncoders.some((e) => e.hardware);
+  const hardwareVendorIds = new Set(
+    detectedEncoders.filter((e) => e.hardware).map((e) => e.id.toLowerCase())
+  );
+
+  if (
+    encoderPreference === "software" ||
+    (encodersLoaded && detectedEncoders.length > 0 && !hasHardwareEncoder)
+  ) {
+    return { mode: "cpu", cpuName };
+  }
+
+  const rawNames: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (raw: string | null | undefined) => {
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed || VIRTUAL_OR_SOFTWARE_GPU_RE.test(trimmed)) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    rawNames.push(trimmed);
+  };
+
+  if (hwProfile && hwProfile.gpuAdapters.length > 0) {
+    for (const adapter of hwProfile.gpuAdapters) {
+      addCandidate(adapter);
+    }
+  }
+  if (rawNames.length === 0) {
+    addCandidate(cleanWebGlGpuName(webglGpu));
+  }
+
+  if (rawNames.length === 0) {
+    return { mode: "cpu", cpuName };
+  }
+
+  const items: DetectedGpuItem[] = rawNames.map((name) => {
+    const vendor = detectGpuVendor(name);
+    return {
+      name,
+      vendor,
+      kind: classifyGpuKind(name, vendor),
+    };
+  });
+
+  const scoreGpu = (item: DetectedGpuItem): number => {
+    let score = 0;
+    if (encoderPreference !== "auto" && item.vendor === encoderPreference) {
+      score += 100;
+    }
+    if (item.vendor !== "unknown" && hardwareVendorIds.has(item.vendor)) {
+      score += 50;
+    }
+    if (item.kind === "Дискретная") {
+      score += 30;
+    }
+    if (item.vendor === "nvenc") score += 3;
+    else if (item.vendor === "amf") score += 2;
+    else if (item.vendor === "qsv") score += 1;
+    return score;
+  };
+
+  const sorted = [...items].sort((a, b) => scoreGpu(b) - scoreGpu(a));
+  return { mode: "gpu", adapters: sorted };
+}
 
 function formatResolutionSub(option: ResolutionOption): string {
   if (!option.supported) {
@@ -123,7 +291,11 @@ export function VideoScreenSettingsTab({
   });
   const [loadingSources, setLoadingSources] = useState(false);
   const [hwProfile, setHwProfile] = useState<HardwareProfileInfo | null>(null);
-  const [webglGpu, setWebglGpu] = useState<string | null>(null);
+  const [webglGpu] = useState<string | null>(() => detectWebGlRenderer());
+  const [detectedEncoders, setDetectedEncoders] = useState<VideoEncoderInfo[]>(
+    []
+  );
+  const [encodersLoaded, setEncodersLoaded] = useState(false);
 
   // Веб-камера (перечисление устройств и локальный предпросмотр)
   const [cameras, setCameras] = useState<MediaDeviceInfo[]>([]);
@@ -179,13 +351,23 @@ export function VideoScreenSettingsTab({
   };
 
   useEffect(() => {
+    let active = true;
     void refreshVideoDevices();
-    setWebglGpu(detectWebGlRenderer());
     void refreshMonitors();
     void getHardwareProfile().then((hw) => {
-      if (hw) setHwProfile(hw);
+      if (active && hw) setHwProfile(hw);
     });
+    void listAvailableVideoEncoders()
+      .then((encoders) => {
+        if (!active) return;
+        setDetectedEncoders(encoders);
+        setEncodersLoaded(true);
+      })
+      .catch(() => {
+        if (active) setEncodersLoaded(true);
+      });
     return () => {
+      active = false;
       stopCameraPreview();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -267,15 +449,18 @@ export function VideoScreenSettingsTab({
     resolutionById.get(id)
   ).filter((item): item is ResolutionOption => Boolean(item));
   const nativeResolutionOption = resolutionById.get("native") ?? null;
-  const selectedEncoderMeta =
-    STREAM_ENCODER_OPTIONS.find((opt) => opt.id === streamConfig.encoder) ??
-    STREAM_ENCODER_OPTIONS[0];
-  const gpuSummary =
-    hwProfile && hwProfile.gpuAdapters.length > 0
-      ? hwProfile.gpuAdapters.join(" · ")
-      : webglGpu || "Аппаратный GPU-конвейер активен";
+  const gpuAccelerationView = resolveGpuAccelerationView(
+    hwProfile,
+    webglGpu,
+    detectedEncoders,
+    encodersLoaded,
+    streamConfig.encoder
+  );
 
-  const renderResolutionCard = (r: ResolutionOption) => {
+  const renderResolutionCard = (
+    r: ResolutionOption,
+    compactWidth = false
+  ) => {
     const isSelected = streamConfig.resolution === r.id;
     return (
       <button
@@ -293,7 +478,9 @@ export function VideoScreenSettingsTab({
             `Разрешение трансляции: ${r.label}`
           );
         }}
-        className={`flex w-full items-center rounded-xl border px-3 py-2 text-left transition ${
+        className={`${
+          compactWidth ? "inline-flex w-fit max-w-full" : "flex w-full"
+        } items-center rounded-xl border px-3 py-2 text-left transition ${
           !r.supported
             ? "cursor-not-allowed border-white/[0.04] bg-[#14171c]/40 text-zinc-600 opacity-55"
             : isSelected
@@ -320,247 +507,252 @@ export function VideoScreenSettingsTab({
 
   return (
     <div className="space-y-4">
-      {/* 1. Настройки нативного захвата экрана и трансляции */}
-      <div className={`space-y-4 ${cardSurfaceClass}`}>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
-                  <Monitor className="h-4 w-4 text-[#3b82f6]" />
-                  Захват экрана и качество трансляции
-                </div>
-                <p className="mt-0.5 text-[11px] text-zinc-500">
-                  Параметры по умолчанию для демонстрации монитора и окон игр (WGC)
-                  {localScreenStream ? " — применяются на лету" : ""}
-                </p>
-              </div>
-              <span className="rounded-md border border-white/[0.08] bg-[#14171c] px-2 py-0.5 font-mono text-[10px] text-zinc-400">
-                Монитор: {screenSize.width}×{screenSize.height}
-              </span>
-            </div>
-
-            {/* Компактная двухколоночная сетка: Разрешение слева, FPS / Приоритет / Системный звук справа */}
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              {/* Левая колонка: Разрешение */}
-              <div>
-                <label className="mb-2 block text-xs font-medium text-zinc-300">
-                  Разрешение
-                </label>
-                <div className="flex flex-col gap-1.5">
-                  {standardResolutionOptions.map((r) =>
-                    renderResolutionCard(r)
-                  )}
-                </div>
-                {nativeResolutionOption && (
-                  <div className="mt-2.5 border-t border-white/[0.06] pt-2.5">
-                    {renderResolutionCard(nativeResolutionOption)}
-                  </div>
-                )}
-              </div>
-
-              {/* Правая колонка: Частота кадров, Приоритет энкодера и Системный звук */}
-              <div className="flex flex-col gap-3.5">
-                <div>
-                  <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-                    Частота кадров (FPS)
-                  </label>
-                  <div className="grid grid-cols-2 gap-2">
-                    {FPS_OPTIONS.map((fps) => (
-                      <button
-                        key={fps}
-                        type="button"
-                        onClick={() =>
-                          applyStreamPatch(
-                            {
-                              fps,
-                              bitrateMbps: getTargetBitrateMbps(
-                                streamConfig.resolution,
-                                fps
-                              ),
-                            },
-                            `Частота трансляции: ${fps} FPS`
-                          )
-                        }
-                        className={`rounded-xl border py-2 font-mono text-xs font-semibold transition ${
-                          streamConfig.fps === fps
-                            ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
-                            : "border-white/[0.06] bg-[#14171c] text-zinc-400 hover:border-white/[0.12]"
-                        }`}
-                      >
-                        {fps} FPS
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-                    Приоритет энкодера
-                  </label>
-                  <div className="grid grid-cols-2 gap-2">
-                    {(
-                      [
-                        { id: "smoothness", label: "Плавность" },
-                        { id: "clarity", label: "Качество" },
-                      ] as Array<{ id: StreamPriority; label: string }>
-                    ).map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() =>
-                          applyStreamPatch(
-                            { priority: item.id },
-                            `Приоритет: ${item.label}`
-                          )
-                        }
-                        className={`rounded-xl border py-2 text-xs font-medium transition ${
-                          streamConfig.priority === item.id
-                            ? "border-[#10b981] bg-[#10b981]/15 text-[#10b981]"
-                            : "border-white/[0.06] bg-[#14171c] text-zinc-400 hover:border-white/[0.12]"
-                        }`}
-                      >
-                        {item.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Системный звук трансляции */}
-                <label className="flex cursor-pointer items-start justify-between gap-2.5 rounded-xl border border-white/[0.06] bg-[#14171c] px-3 py-2.5 text-xs text-zinc-200">
-                  <span className="flex min-w-0 items-start gap-2">
-                    <Volume2 className="mt-0.5 h-4 w-4 shrink-0 text-[#10b981]" />
-                    <span className="min-w-0 leading-snug">
-                      Захватывать системный звук экрана и игр (стерео Opus 192 kbps +
-                      WASAPI Loopback)
-                    </span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    checked={streamConfig.includeAudio}
-                    onChange={(e) =>
-                      applyStreamPatch(
-                        { includeAudio: e.target.checked },
-                        e.target.checked
-                          ? "Захват системного звука включён"
-                          : "Захват системного звука отключён"
-                      )
-                    }
-                    className="mt-0.5 h-4 w-4 shrink-0 accent-[#10b981]"
-                  />
-                </label>
-              </div>
-            </div>
+      {/* 1. Подключённые мониторы Windows (WGC) */}
+      <div className={`space-y-2.5 ${cardSurfaceClass}`}>
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-xs font-semibold text-zinc-200">
+            Обнаруженные мониторы ({sources.monitors.length})
           </div>
-
-          {/* 2. Аппаратное ускорение видео и кодировщик GPU / CPU */}
-          <div className={`space-y-3 ${cardSurfaceClass}`}>
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
-                <Cpu className="h-4 w-4 text-[#10b981]" />
-                Аппаратное ускорение видео и кодировщик (GPU / CPU)
-              </div>
-              <span className="inline-flex items-center gap-1 rounded-md border border-[#10b981]/30 bg-[#10b981]/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-                <Sparkles className="h-2.5 w-2.5" />
-                {streamConfig.encoder === "software"
-                  ? "Software режим"
-                  : "GPU активно"}
-              </span>
-            </div>
-
-            <select
-              value={streamConfig.encoder}
-              onChange={(e) => {
-                applyStreamPatch(
-                  { encoder: e.target.value as StreamEncoderPreference },
-                  "Кодировщик трансляции сохранён"
-                );
-              }}
-              className="w-full rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-[#3b82f6]"
-            >
-              {STREAM_ENCODER_OPTIONS.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-
-            {selectedEncoderMeta && (
-              <p className="text-[11px] text-zinc-500">
-                {selectedEncoderMeta.description}
-              </p>
-            )}
-
-            <div className="rounded-xl border border-white/[0.05] bg-[#14171c] px-3 py-2.5 text-[11px]">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-zinc-400">Видеоадаптер системы</span>
-                <span className="truncate font-mono text-zinc-200" title={gpuSummary}>
-                  {gpuSummary}
+          <button
+            type="button"
+            onClick={() => void refreshMonitors()}
+            className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[11px] text-zinc-300 transition hover:bg-white/[0.07]"
+          >
+            <RefreshCw
+              className={`h-3 w-3 ${loadingSources ? "animate-spin" : ""}`}
+            />
+            Обновить
+          </button>
+        </div>
+        {sources.monitors.length > 0 ? (
+          <div className="space-y-1.5">
+            {sources.monitors.map((m) => (
+              <div
+                key={m.id}
+                className="flex items-center justify-between rounded-xl border border-white/[0.05] bg-[#14171c] px-3 py-2 text-xs"
+              >
+                <span className="flex min-w-0 items-center gap-2 text-zinc-200">
+                  <Monitor className="h-3.5 w-3.5 shrink-0 text-[#10b981]" />
+                  <span className="truncate">{m.name}</span>
+                  {m.isPrimary && (
+                    <span className="shrink-0 rounded bg-[#3b82f6]/15 px-1.5 py-0.5 text-[10px] text-blue-300">
+                      Основной
+                    </span>
+                  )}
+                </span>
+                <span className="ml-2 shrink-0 font-mono text-[11px] text-zinc-400">
+                  {m.width}×{m.height}
                 </span>
               </div>
-              <div className="mt-1.5 flex flex-wrap gap-1.5">
-                {[
-                  "WGC / DXGI",
-                  "NVENC / AMF / QSV",
-                  "WASAPI Process Loopback",
-                  "H.264 Adaptive",
-                ].map((badge) => (
-                  <span
-                    key={badge}
-                    className="rounded-md border border-white/[0.06] bg-[#0d0f12] px-2 py-0.5 text-[10px] text-zinc-400"
-                  >
-                    {badge}
-                  </span>
-                ))}
-              </div>
-            </div>
+            ))}
           </div>
+        ) : (
+          <p className="text-[11px] text-zinc-500">
+            Основной экран {screenSize.width}×{screenSize.height}. Выбор
+            конкретного монитора или окна игры открывается при запуске
+            трансляции.
+          </p>
+        )}
+      </div>
 
-          {/* 3. Подключённые мониторы Windows (WGC) */}
-          <div className={`space-y-2.5 ${cardSurfaceClass}`}>
-            <div className="flex items-center justify-between gap-2">
-              <div className="text-xs font-semibold text-zinc-200">
-                Обнаруженные мониторы ({sources.monitors.length})
-              </div>
-              <button
-                type="button"
-                onClick={() => void refreshMonitors()}
-                className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[11px] text-zinc-300 transition hover:bg-white/[0.07]"
-              >
-                <RefreshCw
-                  className={`h-3 w-3 ${loadingSources ? "animate-spin" : ""}`}
-                />
-                Обновить
-              </button>
+      {/* 2. Настройки нативного захвата экрана и трансляции */}
+      <div className={`space-y-4 ${cardSurfaceClass}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+              <Monitor className="h-4 w-4 text-[#3b82f6]" />
+              Захват экрана и качество трансляции
             </div>
-            {sources.monitors.length > 0 ? (
-              <div className="space-y-1.5">
-                {sources.monitors.map((m) => (
-                  <div
-                    key={m.id}
-                    className="flex items-center justify-between rounded-xl border border-white/[0.05] bg-[#14171c] px-3 py-2 text-xs"
-                  >
-                    <span className="flex min-w-0 items-center gap-2 text-zinc-200">
-                      <Monitor className="h-3.5 w-3.5 shrink-0 text-[#10b981]" />
-                      <span className="truncate">{m.name}</span>
-                      {m.isPrimary && (
-                        <span className="shrink-0 rounded bg-[#3b82f6]/15 px-1.5 py-0.5 text-[10px] text-blue-300">
-                          Основной
-                        </span>
-                      )}
-                    </span>
-                    <span className="ml-2 shrink-0 font-mono text-[11px] text-zinc-400">
-                      {m.width}×{m.height}
-                    </span>
-                  </div>
-                ))}
+            <p className="mt-0.5 text-[11px] text-zinc-500">
+              Параметры по умолчанию для демонстрации монитора и окон игр (WGC)
+              {localScreenStream ? " — применяются на лету" : ""}
+            </p>
+          </div>
+          <span className="rounded-md border border-white/[0.08] bg-[#14171c] px-2 py-0.5 font-mono text-[10px] text-zinc-400">
+            Монитор: {screenSize.width}×{screenSize.height}
+          </span>
+        </div>
+
+        {/* Компактная двухколоночная сетка: Разрешение слева, FPS / Приоритет / Системный звук справа */}
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          {/* Левая колонка: Разрешение */}
+          <div>
+            <label className="mb-2 block text-xs font-medium text-zinc-300">
+              Разрешение
+            </label>
+            <div className="flex flex-col gap-1.5">
+              {standardResolutionOptions.map((r) => renderResolutionCard(r))}
+            </div>
+            {nativeResolutionOption && (
+              <div className="mt-2.5 border-t border-white/[0.06] pt-2.5">
+                {renderResolutionCard(nativeResolutionOption, true)}
               </div>
-            ) : (
-              <p className="text-[11px] text-zinc-500">
-                Основной экран {screenSize.width}×{screenSize.height}. Выбор
-                конкретного монитора или окна игры открывается при запуске
-                трансляции.
-              </p>
             )}
           </div>
+
+          {/* Правая колонка: Частота кадров, Приоритет энкодера и Системный звук */}
+          <div className="flex flex-col gap-3.5">
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+                Частота кадров (FPS)
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                {FPS_OPTIONS.map((fps) => (
+                  <button
+                    key={fps}
+                    type="button"
+                    onClick={() =>
+                      applyStreamPatch(
+                        {
+                          fps,
+                          bitrateMbps: getTargetBitrateMbps(
+                            streamConfig.resolution,
+                            fps
+                          ),
+                        },
+                        `Частота трансляции: ${fps} FPS`
+                      )
+                    }
+                    className={`rounded-xl border py-2 font-mono text-xs font-semibold transition ${
+                      streamConfig.fps === fps
+                        ? "border-[#3b82f6] bg-[#3b82f6]/15 text-white"
+                        : "border-white/[0.06] bg-[#14171c] text-zinc-400 hover:border-white/[0.12]"
+                    }`}
+                  >
+                    {fps} FPS
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+                Приоритет энкодера
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    { id: "smoothness", label: "Плавность" },
+                    { id: "clarity", label: "Качество" },
+                  ] as Array<{ id: StreamPriority; label: string }>
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() =>
+                      applyStreamPatch(
+                        { priority: item.id },
+                        `Приоритет: ${item.label}`
+                      )
+                    }
+                    className={`rounded-xl border py-2 text-xs font-medium transition ${
+                      streamConfig.priority === item.id
+                        ? "border-[#10b981] bg-[#10b981]/15 text-[#10b981]"
+                        : "border-white/[0.06] bg-[#14171c] text-zinc-400 hover:border-white/[0.12]"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Системный звук трансляции */}
+            <label className="flex cursor-pointer items-start justify-between gap-2.5 rounded-xl border border-white/[0.06] bg-[#14171c] px-3 py-2.5 text-xs text-zinc-200">
+              <span className="flex min-w-0 items-start gap-2">
+                <Volume2 className="mt-0.5 h-4 w-4 shrink-0 text-[#10b981]" />
+                <span className="min-w-0 leading-snug">
+                  Захватывать системный звук экрана и игр (стерео Opus 192 kbps +
+                  WASAPI Loopback)
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                checked={streamConfig.includeAudio}
+                onChange={(e) =>
+                  applyStreamPatch(
+                    { includeAudio: e.target.checked },
+                    e.target.checked
+                      ? "Захват системного звука включён"
+                      : "Захват системного звука отключён"
+                  )
+                }
+                className="mt-0.5 h-4 w-4 shrink-0 accent-[#10b981]"
+              />
+            </label>
+          </div>
+        </div>
+      </div>
+
+      {/* 3. Аппаратное ускорение видео (GPU) */}
+      <div className={`space-y-2.5 ${cardSurfaceClass}`}>
+        <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+          <Cpu className="h-4 w-4 shrink-0 text-[#10b981]" />
+          Аппаратное ускорение видео (GPU)
+        </div>
+
+        <div className="space-y-1.5">
+          {gpuAccelerationView.mode === "cpu" ? (
+            <div className="flex items-center justify-between gap-2.5 rounded-xl border border-white/[0.06] bg-[#14171c] px-3 py-2.5">
+              <span
+                className="truncate text-xs font-semibold text-white"
+                title={gpuAccelerationView.cpuName}
+              >
+                {gpuAccelerationView.cpuName}
+              </span>
+              <span className="shrink-0 rounded-md border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                CPU (Совместимость)
+              </span>
+            </div>
+          ) : (
+            gpuAccelerationView.adapters.map((gpu, idx) => {
+              const isActive = idx === 0;
+              return (
+                <div
+                  key={gpu.name}
+                  className={`flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 ${
+                    isActive
+                      ? "border-white/[0.06] bg-[#14171c]"
+                      : "border-white/[0.04] bg-[#14171c]/65"
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className={`truncate text-xs ${
+                        isActive
+                          ? "font-semibold text-white"
+                          : "font-medium text-zinc-400"
+                      }`}
+                      title={gpu.name}
+                    >
+                      {gpu.name}
+                    </span>
+                    <span
+                      className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
+                        isActive
+                          ? "border-white/[0.08] bg-white/[0.05] text-zinc-300"
+                          : "border-white/[0.06] bg-white/[0.03] text-zinc-500"
+                      }`}
+                    >
+                      {gpu.kind}
+                    </span>
+                  </div>
+
+                  {isActive ? (
+                    <span className="shrink-0 rounded-md border border-[#10b981]/60 bg-[#10b981]/15 px-2 py-0.5 text-[10px] font-semibold text-[#34d399] shadow-[0_0_10px_rgba(16,185,129,0.28)]">
+                      Активна
+                    </span>
+                  ) : (
+                    <span className="shrink-0 rounded-md border border-white/[0.07] bg-white/[0.04] px-2 py-0.5 text-[10px] font-medium text-zinc-400">
+                      В режиме ожидания
+                    </span>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
 
       {/* 4. Просмотр трансляций друзей */}
       <div className={`space-y-3 ${cardSurfaceClass}`}>
