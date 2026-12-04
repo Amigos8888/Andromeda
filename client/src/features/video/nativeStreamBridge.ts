@@ -1433,6 +1433,7 @@ export class NativeH264CanvasDecoder {
 // ============================================================================
 
 let activeLocalDecoder: NativeH264CanvasDecoder | null = null;
+let nativeStreamSessionGen = 0;
 let activeLocalStats: NativeStreamRuntimeStats = {
   active: false,
   captureMethod: "",
@@ -1480,6 +1481,7 @@ export async function startNativeStreamSession(
   networkContext?: { isRelay?: boolean; viewerCount?: number }
 ): Promise<NativeStreamSessionResult> {
   stopNativeStreamSession();
+  const sessionGen = ++nativeStreamSessionGen;
 
   const width = Math.max(640, targetDimensions.width - (targetDimensions.width % 2));
   const height = Math.max(360, targetDimensions.height - (targetDimensions.height % 2));
@@ -1591,6 +1593,7 @@ export async function startNativeStreamSession(
         resolutionPreset: config.resolution,
       },
       (rawPacket) => {
+        if (sessionGen !== nativeStreamSessionGen) return;
         const frame = parseRustVideoPacket(rawPacket);
         if (!frame) return;
         activeLocalStats = {
@@ -1611,12 +1614,24 @@ export async function startNativeStreamSession(
     );
   } catch (err) {
     localDecoder.dispose();
-    activeLocalDecoder = null;
+    if (activeLocalDecoder === localDecoder) {
+      activeLocalDecoder = null;
+    }
     blackBox.logRustCapture(
       "ERROR",
       `Native Rust stream failed to start: ${err instanceof Error ? err.message : String(err)}`
     );
     throw err;
+  }
+
+  // Если пользователь вышел из комнаты, пока запускался Rust-стрим — немедленно гасим поток без утечки
+  if (sessionGen !== nativeStreamSessionGen) {
+    localDecoder.dispose();
+    if (activeLocalDecoder === localDecoder) {
+      activeLocalDecoder = null;
+    }
+    void stopNativeScreenStream();
+    throw new Error("Трансляция отменена при выходе из комнаты");
   }
 
   activeLocalStats = {
@@ -1639,6 +1654,7 @@ export async function startNativeStreamSession(
 }
 
 export function stopNativeStreamSession(): void {
+  nativeStreamSessionGen += 1;
   if (syntheticTestTimer !== null) {
     window.clearInterval(syntheticTestTimer);
     syntheticTestTimer = null;

@@ -68,7 +68,7 @@ mod win_stream {
     use std::mem::ManuallyDrop;
     use std::ptr;
     use std::sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
         Arc, Mutex, OnceLock,
     };
@@ -253,6 +253,7 @@ mod win_stream {
     }
 
     static ACTIVE_STREAM: OnceLock<Mutex<Option<ActiveStreamSession>>> = OnceLock::new();
+    static STREAM_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 
     fn stream_lock() -> &'static Mutex<Option<ActiveStreamSession>> {
         ACTIVE_STREAM.get_or_init(|| Mutex::new(None))
@@ -1971,6 +1972,7 @@ mod win_stream {
     }
 
     pub fn stop() -> bool {
+        STREAM_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
         let existing = stream_lock().lock().ok().and_then(|mut g| g.take());
         if let Some(mut session) = existing {
             session.control.stop_flag.store(true, Ordering::Release);
@@ -2180,6 +2182,7 @@ mod win_stream {
         on_frame: Channel<InvokeResponseBody>,
     ) -> Result<NativeStreamStartInfo, String> {
         stop();
+        let session_gen = STREAM_SESSION_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
 
         let clamped_w = (config.width.clamp(640, 3840) & !1).max(640);
         let clamped_h = (config.height.clamp(360, 2160) & !1).max(360);
@@ -2225,13 +2228,30 @@ mod win_stream {
             })
             .map_err(|e| format!("Не удалось запустить поток нативного стрима: {e}"))?;
 
-        let start_res = rx
-            .recv_timeout(Duration::from_secs(6))
-            .map_err(|_| "Таймаут инициализации нативного Rust-стрима".to_string())?;
+        let start_res = match rx.recv_timeout(Duration::from_secs(6)) {
+            Ok(res) => res,
+            Err(_) => {
+                control.stop_flag.store(true, Ordering::Release);
+                return Err("Таймаут инициализации нативного Rust-стрима".to_string());
+            }
+        };
 
         match start_res {
             Ok(info) => {
+                // Если stop() или повторный start() успели вызваться во время инициализации —
+                // немедленно завершаем этот поток, исключая утечки памяти и двойной захват.
+                if STREAM_SESSION_GEN.load(Ordering::Acquire) != session_gen {
+                    control.stop_flag.store(true, Ordering::Release);
+                    let _ = join.join();
+                    return Err("Инициализация стрима отменена при выходе из комнаты".to_string());
+                }
                 if let Ok(mut guard) = stream_lock().lock() {
+                    if let Some(mut prev) = guard.take() {
+                        prev.control.stop_flag.store(true, Ordering::Release);
+                        if let Some(prev_join) = prev.join.take() {
+                            let _ = prev_join.join();
+                        }
+                    }
                     *guard = Some(ActiveStreamSession {
                         control,
                         join: Some(join),

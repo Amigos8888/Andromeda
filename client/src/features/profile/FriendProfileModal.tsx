@@ -4,16 +4,19 @@ import { UserAvatar } from "../../components/UserAvatar";
 import { writeClipboardText } from "../../services/clipboardService";
 import type { FriendEntry } from "../../types/app";
 import { formatLastSeen } from "../../utils/identity";
+import type { ActiveRoomSummary } from "../rooms/persistentRooms";
 import { CreatorBadge } from "./CreatorBadge";
 import { getSaoRoleBadge } from "./saoBadges";
 
 interface FriendProfileModalProps {
   friend: FriendEntry | null;
   inActiveCall: boolean;
+  friendActiveRoom: ActiveRoomSummary | null;
   connected: boolean;
   onClose: () => void;
   onMessage: (userId: string) => void;
   onCall: (userId: string) => void;
+  onJoinRoom: (roomId: string) => void;
   onCopied?: (message: string) => void;
 }
 
@@ -53,10 +56,12 @@ function resolveStatusBadge(friend: FriendEntry): {
 export function FriendProfileModal({
   friend,
   inActiveCall,
+  friendActiveRoom,
   connected,
   onClose,
   onMessage,
   onCall,
+  onJoinRoom,
   onCopied,
 }: FriendProfileModalProps) {
   const [copiedId, setCopiedId] = useState(false);
@@ -205,18 +210,33 @@ export function FriendProfileModal({
               Написать
             </button>
 
-            <button
-              type="button"
-              disabled={!connected}
-              onClick={() => {
-                onCall(friend.userId);
-                onClose();
-              }}
-              className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl bg-[#10b981] px-3 py-2 text-xs font-semibold text-[#051811] transition hover:bg-emerald-400 disabled:opacity-45"
-            >
-              <Phone className="h-4 w-4" />
-              {inActiveCall ? "Пригласить" : "Позвонить"}
-            </button>
+            {!inActiveCall && friendActiveRoom ? (
+              <button
+                type="button"
+                disabled={!connected || friendActiveRoom.isFull}
+                onClick={() => {
+                  onJoinRoom(friendActiveRoom.roomId);
+                  onClose();
+                }}
+                className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl bg-[#10b981] px-3 py-2 text-xs font-semibold text-[#051811] transition hover:bg-emerald-400 disabled:opacity-45"
+              >
+                <Phone className="h-4 w-4" />
+                {friendActiveRoom.isFull ? "Заполнена (6/6)" : "Подключиться"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!connected}
+                onClick={() => {
+                  onCall(friend.userId);
+                  onClose();
+                }}
+                className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl bg-[#10b981] px-3 py-2 text-xs font-semibold text-[#051811] transition hover:bg-emerald-400 disabled:opacity-45"
+              >
+                <Phone className="h-4 w-4" />
+                {inActiveCall ? "Пригласить" : "Позвонить"}
+              </button>
+            )}
           </div>
         </div>
       </div>

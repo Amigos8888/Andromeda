@@ -58,6 +58,7 @@ import { sanitizeStreamConfig } from "../../webrtc/screenCapture";
 import {
   clearAllCallRuntimeOnLogout,
   configureMeshForProfile,
+  getActiveCallSessionId,
   handleIncomingSignal,
   syncIncomingCallWindowNow,
 } from "./callWebRtcSlice";
@@ -689,12 +690,18 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       flushPresenceLastSeenCache();
       schedulePersistHistory(get, true);
       if (st.activeRoomId) {
+        const sessionId = getActiveCallSessionId() ?? undefined;
         for (const p of st.participants) {
           if (st.profile && !sameId(p.userId, st.profile.userId)) {
-            nostrSignaling.sendDirect(p.userId, {
-              type: "room_leave",
-              roomId: st.activeRoomId,
-            });
+            nostrSignaling.sendDirect(
+              p.userId,
+              {
+                type: "room_leave",
+                roomId: st.activeRoomId,
+                sessionId,
+              },
+              p.nostrPubkey
+            );
           }
         }
       }

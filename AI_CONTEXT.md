@@ -9,8 +9,8 @@
 | Параметр | Текущее значение |
 | --- | --- |
 | **Проект / Репозиторий** | **Andromeda** (`Amigos8888/Andromeda`, корень `d:\sparta\`) — бессерверный P2P-мессенджер (голос, нативный Rust-стрим игр 60 FPS, чат/файлы) |
-| **Актуальная версия** | **`2.5.1`**, `identifier`: **`app.sparta.messenger`** |
-| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v2.5.1-setup.exe`) |
+| **Актуальная версия** | **`3.0.0`**, `identifier`: **`app.sparta.messenger`** |
+| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v3.0.0-setup.exe`) |
 | **Каркас и Rust-ядро** | Tauri v2 **`2.13.0`** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) · Rust **`1.100.1`** (`edition = 2021`, `serde 1.0.229`, `serde_json 1.0.154`, `rustls 0.23.46` (`ring`), `reqwest 0.13.5`) |
 | **Нативные Windows API** | `windows 0.62` + `windows-core 0.62` (WGC, D3D11, DXGI Duplication, Media Foundation H.264 MFT, WASAPI Process Loopback) · `windows-sys 0.59.0` (Win32 UI/Shell/Clipboard/Hook) |
 | **Плагины Tauri** | `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1`, `tauri-plugin-process 2.4.0` |
@@ -68,8 +68,8 @@ d:\sparta\
     │   ├── components/{TitleBar,Sidebar,CallStage,ControlDock,ChatPanel,DesktopInputContextMenu,StreamPlayer,
     │   │               StreamConfigModal,SettingsModal,OnboardingModal,LogoutConfirmModal,IncomingCallModal,
     │   │               InviteModal,GameOverlay,UserAvatar,ErrorBoundary}.tsx
-    │   └── features/{friends,voice,video,overlay,profile,nostr,settings,diagnostics,updater}/
-    ├── tests/{e2e-stress.mjs,e2e-friends-and-updater.mjs} (Playwright E2E для Windows Desktop)
+    │   └── features/{friends,rooms,voice,video,overlay,profile,nostr,settings,diagnostics,updater}/
+    ├── tests/{e2e-stress.mjs,e2e-friends-and-updater.mjs,e2e-persistent-rooms.mjs} (Playwright E2E для Windows Desktop)
     └── src-tauri/
         ├── tauri.conf.json, Cargo.toml, capabilities/default.json
         └── src/ (17 Rust-модулей, включая native_stream.rs)
@@ -84,7 +84,7 @@ d:\sparta\
 | `authProfileSlice.ts` | `initializeApp`, онбординг/вход по `nsec`, выход с очисткой, `kind: 0` профиль/био/аватар, гидратация диска, подписки на события Tauri |
 | `friendsPresenceSlice.ts` | Взаимные заявки в друзья (Lamport CRDT `friendEdges`, офлайн-очередь `pendingFriendActions`, встречные заявки, взаимное удаление), умный поиск без «призраков», контакты (`kind: 3/30000/30078`), `presence` маяки/sweep (`startBackgroundInterval`, `110с` + `15с` grace, нормализация `friendId` в lower-case и 5с стартовое подавление `Presence mismatch`), логирование `[FRIENDS]` |
 | `voiceAudioSlice.ts` | `AudioSettings`, `RNNoise AI`/DSP, `mute`/`deafen`, громкость пиров (`0–200%`) и стрима, Win32 `PTT`, `speakingPeers`, логирование `[VOICE]` |
-| `callWebRtcSlice.ts` | Комнаты до 6 чел. (`startCall`, `inviteToCall`, `accept/decline`, `leaveCall`), входящие вызовы (`incoming-call`), авто-стоп активного стрима при выходе последнего собеседника (`peers === 1`), `peerMeta`, логирование `[VOICE]` |
+| `callWebRtcSlice.ts` | Постоянные комнаты до 6 чел. (`startCall`, `joinRoom`, `inviteToCall`, `accept/decline`, `leaveCall`), 180с solo timeout (`soloTimerEndsAt`, `room_closed` `"solo_timeout"`), 20с `room_ping`/`room_pong` heartbeat + очистка ghost-сессий, мгновенная очистка при `0` участников, авто-стоп стрима при `peers === 1`, события Чёрного ящика (`room_created`, `user_left`, `solo_timer_started`, `solo_timer_cancelled`, `user_rejoined`, `room_closed_solo_timeout`) |
 | `screenStreamSlice.ts` | Конфигурация, старт/стоп и live-переключение параметров нативного Rust-стрима (`Window`/`Monitor`), `remoteScreens`, `focusedStreamPeerId`, логирование `[RUST-CAPTURE]` |
 | `chatHistorySlice.ts` | DM и чат комнаты, Optimistic UI, прогрев DM DataChannel, гибридная доставка (P2P / NIP-44), дисковая история `history_*.json`, `kind: 4444`, логирование доставки `[FRIENDS]` |
 | `settingsUiSlice.ts` | `networkSettings`, `overlaySettings` + 5с тест, модалки/тосты, тихие проверки и установка OTA Windows Desktop, логирование `[UPDATER]` |
@@ -93,7 +93,7 @@ d:\sparta\
 
 | Слой / Модуль | Ответственность |
 | --- | --- |
-| `webrtc/meshManager.ts` | Full-Mesh `RTCPeerConnection` (комнаты + DM `peerKey(peerId)`), Perfect Negotiation + гарантия активной `m=`-секции (`DataChannel`/`audio` трансивер) до `createOffer`/`setLocalDescription` (`max-bundle` BUNDLE-защита) + блокировка повторных `scheduleIceRestart`/`triggerDmTurnFallback` при `signalingState !== "stable"`, разделённый `ICE Restart` (`dm`/`call`), по умолчанию всегда `iceTransportPolicy: "all"` + 100% автоматический 8.5с / `ice_failed` TURN-фолбэк (`WEBRTC_CALL_TURN_FALLBACK` / `WEBRTC_DM_TURN_FALLBACK`) с in-memory `sessionTurnPreferred` (сброс при `WEBRTC_NETWORK_CHANGE`/`online`), выделенный `RTCDataChannel` `"sparta-native-video"` (освобождение декодера в `onclose`, GOP-aware backpressure `2.5 МБ` / `4.5 МБ`), авто-стоп стрима в `removeCallPeer` при уходе последнего пира, 2с ABR-петля (`isRelay`, `viewerCount`) в Rust, `startBackgroundInterval` для stats/ABR, 5с срезы `[WEBRTC-NET]` и 15с `[VOICE]` |
+| `webrtc/meshManager.ts` | Full-Mesh `RTCPeerConnection` (постоянные комнаты <=6 + DM `peerKey(peerId)`), чистое пересоздание пира при каждом `joinRoom`/`replaceCallPeerFresh` (очистка ghost-сессий и старых ICE-батчей) с актуальным STUN + Metered TURN, `isCallPeerConnected`, Perfect Negotiation + `max-bundle` BUNDLE-защита + блокировка рестартов при `signalingState !== "stable"`, 100% авто TURN-фолбэк (8.5с / `ice_failed`), канал `"sparta-native-video"` (AVCH 15 КБ), авто-стоп стрима при уходе последнего пира, ABR-петля, 5с `[WEBRTC-NET]` и 15с `[VOICE]` |
 | `webrtc/audioEngine.ts` | DSP-тракт (`HPF 80Hz -> RNNoise Worklet -> Noise Gate -> Comp`), VAD (`track.id` + `getSynchronizationSources`), keepalive 20 Гц + watchdog 1с (`startBackgroundInterval`), стабилизированное автовосстановление микрофона при `rawTrack.onended` / `devicechange` с экспоненциальным backoff (`400мс → 1000мс → 2000мс`) и проверкой `enumerateDevices()` + fallback на системное устройство (`deviceId: undefined`, `noiseSuppression: false`), лог `[VOICE]` |
 | `webrtc/screenCapture.ts` + `sdpUtils.ts` | Сетка битрейтов по пресетам (`720p@60`: 4–8, `1080p/FullHD+@60`: 6–20, `2K@60`: 8–20, `4K@60`: 10–20 Mbps; TURN <= 4.5 Mbps), запуск нативного стрима `captureNativeScreenStream` (`isRelay`/`viewerCount`) + `startNativeSystemAudioTrack(targetPid)`, `hasActiveMediaSection`/`hasBundleGroup` и 100% сохранение payload types + `rtx` в `sdpUtils.ts`, метрики `PeerVoiceAndNetMetrics` |
 | `features/video/nativeStreamBridge.ts` | Парсер 32-байтовых заголовков `ANDV`, чанкер `AVCH` (24B + 15 КБ), `NativeH264CanvasDecoder` (WebCodecs `VideoDecoder` `prefer-hardware` с явным `colorSpace: bt709` + `fullRange: true`, FIFO `frameQueue` до `5` кадров, аппаратный VSync `requestAnimationFrame` с `repeated_render > 22 ms`, жёстко `dpr = 1` и `imageSmoothingQuality = 'low'` для снижения GPU WebView2, полное закрытие `VideoFrame` и `decoder.close()` в `dispose()`, двухступенчатый контроль очереди: мягкий пропуск `!isKeyframe` при `decodeQueueSize >= 10` без `reset()` и критический `decoder.reset()` + `"ANDR_IDR"` только при `decodeQueueSize > 32` дольше `1000 ms` с cooldown `>= 5000 ms`, 5с лог `[NATIVE-RENDER]`, 15 FPS `local-preview`), `window.__ANDROMEDA_NATIVE_STREAM_TEST_HARNESS__` |
@@ -101,7 +101,7 @@ d:\sparta\
 | `webrtc/dataChannel.ts` | `P2PDataChannelSession`: JSON-пакеты управления и бинарные чанки 16 КБ с backpressure (HWM 1 МБ / LWM 256 КБ), лимит 256 МБ |
 | `services/nostrSignaling.ts` | Пул 6 WSS-релеев с дедупликацией по нормализованному URL и ступенчатым открытием сокетов (`100 мс` шаг на старте / `90 мс` при resume для снятия `UI_LAG`), кэш `conversationKey` NIP-44, каталог `andromeda-directory-v1` и парные рёбра `andromeda-fr-v1`, Web Worker keep-alive 20с / ping-зонд 12с / zombie 65с, `presence_ping`/`pong`, канал обновлений `andromeda-app-update`, логи `[NOSTR]` |
 | `services/tauriBridge.ts` + `updaterService.ts` + `clipboardService.ts` | Типизированные обёртки 45 IPC-команд + `Channel` стрима; безлимитный OTA (`User-Agent: Andromeda-Updater`, `/releases/latest` -> `latest.json` -> резервный API с логом HTTP 403/429 в `[UPDATER]`); неблокирующий Win32 буфер обмена (`spawn_blocking`) |
-| `features/friends/*` | `friendProtocol.ts` (`Ник#цифры`/`npub`/hex, NIP-78, Lamport CRDT), `FriendSearchBox.tsx`, `FriendRequestsPanel.tsx` |
+| `features/friends/*`, `features/rooms/*` | `friendProtocol.ts` (`Ник#цифры`/`npub`/hex, NIP-78, Lamport CRDT), `FriendSearchBox.tsx`, `FriendRequestsPanel.tsx`; `rooms/persistentRooms.ts` (группировка активных комнат `<6`, тайминги 180с/20с, формат отсчёта, диагностика `[VOICE]`) |
 | `features/voice/*` | `rnnoiseWorklet.ts` + `noiseSuppressor.ts` (WASM 480 сэмплов @ 48 кГц), `MicTestCard.tsx` (7с тест в ОЗУ), `IncomingCallWindow.tsx` (`#/incoming-call`) |
 | `features/profile/*` | `avatarUploader.ts`, `localAvatarCache.ts`, `presenceStatus.ts`, `saoBadges.ts` + `CreatorBadge.tsx`, `FriendProfileModal.tsx`, `GameActivityCard.tsx`, `NsecQrModal.tsx` (QR `npub` + защищённый `nsec` с чекбоксом подтверждения и 60с таймером), `qrCodeEncoder.ts` |
 | `features/diagnostics/blackBox.ts` | `UniversalBlackBoxV2`: 15-мин кольцевой буфер, 5с дедупликация `(xN)`, 9 слоёв (вкл. `[PERF]`), точная маршрутизация (`MIC_CAPTURE_ERROR`/`REMOTE_VAD_ATTACH_ERROR`/`settings_toggle_ptt_capture` → `[VOICE]`, штатные авто-восстановления ICE/TURN/MIC → `WARN`), детектор фризов `PerformanceObserver(longtask >= 250мс, 1/5с)` (`UI_LAG`), перехват `window.onerror`/`unhandledrejection` (вкл. `#/overlay` и `#/incoming-call` без дубля снимка) и `ErrorBoundary`, синхронизированный скраббер секретов, экспорт `.zip` («Выгрузить архив (.zip)»), `window.__ANDROMEDA_BLACKBOX__` |
@@ -113,8 +113,8 @@ d:\sparta\
 | Компонент | Зона экрана и инварианты |
 | --- | --- |
 | `TitleBar.tsx` | Верхняя полоса ПК (`data-tauri-drag-region`): логотип `Λ Andromeda` + кнопки `_`, `□`, `×` (в трей); без кнопок OTA |
-| `Sidebar.tsx` | Левая панель (`240px`): шапка (`v2.5.1`, неинтерактивный `<div>` статус-бейдж релеев `N/6` со стилизованным hover-тултипом «Сеть Andromeda» без открытия настроек), умный поиск `FriendSearchBox` + 2 вкладки на всю ширину (`Друзья` / `Заявки` со счётчиком входящих и кнопками «Принять» / «Отклонить`), список друзей, нижний профиль + **единственная шестерёнка** настроек |
-| `CallStage.tsx` | Центр: вне звонка — **неприкосновенный** заголовок `«Andromeda готова к звонкам»`, ID и быстрые звонки; в звонке — сетка до 6 карточек (`speaking-ring`, `P2P/TURN · RTT`, громкость `0–200%`) |
+| `Sidebar.tsx` | Левая панель (`240px`): шапка (`v3.0.0`, неинтерактивный `<div>` статус-бейдж релеев `N/6` со стилизованным hover-тултипом «Сеть Andromeda» без открытия настроек), умный поиск `FriendSearchBox` + 2 вкладки на всю ширину (`Друзья` / `Заявки` со счётчиком входящих и кнопками «Принять» / «Отклонить`), список друзей (единая кнопка «Подключиться» для друзей в активных комнатах `< 6`), нижний профиль + **единственная шестерёнка** настроек |
+| `CallStage.tsx` | Центр: вне звонка — **неприкосновенный** заголовок `«Andromeda готова к звонкам»`, ID, карточки активных постоянных комнат с единой кнопкой **«Подключиться»** (`< 6` уч.) и быстрые звонки; в звонке — сетка до 6 карточек (`speaking-ring`, `P2P/TURN · RTT`, громкость `0–200%`) и обратный отсчёт 3-мин автовыхода при одиночестве |
 | `ControlDock.tsx` | Нижний док: **отсутствует в DOM** при `activeRoomId === null`; порядок кнопок фиксирован: Микрофон (`PTT`) · Наушники · «Стрим экрана» · «Выйти» (без шестерёнки!) |
 | `ChatPanel.tsx` + `DesktopInputContextMenu.tsx` | Правая панель (`320px`, сворачиваемая) + единое глобальное portal-меню для всех `<input>`/`<textarea>` строго из 3 пунктов («Вставить», «Копировать», «Вырезать»), `Ctrl+V` скриншоты Win32 `CF_DIB`, оконный рендер, кликабельные URL |
 | `StreamPlayer.tsx` | Плеер стрима: 100% чистый видеокадр без затемняющих градиентов/виньеток поверх видео, компактный бейдж телеметрии (активный Rust-энкодер `NVENC`/`AMF`/`QSV`/`Software`, `GPU`/`CPU`, `P2P`/`TURN`, RTT), громкость `0–200%`, live `60/30 FPS`, PiP, полноэкранный режим |
@@ -159,7 +159,7 @@ d:\sparta\
 
 ### 3.1. Структуры ключевых сущностей (`types/app.ts`, `types/signaling.ts`)
 - `UserProfile`: `{ userId ("Ник#0000"), nickname, avatarColor, avatarUrl?, about?, nostrSecretKeyHex, nostrPubkey, createdAt }`
-- `FriendEntry`: `{ userId, nickname, avatarColor, avatarUrl?, about?, currentGame?, nostrPubkey?, status ("offline"|"online"|"in_call"|"dnd"), roomId, known, lastSeenAt, volume (0..200) }`
+- `FriendEntry`: `{ userId, nickname, avatarColor, avatarUrl?, about?, currentGame?, nostrPubkey?, status ("offline"|"online"|"in_call"|"dnd"), roomId, roomParticipantCount?, roomParticipantIds?, known, lastSeenAt, volume (0..200) }`
 - `AudioSettings`: `{ inputDeviceId, outputDeviceId, opusBitrateKbps (64|96|128), noiseSuppression, echoCancellation, autoGainControl, noiseGateEnabled, noiseGateThresholdDb (-58), pttEnabled, pttVkCode, pttKeyLabel, pttReleaseDelayMs, uiSoundsVolume (100), uiSoundsMuted }`
 - `NetworkSettings`: `{ relays[6], turnEnabled (true), turnUrls, turnUsername, turnCredential, forceRelay (принудительно false) }`
 - `StreamQualityConfig`: `{ resolution ("native"|"1080p"|"2k"|"4k"|"720p"), fps (30|60), bitrateMbps (2..20, default 20), priority ("smoothness"|"clarity"), encoder ("auto"|"nvenc"|"amf"|"qsv"|"software"), includeAudio, sourceKind?, sourceId?, sourceName?, sourceHwnd?, sourceHmonitor?, sourcePid? }`
@@ -180,7 +180,7 @@ d:\sparta\
 | **`30000`** | `["d", "andromeda-friends"]` | Резервная копия друзей с метаданными (`userId`, `nickname`, `avatarColor`, `nostrPubkey`) |
 | **`30078`** | NIP-78 (`andromeda-directory-v1` / NIP-44 `andromeda-fr-v1:<peerPk>`) | Каталог позывных без регистра + постоянные парные рёбра заявок в друзья (`request`/`accept`/`reject`/`cancel`/`unfriend`, Lamport CRDT) |
 | **`4444`** | Self **NIP-44 v2**, `["t", "andromeda-history-v1"]` | Резервная синхронизация истории чатов и `call_log`, `since`, расшифровка 6/тик + батч 60мс |
-| **`24242`** | Эфемерный **NIP-44 v2** / `enc: id` | WebRTC (`rtc_offer`, `rtc_answer`, `rtc_ice_batch`, `dm_peer_request`), звонки (`call_invite` 4с ретрансляция / TTL 30с, `call_accept/reject/cancel`, `room_leave`, `room_sync`, `media_state_update`), ЛС (`chat_notify`), `presence` (маяк 18с, оффлайн 110с + 15с grace, `presence_ping`/`pong` + `currentGame`), `friend_action`, `andromeda-app-update`, Blossom auth |
+| **`24242`** | Эфемерный **NIP-44 v2** / `enc: id` | WebRTC (`rtc_offer`, `rtc_answer`, `rtc_ice_batch`, `dm_peer_request`), постоянные комнаты и звонки (`call_invite` 4с / TTL 30с, `call_accept/reject/cancel`, `room_join`, `room_leave`, `room_sync`, `room_ping`/`room_pong` 20с, `room_closed`, `room_full`, `media_state_update`), ЛС (`chat_notify`), `presence` (маяк 18с, оффлайн 110с + 15с grace, `roomParticipantCount`/`roomParticipantIds`, `presence_ping`/`pong` + `currentGame`), `friend_action`, `andromeda-app-update`, Blossom auth |
 | **`27235`** | NIP-98 HTTP Auth | Авторизация загрузки аватаров на резервные медиа-серверы (`nostr.build`, `cdn.satellite.earth`) |
 
 ### 4.2. WebRTC Full-Mesh, Нативный видеоканал и DataChannel
@@ -239,7 +239,7 @@ d:\sparta\
 
 | Тег слоя | Источники | Фиксируемые события и инварианты |
 | --- | --- | --- |
-| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `ErrorBoundary.tsx`, `clipboardService.ts`, `overlay.rs`, `incoming_call.rs`, `tray.rs`, `game_activity.rs`, `lib.rs` | Мгновенный стартовый снимок (версия `2.5.1`, Windows, `Runtime`, CPU, RAM, драйверы GPU, `HAGS`, мониторы с Гц/DPI; WASAPI лениво при экспорте), `Memory: app/webview2/total`, `UI_LAG` (`longtask >= 250мс`, 1/5с), `ErrorBoundary`, `window.onerror`/`unhandledrejection`, паники Rust, системные предупреждения, IPC и буфер обмена |
+| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `ErrorBoundary.tsx`, `clipboardService.ts`, `overlay.rs`, `incoming_call.rs`, `tray.rs`, `game_activity.rs`, `lib.rs` | Мгновенный стартовый снимок (версия `3.0.0`, Windows, `Runtime`, CPU, RAM, драйверы GPU, `HAGS`, мониторы с Гц/DPI; WASAPI лениво при экспорте), `Memory: app/webview2/total`, `UI_LAG` (`longtask >= 250мс`, 1/5с), `ErrorBoundary`, `window.onerror`/`unhandledrejection`, паники Rust, системные предупреждения, IPC и буфер обмена |
 | **`[UPDATER]`** | `updater_watch.rs`, `updaterService.ts`, `settingsUiSlice.ts` | Старт/результат проверки обновлений, HTTP-статусы (`403`/`429`), скачивание, установка; backoff `25с→1м→5м` без спама `WARN` при офлайне |
 | **`[VOICE]`** | `audioEngine.ts`, `voiceAudioSlice.ts`, `callWebRtcSlice.ts`, `meshManager.ts`, `blackBox.ts` | Звонки, микрофон/вывод, RNNoise AI, `devicechange` + backoff-восстановление (`400→1000→2000мс`) с fallback на default, `MIC_CAPTURE_ERROR`/`REMOTE_VAD_ATTACH_ERROR`/`settings_toggle_ptt_capture`, `MIC_AUTO_RECOVERY` (`WARN`), 15с статистика голоса |
 | **`[NOSTR]`** | `nostrSignaling.ts` | Подключение к 6 уникальным релеям со ступенчатым стартом (`100 мс`) и `latencyMs`, обрывы сокетов с `CloseEvent.code`/`reason`, таймауты и переподключения |
@@ -253,10 +253,10 @@ d:\sparta\
 
 | Файл | Критические настройки |
 | --- | --- |
-| `tauri.conf.json` | Версия `2.5.1`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
+| `tauri.conf.json` | Версия `3.0.0`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
 | `capabilities/default.json` | `platforms: ["windows"]`, `windows: ["main","game-overlay","incoming-call"]`, права `core:window:*`, `core:tray:default`, `updater:default`, `process:default` |
 | `Cargo.toml` (`[profile.release]`) | `panic = "abort"`, `codegen-units = 1`, `lto = "thin"`, `opt-level = 3`, `strip = false` |
-| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v2.5.1-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
+| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v3.0.0-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
 
 ---
 
@@ -292,6 +292,7 @@ d:\sparta\
 | --- | --- |
 | `tests/e2e-stress.mjs` | Полный цикл звонка 2 клиентов WebRTC P2P, голос и `getStats()`, чат комнаты/DM, передача файлов DataChannel, сетевые сбои (Chaos/offline/ICE restart), проверка геометрии UI («Andromeda готова к звонкам», 1 шестерёнка, скрытый `ControlDock`), нативный стрим через `__ANDROMEDA_NATIVE_STREAM_TEST_HARNESS__` (строгая проверка 0 вызовов браузерного захвата), генератор QR-кода ключа (`npub` сразу + `nsec` заблокирован без чекбокса подтверждения), Универсальный «Чёрный ящик v2» (все 8 тегов, 5с дедупликация `(xN)`, скраббинг `nsec1...`, копирование отчёта) |
 | `tests/e2e-friends-and-updater.mjs` | Умный поиск по позывному (`Ник#цифры`, без регистра, блокировка «призраков»), отправка/приём/отклонение/отмена/удаление друзей, автоподтверждение встречных заявок, офлайн-очередь, проверка автообновлений Windows Desktop без лимитов GitHub API (редирект `/releases/latest` -> `latest.json`, отсутствие HTTP 403) |
+| `tests/e2e-persistent-rooms.mjs` | Постоянные комнаты до 6 чел.: локальный `leave-room` без закрытия комнаты, единая кнопка «Подключиться», чистое переподключение (`RTCPeerConnection`), очистка ghost-сессий, heartbeat `room_ping`/`room_pong` + сетевой обрыв, отмена и срабатывание 3-мин solo timeout («Разговор завершён, так как в комнате никого не осталось»), 6 событий Чёрного ящика |
 
 ### 7.2. Обязательные команды проверки перед релизом
 1. **Глобальный аудит репозитория:** 0 вхождений удалённых платформ и устаревшего WebView-захвата (исключая `AGENTS.md`, `.cursorrules`, артефакты сборки и lock-файлы).

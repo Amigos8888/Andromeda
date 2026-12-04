@@ -12,6 +12,7 @@ import { Sidebar } from "./components/Sidebar";
 import { StreamConfigModal } from "./components/StreamConfigModal";
 import { TitleBar } from "./components/TitleBar";
 import { FriendProfileModal } from "./features/profile/FriendProfileModal";
+import { getActiveRoomForFriend } from "./features/rooms/persistentRooms";
 import { WhatsNewModal } from "./features/updater/WhatsNewModal";
 import { useAppStore } from "./store/useAppStore";
 
@@ -41,6 +42,7 @@ export function App() {
   const openFriendProfile = useAppStore((s) => s.openFriendProfile);
   const openDmChat = useAppStore((s) => s.openDmChat);
   const startCall = useAppStore((s) => s.startCall);
+  const joinRoom = useAppStore((s) => s.joinRoom);
   const inviteToCall = useAppStore((s) => s.inviteToCall);
   const pushToast = useAppStore((s) => s.pushToast);
 
@@ -51,6 +53,10 @@ export function App() {
           profileModalFriendId.trim().toLowerCase()
       ) ?? null
     : null;
+  const inspectedFriendActiveRoom =
+    inspectedFriend && !activeRoomId
+      ? getActiveRoomForFriend(inspectedFriend, friends, activeRoomId)
+      : null;
 
   useEffect(() => {
     initializeApp();
@@ -92,6 +98,7 @@ export function App() {
           <FriendProfileModal
             friend={inspectedFriend}
             inActiveCall={Boolean(activeRoomId)}
+            friendActiveRoom={inspectedFriendActiveRoom}
             connected={connectionState === "connected"}
             onClose={() => openFriendProfile(null)}
             onMessage={(userId) => openDmChat(userId)}
@@ -102,6 +109,7 @@ export function App() {
                 startCall([userId]);
               }
             }}
+            onJoinRoom={(roomId) => joinRoom(roomId)}
             onCopied={(msg) => pushToast(msg, "success")}
           />
 

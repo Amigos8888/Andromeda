@@ -331,7 +331,7 @@ async function enumerateBrowserAudioDevices(): Promise<{
 
 class UniversalBlackBoxV2 {
   private started = false;
-  private appVersion = "2.5.3";
+  private appVersion = "3.0.0";
   private ringBuffer: RingEntry[] = [];
   private cleanupHooks: Array<() => void> = [];
   private startupSnapshotLogged = false;

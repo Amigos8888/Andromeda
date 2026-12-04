@@ -129,12 +129,14 @@ export interface VoiceAudioSlice {
 export interface CallWebRtcSlice {
   activeRoomId: string | null;
   callStartedAt: number | null;
+  soloTimerEndsAt: number | null;
   participants: RoomParticipant[];
   pendingCallTargets: string[];
   incomingCall: IncomingCallState | null;
   peerMeta: Record<string, PeerConnectionMeta>;
 
   startCall: (targetIds: string[]) => void;
+  joinRoom: (roomId: string) => void;
   inviteToCall: (targetId: string) => void;
   acceptIncomingCall: () => void;
   declineIncomingCall: () => void;

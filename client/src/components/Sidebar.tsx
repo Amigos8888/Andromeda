@@ -27,6 +27,7 @@ import {
   statusLabel,
   statusRank,
 } from "../features/profile/presenceStatus";
+import { getActiveRoomForFriend } from "../features/rooms/persistentRooms";
 import { writeClipboardText } from "../services/clipboardService";
 import { useAppStore } from "../store/useAppStore";
 import type { UserSelfStatus } from "../types/app";
@@ -52,6 +53,7 @@ export function Sidebar() {
   const removeFriend = useAppStore((s) => s.removeFriend);
   const refreshFriendsPresence = useAppStore((s) => s.refreshFriendsPresence);
   const startCall = useAppStore((s) => s.startCall);
+  const joinRoom = useAppStore((s) => s.joinRoom);
   const inviteToCall = useAppStore((s) => s.inviteToCall);
   const openDmChat = useAppStore((s) => s.openDmChat);
   const openFriendProfile = useAppStore((s) => s.openFriendProfile);
@@ -254,6 +256,9 @@ export function Sidebar() {
               participants.some(
                 (p) => p.userId.toLowerCase() === friend.userId.toLowerCase()
               );
+            const activeFriendRoom = !activeRoomId
+              ? getActiveRoomForFriend(friend, friends, activeRoomId)
+              : null;
             const unread = unreadByChannel[friend.userId] ?? 0;
             const isDmActive = chatOpen && activeChatChannel === friend.userId;
 
@@ -304,7 +309,12 @@ export function Sidebar() {
                       </span>
                     )}
                   </div>
-                  {isOnline && friend.currentGame ? (
+                  {activeFriendRoom ? (
+                    <div className="truncate text-[11px] text-blue-400/90">
+                      В комнате · {activeFriendRoom.participantCount}/
+                      {activeFriendRoom.maxParticipants}
+                    </div>
+                  ) : isOnline && friend.currentGame ? (
                     <div className="flex items-center gap-1 truncate text-[11px] text-emerald-400/90">
                       <Gamepad2 className="h-3 w-3 shrink-0" />
                       <span className="truncate">
@@ -319,37 +329,60 @@ export function Sidebar() {
                 </button>
 
                 <div className="flex shrink-0 items-center gap-0.5">
-                  {!inSameCall && (
-                    <button
-                      type="button"
-                      disabled={connectionState !== "connected"}
-                      onClick={() => {
-                        if (activeRoomId) {
-                          inviteToCall(friend.userId);
-                        } else {
-                          startCall([friend.userId]);
-                        }
-                      }}
-                      title={
-                        activeRoomId
-                          ? "Пригласить в текущий звонок"
-                          : isOnline
-                            ? "Позвонить"
-                            : "Попробовать позвонить"
-                      }
-                      className={`flex h-7 w-7 items-center justify-center rounded-md transition ${
-                        isOnline
-                          ? "text-[#10b981] hover:bg-[#10b981]/15"
-                          : "text-zinc-600 hover:bg-white/[0.06] hover:text-zinc-300"
-                      }`}
-                    >
-                      {activeRoomId ? (
-                        <Plus className="h-3.5 w-3.5" />
+                  {!inSameCall &&
+                    (activeFriendRoom ? (
+                      activeFriendRoom.canJoin ? (
+                        <button
+                          type="button"
+                          data-testid="sidebar-join-room-btn"
+                          disabled={connectionState !== "connected"}
+                          onClick={() => joinRoom(activeFriendRoom.roomId)}
+                          title="Подключиться"
+                          className="inline-flex h-7 items-center gap-1 rounded-md bg-[#10b981]/15 px-2 text-[11px] font-semibold text-[#10b981] transition hover:bg-[#10b981]/25 disabled:opacity-40"
+                        >
+                          <Phone className="h-3 w-3 shrink-0" />
+                          <span>Подключиться</span>
+                        </button>
                       ) : (
-                        <Phone className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-                  )}
+                        <span
+                          title={`Комната заполнена (${activeFriendRoom.participantCount}/${activeFriendRoom.maxParticipants})`}
+                          className="rounded-md border border-white/[0.08] bg-white/[0.03] px-1.5 py-0.5 font-mono text-[10px] text-zinc-500"
+                        >
+                          {activeFriendRoom.participantCount}/
+                          {activeFriendRoom.maxParticipants}
+                        </span>
+                      )
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={connectionState !== "connected"}
+                        onClick={() => {
+                          if (activeRoomId) {
+                            inviteToCall(friend.userId);
+                          } else {
+                            startCall([friend.userId]);
+                          }
+                        }}
+                        title={
+                          activeRoomId
+                            ? "Пригласить в текущий звонок"
+                            : isOnline
+                              ? "Позвонить"
+                              : "Попробовать позвонить"
+                        }
+                        className={`flex h-7 w-7 items-center justify-center rounded-md transition ${
+                          isOnline
+                            ? "text-[#10b981] hover:bg-[#10b981]/15"
+                            : "text-zinc-600 hover:bg-white/[0.06] hover:text-zinc-300"
+                        }`}
+                      >
+                        {activeRoomId ? (
+                          <Plus className="h-3.5 w-3.5" />
+                        ) : (
+                          <Phone className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    ))}
 
                   <button
                     type="button"

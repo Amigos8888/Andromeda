@@ -1617,7 +1617,7 @@ mod tests {
     #[test]
     fn hardware_snapshot_and_report_include_runtime_hags_monitors_and_gpu_drivers() {
         let hw = get_hardware_profile_light();
-        assert_eq!(hw.app_version, "2.5.3");
+        assert_eq!(hw.app_version, "3.0.0");
         assert!(hw.hags_status == "Enabled" || hw.hags_status == "Disabled");
         let report = get_black_box_report();
         assert!(report.contains("Runtime: WebView2="));

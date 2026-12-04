@@ -304,6 +304,20 @@ export class WebRtcMeshManager {
     );
   }
 
+  public isCallPeerConnected(peerId: string): boolean {
+    if (!this.activeRoomId) return false;
+    const peer = this.callPeers.get(peerKey(peerId));
+    if (!peer || peer.pc.signalingState === "closed") return false;
+    const ice = peer.pc.iceConnectionState;
+    const conn = peer.pc.connectionState;
+    return (
+      (ice === "connected" || ice === "completed") &&
+      conn !== "disconnected" &&
+      conn !== "failed" &&
+      conn !== "closed"
+    );
+  }
+
   public hasDisconnectedCallPeers(): boolean {
     if (!this.activeRoomId) return false;
     for (const peer of this.callPeers.values()) {
@@ -538,13 +552,31 @@ export class WebRtcMeshManager {
     return this.localMicPromise;
   }
 
+  private clearEarlyIceForRoom(roomId: string): void {
+    const prefix = `call:${roomId}:`;
+    for (const key of Array.from(this.earlyIceCandidates.keys())) {
+      if (key.startsWith(prefix)) {
+        this.earlyIceCandidates.delete(key);
+      }
+    }
+  }
+
   public async enterCallRoom(
     roomId: string,
     peers: Array<{ userId: string; nickname: string }>
   ): Promise<void> {
-    if (this.activeRoomId !== roomId) {
+    // Гарантируем чистую сессию без попыток реанимировать старый RTCPeerConnection
+    if (this.activeRoomId !== roomId || this.callPeers.size > 0) {
+      for (const peer of this.callPeers.values()) {
+        this.teardownPeer(peer);
+      }
+      this.callPeers.clear();
+      this.clearEarlyIceForRoom(roomId);
+      nostrSignaling.clearIceBuckets(roomId);
       this.callSessionEpoch += 1;
       this.activeRoomId = roomId;
+    } else {
+      this.callSessionEpoch += 1;
     }
     const epoch = this.callSessionEpoch;
 
@@ -567,6 +599,44 @@ export class WebRtcMeshManager {
     this.startConnectionStatsMonitor();
     blackBox.setTelemetryCollector(() => this.collectDiagnosticSnapshot());
     blackBox.startCallTelemetry();
+  }
+
+  /**
+   * Принудительно очищает возможную зависшую (ghost) сессию того же userId
+   * и поднимает полностью новый RTCPeerConnection с актуальными ICE/TURN Metered.
+   */
+  public replaceCallPeerFresh(peerId: string, peerName: string): void {
+    if (
+      !this.activeRoomId ||
+      peerId.toLowerCase() === this.localUserId.toLowerCase()
+    ) {
+      return;
+    }
+    const roomId = this.activeRoomId;
+    const key = peerKey(peerId);
+    const existing = this.callPeers.get(key);
+    this.earlyIceCandidates.delete(this.earlyIceKey("call", roomId, peerId));
+    nostrSignaling.clearIceBuckets(roomId, peerId);
+    if (existing) {
+      this.teardownPeer(existing);
+      this.callPeers.delete(key);
+      audioEngine.detachRemoteVoice(existing.peerId);
+      audioEngine.detachRemoteStreamAudio(existing.peerId);
+      this.callbacks?.onRemoteScreenRemoved(existing.peerId);
+    }
+
+    const epoch = this.callSessionEpoch;
+    void this.ensureLocalMicReady(epoch).then(() => {
+      if (this.callSessionEpoch !== epoch || this.activeRoomId !== roomId) {
+        return;
+      }
+      const prev = this.callPeers.get(key);
+      if (prev) {
+        this.teardownPeer(prev);
+        this.callPeers.delete(key);
+      }
+      this.createPeerConnection("call", peerId, peerName, roomId);
+    });
   }
 
   public addCallPeer(peerId: string, peerName: string): void {

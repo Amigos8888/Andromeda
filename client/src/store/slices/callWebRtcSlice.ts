@@ -3,6 +3,13 @@ import {
   mergeChatMessageChronologically,
   resolveCanonicalChannelKey,
 } from "../../features/nostr/historySync";
+import {
+  deriveActiveRoomsFromFriends,
+  getRoomRuntimeTimings,
+  logRoomDiagnostic,
+  ROOM_CLOSED_SOLO_TIMEOUT_MESSAGE,
+  type RoomClosedReason,
+} from "../../features/rooms/persistentRooms";
 import { nostrSignaling } from "../../services/nostrSignaling";
 import {
   emitIncomingCallState,
@@ -22,6 +29,10 @@ import {
   type IncomingVerifiedSignal,
   type RoomParticipant,
 } from "../../types/signaling";
+import {
+  startBackgroundInterval,
+  type BackgroundTicker,
+} from "../../utils/backgroundTimer";
 import { soundFX } from "../../utils/sounds";
 import { audioEngine } from "../../webrtc/audioEngine";
 import { meshManager } from "../../webrtc/meshManager";
@@ -53,6 +64,56 @@ import type {
 } from "./types";
 
 const OUTGOING_INVITE_REPEAT_MS = 4_000;
+const HANDLED_INVITE_STORAGE_KEY = "sparta:handled_room_invites:v1";
+
+const handledRoomInviteCutoffs = new Map<string, number>();
+
+function hydrateHandledInviteCutoffs(): void {
+  if (typeof window === "undefined" || !window.sessionStorage) return;
+  try {
+    const raw = window.sessionStorage.getItem(HANDLED_INVITE_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const now = Date.now();
+    for (const [roomId, ts] of Object.entries(parsed)) {
+      if (typeof ts === "number" && Number.isFinite(ts) && now - ts < 180_000) {
+        handledRoomInviteCutoffs.set(roomId, ts);
+      }
+    }
+  } catch {
+    // Игнорируем ошибку чтения sessionStorage
+  }
+}
+
+hydrateHandledInviteCutoffs();
+
+function markRoomInviteHandled(roomId: string): void {
+  const clean = roomId.trim();
+  if (!clean) return;
+  const now = Date.now();
+  handledRoomInviteCutoffs.set(clean, now);
+  if (typeof window === "undefined" || !window.sessionStorage) return;
+  try {
+    const obj: Record<string, number> = {};
+    for (const [k, v] of handledRoomInviteCutoffs.entries()) {
+      if (now - v < 180_000) {
+        obj[k] = v;
+      } else {
+        handledRoomInviteCutoffs.delete(k);
+      }
+    }
+    window.sessionStorage.setItem(HANDLED_INVITE_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // Игнорируем ошибку записи sessionStorage
+  }
+}
+
+function isStaleHandledRoomInvite(roomId: string, expiresAt: number): boolean {
+  const cutoff = handledRoomInviteCutoffs.get(roomId.trim());
+  if (cutoff === undefined) return false;
+  const inviteCreatedAtApprox = expiresAt - CALL_INVITE_TTL_MS;
+  return inviteCreatedAtApprox <= cutoff + 2_000;
+}
 
 interface ActiveCallTrackingMeta {
   roomId: string;
@@ -64,11 +125,391 @@ interface ActiveCallTrackingMeta {
 }
 
 let activeCallMeta: ActiveCallTrackingMeta | null = null;
+let activeSessionId: string | null = null;
 let lastIncomingCallWinVisible = false;
 let lastIncomingCallRoomId = "";
 const ringTimeouts = new Map<string, number>();
 const ringRepeatTimers = new Map<string, number>();
 let incomingExpireTimer: number | null = null;
+
+// Состояние постоянной комнаты: 3-минутный таймер одиночества, 20с ping/pong и защита от ghost-сессий
+let soloTimerTimeout: number | null = null;
+let soloTimerWatcher: BackgroundTicker | null = null;
+let soloTimerActiveRoomId: string | null = null;
+let soloTimerEndsAtLocal: number | null = null;
+let roomHeartbeatTicker: BackgroundTicker | null = null;
+let joinHandshakeConfirmed = false;
+const peerLastHeartbeatAt = new Map<string, number>();
+const peerSessionIds = new Map<string, string>();
+const visitedRoomIds = new Set<string>();
+const roomFormerPeers = new Set<string>();
+
+export function getActiveCallSessionId(): string | null {
+  return activeSessionId;
+}
+
+function createRoomSessionId(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+  } catch {
+    // Fallback ниже
+  }
+  return `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function publishRoomPresence(get: StoreGet): void {
+  const st = get();
+  const roomId = st.selfStatus === "invisible" ? null : st.activeRoomId;
+  const participantIds = st.participants
+    .map((p) => p.userId)
+    .slice(0, MAX_ROOM_PARTICIPANTS);
+  nostrSignaling.setSelfPresence(
+    resolvePublishedPresence(st.selfStatus, st.activeRoomId),
+    roomId,
+    roomId
+      ? {
+          participantCount: Math.max(1, st.participants.length),
+          participantIds,
+        }
+      : undefined
+  );
+}
+
+function clearSoloTimer(
+  reason: "peer_joined" | "room_emptied" | "timeout" | "reset",
+  set?: StoreSet,
+  roomIdOverride?: string
+): void {
+  const prevRoomId = soloTimerActiveRoomId;
+  if (soloTimerTimeout !== null) {
+    window.clearTimeout(soloTimerTimeout);
+    soloTimerTimeout = null;
+  }
+  if (soloTimerWatcher !== null) {
+    soloTimerWatcher.stop();
+    soloTimerWatcher = null;
+  }
+  soloTimerActiveRoomId = null;
+  soloTimerEndsAtLocal = null;
+
+  if (prevRoomId && reason === "peer_joined") {
+    logRoomDiagnostic("solo_timer_cancelled", {
+      roomId: roomIdOverride ?? prevRoomId,
+      reason,
+    });
+  }
+  if (set) {
+    set({ soloTimerEndsAt: null });
+  }
+}
+
+function stopRoomHeartbeatLoop(): void {
+  if (roomHeartbeatTicker !== null) {
+    roomHeartbeatTicker.stop();
+    roomHeartbeatTicker = null;
+  }
+}
+
+function clearRoomTrackingMaps(): void {
+  peerLastHeartbeatAt.clear();
+  peerSessionIds.clear();
+  roomFormerPeers.clear();
+  joinHandshakeConfirmed = false;
+  activeSessionId = null;
+}
+
+function teardownLocalRoomSession(get: StoreGet, set: StoreSet): void {
+  activeCallMeta = null;
+  clearAllRingTimeouts();
+  clearSoloTimer("room_emptied", set);
+  stopRoomHeartbeatLoop();
+  clearRoomTrackingMaps();
+  soundFX.stopDialtone();
+
+  meshManager.leaveCallRoom();
+  void setScreenSharePriority(false);
+  nostrSignaling.setSelfPresence(
+    resolvePublishedPresence(get().selfStatus, null),
+    null
+  );
+  void updateCallRuntimeState(false, get().muted, get().deafened);
+
+  set({
+    activeRoomId: null,
+    callStartedAt: null,
+    soloTimerEndsAt: null,
+    participants: [],
+    pendingCallTargets: [],
+    peerMeta: {},
+    localScreenStream: null,
+    remoteScreens: {},
+    focusedStreamPeerId: null,
+    streamViewerVisible: true,
+    pttHeld: false,
+  });
+}
+
+function handleRoomClosed(
+  roomId: string,
+  reason: RoomClosedReason,
+  get: StoreGet,
+  set: StoreSet,
+  fromPeerId?: string
+): void {
+  const st = get();
+  if (st.activeRoomId !== roomId) return;
+
+  if (reason === "solo_timeout") {
+    clearSoloTimer("timeout", set, roomId);
+    logRoomDiagnostic("room_closed_solo_timeout", {
+      roomId,
+      reason: "solo_timeout",
+    });
+    soundFX.playPeerLeft();
+    teardownLocalRoomSession(get, set);
+    get().pushToast(ROOM_CLOSED_SOLO_TIMEOUT_MESSAGE, "info");
+    return;
+  }
+
+  if (reason === "room_full") {
+    soundFX.playPeerLeft();
+    teardownLocalRoomSession(get, set);
+    get().pushToast(
+      `Комната заполнена (максимум ${MAX_ROOM_PARTICIPANTS} участников)`,
+      "error"
+    );
+    return;
+  }
+
+  // reason === "empty": удалённый пир уже вышел из этой комнаты
+  if (fromPeerId) {
+    touchFriendHeartbeat(fromPeerId, get, set, { roomId: null });
+    if (
+      joinHandshakeConfirmed &&
+      st.participants.some((p) => sameId(p.userId, fromPeerId))
+    ) {
+      evictRemoteParticipant(roomId, fromPeerId, "leave_room", get, set);
+      return;
+    }
+    const key = normKey(fromPeerId);
+    peerLastHeartbeatAt.delete(key);
+    peerSessionIds.delete(key);
+    set((prev) => {
+      const nextMeta = { ...prev.peerMeta };
+      delete nextMeta[key];
+      delete nextMeta[fromPeerId];
+      return {
+        participants: prev.participants.filter(
+          (p) => !sameId(p.userId, fromPeerId)
+        ),
+        peerMeta: nextMeta,
+      };
+    });
+    meshManager.removeCallPeer(fromPeerId);
+  }
+
+  const after = get();
+  if (!joinHandshakeConfirmed && after.participants.length <= 1) {
+    soundFX.playPeerLeft();
+    teardownLocalRoomSession(get, set);
+    get().pushToast("Комната уже закрыта", "info");
+    return;
+  }
+
+  publishRoomPresence(get);
+  ensureSoloTimerState(get, set);
+}
+
+function ensureSoloTimerState(get: StoreGet, set: StoreSet): void {
+  const st = get();
+  if (!st.activeRoomId || st.participants.length === 0) {
+    clearSoloTimer("room_emptied", set);
+    return;
+  }
+
+  if (st.participants.length >= 2) {
+    if (soloTimerActiveRoomId !== null) {
+      clearSoloTimer("peer_joined", set, st.activeRoomId);
+    } else if (st.soloTimerEndsAt !== null) {
+      set({ soloTimerEndsAt: null });
+    }
+    return;
+  }
+
+  // Ровно 1 участник (participants.length === 1) — запускаем 180-секундный таймер одиночества
+  const roomId = st.activeRoomId;
+  if (soloTimerActiveRoomId === roomId && soloTimerEndsAtLocal !== null) {
+    if (st.soloTimerEndsAt !== soloTimerEndsAtLocal) {
+      set({ soloTimerEndsAt: soloTimerEndsAtLocal });
+    }
+    return;
+  }
+
+  clearSoloTimer("reset");
+  const { soloTimeoutMs } = getRoomRuntimeTimings();
+  const endsAt = Date.now() + soloTimeoutMs;
+  soloTimerActiveRoomId = roomId;
+  soloTimerEndsAtLocal = endsAt;
+  set({ soloTimerEndsAt: endsAt });
+
+  logRoomDiagnostic("solo_timer_started", {
+    roomId,
+    timeoutSec: Math.round(soloTimeoutMs / 1000),
+  });
+
+  const fireIfExpired = () => {
+    const cur = get();
+    if (cur.activeRoomId !== roomId || soloTimerActiveRoomId !== roomId) {
+      return;
+    }
+    if (cur.participants.length !== 1) {
+      clearSoloTimer("peer_joined", set, roomId);
+      return;
+    }
+    if (soloTimerEndsAtLocal !== null && Date.now() >= soloTimerEndsAtLocal) {
+      handleRoomClosed(roomId, "solo_timeout", get, set);
+    }
+  };
+
+  soloTimerTimeout = window.setTimeout(fireIfExpired, soloTimeoutMs);
+  // Web Worker проверка гарантирует точное срабатывание через 3 минуты даже при свёрнутом в трей окне
+  const checkIntervalMs = Math.min(1_000, Math.max(250, Math.floor(soloTimeoutMs / 4)));
+  soloTimerWatcher = startBackgroundInterval(fireIfExpired, checkIntervalMs);
+}
+
+function evictRemoteParticipant(
+  roomId: string,
+  peerId: string,
+  reason: "leave_room" | "heartbeat_timeout",
+  get: StoreGet,
+  set: StoreSet
+): void {
+  const st = get();
+  if (st.activeRoomId !== roomId) return;
+  if (!st.participants.some((p) => sameId(p.userId, peerId))) return;
+
+  const key = normKey(peerId);
+  peerLastHeartbeatAt.delete(key);
+  peerSessionIds.delete(key);
+  roomFormerPeers.add(key);
+
+  const hadLocalScreen = Boolean(st.localScreenStream);
+
+  set((prev) => {
+    const nextMeta = { ...prev.peerMeta };
+    delete nextMeta[key];
+    delete nextMeta[peerId];
+    return {
+      participants: prev.participants.filter((p) => !sameId(p.userId, peerId)),
+      peerMeta: nextMeta,
+    };
+  });
+
+  meshManager.removeCallPeer(peerId);
+  soundFX.playPeerLeft();
+
+  const after = get();
+  logRoomDiagnostic("user_left", {
+    roomId,
+    userId: peerId,
+    reason,
+    remaining: after.participants.length,
+  });
+
+  if (after.participants.length <= 1) {
+    if (after.localScreenStream) {
+      blackBox.logRustCapture(
+        "INFO",
+        `Auto-stopping native stream: no remote peers left in room=${roomId} (peers=${after.participants.length})`
+      );
+      after.stopScreenShare();
+    }
+    if (hadLocalScreen && !get().localScreenStream) {
+      after.pushToast(
+        "Стрим остановлен — в звонке не осталось собеседников",
+        "info"
+      );
+    }
+  }
+
+  if (
+    reason === "heartbeat_timeout" &&
+    !joinHandshakeConfirmed &&
+    after.participants.length <= 1
+  ) {
+    teardownLocalRoomSession(get, set);
+    get().pushToast("Комната уже закрыта", "info");
+    return;
+  }
+
+  publishRoomPresence(get);
+  ensureSoloTimerState(get, set);
+}
+
+function startRoomHeartbeatLoop(
+  roomId: string,
+  get: StoreGet,
+  set: StoreSet
+): void {
+  stopRoomHeartbeatLoop();
+  const { heartbeatIntervalMs, peerHeartbeatTimeoutMs, peerHardTimeoutMs } =
+    getRoomRuntimeTimings();
+
+  roomHeartbeatTicker = startBackgroundInterval(() => {
+    const st = get();
+    const profile = st.profile;
+    if (!profile || st.activeRoomId !== roomId || !activeSessionId) {
+      stopRoomHeartbeatLoop();
+      return;
+    }
+
+    const now = Date.now();
+    const networkOnline =
+      (typeof navigator === "undefined" || navigator.onLine !== false) &&
+      nostrSignaling.getConnectedCount() > 0;
+
+    const remotePeers = st.participants.filter(
+      (p) => !sameId(p.userId, profile.userId)
+    );
+
+    if (networkOnline) {
+      for (const peer of remotePeers) {
+        nostrSignaling.sendDirect(
+          peer.userId,
+          {
+            type: "room_ping",
+            roomId,
+            sessionId: activeSessionId,
+            ts: now,
+          },
+          peer.nostrPubkey
+        );
+      }
+
+      for (const peer of remotePeers) {
+        const key = normKey(peer.userId);
+        const lastSeen = peerLastHeartbeatAt.get(key) ?? peer.joinedAt ?? now;
+        const silentMs = now - lastSeen;
+        const iceAlive = meshManager.isCallPeerConnected(peer.userId);
+        if (
+          (!iceAlive && silentMs >= peerHeartbeatTimeoutMs) ||
+          silentMs >= peerHardTimeoutMs
+        ) {
+          touchFriendHeartbeat(peer.userId, get, set, { roomId: null });
+          evictRemoteParticipant(
+            roomId,
+            peer.userId,
+            "heartbeat_timeout",
+            get,
+            set
+          );
+        }
+      }
+    }
+  }, heartbeatIntervalMs);
+}
 
 function clearRingTimeout(targetId: string): void {
   const key = targetId.trim().toLowerCase();
@@ -164,6 +605,10 @@ export function dismissIncomingCallArtifacts(): void {
 
 export function clearAllCallRuntimeOnLogout(): void {
   clearAllRingTimeouts();
+  clearSoloTimer("reset");
+  stopRoomHeartbeatLoop();
+  clearRoomTrackingMaps();
+  visitedRoomIds.clear();
   dismissIncomingCallArtifacts();
   soundFX.stopDialtone();
   activeCallMeta = null;
@@ -280,7 +725,7 @@ function scheduleOutgoingRingTimeout(
       after.pendingCallTargets.length === 0
     ) {
       soundFX.stopDialtone();
-      after.leaveCall();
+      ensureSoloTimerState(get, set);
     }
   }, CALL_INVITE_TTL_MS);
 
@@ -327,6 +772,8 @@ export function handleIncomingSignal(
           nostrPubkey: fromPubkey,
           status: body.status,
           roomId: body.roomId,
+          roomParticipantCount: body.roomParticipantCount,
+          roomParticipantIds: body.roomParticipantIds,
         },
         get,
         set
@@ -349,6 +796,8 @@ export function handleIncomingSignal(
           nostrPubkey: fromPubkey,
           status: body.status,
           roomId: body.roomId,
+          roomParticipantCount: body.roomParticipantCount,
+          roomParticipantIds: body.roomParticipantIds,
         },
         get,
         set
@@ -363,6 +812,7 @@ export function handleIncomingSignal(
         roomId: body.roomId,
       });
       if (Date.now() > body.expiresAt) return;
+      if (isStaleHandledRoomInvite(body.roomId, body.expiresAt)) return;
       if (st.activeRoomId === body.roomId) return;
       if (st.incomingCall?.roomId === body.roomId) return;
 
@@ -456,33 +906,56 @@ export function handleIncomingSignal(
       if (st.activeRoomId !== body.roomId) return;
       clearRingTimeout(fromId);
       soundFX.stopDialtone();
-      soundFX.playPeerJoined();
 
       const peerWithKey: RoomParticipant = {
         ...body.peer,
         nostrPubkey: fromPubkey,
       };
 
+      const existingIdx = st.participants.findIndex(
+        (p) =>
+          sameId(p.userId, peerWithKey.userId) ||
+          sameId(p.userId, fromId) ||
+          (p.nostrPubkey && p.nostrPubkey === fromPubkey)
+      );
+      if (existingIdx === -1 && st.participants.length >= MAX_ROOM_PARTICIPANTS) {
+        nostrSignaling.sendDirect(
+          peerWithKey.userId,
+          {
+            type: "room_closed",
+            roomId: body.roomId,
+            reason: "room_full",
+          },
+          fromPubkey
+        );
+        return;
+      }
+
+      soundFX.playPeerJoined();
+      joinHandshakeConfirmed = true;
+      const peerNorm = normKey(peerWithKey.userId);
+      peerLastHeartbeatAt.set(peerNorm, Date.now());
+      if (peerWithKey.sessionId) {
+        peerSessionIds.set(peerNorm, peerWithKey.sessionId);
+      }
+      roomFormerPeers.delete(peerNorm);
+
       if (activeCallMeta && activeCallMeta.roomId === body.roomId) {
         if (activeCallMeta.answeredAt === null) {
           activeCallMeta.answeredAt = Date.now();
         }
-        activeCallMeta.pendingTargets.delete(normKey(peerWithKey.userId));
+        activeCallMeta.pendingTargets.delete(peerNorm);
         activeCallMeta.pendingTargets.delete(normKey(fromId));
-        activeCallMeta.remotePeers.set(normKey(peerWithKey.userId), {
+        activeCallMeta.remotePeers.set(peerNorm, {
           userId: peerWithKey.userId,
           nickname: peerWithKey.nickname,
         });
       }
 
-      const alreadyInRoom = st.participants.some((p) =>
-        sameId(p.userId, peerWithKey.userId)
-      );
-      const nextParticipants = alreadyInRoom
-        ? st.participants.map((p) =>
-            sameId(p.userId, peerWithKey.userId) ? peerWithKey : p
-          )
-        : [...st.participants, peerWithKey];
+      const nextParticipants =
+        existingIdx !== -1
+          ? st.participants.map((p, idx) => (idx === existingIdx ? peerWithKey : p))
+          : [...st.participants, peerWithKey];
 
       set((prev) => ({
         participants: nextParticipants,
@@ -491,10 +964,17 @@ export function handleIncomingSignal(
         ),
       }));
 
-      meshManager.addCallPeer(
-        peerWithKey.userId,
-        peerWithKey.nickname
-      );
+      if (existingIdx !== -1) {
+        meshManager.replaceCallPeerFresh(
+          peerWithKey.userId,
+          peerWithKey.nickname
+        );
+      } else {
+        meshManager.addCallPeer(peerWithKey.userId, peerWithKey.nickname);
+      }
+
+      ensureSoloTimerState(get, set);
+      publishRoomPresence(get);
 
       // Синхронизируем полный список участников на случай одновременного входа 2 друзей
       nostrSignaling.sendDirect(
@@ -503,9 +983,153 @@ export function handleIncomingSignal(
           type: "room_sync",
           roomId: body.roomId,
           participants: nextParticipants,
+          roomCreatedAt: get().callStartedAt ?? Date.now(),
         },
         fromPubkey
       );
+      return;
+    }
+
+    case "room_join": {
+      touchFriendHeartbeat(fromId, get, set, {
+        promoteIfOffline: true,
+        roomId: body.roomId,
+      });
+      if (st.activeRoomId !== body.roomId) {
+        // Отвечаем "комната закрыта" только на свежий запрос входа (защита от реплея релеев)
+        const joinedAt =
+          typeof body.peer?.joinedAt === "number" ? body.peer.joinedAt : 0;
+        if (joinedAt > 0 && Math.abs(Date.now() - joinedAt) <= 15_000) {
+          nostrSignaling.sendDirect(
+            fromId,
+            {
+              type: "room_closed",
+              roomId: body.roomId,
+              reason: "empty",
+            },
+            fromPubkey
+          );
+        }
+        return;
+      }
+
+      const peerWithKey: RoomParticipant = {
+        ...body.peer,
+        nostrPubkey: fromPubkey,
+        sessionId: body.sessionId,
+      };
+      const peerNorm = normKey(peerWithKey.userId);
+      const existingIdx = st.participants.findIndex(
+        (p) =>
+          sameId(p.userId, peerWithKey.userId) ||
+          sameId(p.userId, fromId) ||
+          (p.nostrPubkey && p.nostrPubkey === fromPubkey)
+      );
+
+      // Строгий лимит 6 человек в постоянной комнате
+      if (existingIdx === -1 && st.participants.length >= MAX_ROOM_PARTICIPANTS) {
+        nostrSignaling.sendDirect(
+          peerWithKey.userId,
+          {
+            type: "room_full",
+            roomId: body.roomId,
+            maxParticipants: MAX_ROOM_PARTICIPANTS,
+          },
+          fromPubkey
+        );
+        nostrSignaling.sendDirect(
+          peerWithKey.userId,
+          {
+            type: "room_closed",
+            roomId: body.roomId,
+            reason: "room_full",
+          },
+          fromPubkey
+        );
+        return;
+      }
+
+      const ghostCleaned = existingIdx !== -1;
+      const wasFormer = roomFormerPeers.delete(peerNorm);
+
+      clearRingTimeout(fromId);
+      soundFX.stopDialtone();
+      soundFX.playPeerJoined();
+      joinHandshakeConfirmed = true;
+      peerLastHeartbeatAt.set(peerNorm, Date.now());
+      if (body.sessionId) {
+        peerSessionIds.set(peerNorm, body.sessionId);
+      }
+
+      if (activeCallMeta && activeCallMeta.roomId === body.roomId) {
+        if (activeCallMeta.answeredAt === null) {
+          activeCallMeta.answeredAt = Date.now();
+        }
+        activeCallMeta.pendingTargets.delete(peerNorm);
+        activeCallMeta.pendingTargets.delete(normKey(fromId));
+        activeCallMeta.remotePeers.set(peerNorm, {
+          userId: peerWithKey.userId,
+          nickname: peerWithKey.nickname,
+        });
+      }
+
+      const nextParticipants = ghostCleaned
+        ? st.participants.map((p, idx) => (idx === existingIdx ? peerWithKey : p))
+        : [...st.participants, peerWithKey];
+
+      set((prev) => ({
+        participants: nextParticipants,
+        pendingCallTargets: prev.pendingCallTargets.filter(
+          (id) => !sameId(id, fromId) && !sameId(id, peerWithKey.userId)
+        ),
+      }));
+
+      // Защита от ghost-сессий и чистое переподключение: всегда сбрасываем старый пир и создаём новый RTCPeerConnection
+      meshManager.replaceCallPeerFresh(
+        peerWithKey.userId,
+        peerWithKey.nickname
+      );
+
+      logRoomDiagnostic("user_rejoined", {
+        roomId: body.roomId,
+        userId: peerWithKey.userId,
+        ghostCleaned,
+        returning: wasFormer,
+        peers: nextParticipants.length,
+      });
+
+      ensureSoloTimerState(get, set);
+      publishRoomPresence(get);
+
+      const roomCreatedAt = get().callStartedAt ?? Date.now();
+      nostrSignaling.sendDirect(
+        peerWithKey.userId,
+        {
+          type: "room_sync",
+          roomId: body.roomId,
+          participants: nextParticipants,
+          roomCreatedAt,
+        },
+        fromPubkey
+      );
+      for (const other of nextParticipants) {
+        if (
+          sameId(other.userId, profile.userId) ||
+          sameId(other.userId, peerWithKey.userId)
+        ) {
+          continue;
+        }
+        nostrSignaling.sendDirect(
+          other.userId,
+          {
+            type: "room_sync",
+            roomId: body.roomId,
+            participants: nextParticipants,
+            roomCreatedAt,
+          },
+          other.nostrPubkey
+        );
+      }
       return;
     }
 
@@ -515,26 +1139,144 @@ export function handleIncomingSignal(
         roomId: body.roomId,
       });
       if (st.activeRoomId !== body.roomId) return;
+      const now = Date.now();
+      joinHandshakeConfirmed = true;
+      peerLastHeartbeatAt.set(normKey(fromId), now);
+
       const merged = [...st.participants];
+      const newlyDiscovered: RoomParticipant[] = [];
       for (const peer of body.participants) {
         nostrSignaling.rememberPeerPubkey(peer.userId, peer.nostrPubkey);
+        const pNorm = normKey(peer.userId);
         if (
           !sameId(peer.userId, profile.userId) &&
           activeCallMeta?.roomId === body.roomId
         ) {
-          activeCallMeta.remotePeers.set(normKey(peer.userId), {
+          activeCallMeta.remotePeers.set(pNorm, {
             userId: peer.userId,
             nickname: peer.nickname,
           });
         }
-        if (!merged.some((p) => sameId(p.userId, peer.userId))) {
-          merged.push(peer);
+        const idx = merged.findIndex((p) => sameId(p.userId, peer.userId));
+        if (idx !== -1) {
           if (!sameId(peer.userId, profile.userId)) {
-            meshManager.addCallPeer(peer.userId, peer.nickname);
+            merged[idx] = {
+              ...merged[idx],
+              ...peer,
+              nostrPubkey: peer.nostrPubkey ?? merged[idx].nostrPubkey,
+            };
+            peerLastHeartbeatAt.set(pNorm, now);
+            if (peer.sessionId) {
+              peerSessionIds.set(pNorm, peer.sessionId);
+            }
+          }
+          continue;
+        }
+        if (merged.length >= MAX_ROOM_PARTICIPANTS) continue;
+        merged.push(peer);
+        if (!sameId(peer.userId, profile.userId)) {
+          peerLastHeartbeatAt.set(pNorm, now);
+          if (peer.sessionId) {
+            peerSessionIds.set(pNorm, peer.sessionId);
+          }
+          newlyDiscovered.push(peer);
+          meshManager.addCallPeer(peer.userId, peer.nickname);
+        }
+      }
+
+      const nextCallStartedAt =
+        typeof body.roomCreatedAt === "number" &&
+        Number.isFinite(body.roomCreatedAt) &&
+        body.roomCreatedAt > 0 &&
+        (st.callStartedAt === null || body.roomCreatedAt < st.callStartedAt)
+          ? body.roomCreatedAt
+          : st.callStartedAt;
+
+      set({ participants: merged, callStartedAt: nextCallStartedAt });
+
+      // Оповещаем вновь обнаруженных участников в групповой комнате (3..6 чел.), чтобы они подняли Full-Mesh
+      if (newlyDiscovered.length > 0 && activeSessionId) {
+        const selfParticipant = merged.find((p) =>
+          sameId(p.userId, profile.userId)
+        );
+        if (selfParticipant) {
+          for (const discovered of newlyDiscovered) {
+            if (sameId(discovered.userId, fromId)) continue;
+            nostrSignaling.sendDirect(
+              discovered.userId,
+              {
+                type: "room_join",
+                roomId: body.roomId,
+                peer: selfParticipant,
+                sessionId: activeSessionId,
+              },
+              discovered.nostrPubkey
+            );
           }
         }
       }
-      set({ participants: merged });
+
+      ensureSoloTimerState(get, set);
+      publishRoomPresence(get);
+      return;
+    }
+
+    case "room_ping": {
+      touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
+      // Защита от реплея Nostr-релеев: на чужие/устаревшие ping не отвечаем;
+      // если пир действительно отвалился или перезагрузился без возврата, его вычистит heartbeat watchdog.
+      if (st.activeRoomId !== body.roomId) {
+        return;
+      }
+      if (Math.abs(Date.now() - body.ts) > 30_000) {
+        return;
+      }
+      const inRoom = st.participants.some((p) => sameId(p.userId, fromId));
+      if (!inRoom) {
+        return;
+      }
+      const key = normKey(fromId);
+      peerLastHeartbeatAt.set(key, Date.now());
+      joinHandshakeConfirmed = true;
+      if (body.sessionId) {
+        peerSessionIds.set(key, body.sessionId);
+      }
+      nostrSignaling.sendDirect(
+        fromId,
+        {
+          type: "room_pong",
+          roomId: body.roomId,
+          sessionId: activeSessionId ?? "",
+          ts: body.ts,
+        },
+        fromPubkey
+      );
+      return;
+    }
+
+    case "room_pong": {
+      touchFriendHeartbeat(fromId, get, set, {
+        promoteIfOffline: true,
+        roomId: body.roomId,
+      });
+      if (st.activeRoomId !== body.roomId) return;
+      if (Math.abs(Date.now() - body.ts) > 30_000) return;
+      const key = normKey(fromId);
+      peerLastHeartbeatAt.set(key, Date.now());
+      joinHandshakeConfirmed = true;
+      if (body.sessionId) {
+        peerSessionIds.set(key, body.sessionId);
+      }
+      return;
+    }
+
+    case "room_closed": {
+      handleRoomClosed(body.roomId, body.reason, get, set, fromId);
+      return;
+    }
+
+    case "room_full": {
+      handleRoomClosed(body.roomId, "room_full", get, set, fromId);
       return;
     }
 
@@ -589,55 +1331,26 @@ export function handleIncomingSignal(
         after.pendingCallTargets.length === 0
       ) {
         soundFX.stopDialtone();
-        after.leaveCall();
+        ensureSoloTimerState(get, set);
       }
       return;
     }
 
     case "room_leave": {
+      if (st.activeRoomId === body.roomId && body.sessionId) {
+        const currentPeerSession = peerSessionIds.get(normKey(fromId));
+        if (currentPeerSession && currentPeerSession !== body.sessionId) {
+          // Игнорируем запоздалый room_leave от уже очищенной старой ghost-сессии
+          return;
+        }
+      }
       touchFriendHeartbeat(fromId, get, set, { roomId: null });
       if (st.activeRoomId !== body.roomId) return;
       blackBox.logVoice(
         "INFO",
         `Peer left call: room=${body.roomId} | peer=${fromId}`
       );
-      soundFX.playPeerLeft();
-
-      const hadLocalScreen = Boolean(get().localScreenStream);
-
-      set((prev) => {
-        const key = normKey(fromId);
-        const nextMeta = { ...prev.peerMeta };
-        delete nextMeta[key];
-        delete nextMeta[fromId];
-        return {
-          participants: prev.participants.filter(
-            (p) => !sameId(p.userId, fromId)
-          ),
-          peerMeta: nextMeta,
-        };
-      });
-
-      meshManager.removeCallPeer(fromId);
-
-      // Если после ухода собеседника в звонке остался только локальный пользователь (peers === 1),
-      // гарантированно останавливаем активный нативный стрим.
-      const after = get();
-      if (after.participants.length <= 1) {
-        if (after.localScreenStream) {
-          blackBox.logRustCapture(
-            "INFO",
-            `Auto-stopping native stream: no remote peers left in room=${body.roomId} (peers=${after.participants.length})`
-          );
-          after.stopScreenShare();
-        }
-        if (hadLocalScreen && !get().localScreenStream) {
-          after.pushToast(
-            "Стрим остановлен — в звонке не осталось собеседников",
-            "info"
-          );
-        }
-      }
+      evictRemoteParticipant(body.roomId, fromId, "leave_room", get, set);
       return;
     }
 
@@ -647,6 +1360,7 @@ export function handleIncomingSignal(
         roomId: body.roomId,
       });
       if (st.activeRoomId !== body.roomId) return;
+      peerLastHeartbeatAt.set(normKey(fromId), Date.now());
       set((prev) => ({
         participants: prev.participants.map((p) =>
           sameId(p.userId, fromId)
@@ -664,6 +1378,10 @@ export function handleIncomingSignal(
 
     case "rtc_offer": {
       touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
+      if (body.scope === "call" && body.roomId && body.roomId === st.activeRoomId) {
+        peerLastHeartbeatAt.set(normKey(fromId), Date.now());
+        joinHandshakeConfirmed = true;
+      }
       void meshManager.handleRemoteOffer(
         body.scope,
         fromId,
@@ -675,6 +1393,10 @@ export function handleIncomingSignal(
 
     case "rtc_answer": {
       touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
+      if (body.scope === "call" && body.roomId && body.roomId === st.activeRoomId) {
+        peerLastHeartbeatAt.set(normKey(fromId), Date.now());
+        joinHandshakeConfirmed = true;
+      }
       void meshManager.handleRemoteAnswer(
         body.scope,
         fromId,
@@ -686,6 +1408,9 @@ export function handleIncomingSignal(
 
     case "rtc_ice_batch": {
       touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
+      if (body.scope === "call" && body.roomId && body.roomId === st.activeRoomId) {
+        peerLastHeartbeatAt.set(normKey(fromId), Date.now());
+      }
       void meshManager.handleRemoteIceBatch(
         body.scope,
         fromId,
@@ -1034,6 +1759,7 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
 ) => ({
   activeRoomId: null,
   callStartedAt: null,
+  soloTimerEndsAt: null,
   participants: [],
   pendingCallTargets: [],
   incomingCall: null,
@@ -1061,12 +1787,41 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
       .slice(0, MAX_ROOM_PARTICIPANTS - 1);
     if (targets.length === 0) return;
 
+    // Если звоним 1 другу, который уже в активной постоянной комнате (< 6 чел.) — сразу подключаемся к ней
+    if (targets.length === 1 && !st.activeRoomId) {
+      const targetFriend = st.friends.find((f) => sameId(f.userId, targets[0]));
+      if (targetFriend && targetFriend.status !== "offline" && targetFriend.roomId) {
+        const activeRooms = deriveActiveRoomsFromFriends(st.friends, null);
+        const existingRoom = activeRooms.find(
+          (r) => r.roomId === targetFriend.roomId
+        );
+        if (existingRoom) {
+          if (existingRoom.isFull) {
+            st.pushToast(
+              `Комната заполнена (максимум ${MAX_ROOM_PARTICIPANTS} участников)`,
+              "error"
+            );
+            return;
+          }
+          st.joinRoom(existingRoom.roomId);
+          return;
+        }
+      }
+    }
+
     if (st.activeRoomId) {
       st.leaveCall();
     }
 
     const roomId = crypto.randomUUID();
+    const sessionId = createRoomSessionId();
     const now = Date.now();
+    clearRoomTrackingMaps();
+    activeSessionId = sessionId;
+    joinHandshakeConfirmed = true;
+    visitedRoomIds.add(roomId);
+    markRoomInviteHandled(roomId);
+
     const selfParticipant: RoomParticipant = {
       userId: profile.userId,
       nickname: profile.nickname,
@@ -1077,6 +1832,7 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
       deafened: get().deafened,
       screenSharing: false,
       joinedAt: now,
+      sessionId,
     };
 
     const pendingTargetsMap = new Map<
@@ -1102,20 +1858,26 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
     set({
       activeRoomId: roomId,
       callStartedAt: now,
+      soloTimerEndsAt: null,
       participants: [selfParticipant],
       pendingCallTargets: targets,
       activeChatChannel: "call",
     });
 
-    nostrSignaling.setSelfPresence(
-      resolvePublishedPresence(get().selfStatus, roomId),
-      get().selfStatus === "invisible" ? null : roomId
-    );
+    publishRoomPresence(get);
     void updateCallRuntimeState(true, get().muted, get().deafened);
+    logRoomDiagnostic("room_created", {
+      roomId,
+      creator: profile.userId,
+      targets: targets.join(","),
+    });
     blackBox.logVoice(
       "INFO",
       `Outgoing call initiated: room=${roomId} | targets=${targets.join(",")}`
     );
+
+    startRoomHeartbeatLoop(roomId, get, set);
+    ensureSoloTimerState(get, set);
 
     const expiresAt = now + CALL_INVITE_TTL_MS;
     // Отдаём первый кадр рендеру экрана звонка, затем асинхронно поднимаем аудио-тракт и шлём приглашения
@@ -1167,6 +1929,187 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
             expiresAt,
             friend?.nostrPubkey,
             get
+          );
+        }
+      });
+  },
+
+  joinRoom: (roomId) => {
+    const cleanRoomId = roomId.trim();
+    if (!cleanRoomId) return;
+    const st = get();
+    const profile = st.profile;
+    if (!profile) return;
+
+    void audioEngine
+      .ensureContext(st.audioSettings.outputDeviceId)
+      .then(() => audioEngine.resumeContextIfNeeded());
+
+    if (st.connectionState !== "connected") {
+      st.pushToast(
+        "Идет подключение к релеям Nostr, подождите секунду...",
+        "info"
+      );
+      return;
+    }
+
+    if (st.activeRoomId === cleanRoomId) return;
+    if (st.activeRoomId) {
+      st.leaveCall();
+    }
+
+    const latest = get();
+    const activeRooms = deriveActiveRoomsFromFriends(latest.friends, null);
+    const roomSummary = activeRooms.find((r) => r.roomId === cleanRoomId);
+    if (roomSummary?.isFull) {
+      latest.pushToast(
+        `Комната заполнена (максимум ${MAX_ROOM_PARTICIPANTS} участников)`,
+        "error"
+      );
+      return;
+    }
+
+    const now = Date.now();
+    const peerMap = new Map<string, RoomParticipant>();
+
+    const friendsInRoom = latest.friends.filter(
+      (f) => f.status !== "offline" && f.roomId === cleanRoomId
+    );
+    for (const friend of friendsInRoom) {
+      if (sameId(friend.userId, profile.userId)) continue;
+      peerMap.set(normKey(friend.userId), {
+        userId: friend.userId,
+        nickname: friend.nickname,
+        avatarColor: friend.avatarColor,
+        avatarUrl: friend.avatarUrl,
+        nostrPubkey: friend.nostrPubkey,
+        muted: false,
+        deafened: false,
+        screenSharing: false,
+        joinedAt: now,
+      });
+    }
+
+    if (roomSummary) {
+      for (const participantId of roomSummary.knownParticipantIds) {
+        if (sameId(participantId, profile.userId)) continue;
+        const pNorm = normKey(participantId);
+        if (peerMap.has(pNorm)) continue;
+        const matchedFriend = latest.friends.find((f) =>
+          sameId(f.userId, participantId)
+        );
+        peerMap.set(pNorm, {
+          userId: matchedFriend?.userId ?? participantId,
+          nickname:
+            matchedFriend?.nickname ??
+            (participantId.split("#")[0] || participantId),
+          avatarColor: matchedFriend?.avatarColor ?? "#3b82f6",
+          avatarUrl: matchedFriend?.avatarUrl,
+          nostrPubkey: matchedFriend?.nostrPubkey,
+          muted: false,
+          deafened: false,
+          screenSharing: false,
+          joinedAt: now,
+        });
+      }
+    }
+
+    const initialRemotePeers = Array.from(peerMap.values()).slice(
+      0,
+      MAX_ROOM_PARTICIPANTS - 1
+    );
+    if (initialRemotePeers.length === 0) {
+      latest.pushToast("Комната уже закрыта", "info");
+      return;
+    }
+
+    const sessionId = createRoomSessionId();
+    const wasReturning = visitedRoomIds.has(cleanRoomId);
+    clearRoomTrackingMaps();
+    activeSessionId = sessionId;
+    joinHandshakeConfirmed = false;
+    visitedRoomIds.add(cleanRoomId);
+    markRoomInviteHandled(cleanRoomId);
+
+    const selfParticipant: RoomParticipant = {
+      userId: profile.userId,
+      nickname: profile.nickname,
+      avatarColor: profile.avatarColor,
+      avatarUrl: profile.avatarUrl,
+      nostrPubkey: profile.nostrPubkey,
+      muted: get().muted,
+      deafened: get().deafened,
+      screenSharing: false,
+      joinedAt: now,
+      sessionId,
+    };
+
+    const remotePeersMetaMap = new Map<
+      string,
+      { userId: string; nickname: string }
+    >();
+    for (const p of initialRemotePeers) {
+      const pNorm = normKey(p.userId);
+      peerLastHeartbeatAt.set(pNorm, now);
+      nostrSignaling.rememberPeerPubkey(p.userId, p.nostrPubkey);
+      remotePeersMetaMap.set(pNorm, {
+        userId: p.userId,
+        nickname: p.nickname,
+      });
+    }
+
+    activeCallMeta = {
+      roomId: cleanRoomId,
+      direction: "outgoing",
+      startedAt: now,
+      answeredAt: now,
+      remotePeers: remotePeersMetaMap,
+      pendingTargets: new Map(),
+    };
+
+    const allParticipants = [...initialRemotePeers, selfParticipant];
+
+    dismissIncomingCallArtifacts();
+    set({
+      incomingCall: null,
+      activeRoomId: cleanRoomId,
+      callStartedAt: now,
+      soloTimerEndsAt: null,
+      participants: allParticipants,
+      pendingCallTargets: [],
+      activeChatChannel: "call",
+    });
+
+    publishRoomPresence(get);
+    void updateCallRuntimeState(true, get().muted, get().deafened);
+    soundFX.playPeerJoined();
+    logRoomDiagnostic("user_rejoined", {
+      roomId: cleanRoomId,
+      userId: profile.userId,
+      returning: wasReturning,
+      knownPeers: initialRemotePeers.length,
+    });
+
+    startRoomHeartbeatLoop(cleanRoomId, get, set);
+
+    // Создаём полностью новый RTCPeerConnection с актуальными ICE/TURN Metered и заново захватываем потоки
+    void yieldUiFrame()
+      .then(() => {
+        if (get().activeRoomId !== cleanRoomId) return;
+        return meshManager.enterCallRoom(cleanRoomId, allParticipants);
+      })
+      .then(() => {
+        if (get().activeRoomId !== cleanRoomId) return;
+        for (const peer of initialRemotePeers) {
+          nostrSignaling.sendDirect(
+            peer.userId,
+            {
+              type: "room_join",
+              roomId: cleanRoomId,
+              peer: selfParticipant,
+              sessionId,
+            },
+            peer.nostrPubkey
           );
         }
       });
@@ -1261,11 +2204,29 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
     dismissIncomingCallArtifacts();
     set({ incomingCall: null });
 
+    const existingPeers = incomingCall.participants.filter(
+      (p) => !sameId(p.userId, profile.userId)
+    );
+    if (existingPeers.length >= MAX_ROOM_PARTICIPANTS) {
+      st.pushToast(
+        `Комната заполнена (максимум ${MAX_ROOM_PARTICIPANTS} участников)`,
+        "error"
+      );
+      return;
+    }
+
     if (st.activeRoomId && st.activeRoomId !== incomingCall.roomId) {
       st.leaveCall();
     }
 
     const now = Date.now();
+    const sessionId = createRoomSessionId();
+    clearRoomTrackingMaps();
+    activeSessionId = sessionId;
+    joinHandshakeConfirmed = true;
+    visitedRoomIds.add(incomingCall.roomId);
+    markRoomInviteHandled(incomingCall.roomId);
+
     const selfParticipant: RoomParticipant = {
       userId: profile.userId,
       nickname: profile.nickname,
@@ -1276,23 +2237,27 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
       deafened: get().deafened,
       screenSharing: false,
       joinedAt: now,
+      sessionId,
     };
 
-    const existingPeers = incomingCall.participants.filter(
-      (p) => !sameId(p.userId, profile.userId)
-    );
     const remotePeersMap = new Map<
       string,
       { userId: string; nickname: string }
     >();
     for (const p of existingPeers) {
+      const pNorm = normKey(p.userId);
+      peerLastHeartbeatAt.set(pNorm, now);
+      if (p.sessionId) {
+        peerSessionIds.set(pNorm, p.sessionId);
+      }
       nostrSignaling.rememberPeerPubkey(p.userId, p.nostrPubkey);
-      remotePeersMap.set(normKey(p.userId), {
+      remotePeersMap.set(pNorm, {
         userId: p.userId,
         nickname: p.nickname,
       });
     }
     if (remotePeersMap.size === 0) {
+      peerLastHeartbeatAt.set(normKey(incomingCall.from.userId), now);
       remotePeersMap.set(normKey(incomingCall.from.userId), {
         userId: incomingCall.from.userId,
         nickname: incomingCall.from.nickname,
@@ -1312,21 +2277,22 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
     set({
       activeRoomId: incomingCall.roomId,
       callStartedAt: now,
+      soloTimerEndsAt: null,
       participants: allParticipants,
       pendingCallTargets: [],
       activeChatChannel: "call",
     });
 
-    nostrSignaling.setSelfPresence(
-      resolvePublishedPresence(get().selfStatus, incomingCall.roomId),
-      get().selfStatus === "invisible" ? null : incomingCall.roomId
-    );
+    publishRoomPresence(get);
     void updateCallRuntimeState(true, get().muted, get().deafened);
     soundFX.playPeerJoined();
     blackBox.logVoice(
       "INFO",
       `Incoming call accepted: room=${incomingCall.roomId} | from=${incomingCall.from.userId} | peers=${allParticipants.length}`
     );
+
+    startRoomHeartbeatLoop(incomingCall.roomId, get, set);
+    ensureSoloTimerState(get, set);
 
     // Строго сначала захватываем микрофон и поднимаем локальные RTCPeerConnection,
     // отдавая первый кадр рендеру интерфейса (без UI_LAG фриза), и только затем отправляем call_accept
@@ -1355,6 +2321,7 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
     const { incomingCall, profile } = get();
     if (!incomingCall) return;
 
+    markRoomInviteHandled(incomingCall.roomId);
     dismissIncomingCallArtifacts();
     set({ incomingCall: null });
     blackBox.logVoice(
@@ -1451,16 +2418,22 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
       activeCallMeta && activeCallMeta.roomId === activeRoomId
         ? activeCallMeta
         : null;
-    activeCallMeta = null;
+    const leavingSessionId = activeSessionId ?? undefined;
 
-    clearAllRingTimeouts();
-    soundFX.stopDialtone();
     soundFX.playPeerLeft();
 
     if (activeRoomId) {
+      markRoomInviteHandled(activeRoomId);
       const durationSec = meta?.answeredAt
         ? Math.max(1, Math.round((Date.now() - meta.answeredAt) / 1000))
         : 0;
+      const remainingAfterLeave = Math.max(0, participants.length - 1);
+      logRoomDiagnostic("user_left", {
+        roomId: activeRoomId,
+        userId: profile?.userId,
+        reason: "local_leave",
+        remaining: remainingAfterLeave,
+      });
       blackBox.logVoice(
         "INFO",
         `Call ended locally: room=${activeRoomId} | peers=${participants.length} | duration=${durationSec}s`
@@ -1468,7 +2441,7 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
       if (meta) {
         const now = Date.now();
         if (meta.remotePeers.size > 0) {
-          const durationSec = Math.max(
+          const answeredDurationSec = Math.max(
             1,
             Math.round((now - (meta.answeredAt ?? meta.startedAt)) / 1000)
           );
@@ -1482,7 +2455,7 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
                 direction: meta.direction,
                 outcome: "answered",
                 startedAt: meta.startedAt,
-                durationSec,
+                durationSec: answeredDurationSec,
               },
               get,
               set
@@ -1508,6 +2481,7 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
         }
       }
 
+      // Локальный выход (`leave-room`): оповещаем остальных, НЕ закрывая комнату для них
       for (const peer of participants) {
         if (profile && sameId(peer.userId, profile.userId)) continue;
         nostrSignaling.sendDirect(
@@ -1515,6 +2489,7 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
           {
             type: "room_leave",
             roomId: activeRoomId,
+            sessionId: leavingSessionId,
           },
           peer.nostrPubkey
         );
@@ -1528,25 +2503,6 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
       }
     }
 
-    meshManager.leaveCallRoom();
-    void setScreenSharePriority(false);
-    nostrSignaling.setSelfPresence(
-      resolvePublishedPresence(get().selfStatus, null),
-      null
-    );
-    void updateCallRuntimeState(false, get().muted, get().deafened);
-
-    set({
-      activeRoomId: null,
-      callStartedAt: null,
-      participants: [],
-      pendingCallTargets: [],
-      peerMeta: {},
-      localScreenStream: null,
-      remoteScreens: {},
-      focusedStreamPeerId: null,
-      streamViewerVisible: true,
-      pttHeld: false,
-    });
+    teardownLocalRoomSession(get, set);
   },
 });

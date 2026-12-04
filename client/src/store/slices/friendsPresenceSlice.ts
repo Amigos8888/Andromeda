@@ -785,6 +785,8 @@ export function sendPresencePongIfNeeded(
   lastPresencePongSentAt.set(key, now);
 
   const myStatus = resolvePublishedPresence(st.selfStatus, st.activeRoomId);
+  const publishedRoomId =
+    st.selfStatus === "invisible" ? null : st.activeRoomId;
   const myGame =
     st.selfStatus === "invisible" || !st.showGameActivity
       ? null
@@ -803,7 +805,15 @@ export function sendPresencePongIfNeeded(
         nostrPubkey: profile.nostrPubkey,
       },
       status: myStatus,
-      roomId: st.selfStatus === "invisible" ? null : st.activeRoomId,
+      roomId: publishedRoomId,
+      ...(publishedRoomId
+        ? {
+            roomParticipantCount: Math.max(1, st.participants.length),
+            roomParticipantIds: st.participants
+              .map((p) => p.userId)
+              .slice(0, 6),
+          }
+        : {}),
       currentGame: myGame,
     },
     targetPubkey
@@ -838,10 +848,12 @@ export function runPresenceStalenessSweep(get: StoreGet, set: StoreSet): void {
     if (f.status === "offline") return f;
     const key = normKey(f.userId);
 
-    // Собеседник в нашем текущем активном звонке всегда считается онлайн
+    // Собеседник в нашем текущем активном звонке считается онлайн только при живом WebRTC-канале,
+    // чтобы при обрыве сети или падении процесса его статус не зависал навсегда.
     if (
       st.activeRoomId &&
-      st.participants.some((p) => normKey(p.userId) === key)
+      st.participants.some((p) => normKey(p.userId) === key) &&
+      meshManager.isCallPeerConnected(key)
     ) {
       friendLastHeartbeatAt.set(key, now);
       return f;
@@ -862,6 +874,8 @@ export function runPresenceStalenessSweep(get: StoreGet, set: StoreSet): void {
         ...f,
         status: "offline" as const,
         roomId: null,
+        roomParticipantCount: undefined,
+        roomParticipantIds: undefined,
         currentGame: null,
       };
     }
@@ -921,8 +935,12 @@ export function touchFriendHeartbeat(
     scheduleDmPrewarm(existing.userId, existing.nickname, get);
   }
 
+  const nextRoomId = options?.roomId !== undefined ? options.roomId : existing.roomId;
+  const roomIdChanged = nextRoomId !== existing.roomId;
+
   if (
     !shouldPromote &&
+    !roomIdChanged &&
     existing.lastSeenAt !== null &&
     now - existing.lastSeenAt < 5_000
   ) {
@@ -934,8 +952,17 @@ export function touchFriendHeartbeat(
       normKey(f.userId) === key
         ? {
             ...f,
-            status: nextStatus,
-            roomId: options?.roomId !== undefined ? options.roomId : f.roomId,
+            status:
+              options?.roomId === null && f.status === "in_call"
+                ? ("online" as const)
+                : options?.roomId
+                  ? ("in_call" as const)
+                  : nextStatus,
+            roomId: nextRoomId,
+            roomParticipantCount:
+              nextRoomId === null ? undefined : f.roomParticipantCount,
+            roomParticipantIds:
+              nextRoomId === null ? undefined : f.roomParticipantIds,
             lastSeenAt: now,
           }
         : f
@@ -955,6 +982,8 @@ export function upsertFriendLivePresence(
     nostrPubkey?: string;
     status: "offline" | "online" | "in_call" | "dnd";
     roomId: string | null;
+    roomParticipantCount?: number;
+    roomParticipantIds?: string[];
   },
   get: StoreGet,
   set: StoreSet
@@ -1006,7 +1035,25 @@ export function upsertFriendLivePresence(
                 : f.currentGame,
           nostrPubkey: peer.nostrPubkey ?? f.nostrPubkey,
           status: peer.status,
-          roomId: peer.roomId,
+          roomId: peer.status === "offline" ? null : peer.roomId,
+          roomParticipantCount:
+            peer.status === "offline" || !peer.roomId
+              ? undefined
+              : typeof peer.roomParticipantCount === "number" &&
+                  Number.isFinite(peer.roomParticipantCount)
+                ? Math.max(1, Math.min(6, Math.floor(peer.roomParticipantCount)))
+                : f.roomId === peer.roomId
+                  ? (f.roomParticipantCount ?? 1)
+                  : 1,
+          roomParticipantIds:
+            peer.status === "offline" || !peer.roomId
+              ? undefined
+              : Array.isArray(peer.roomParticipantIds) &&
+                  peer.roomParticipantIds.length > 0
+                ? peer.roomParticipantIds.slice(0, 6)
+                : f.roomId === peer.roomId
+                  ? f.roomParticipantIds
+                  : [peer.userId],
           known: true,
           lastSeenAt: peer.status === "offline" ? f.lastSeenAt : Date.now(),
         }
@@ -1093,6 +1140,8 @@ export function handleIncomingStatusBeacon(
       nostrPubkey: beacon.pubkey,
       status: beacon.status,
       roomId: beacon.roomId,
+      roomParticipantCount: beacon.roomParticipantCount,
+      roomParticipantIds: beacon.roomParticipantIds,
     },
     get,
     set

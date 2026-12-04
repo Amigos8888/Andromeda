@@ -25,6 +25,7 @@ export interface MediaState {
 
 export interface RoomParticipant extends PeerProfile, MediaState {
   joinedAt: number;
+  sessionId?: string;
 }
 
 export interface RTCSessionDescriptionPayload {
@@ -50,6 +51,8 @@ export interface StatusBeaconPayload {
   currentGame?: string | null;
   status: PresenceStatus;
   roomId: string | null;
+  roomParticipantCount?: number;
+  roomParticipantIds?: string[];
   ts: number;
 }
 
@@ -59,6 +62,8 @@ export type DirectSignalBody =
       from: PeerProfile;
       status: PresenceStatus;
       roomId: string | null;
+      roomParticipantCount?: number;
+      roomParticipantIds?: string[];
       currentGame?: string | null;
     }
   | {
@@ -66,6 +71,8 @@ export type DirectSignalBody =
       from: PeerProfile;
       status: PresenceStatus;
       roomId: string | null;
+      roomParticipantCount?: number;
+      roomParticipantIds?: string[];
       currentGame?: string | null;
     }
   | {
@@ -73,6 +80,8 @@ export type DirectSignalBody =
       from: PeerProfile;
       status: PresenceStatus;
       roomId: string | null;
+      roomParticipantCount?: number;
+      roomParticipantIds?: string[];
       currentGame?: string | null;
     }
   | {
@@ -109,13 +118,43 @@ export type DirectSignalBody =
       roomId: string;
     }
   | {
+      type: "room_join";
+      roomId: string;
+      peer: RoomParticipant;
+      sessionId: string;
+    }
+  | {
       type: "room_leave";
       roomId: string;
+      sessionId?: string;
     }
   | {
       type: "room_sync";
       roomId: string;
       participants: RoomParticipant[];
+      roomCreatedAt?: number;
+    }
+  | {
+      type: "room_ping";
+      roomId: string;
+      sessionId: string;
+      ts: number;
+    }
+  | {
+      type: "room_pong";
+      roomId: string;
+      sessionId: string;
+      ts: number;
+    }
+  | {
+      type: "room_closed";
+      roomId: string;
+      reason: "solo_timeout" | "empty" | "room_full";
+    }
+  | {
+      type: "room_full";
+      roomId: string;
+      maxParticipants: number;
     }
   | {
       type: "media_state_update";
@@ -196,6 +235,8 @@ export interface IncomingStatusBeacon {
   currentGame?: string | null;
   status: PresenceStatus;
   roomId: string | null;
+  roomParticipantCount?: number;
+  roomParticipantIds?: string[];
   ts: number;
   isPing?: boolean;
 }

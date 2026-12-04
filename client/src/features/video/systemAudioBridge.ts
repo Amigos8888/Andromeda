@@ -164,6 +164,7 @@ interface ActiveNativeAudioPipeline {
 }
 
 let activePipeline: ActiveNativeAudioPipeline | null = null;
+let audioPipelineGen = 0;
 
 function decodeBase64StereoPcm16(b64: string): {
   l: Float32Array;
@@ -208,6 +209,7 @@ function decodeBase64StereoPcm16(b64: string): {
  * и освобождает AudioContext / AudioWorklet.
  */
 export function stopNativeSystemAudioTrack(): void {
+  audioPipelineGen += 1;
   const cur = activePipeline;
   activePipeline = null;
   latestLoopbackLevel = {
@@ -270,10 +272,13 @@ export async function startNativeSystemAudioTrack(
   }
 
   stopNativeSystemAudioTrack();
+  const startGen = ++audioPipelineGen;
 
   let ctx: AudioContext | null = null;
   let workletBlobUrl: string | null = null;
   let unlisten: (() => void) | null = null;
+
+  const isStale = () => startGen !== audioPipelineGen;
 
   try {
     ctx = new AudioContext({
@@ -283,12 +288,18 @@ export async function startNativeSystemAudioTrack(
     if (ctx.state === "suspended") {
       await ctx.resume();
     }
+    if (isStale()) {
+      throw new Error("WASAPI loopback startup cancelled");
+    }
 
     const blob = new Blob([WORKLET_PROCESSOR_CODE], {
       type: "application/javascript",
     });
     workletBlobUrl = URL.createObjectURL(blob);
     await ctx.audioWorklet.addModule(workletBlobUrl);
+    if (isStale()) {
+      throw new Error("WASAPI loopback startup cancelled");
+    }
 
     const worklet = new AudioWorkletNode(ctx, "andromeda-wasapi-loopback", {
       numberOfInputs: 0,
@@ -348,6 +359,10 @@ export async function startNativeSystemAudioTrack(
     });
 
     const info = await startSystemAudioLoopback(targetPid);
+    if (isStale()) {
+      void stopSystemAudioLoopback();
+      throw new Error("WASAPI loopback startup cancelled");
+    }
     if (!info) {
       throw new Error("Rust WASAPI Process Loopback unavailable");
     }

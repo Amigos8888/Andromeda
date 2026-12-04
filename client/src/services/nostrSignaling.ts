@@ -239,6 +239,8 @@ export class NostrSignalingTransport {
   private selfStatusHash = "";
   private selfStatus: PresenceStatus = "online";
   private selfRoomId: string | null = null;
+  private selfRoomParticipantCount = 0;
+  private selfRoomParticipantIds: string[] = [];
   private selfCurrentGame: string | null = null;
 
   private relayUrls: string[] = [...DEFAULT_NOSTR_RELAYS];
@@ -750,9 +752,34 @@ export class NostrSignalingTransport {
     this.publishOwnStatus(status, roomId);
   }
 
-  public setSelfPresence(status: PresenceStatus, roomId: string | null): void {
+  public setSelfPresence(
+    status: PresenceStatus,
+    roomId: string | null,
+    roomMeta?: { participantCount?: number; participantIds?: string[] }
+  ): void {
     this.selfStatus = status;
     this.selfRoomId = roomId;
+    if (!roomId || status === "offline") {
+      this.selfRoomParticipantCount = 0;
+      this.selfRoomParticipantIds = [];
+    } else if (roomMeta) {
+      const cleanIds = Array.isArray(roomMeta.participantIds)
+        ? roomMeta.participantIds
+            .map((id) => id.trim())
+            .filter(Boolean)
+            .slice(0, 6)
+        : this.selfRoomParticipantIds;
+      const count =
+        typeof roomMeta.participantCount === "number" &&
+        Number.isFinite(roomMeta.participantCount)
+          ? Math.max(1, Math.min(6, Math.floor(roomMeta.participantCount)))
+          : Math.max(1, cleanIds.length);
+      this.selfRoomParticipantCount = count;
+      this.selfRoomParticipantIds = cleanIds;
+    } else if (this.selfRoomParticipantCount <= 0) {
+      this.selfRoomParticipantCount = 1;
+      this.selfRoomParticipantIds = this.profile ? [this.profile.userId] : [];
+    }
     this.publishOwnStatus(status, roomId);
   }
 
@@ -869,6 +896,7 @@ export class NostrSignalingTransport {
 
   public probeFriend(targetId: string): void {
     if (!this.profile) return;
+    const activeRoomId = this.selfStatus === "offline" ? null : this.selfRoomId;
     this.sendDirect(targetId, {
       type: "presence_probe",
       from: {
@@ -882,7 +910,13 @@ export class NostrSignalingTransport {
         nostrPubkey: this.profile.nostrPubkey,
       },
       status: this.selfStatus,
-      roomId: this.selfStatus === "offline" ? null : this.selfRoomId,
+      roomId: activeRoomId,
+      ...(activeRoomId
+        ? {
+            roomParticipantCount: Math.max(1, this.selfRoomParticipantCount),
+            roomParticipantIds: this.selfRoomParticipantIds,
+          }
+        : {}),
       currentGame: this.selfStatus === "offline" ? null : this.selfCurrentGame,
     });
   }
@@ -1036,9 +1070,11 @@ export class NostrSignalingTransport {
    * Очищает незавершенные батчи ICE-кандидатов при выходе из звонка,
    * чтобы кандидаты от старого соединения не утекли при перезвоне.
    */
-  public clearIceBuckets(roomId?: string): void {
+  public clearIceBuckets(roomId?: string, peerId?: string): void {
+    const normPeer = peerId ? normalizeId(peerId) : null;
     for (const [key, bucket] of Array.from(this.iceBatches.entries())) {
       if (roomId && bucket.roomId !== roomId) continue;
+      if (normPeer && normalizeId(bucket.targetId) !== normPeer) continue;
       if (bucket.timer !== null) {
         window.clearTimeout(bucket.timer);
       }
@@ -1453,6 +1489,7 @@ export class NostrSignalingTransport {
     if (!this.profile || !this.secretKey || !this.running) return;
 
     const inlineAvatar = this.getSafeInlineAvatarUrl();
+    const publishedRoomId = status === "offline" ? null : roomId;
     const payload: StatusBeaconPayload = {
       kind,
       userId: this.profile.userId,
@@ -1463,7 +1500,13 @@ export class NostrSignalingTransport {
       about: this.profile.about,
       currentGame: status === "offline" ? null : this.selfCurrentGame,
       status,
-      roomId: status === "offline" ? null : roomId,
+      roomId: publishedRoomId,
+      ...(publishedRoomId
+        ? {
+            roomParticipantCount: Math.max(1, this.selfRoomParticipantCount),
+            roomParticipantIds: this.selfRoomParticipantIds,
+          }
+        : {}),
       ts: Date.now(),
     };
 
@@ -1545,6 +1588,9 @@ export class NostrSignalingTransport {
 
   public stop(): void {
     this.running = false;
+    this.selfRoomId = null;
+    this.selfRoomParticipantCount = 0;
+    this.selfRoomParticipantIds = [];
     this.unbindResumeListeners();
     if (this.keepAliveTicker !== null) {
       this.keepAliveTicker.stop();
@@ -3123,6 +3169,22 @@ export class NostrSignalingTransport {
 
     this.knownPubkeys.set(normalizeId(payload.userId), event.pubkey);
 
+    const parsedRoomId =
+      payload.status === "offline" ? null : payload.roomId ?? null;
+    const parsedRoomIds =
+      parsedRoomId && Array.isArray(payload.roomParticipantIds)
+        ? payload.roomParticipantIds
+            .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+            .map((id) => id.trim())
+            .slice(0, 6)
+        : undefined;
+    const parsedRoomCount =
+      parsedRoomId &&
+      typeof payload.roomParticipantCount === "number" &&
+      Number.isFinite(payload.roomParticipantCount)
+        ? Math.max(1, Math.min(6, Math.floor(payload.roomParticipantCount)))
+        : undefined;
+
     const beacon: IncomingStatusBeacon = {
       userId: payload.userId,
       pubkey: event.pubkey,
@@ -3144,7 +3206,9 @@ export class NostrSignalingTransport {
             ? payload.currentGame.trim().slice(0, 64)
             : null,
       status: payload.status,
-      roomId: payload.roomId,
+      roomId: parsedRoomId,
+      roomParticipantCount: parsedRoomCount,
+      roomParticipantIds: parsedRoomIds,
       ts: payload.ts,
       isPing: payload.kind === "presence_ping",
     };

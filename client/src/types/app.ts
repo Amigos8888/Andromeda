@@ -23,6 +23,8 @@ export interface FriendEntry {
   nostrPubkey?: string;
   status: PresenceStatus;
   roomId: string | null;
+  roomParticipantCount?: number;
+  roomParticipantIds?: string[];
   known: boolean;
   lastSeenAt: number | null;
   volume: number; // 0..200 (%)
