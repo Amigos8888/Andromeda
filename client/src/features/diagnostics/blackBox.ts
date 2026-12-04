@@ -79,6 +79,7 @@ const AUTO_RECOVERY_WARN_EVENTS = new Set([
   "WEBRTC_ICE_RESTART_TRIGGERED",
   "WEBRTC_CALL_PEER_RECREATED",
   "WEBRTC_DM_TURN_FALLBACK",
+  "WEBRTC_CALL_TURN_FALLBACK",
   "MIC_AUTO_RECOVERY",
 ]);
 
@@ -308,7 +309,7 @@ async function enumerateBrowserAudioDevices(): Promise<{
 
 class UniversalBlackBoxV2 {
   private started = false;
-  private appVersion = "2.0.14";
+  private appVersion = "2.5.0";
   private ringBuffer: RingEntry[] = [];
   private cleanupHooks: Array<() => void> = [];
   private startupSnapshotLogged = false;

@@ -283,7 +283,12 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
         : prev.relays.length > 0
           ? prev.relays
           : [...DEFAULT_NOSTR_RELAYS];
-    const next: NetworkSettings = { ...prev, ...patch, relays: nextRelays };
+    const next: NetworkSettings = {
+      ...prev,
+      ...patch,
+      relays: nextRelays,
+      forceRelay: false,
+    };
     writeStorage(STORAGE_KEYS.network, next);
     set({ networkSettings: next });
     meshManager.updateSettings(get().audioSettings, next);

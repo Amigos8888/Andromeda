@@ -149,11 +149,9 @@ export function Sidebar() {
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setSettingsOpen(true)}
-          title={`Бессерверная сеть Nostr: активно ${connectedRelays} из ${relays.length} релеев`}
-          className="flex items-center gap-1.5 rounded-md border border-white/[0.06] bg-white/[0.03] px-2 py-1 text-[11px] font-medium transition hover:bg-white/[0.07]"
+        <div
+          data-testid="relays-status-badge"
+          className="group/relay relative flex cursor-default select-none items-center gap-1.5 rounded-md border border-white/[0.06] bg-white/[0.03] px-2 py-1 text-[11px] font-medium"
         >
           {connectionState === "connected" ? (
             <>
@@ -173,7 +171,18 @@ export function Sidebar() {
               <span className="text-zinc-400">Офлайн</span>
             </>
           )}
-        </button>
+
+          <div
+            role="tooltip"
+            data-testid="relays-status-tooltip"
+            className="pointer-events-none invisible absolute left-1/2 top-full z-50 mt-2 w-max max-w-[260px] -translate-x-1/2 rounded-xl border border-slate-700/80 bg-[#161b22] px-3 py-2 text-left opacity-0 shadow-xl shadow-black/50 transition-opacity duration-150 group-hover/relay:visible group-hover/relay:opacity-100"
+          >
+            <div className="text-xs font-bold text-white">Сеть Andromeda</div>
+            <div className="mt-0.5 text-[11px] text-slate-400">
+              Подключено {connectedRelays} из {relays.length} серверов сигналинга
+            </div>
+          </div>
+        </div>
       </div>
 
       <div className="px-3 pt-3 pb-2">

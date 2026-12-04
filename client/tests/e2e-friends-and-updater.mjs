@@ -502,7 +502,7 @@ async function registerUser(page, nickname) {
   await page.waitForSelector('h1:has-text("Andromeda готова к звонкам")', {
     timeout: 15000,
   });
-  await page.waitForSelector('aside button:has-text("3/3")', {
+  await page.waitForSelector('aside [data-testid="relays-status-badge"]:has-text("3/3")', {
     timeout: 15000,
   });
   // Wait briefly for directory record publication to propagate across relays
@@ -962,7 +962,7 @@ async function main() {
     });
     await clientB.context.setOffline(false);
     await pageB.evaluate(() => window.dispatchEvent(new Event("online")));
-    await pageB.waitForSelector('aside button:has-text("3/3")', { timeout: 15000 });
+    await pageB.waitForSelector('aside [data-testid="relays-status-badge"]:has-text("3/3")', { timeout: 15000 });
 
     const aSyncedAfterBReconnect = await pageA
       .waitForFunction(
@@ -984,7 +984,7 @@ async function main() {
 
     // Reload persistence on Desktop A
     await pageA.reload({ waitUntil: "domcontentloaded" });
-    await pageA.waitForSelector('aside button:has-text("3/3")', { timeout: 15000 });
+    await pageA.waitForSelector('aside [data-testid="relays-status-badge"]:has-text("3/3")', { timeout: 15000 });
     await sleep(800);
 
     const aPersistedCount = await pageA.evaluate(

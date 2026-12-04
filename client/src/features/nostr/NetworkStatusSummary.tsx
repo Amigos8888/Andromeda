@@ -4,7 +4,7 @@ import type { RelayHealth } from "../../types/app";
 interface NetworkStatusSummaryProps {
   relays: RelayHealth[];
   turnEnabled: boolean;
-  forceRelay: boolean;
+  forceRelay?: boolean;
 }
 
 /**
@@ -14,7 +14,6 @@ interface NetworkStatusSummaryProps {
 export function NetworkStatusSummary({
   relays,
   turnEnabled,
-  forceRelay,
 }: NetworkStatusSummaryProps) {
   const totalRelays = relays.length;
   const connectedRelays = relays.filter((r) => r.status === "connected");
@@ -118,11 +117,7 @@ export function NetworkStatusSummary({
         </div>
 
         <span className="font-mono text-[10px] text-zinc-500">
-          {forceRelay
-            ? "Force TURN (CGNAT / Starlink)"
-            : turnEnabled
-              ? "P2P + TURN авто"
-              : "Только P2P"}
+          {turnEnabled ? "P2P + TURN авто" : "Только P2P"}
         </span>
       </div>
     </div>

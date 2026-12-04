@@ -462,15 +462,17 @@ export const initialAudio: AudioSettings = {
   ...readStorageObject<Partial<AudioSettings>>(STORAGE_KEYS.audio, {}),
 };
 
-const storedNetwork = readStorageObject<Partial<NetworkSettings>>(
-  STORAGE_KEYS.network,
-  {}
-);
+const storedNetwork = readStorageObject<
+  Partial<NetworkSettings> & { forceTurnRelay?: boolean }
+>(STORAGE_KEYS.network, {});
 const storedTurnUrls =
   typeof storedNetwork.turnUrls === "string"
     ? storedNetwork.turnUrls.trim()
     : "";
 const needsDefaultTurnMigration = storedTurnUrls.length === 0;
+const hadLegacyForceRelay = Boolean(
+  storedNetwork.forceRelay || storedNetwork.forceTurnRelay
+);
 export const initialNetwork: NetworkSettings = {
   ...DEFAULT_NETWORK_SETTINGS,
   ...storedNetwork,
@@ -488,11 +490,16 @@ export const initialNetwork: NetworkSettings = {
         turnCredential: DEFAULT_NETWORK_SETTINGS.turnCredential,
       }
     : {}),
+  // Принудительно сбрасываем устаревший ручной Force TURN Relay: переключение на TURN теперь 100% автоматическое
+  forceRelay: false,
 };
+if ("forceTurnRelay" in initialNetwork) {
+  delete (initialNetwork as { forceTurnRelay?: boolean }).forceTurnRelay;
+}
 if (initialNetwork.relays.length === 0) {
   initialNetwork.relays = [...DEFAULT_NOSTR_RELAYS];
 }
-if (needsDefaultTurnMigration) {
+if (needsDefaultTurnMigration || hadLegacyForceRelay) {
   writeStorage(STORAGE_KEYS.network, initialNetwork);
 }
 

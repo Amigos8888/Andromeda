@@ -132,7 +132,6 @@ export function SettingsModal() {
   const [turnCredential, setTurnCredential] = useState(
     networkSettings.turnCredential
   );
-  const [forceRelay, setForceRelay] = useState(networkSettings.forceRelay);
   const [advancedNetworkOpen, setAdvancedNetworkOpen] = useState(false);
 
   // Локальные поля вкладки Профиль и аккаунт / Система
@@ -192,7 +191,6 @@ export function SettingsModal() {
     setTurnUrls(st.networkSettings.turnUrls);
     setTurnUsername(st.networkSettings.turnUsername);
     setTurnCredential(st.networkSettings.turnCredential);
-    setForceRelay(st.networkSettings.forceRelay);
     setNickname(st.profile?.nickname ?? "");
     setAboutText(st.profile?.about ?? "");
     setAvatarColor(st.profile?.avatarColor ?? "#3b82f6");
@@ -219,27 +217,15 @@ export function SettingsModal() {
       .filter((s) => s.startsWith("wss://") || s.startsWith("ws://"));
 
     const cleanedTurnUrls = turnUrls.trim();
-    const hasTurnUrl = cleanedTurnUrls
-      .split(/[\n,;]+/)
-      .map((s) => s.trim().replace(/^['"]+|['"]+$/g, ""))
-      .some((s) => /^turns?:/i.test(s));
-
-    if (forceRelay && !hasTurnUrl) {
-      pushToast(
-        "Для режима Starlink / Force TURN Relay укажите хотя бы один TURN URL (turn: или turns:)",
-        "error"
-      );
-      return;
-    }
 
     updateNetworkSettings({
       relays:
         parsedRelays.length > 0 ? parsedRelays : [...DEFAULT_NOSTR_RELAYS],
-      turnEnabled: turnEnabled || forceRelay,
+      turnEnabled,
       turnUrls: cleanedTurnUrls,
       turnUsername: turnUsername.trim(),
       turnCredential: turnCredential.trim(),
-      forceRelay,
+      forceRelay: false,
     });
     pushToast("Настройки релеев и TURN сохранены и применены", "success");
   };
@@ -250,14 +236,13 @@ export function SettingsModal() {
     setTurnUrls(DEFAULT_NETWORK_SETTINGS.turnUrls);
     setTurnUsername(DEFAULT_NETWORK_SETTINGS.turnUsername);
     setTurnCredential(DEFAULT_NETWORK_SETTINGS.turnCredential);
-    setForceRelay(DEFAULT_NETWORK_SETTINGS.forceRelay);
     updateNetworkSettings({
       relays: [...DEFAULT_NOSTR_RELAYS],
       turnEnabled: DEFAULT_NETWORK_SETTINGS.turnEnabled,
       turnUrls: DEFAULT_NETWORK_SETTINGS.turnUrls,
       turnUsername: DEFAULT_NETWORK_SETTINGS.turnUsername,
       turnCredential: DEFAULT_NETWORK_SETTINGS.turnCredential,
-      forceRelay: DEFAULT_NETWORK_SETTINGS.forceRelay,
+      forceRelay: false,
     });
     pushToast("Восстановлены стандартные Nostr-релеи и Metered TURN", "info");
   };
@@ -267,13 +252,12 @@ export function SettingsModal() {
     setTurnUrls(DEFAULT_NETWORK_SETTINGS.turnUrls);
     setTurnUsername(DEFAULT_NETWORK_SETTINGS.turnUsername);
     setTurnCredential(DEFAULT_NETWORK_SETTINGS.turnCredential);
-    setForceRelay(DEFAULT_NETWORK_SETTINGS.forceRelay);
     updateNetworkSettings({
       turnEnabled: DEFAULT_NETWORK_SETTINGS.turnEnabled,
       turnUrls: DEFAULT_NETWORK_SETTINGS.turnUrls,
       turnUsername: DEFAULT_NETWORK_SETTINGS.turnUsername,
       turnCredential: DEFAULT_NETWORK_SETTINGS.turnCredential,
-      forceRelay: DEFAULT_NETWORK_SETTINGS.forceRelay,
+      forceRelay: false,
     });
     pushToast("Восстановлен встроенный TURN-сервер Metered по умолчанию", "info");
   };
@@ -1033,76 +1017,107 @@ export function SettingsModal() {
                 />
 
                 <div className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
-                  <label className="flex cursor-pointer items-center justify-between gap-3">
-                    <div>
-                      <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
-                        <Keyboard className="h-4 w-4 text-[#3b82f6]" />
-                        Режим Push-to-Talk (нативный Win32-хук поверх игр)
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={audioSettings.pttEnabled}
+                    data-testid="ptt-toggle-switch"
+                    onClick={() =>
+                      void updateAudioSettings({
+                        pttEnabled: !audioSettings.pttEnabled,
+                      })
+                    }
+                    className="flex w-full cursor-pointer items-center justify-between gap-3 text-left"
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-sky-400/20 bg-sky-500/10 text-sky-400 shadow-[0_0_16px_rgba(56,189,248,0.22)]">
+                        <Keyboard className="h-4 w-4 drop-shadow-[0_0_8px_rgba(56,189,248,0.65)]" />
                       </div>
-                      <p className="mt-0.5 text-[11px] text-zinc-500">
-                        Работает в полноэкранных DirectX/Vulkan играх,
-                        поддерживает Mouse4/Mouse5 и Alt/Ctrl/CapsLock
-                      </p>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={audioSettings.pttEnabled}
-                      onChange={(e) =>
-                        void updateAudioSettings({
-                          pttEnabled: e.target.checked,
-                        })
-                      }
-                      className="h-4 w-4 shrink-0 accent-[#3b82f6]"
-                    />
-                  </label>
-
-                  {audioSettings.pttEnabled && (
-                    <div className="mt-3.5 space-y-3 border-t border-white/[0.06] pt-3.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs text-zinc-300">
-                          Клавиша активации
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleTogglePttCapture()}
-                          className={`rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition ${
-                            capturingPttKey
-                              ? "animate-pulse border-[#10b981] bg-[#10b981]/20 text-[#10b981]"
-                              : "border-white/[0.1] bg-[#14171c] text-zinc-100 hover:border-[#3b82f6]"
-                          }`}
-                        >
-                          {capturingPttKey
-                            ? "Нажмите любую клавишу / Mouse4..."
-                            : audioSettings.pttKeyLabel}
-                        </button>
-                      </div>
-
-                      <div>
-                        <div className="mb-1 flex justify-between text-[11px]">
-                          <span className="text-zinc-400">
-                            Задержка отпускания (чтобы не обрезать конец
-                            слова)
-                          </span>
-                          <span className="font-mono text-zinc-300">
-                            {audioSettings.pttReleaseDelayMs} мс
-                          </span>
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-zinc-100">
+                          Режим рации (Push-to-Talk)
                         </div>
-                        <input
-                          type="range"
-                          min={0}
-                          max={400}
-                          step={20}
-                          value={audioSettings.pttReleaseDelayMs}
-                          onChange={(e) =>
-                            void updateAudioSettings({
-                              pttReleaseDelayMs: Number(e.target.value),
-                            })
-                          }
-                          className="sparta-range w-full"
-                        />
+                        <p className="mt-0.5 text-[11px] leading-snug text-zinc-500">
+                          Микрофон включается только при удержании клавиши —
+                          работает поверх любых игр
+                        </p>
                       </div>
                     </div>
-                  )}
+
+                    <span
+                      aria-hidden="true"
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-all duration-200 ${
+                        audioSettings.pttEnabled
+                          ? "border-sky-400/60 bg-sky-500 shadow-[0_0_14px_rgba(14,165,233,0.45)]"
+                          : "border-white/[0.1] bg-slate-800/90"
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full transition-all duration-200 ${
+                          audioSettings.pttEnabled
+                            ? "translate-x-[23px] bg-white shadow-[0_1px_4px_rgba(0,0,0,0.35)]"
+                            : "translate-x-[3px] bg-slate-400/90"
+                        }`}
+                      />
+                    </span>
+                  </button>
+
+                  <div
+                    className={`grid transition-all duration-200 ease-out ${
+                      audioSettings.pttEnabled
+                        ? "mt-3.5 grid-rows-[1fr] opacity-100"
+                        : "pointer-events-none invisible mt-0 grid-rows-[0fr] opacity-0"
+                    }`}
+                    aria-hidden={!audioSettings.pttEnabled}
+                  >
+                    <div className="overflow-hidden">
+                      <div className="space-y-3 border-t border-white/[0.06] pt-3.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs text-zinc-300">
+                            Клавиша активации
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleTogglePttCapture()}
+                            className={`rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition ${
+                              capturingPttKey
+                                ? "animate-pulse border-[#10b981] bg-[#10b981]/20 text-[#10b981]"
+                                : "border-white/[0.1] bg-[#14171c] text-zinc-100 hover:border-[#3b82f6]"
+                            }`}
+                          >
+                            {capturingPttKey
+                              ? "Нажмите любую клавишу / Mouse4..."
+                              : audioSettings.pttKeyLabel}
+                          </button>
+                        </div>
+
+                        <div>
+                          <div className="mb-1 flex justify-between text-[11px]">
+                            <span className="text-zinc-400">
+                              Задержка отпускания (чтобы не обрезать конец
+                              слова)
+                            </span>
+                            <span className="font-mono text-zinc-300">
+                              {audioSettings.pttReleaseDelayMs} мс
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={400}
+                            step={20}
+                            value={audioSettings.pttReleaseDelayMs}
+                            onChange={(e) =>
+                              void updateAudioSettings({
+                                pttReleaseDelayMs: Number(e.target.value),
+                              })
+                            }
+                            className="sparta-range w-full"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
@@ -1486,7 +1501,6 @@ export function SettingsModal() {
                 <NetworkStatusSummary
                   relays={relays}
                   turnEnabled={turnEnabled}
-                  forceRelay={forceRelay}
                 />
 
                 <div className="overflow-hidden rounded-xl border border-white/[0.06] bg-[#0d0f12]">
@@ -1501,8 +1515,7 @@ export function SettingsModal() {
                         Расширенные настройки сети
                       </div>
                       <p className="mt-0.5 text-[11px] text-zinc-500">
-                        Список Nostr-релеев, серверы TURN/STUN и режим Starlink
-                        / CGNAT
+                        Список Nostr-релеев и резервные серверы TURN/STUN
                       </p>
                     </div>
                     <ChevronDown
@@ -1585,15 +1598,14 @@ export function SettingsModal() {
                           <div>
                             <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
                               <Shield className="h-3.5 w-3.5 text-[#3b82f6]" />
-                              Серверы TURN / STUN (Starlink / Symmetric NAT /
+                              Серверы TURN / STUN (автоматический обход NAT /
                               CGNAT)
                             </div>
                             <p className="mt-0.5 text-[11px] text-zinc-500">
-                              Включён по умолчанию (Metered TURN + публичные
-                              STUN): WebRTC параллельно собирает прямые P2P и
-                              TURN-кандидаты, выбирая быстрый маршрут в
-                              локальной сети или надёжный TURN за Starlink /
-                              CGNAT.
+                              По умолчанию звонки всегда идут напрямую (P2P) с
+                              максимальным битрейтом. Если прямой маршрут
+                              заблокирован сложным NAT или CGNAT, Andromeda
+                              автоматически переключит пира на резервный TURN.
                             </p>
                           </div>
                           <button
@@ -1663,35 +1675,6 @@ export function SettingsModal() {
                             </div>
                           </div>
                         )}
-
-                        <label className="flex cursor-pointer items-start justify-between gap-3 border-t border-white/[0.06] pt-3 text-xs text-zinc-200">
-                          <div>
-                            <div className="font-medium text-zinc-200">
-                              Режим совместимости со Starlink / CGNAT (Force
-                              TURN Relay)
-                            </div>
-                            <p className="mt-0.5 text-[11px] text-zinc-500">
-                              Принудительно передаёт{" "}
-                              <span className="font-mono text-zinc-400">
-                                iceTransportPolicy: &apos;relay&apos;
-                              </span>{" "}
-                              и маршрутизирует звонок через ваш TURN-сервер без
-                              потерь при смене спутника или Symmetric NAT.
-                            </p>
-                          </div>
-                          <input
-                            type="checkbox"
-                            checked={forceRelay}
-                            onChange={(e) => {
-                              const next = e.target.checked;
-                              setForceRelay(next);
-                              if (next && !turnEnabled) {
-                                setTurnEnabled(true);
-                              }
-                            }}
-                            className="mt-0.5 h-4 w-4 shrink-0 accent-amber-500"
-                          />
-                        </label>
                       </div>
 
                       <div className="flex justify-end">

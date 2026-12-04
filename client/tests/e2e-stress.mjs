@@ -1244,8 +1244,8 @@ async function main() {
     });
 
     // Wait for both clients to connect 3/3 relays
-    await pageA.waitForSelector('aside button:has-text("3/3")', { timeout: 15000 });
-    await pageB.waitForSelector('aside button:has-text("3/3")', { timeout: 15000 });
+    await pageA.waitForSelector('aside [data-testid="relays-status-badge"]:has-text("3/3")', { timeout: 15000 });
+    await pageB.waitForSelector('aside [data-testid="relays-status-badge"]:has-text("3/3")', { timeout: 15000 });
     recordCheck("1a", "Both clients connected 3/3 local Nostr relays", true);
 
     const profileA = await pageA.evaluate(() =>
@@ -1338,7 +1338,7 @@ async function main() {
     await pageB.waitForSelector('h1:has-text("Andromeda готова к звонкам")', {
       timeout: 15000,
     });
-    await pageB.waitForSelector('aside button:has-text("3/3")', { timeout: 15000 });
+    await pageB.waitForSelector('aside [data-testid="relays-status-badge"]:has-text("3/3")', { timeout: 15000 });
     const restoredB = await pageB.evaluate(() =>
       JSON.parse(localStorage.getItem("sparta:profile:v2") || "null")
     );
@@ -1436,13 +1436,13 @@ async function main() {
     await pageB.evaluate(() => window.dispatchEvent(new Event("online")));
     await sleep(4500);
     const bReconnectedWhileHidden = await pageB
-      .locator('aside button:has-text("3/3")')
+      .locator('aside [data-testid="relays-status-badge"]:has-text("3/3")')
       .isVisible();
     recordCheck(
       "1b",
       "Relays reconnect automatically on network restore while minimized/in tray",
       bReconnectedWhileHidden,
-      `relaysBadge=${await pageB.locator('aside button[title*="релеев"]').textContent()}`
+      `relaysBadge=${await pageB.locator('aside [data-testid="relays-status-badge"]').textContent()}`
     );
 
     // Restore Client B window visibility — must NOT falsely flip friend offline on resume!
@@ -1857,7 +1857,7 @@ async function main() {
     // Close Settings, reload Client A, verify settings persisted!
     await pageA.locator('button[aria-label="Закрыть настройки"]').click();
     await pageA.reload({ waitUntil: "domcontentloaded" });
-    await pageA.waitForSelector('aside button:has-text("3/3")', { timeout: 15000 });
+    await pageA.waitForSelector('aside [data-testid="relays-status-badge"]:has-text("3/3")', { timeout: 15000 });
     await pageA.waitForSelector('aside:has-text("Друзья — 1/1")', { timeout: 15000 });
 
     const persistedCheck = await pageA.evaluate(() => {
@@ -2097,7 +2097,7 @@ async function main() {
       }, 8);
     });
 
-    await pageB.waitForSelector('aside button:has-text("3/3")', { timeout: 15000 });
+    await pageB.waitForSelector('aside [data-testid="relays-status-badge"]:has-text("3/3")', { timeout: 15000 });
     await sleep(3500);
 
     const postFlapStatsA = await collectRtcStats(pageA);

@@ -3415,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "sparta"
-version = "2.0.14"
+version = "2.5.0"
 dependencies = [
  "reqwest",
  "rustls",

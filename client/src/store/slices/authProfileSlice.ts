@@ -328,7 +328,12 @@ async function hydratePersistentAppConfigOnStart(
           : validDiskRelays.length > 0
             ? validDiskRelays
             : [...DEFAULT_NOSTR_RELAYS],
+      // Принудительно сбрасываем ручной Force TURN Relay, чтобы не резать P2P-битрейт
+      forceRelay: false,
     };
+    if ("forceTurnRelay" in mergedNetwork) {
+      delete (mergedNetwork as { forceTurnRelay?: boolean }).forceTurnRelay;
+    }
 
     const hasLocalStream = Boolean(localStorage.getItem(STORAGE_KEYS.stream));
     const diskStream = isPlainObject(diskCfg.streamConfig)
@@ -675,6 +680,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
 
     const onWindowOnline = () => {
       markPresenceResumeGrace(15_000);
+      meshManager.resetSessionTurnPreference("online");
       nostrSignaling.reconnectDisconnectedRelaysImmediately();
     };
     const onWindowOffline = () => {
@@ -682,6 +688,18 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     };
     window.addEventListener("online", onWindowOnline);
     window.addEventListener("offline", onWindowOffline);
+    const navConn = (
+      navigator as Navigator & {
+        connection?: EventTarget;
+        mozConnection?: EventTarget;
+        webkitConnection?: EventTarget;
+      }
+    ).connection;
+    if (navConn && typeof navConn.addEventListener === "function") {
+      navConn.addEventListener("change", () => {
+        meshManager.resetSessionTurnPreference("connection_change");
+      });
+    }
 
     const onWindowBlur = () => {
       set({ mainWindowObscured: true });

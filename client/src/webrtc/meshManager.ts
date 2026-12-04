@@ -71,7 +71,9 @@ const RELAY_RECOVERY_DEBOUNCE_MS = 350;
 const POLITE_INITIAL_OFFER_FALLBACK_MS = 1_100;
 const POLITE_RECOVERY_OFFER_FALLBACK_MS = 450;
 const POLITE_DM_OFFER_FALLBACK_MS = 1_500;
-const DM_CONNECT_TIMEOUT_MS = 9_000;
+const CALL_TURN_FALLBACK_TIMEOUT_MS = 8_500;
+const DM_CONNECT_TIMEOUT_MS = 8_500;
+const TURN_FALLBACK_FOLLOWUP_DELAY_MS = 6_000;
 const NATIVE_VIDEO_TX_DROP_DELTA_BYTES = 2_500_000; // 2.5 MB
 const NATIVE_VIDEO_TX_DROP_KEYFRAME_BYTES = 4_500_000; // 4.5 MB
 
@@ -165,6 +167,9 @@ interface ManagedPeer {
   callRecreateCount: number;
   iceRestartStartedAt: number | null;
   initialOfferFallbackTimer: number | null;
+  usingRelayOnly: boolean;
+  callConnectTimeoutTimer: number | null;
+  callRelayFallbackTried: boolean;
   dmConnectTimeoutTimer: number | null;
   dmRelayFallbackTried: boolean;
   backgroundPrewarm: boolean;
@@ -202,6 +207,12 @@ export class WebRtcMeshManager {
   private callPeers = new Map<string, ManagedPeer>();
   private dmPeers = new Map<string, ManagedPeer>();
   private earlyIceCandidates = new Map<string, RTCIceCandidateInit[]>();
+  /**
+   * In-memory память на текущую сессию приложения (без записи на диск):
+   * хранит пиров, для которых уже сработал автофолбэк на TURN Relay, чтобы
+   * повторные звонки в этой же сессии не ждали 8.5с; сбрасывается при смене сети.
+   */
+  private sessionTurnPreferred = new Set<string>();
   private callSessionEpoch = 0;
   private localMicPromise: Promise<MediaStream | null> | null = null;
   private localMicEpoch = -1;
@@ -234,7 +245,7 @@ export class WebRtcMeshManager {
     this.localAvatarColor = params.avatarColor;
     this.localNostrPubkey = params.nostrPubkey;
     this.audioSettings = params.audioSettings;
-    this.networkSettings = params.networkSettings;
+    this.networkSettings = { ...params.networkSettings, forceRelay: false };
     if (params.streamConfig) {
       this.preferredStreamConfig = { ...params.streamConfig };
     }
@@ -334,7 +345,7 @@ export class WebRtcMeshManager {
   ): void {
     const prevNet = this.networkSettings;
     this.audioSettings = audioSettings;
-    this.networkSettings = networkSettings;
+    this.networkSettings = { ...networkSettings, forceRelay: false };
     audioEngine.updateSettings(audioSettings);
 
     const iceConfigChanged =
@@ -342,35 +353,70 @@ export class WebRtcMeshManager {
       (prevNet.turnEnabled !== networkSettings.turnEnabled ||
         prevNet.turnUrls !== networkSettings.turnUrls ||
         prevNet.turnUsername !== networkSettings.turnUsername ||
-        prevNet.turnCredential !== networkSettings.turnCredential ||
-        prevNet.forceRelay !== networkSettings.forceRelay);
+        prevNet.turnCredential !== networkSettings.turnCredential);
 
-    if (iceConfigChanged && this.callPeers.size > 0) {
-      const nextConfig = this.buildIceConfiguration();
-      for (const peer of this.callPeers.values()) {
-        if (peer.pc.signalingState === "closed") continue;
-        try {
-          peer.pc.setConfiguration(nextConfig);
-        } catch (err) {
-          console.warn(
-            `[WebRTC][${peer.peerId}] Не удалось обновить ICE-конфигурацию:`,
-            err
-          );
+    if (iceConfigChanged) {
+      this.resetSessionTurnPreference("settings_changed");
+      if (this.callPeers.size > 0) {
+        const nextConfig = this.buildIceConfiguration(false);
+        for (const peer of this.callPeers.values()) {
+          if (peer.pc.signalingState === "closed") continue;
+          peer.usingRelayOnly = false;
+          peer.callRelayFallbackTried = false;
+          try {
+            peer.pc.setConfiguration(nextConfig);
+          } catch (err) {
+            console.warn(
+              `[WebRTC][${peer.peerId}] Не удалось обновить ICE-конфигурацию:`,
+              err
+            );
+          }
+          if (
+            peer.pc.iceConnectionState !== "connected" &&
+            peer.pc.iceConnectionState !== "completed"
+          ) {
+            this.armCallConnectTimeout(peer);
+          }
+          void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true));
         }
-        void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true));
       }
     }
+  }
+
+  public resetSessionTurnPreference(reason = "network_change"): void {
+    if (this.sessionTurnPreferred.size === 0) return;
+    this.sessionTurnPreferred.clear();
+    blackBox.logWebRtcNet(
+      "INFO",
+      `Session TURN preference reset (reason=${reason})`
+    );
+  }
+
+  public isSessionTurnPreferred(peerId: string): boolean {
+    return this.sessionTurnPreferred.has(peerKey(peerId));
+  }
+
+  private hasConfiguredTurnServers(): boolean {
+    const net = this.networkSettings ?? DEFAULT_NETWORK_SETTINGS;
+    if (!net.turnEnabled) return false;
+    const rawTurnUrls =
+      net.turnUrls.trim() || DEFAULT_NETWORK_SETTINGS.turnUrls;
+    if (!rawTurnUrls) return false;
+    return rawTurnUrls
+      .split(/[\n,;]+/)
+      .map((s) => s.trim().replace(/^['"]+|['"]+$/g, ""))
+      .some((s) => /^turns?:/i.test(s));
   }
 
   public buildIceConfiguration(forceRelayOverride = false): RTCConfiguration {
     const iceServers: RTCIceServer[] = [...DEFAULT_STUN_SERVERS];
     let hasCustomTurn = false;
 
-    // Объединяем базовые STUN-серверы и встроенный/пользовательский TURN (Metered / Starlink / CGNAT)
+    // Объединяем базовые STUN-серверы и встроенный/пользовательский TURN (Metered / автоматический обход NAT)
     const net = this.networkSettings ?? DEFAULT_NETWORK_SETTINGS;
     const rawTurnUrls =
       net.turnUrls.trim() ||
-      (net.turnEnabled || forceRelayOverride ? DEFAULT_NETWORK_SETTINGS.turnUrls : "");
+      (net.turnEnabled ? DEFAULT_NETWORK_SETTINGS.turnUrls : "");
     const effectiveUsername =
       net.turnUrls.trim().length > 0
         ? net.turnUsername.trim()
@@ -380,7 +426,7 @@ export class WebRtcMeshManager {
         ? net.turnCredential.trim()
         : DEFAULT_NETWORK_SETTINGS.turnCredential;
 
-    if ((net.turnEnabled || net.forceRelay || forceRelayOverride) && rawTurnUrls.length > 0) {
+    if (net.turnEnabled && rawTurnUrls.length > 0) {
       const parsedUrls = rawTurnUrls
         .split(/[\n,;]+/)
         .map((s) => s.trim().replace(/^['"]+|['"]+$/g, ""))
@@ -406,7 +452,9 @@ export class WebRtcMeshManager {
       }
     }
 
-    const useRelayOnly = (net.forceRelay || forceRelayOverride) && hasCustomTurn;
+    // По умолчанию всегда "all" (прямой P2P без задержек и ограничений битрейта);
+    // "relay" включается строго автоматически при таймауте/сбое ICE или из in-memory sessionTurnPreferred.
+    const useRelayOnly = forceRelayOverride && hasCustomTurn;
 
     return {
       iceServers,
@@ -1397,6 +1445,7 @@ export class WebRtcMeshManager {
       this.teardownPeer(dm);
     }
     this.dmPeers.clear();
+    this.sessionTurnPreferred.clear();
   }
 
   private resolveDirectDataSessions(peerId: string): P2PDataChannelSession[] {
@@ -1585,9 +1634,15 @@ export class WebRtcMeshManager {
     peerId: string,
     peerName: string,
     roomId?: string,
-    fastRecovery = false
+    fastRecovery = false,
+    forceRelayOverride = false
   ): ManagedPeer {
-    const iceConfig = this.buildIceConfiguration(false);
+    const key = peerKey(peerId);
+    const shouldForceRelay =
+      this.hasConfiguredTurnServers() &&
+      (forceRelayOverride || this.sessionTurnPreferred.has(key));
+    const iceConfig = this.buildIceConfiguration(shouldForceRelay);
+    const usingRelayOnly = iceConfig.iceTransportPolicy === "relay";
     const pc = new RTCPeerConnection(iceConfig);
     const polite = this.computeIsPolite(peerId);
     const earlyCandidates = this.takeEarlyIceCandidates(scope, roomId, peerId);
@@ -1628,8 +1683,11 @@ export class WebRtcMeshManager {
       callRecreateCount: 0,
       iceRestartStartedAt: null,
       initialOfferFallbackTimer: null,
+      usingRelayOnly,
+      callConnectTimeoutTimer: null,
+      callRelayFallbackTried: usingRelayOnly,
       dmConnectTimeoutTimer: null,
-      dmRelayFallbackTried: false,
+      dmRelayFallbackTried: usingRelayOnly,
       backgroundPrewarm: false,
       lastKnownCandidateType: "unknown",
       lastNetSliceAt: Date.now(),
@@ -1643,7 +1701,6 @@ export class WebRtcMeshManager {
       inboundStatsSnapshot: null,
     };
 
-    const key = peerKey(peerId);
     if (scope === "call") {
       this.callPeers.set(key, managed);
     } else {
@@ -1751,11 +1808,154 @@ export class WebRtcMeshManager {
       }, fallbackDelay);
     }
 
-    if (scope === "dm") {
+    if (scope === "call") {
+      if (!usingRelayOnly) {
+        this.armCallConnectTimeout(managed);
+      }
+    } else {
       this.armDmConnectTimeout(managed);
     }
 
     return managed;
+  }
+
+  private clearCallConnectTimeout(peer: ManagedPeer): void {
+    if (peer.callConnectTimeoutTimer !== null) {
+      window.clearTimeout(peer.callConnectTimeoutTimer);
+      peer.callConnectTimeoutTimer = null;
+    }
+  }
+
+  private armCallConnectTimeout(peer: ManagedPeer): void {
+    if (peer.scope !== "call") return;
+    this.clearCallConnectTimeout(peer);
+    if (peer.usingRelayOnly || peer.callRelayFallbackTried) return;
+    if (!this.hasConfiguredTurnServers()) return;
+
+    peer.callConnectTimeoutTimer = window.setTimeout(() => {
+      peer.callConnectTimeoutTimer = null;
+      if (peer.pc.signalingState === "closed") return;
+      if (!this.activeRoomId || peer.roomId !== this.activeRoomId) return;
+      if (this.callPeers.get(peerKey(peer.peerId)) !== peer) return;
+
+      const ice = peer.pc.iceConnectionState;
+      if (ice === "connected" || ice === "completed") return;
+      if (!this.isNetworkReadyForSignaling()) return;
+
+      this.triggerCallTurnFallback(peer, "timeout");
+    }, CALL_TURN_FALLBACK_TIMEOUT_MS);
+  }
+
+  private triggerCallTurnFallback(
+    peer: ManagedPeer,
+    reason: "timeout" | "ice_failed"
+  ): boolean {
+    if (peer.scope !== "call") return false;
+    if (peer.pc.signalingState === "closed") return false;
+    if (!this.activeRoomId || peer.roomId !== this.activeRoomId) return false;
+    if (peer.usingRelayOnly || peer.callRelayFallbackTried) return false;
+    if (!this.hasConfiguredTurnServers()) return false;
+    if (!this.isNetworkReadyForSignaling()) return false;
+
+    const relayCfg = this.buildIceConfiguration(true);
+    if (relayCfg.iceTransportPolicy !== "relay") return false;
+
+    this.clearCallConnectTimeout(peer);
+    this.clearIceRestartTimers(peer);
+
+    peer.callRelayFallbackTried = true;
+    peer.usingRelayOnly = true;
+    this.sessionTurnPreferred.add(peerKey(peer.peerId));
+
+    blackBox.logWebRtcNet(
+      "WARN",
+      `WEBRTC_CALL_TURN_FALLBACK | peerId=${peer.peerId} reason=${reason}`
+    );
+
+    this.callbacks?.onPeerMetaChange(peer.peerId, {
+      state: "reconnecting",
+      rttMs: 0,
+      transportType: "turn",
+    });
+
+    if (peer.iceRestartStartedAt === null) {
+      peer.iceRestartStartedAt = Date.now();
+    }
+
+    // Переводим соединение с конкретным пиром на iceTransportPolicy: "relay" + ICE Restart;
+    // если WebView2/движок не принял live setConfiguration — пересоздаём PeerConnection сразу в режиме relay.
+    let appliedInPlace = false;
+    try {
+      peer.pc.setConfiguration(relayCfg);
+      appliedInPlace = true;
+    } catch {
+      appliedInPlace = false;
+    }
+
+    if (appliedInPlace) {
+      peer.lastIceRestartAt = Date.now();
+      void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true));
+      this.scheduleIceRestart(
+        peer,
+        TURN_FALLBACK_FOLLOWUP_DELAY_MS,
+        "turn_fallback_followup",
+        false
+      );
+    } else {
+      this.recreateCallPeerConnection(peer, `turn_fallback_${reason}`, true);
+    }
+
+    return true;
+  }
+
+  private triggerDmTurnFallback(
+    peer: ManagedPeer,
+    reason: "timeout" | "ice_failed"
+  ): void {
+    if (peer.scope !== "dm" || peer.pc.signalingState === "closed") return;
+    peer.dmRelayFallbackTried = true;
+    this.clearDmConnectTimeout(peer);
+
+    const hasTurn = this.hasConfiguredTurnServers();
+    if (hasTurn) {
+      peer.usingRelayOnly = true;
+      this.sessionTurnPreferred.add(peerKey(peer.peerId));
+      this.callbacks?.onDmStateChange?.(peer.peerId, "relay_fallback");
+      blackBox.logEvent(
+        "WEBRTC_DM_TURN_FALLBACK",
+        {
+          peerId: peer.peerId,
+          reason,
+          iceState: peer.pc.iceConnectionState,
+          connState: peer.pc.connectionState,
+        },
+        false
+      );
+
+      // Переводим зависшее DM-соединение на гарантированный TURN-релей и делаем ICE Restart
+      const relayCfg = this.buildIceConfiguration(true);
+      if (relayCfg.iceTransportPolicy === "relay") {
+        try {
+          peer.pc.setConfiguration(relayCfg);
+        } catch {
+          // Некоторые версии WebView игнорируют смену policy — всё равно делаем ICE Restart
+        }
+      }
+    }
+
+    if (!peer.pc.remoteDescription) {
+      nostrSignaling.sendDirect(peer.peerId, {
+        type: "dm_peer_request",
+        from: {
+          userId: this.localUserId,
+          nickname: this.localNickname,
+          avatarColor: this.localAvatarColor,
+          nostrPubkey: this.localNostrPubkey,
+        },
+      });
+    }
+    void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true));
+    this.armDmConnectTimeout(peer);
   }
 
   private clearDmConnectTimeout(peer: ManagedPeer): void {
@@ -1787,40 +1987,7 @@ export class WebRtcMeshManager {
       }
 
       if (!peer.dmRelayFallbackTried) {
-        peer.dmRelayFallbackTried = true;
-        this.callbacks?.onDmStateChange?.(peer.peerId, "relay_fallback");
-        blackBox.logEvent(
-          "WEBRTC_DM_TURN_FALLBACK",
-          {
-            peerId: peer.peerId,
-            iceState: peer.pc.iceConnectionState,
-            connState: peer.pc.connectionState,
-          },
-          false
-        );
-
-        // Переводим зависшее DM-соединение на гарантированный TURN-релей и делаем ICE Restart
-        const relayCfg = this.buildIceConfiguration(true);
-        if (relayCfg.iceTransportPolicy === "relay") {
-          try {
-            peer.pc.setConfiguration(relayCfg);
-          } catch {
-            // Некоторые версии WebView игнорируют смену policy — всё равно делаем ICE Restart
-          }
-        }
-        if (!peer.pc.remoteDescription) {
-          nostrSignaling.sendDirect(peer.peerId, {
-            type: "dm_peer_request",
-            from: {
-              userId: this.localUserId,
-              nickname: this.localNickname,
-              avatarColor: this.localAvatarColor,
-              nostrPubkey: this.localNostrPubkey,
-            },
-          });
-        }
-        void this.enqueueSignaling(peer, () => this.negotiateOffer(peer, true));
-        this.armDmConnectTimeout(peer);
+        this.triggerDmTurnFallback(peer, "timeout");
       } else if (!this.isDmConnected(peer.peerId)) {
         if (peer.backgroundPrewarm) {
           // Тихий сброс фонового прогрева — при открытии чата пользователь сразу получит свежую попытку
@@ -2470,7 +2637,11 @@ export class WebRtcMeshManager {
     }, RELAY_RECOVERY_DEBOUNCE_MS);
   }
 
-  private recreateCallPeerConnection(peer: ManagedPeer, reason: string): void {
+  private recreateCallPeerConnection(
+    peer: ManagedPeer,
+    reason: string,
+    forceRelayOverride = false
+  ): void {
     if (
       peer.scope !== "call" ||
       !this.activeRoomId ||
@@ -2536,7 +2707,8 @@ export class WebRtcMeshManager {
       peerId,
       peerName,
       roomId,
-      true
+      true,
+      forceRelayOverride
     );
     fresh.callRecreateCount = nextRecreateCount;
     fresh.iceRestartStartedAt = Date.now();
@@ -2623,6 +2795,20 @@ export class WebRtcMeshManager {
           connType !== this.lastKnownConnectionType);
 
       if (needsRestart) {
+        // Если после смены сети флаг sessionTurnPreferred сброшен — снова проверяем быстрый прямой P2P ("all")
+        if (
+          peer.usingRelayOnly &&
+          !this.sessionTurnPreferred.has(peerKey(peer.peerId))
+        ) {
+          peer.usingRelayOnly = false;
+          peer.callRelayFallbackTried = false;
+          try {
+            peer.pc.setConfiguration(this.buildIceConfiguration(false));
+          } catch {
+            // Если движок не принял смену policy на лету, оставляем текущий стек
+          }
+          this.armCallConnectTimeout(peer);
+        }
         this.scheduleIceRestart(
           peer,
           0,
@@ -2668,6 +2854,9 @@ export class WebRtcMeshManager {
         },
         false
       );
+
+      // При смене сети обязательно сбрасываем sessionTurnPreferred, чтобы снова проверить быстрый прямой P2P
+      this.resetSessionTurnPreference(trigger);
 
       if (
         trigger === "connection_change" &&
@@ -3017,6 +3206,7 @@ export class WebRtcMeshManager {
       connState !== "closed";
 
     if (isIceRestored) {
+      this.clearCallConnectTimeout(peer);
       this.clearIceRestartTimers(peer);
 
       const wasRecovering =
@@ -3067,6 +3257,32 @@ export class WebRtcMeshManager {
         if (!this.activeRoomId) {
           this.closeIdleOfflineDmPeers();
         }
+        return;
+      }
+
+      // Автоматический фолбэк на TURN Relay для звонка при первом failed ICE (если TURN настроен и пир ещё не на relay)
+      if (
+        peer.scope === "call" &&
+        !peer.usingRelayOnly &&
+        !peer.callRelayFallbackTried &&
+        this.hasConfiguredTurnServers() &&
+        this.isNetworkReadyForSignaling()
+      ) {
+        if (this.triggerCallTurnFallback(peer, "ice_failed")) {
+          return;
+        }
+      }
+
+      // Аналогичный автофолбэк на TURN Relay для DM при failed ICE
+      if (
+        peer.scope === "dm" &&
+        !peer.usingRelayOnly &&
+        !peer.dmRelayFallbackTried &&
+        this.hasConfiguredTurnServers() &&
+        this.isNetworkReadyForSignaling() &&
+        !this.isCallSignalingOrRecoveringForPeer(peer.peerId)
+      ) {
+        this.triggerDmTurnFallback(peer, "ice_failed");
         return;
       }
 
@@ -3222,6 +3438,7 @@ export class WebRtcMeshManager {
   }
 
   private teardownPeer(peer: ManagedPeer): void {
+    this.clearCallConnectTimeout(peer);
     this.clearDmConnectTimeout(peer);
     if (peer.initialOfferFallbackTimer !== null) {
       window.clearTimeout(peer.initialOfferFallbackTimer);
