@@ -162,6 +162,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     alt={att.name}
                     loading="lazy"
                     decoding="async"
+                    referrerPolicy="no-referrer"
                     className="max-h-44 w-full object-cover transition hover:opacity-90"
                   />
                 </button>
@@ -1174,6 +1175,7 @@ export function ChatPanel() {
           <img
             src={lightboxUrl}
             alt="Скриншот"
+            referrerPolicy="no-referrer"
             className="max-h-full max-w-full rounded-xl border border-white/10 shadow-2xl"
           />
         </div>

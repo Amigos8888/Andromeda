@@ -290,8 +290,10 @@ export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
 export const DEFAULT_TURN_URLS =
   "turn:standard.relay.metered.ca:80, turn:standard.relay.metered.ca:80?transport=tcp, turn:standard.relay.metered.ca:443, turns:standard.relay.metered.ca:443?transport=tcp";
 
-export const DEFAULT_TURN_USERNAME = "162a94bdeef2d2fea750a067";
-export const DEFAULT_TURN_CREDENTIAL = "eIlaKVtLBOCkjaW9";
+// INVARIANT: Never hardcode TURN credentials in source or JS bundle (Audit 10.1).
+// User-configured TURN credentials are stored exclusively via Windows DPAPI in Rust.
+export const DEFAULT_TURN_USERNAME = "";
+export const DEFAULT_TURN_CREDENTIAL = "";
 
 export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
   relays: [...DEFAULT_NOSTR_RELAYS],

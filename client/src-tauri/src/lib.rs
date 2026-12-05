@@ -16,6 +16,7 @@ mod ptt;
 mod state;
 mod storage;
 mod system_audio;
+mod system_events;
 mod tray;
 mod updater_watch;
 
@@ -28,23 +29,56 @@ use overlay::OverlayWindowConfig;
 use performance::{ProcessMemoryInfo, WebView2FrontendMetrics};
 use serde::Serialize;
 use state::AppRuntimeState;
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use storage::{
     PersistedAppConfig, PersistedChatHistory, PersistentAvatarRecord, PersistentAvatarSavePayload,
 };
 use system_audio::SystemAudioStartInfo;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Emitter, Manager, State, Webview, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Webview, WindowEvent};
 use updater_watch::{BuildRuntimeInfo, ResolvedLatestRelease, UpdateCheckMetadata};
+
+static APP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+pub fn is_app_shutting_down() -> bool {
+    APP_SHUTTING_DOWN.load(Ordering::Acquire)
+}
 
 pub fn install_early_crash_logger() {
     storage::install_early_crash_logger();
+}
+
+pub fn install_windows_seh_handler() {
+    storage::install_windows_seh_handler();
+}
+
+/// Единая идемпотентная остановка всех нативных подсистем при выходе из трея или закрытии приложения.
+/// INVARIANT: Must be invoked on tray_quit and app exit (stream, WASAPI, Win32 hooks, NIM_DELETE, timeEndPeriod, diagnostics flush, Audit 1.3).
+pub fn shutdown_all_subsystems(app: &AppHandle) {
+    if APP_SHUTTING_DOWN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = native_stream::stop_native_screen_stream();
+    let _ = system_audio::stop_system_audio_loopback();
+    overlay::close_overlay_window(app);
+    incoming_call::close_incoming_call_window(app);
+    ptt::shutdown_ptt_listener();
+    notifications::shutdown_notifications();
+    system_events::shutdown_system_events();
+    performance::shutdown_power_worker();
+    diagnostics::flush();
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MainWindowVisibilityPayload {
     obscured: bool,
+    focused: bool,
+    minimized: bool,
+    in_tray: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +91,7 @@ struct PttConfigResponse {
 
 #[tauri::command]
 fn set_ptt_config(
+    app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
     enabled: bool,
     vk_code: u32,
@@ -68,7 +103,11 @@ fn set_ptt_config(
     };
     state.ptt_enabled.store(enabled, Ordering::Release);
     state.ptt_vk_code.store(resolved_vk, Ordering::Release);
-    state.ptt_pressed.store(false, Ordering::Release);
+    if !enabled {
+        ptt::force_release_ptt(&app, &state);
+    } else {
+        state.ptt_pressed.store(false, Ordering::Release);
+    }
 
     PttConfigResponse {
         enabled,
@@ -97,6 +136,7 @@ fn update_call_runtime_state(
     let prev_in_call = state.in_call.swap(in_call, Ordering::AcqRel);
     state.muted.store(muted, Ordering::Release);
     state.deafened.store(deafened, Ordering::Release);
+    tray::update_tray_audio_labels(muted, deafened);
     if !in_call {
         state.streaming.store(false, Ordering::Release);
     }
@@ -271,6 +311,11 @@ fn get_current_game() -> Option<String> {
 }
 
 #[tauri::command]
+fn set_game_activity_enabled(app: AppHandle, enabled: bool) {
+    game_activity::set_game_activity_enabled(&app, enabled);
+}
+
+#[tauri::command]
 async fn get_hardware_profile() -> HardwareProfileInfo {
     tauri::async_runtime::spawn_blocking(diagnostics::get_hardware_profile_light)
         .await
@@ -361,11 +406,14 @@ fn stop_system_audio_loopback() -> bool {
 
 #[tauri::command]
 async fn start_native_screen_stream(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntimeState>>,
     config: NativeStreamConfig,
     on_frame: Channel<InvokeResponseBody>,
 ) -> Result<NativeStreamStartInfo, String> {
+    let runtime_state = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || {
-        native_stream::start_native_screen_stream(config, on_frame)
+        native_stream::start_native_screen_stream(app, runtime_state, config, on_frame)
     })
     .await
     .map_err(|err| format!("Ошибка фонового запуска нативного стрима: {err}"))?
@@ -408,38 +456,77 @@ async fn check_desktop_clipboard() -> clipboard::ClipboardAvailability {
         })
 }
 
-#[tauri::command]
-async fn read_desktop_clipboard(
-    text_only: Option<bool>,
-) -> Result<clipboard::DesktopClipboardContent, String> {
-    let only_text = text_only.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || clipboard::read_desktop_clipboard(only_text))
-        .await
-        .map_err(|err| format!("Ошибка фонового чтения буфера обмена: {err}"))?
+#[cfg(windows)]
+fn main_window_hwnd_raw(app: &AppHandle) -> Option<isize> {
+    app.get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize)
+        .filter(|&v| v != 0)
+}
+
+#[cfg(not(windows))]
+fn main_window_hwnd_raw(_app: &AppHandle) -> Option<isize> {
+    None
 }
 
 #[tauri::command]
-async fn write_desktop_clipboard_text(text: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || clipboard::write_desktop_clipboard_text(&text))
-        .await
-        .map_err(|err| format!("Ошибка фоновой записи в буфер обмена: {err}"))?
+async fn read_desktop_clipboard(
+    app: AppHandle,
+    text_only: Option<bool>,
+) -> Result<clipboard::DesktopClipboardContent, String> {
+    let only_text = text_only.unwrap_or(false);
+    let owner_hwnd = main_window_hwnd_raw(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        clipboard::read_desktop_clipboard(only_text, owner_hwnd)
+    })
+    .await
+    .map_err(|err| format!("Ошибка фонового чтения буфера обмена: {err}"))?
+}
+
+#[tauri::command]
+async fn write_desktop_clipboard_text(
+    app: AppHandle,
+    text: String,
+    sensitive: Option<bool>,
+) -> Result<(), String> {
+    let is_sensitive = sensitive.unwrap_or(false);
+    let owner_hwnd = main_window_hwnd_raw(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        clipboard::write_desktop_clipboard_text(&text, is_sensitive, owner_hwnd)
+    })
+    .await
+    .map_err(|err| format!("Ошибка фоновой записи в буфер обмена: {err}"))?
+}
+
+fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("Invalid URL length".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '"' | '\'' | '\\' | '<' | '>' | '`')
+    }) {
+        return Err("URL contains forbidden characters".to_string());
+    }
+    let parsed = tauri::Url::parse(trimmed).map_err(|_| "Malformed URL".to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err("Only http/https URLs are allowed".to_string());
+    }
+    if parsed.host_str().map(str::trim).unwrap_or("").is_empty() {
+        return Err("URL must contain a valid host".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URLs with embedded credentials are not allowed".to_string());
+    }
+    Ok(parsed.to_string())
 }
 
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 2048
-        || trimmed.contains('\r')
-        || trimmed.contains('\n')
-        || trimmed.contains('\0')
-    {
-        return Err("Invalid URL".to_string());
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("https://") && !lower.starts_with("http://") {
-        return Err("Only http/https URLs are allowed".to_string());
-    }
+    let safe_url = validate_external_url(&url)?;
 
     #[cfg(windows)]
     {
@@ -452,7 +539,7 @@ fn open_external_url(url: String) -> Result<(), String> {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let target: Vec<u16> = OsStr::new(trimmed)
+        let target: Vec<u16> = OsStr::new(&safe_url)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -474,7 +561,7 @@ fn open_external_url(url: String) -> Result<(), String> {
 
     #[cfg(not(windows))]
     {
-        let _ = trimmed;
+        let _ = safe_url;
         Err("External URL launch is handled natively on this platform".to_string())
     }
 }
@@ -486,6 +573,7 @@ pub fn run() {
 
     let runtime_state = Arc::new(AppRuntimeState::new());
     let hook_state = Arc::clone(&runtime_state);
+    let sys_events_state = Arc::clone(&runtime_state);
     let mem_state = Arc::clone(&runtime_state);
     let perf_state = Arc::clone(&runtime_state);
     let badge_state = Arc::clone(&runtime_state);
@@ -502,7 +590,7 @@ pub fn run() {
         .setup(move |app| {
             storage::update_crash_logger_dir(app.handle());
             diagnostics::update_diagnostics_dir_cache(app.handle());
-            let _ = performance::disable_eco_qos_for_process_tree();
+            performance::request_disable_eco_qos();
             diagnostics::start_memory_telemetry_monitor(Arc::clone(&mem_state));
             performance::start_system_load_monitor(Arc::clone(&perf_state));
             performance::start_app_perf_badge_ticker(
@@ -515,11 +603,17 @@ pub fn run() {
                 diagnostics::log_rust_event("APP", "WARN", &msg);
             }
             ptt::start_ptt_listener(app.handle().clone(), Arc::clone(&hook_state));
+            system_events::start_system_events_listener(
+                app.handle().clone(),
+                Arc::clone(&sys_events_state),
+            );
             game_activity::start_game_activity_monitor(app.handle().clone());
             updater_watch::start_update_watcher(app.handle().clone());
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(2500));
-                let _ = performance::disable_eco_qos_for_process_tree();
+                if !is_app_shutting_down() {
+                    performance::request_disable_eco_qos();
+                }
             });
             Ok(())
         })
@@ -543,19 +637,19 @@ pub fn run() {
                     let _ = window.app_handle().emit_to(
                         "main",
                         "main-window-visibility",
-                        MainWindowVisibilityPayload { obscured: true },
+                        MainWindowVisibilityPayload {
+                            obscured: true,
+                            focused: false,
+                            minimized: false,
+                            in_tray: true,
+                        },
                     );
                     let is_streaming = close_state.is_streaming();
                     let is_in_call = close_state.is_in_call();
                     if is_streaming || is_in_call {
-                        std::thread::spawn(move || {
-                            performance::apply_runtime_priority(is_in_call, is_streaming);
-                        });
+                        performance::apply_runtime_priority(is_in_call, is_streaming);
                     } else {
-                        performance::trim_working_set();
-                        std::thread::spawn(|| {
-                            let _ = performance::disable_eco_qos_for_process_tree();
-                        });
+                        performance::request_disable_eco_qos();
                     }
                 }
                 WindowEvent::Focused(focused) => {
@@ -569,22 +663,27 @@ pub fn run() {
                     let _ = window.app_handle().emit_to(
                         "main",
                         "main-window-visibility",
-                        MainWindowVisibilityPayload { obscured },
+                        MainWindowVisibilityPayload {
+                            obscured,
+                            focused: *focused,
+                            minimized,
+                            in_tray: !visible,
+                        },
                     );
                     let is_streaming = close_state.is_streaming();
                     let is_in_call = close_state.is_in_call();
-                    std::thread::spawn(move || {
-                        let _ = performance::disable_eco_qos_for_process_tree();
-                        if obscured && is_streaming {
-                            performance::apply_runtime_priority(true, true);
-                        } else if is_in_call || is_streaming {
-                            performance::apply_runtime_priority(is_in_call, is_streaming);
-                        }
-                    });
+                    if obscured && is_streaming {
+                        performance::apply_runtime_priority(true, true);
+                    } else if is_in_call || is_streaming {
+                        performance::apply_runtime_priority(is_in_call, is_streaming);
+                    } else {
+                        performance::request_disable_eco_qos();
+                    }
                 }
                 WindowEvent::Resized(_) => {
                     let minimized = window.is_minimized().unwrap_or(false);
                     let visible = window.is_visible().unwrap_or(false);
+                    let focused = window.is_focused().unwrap_or(false);
                     let prev_minimized = resize_was_minimized
                         .swap(minimized, std::sync::atomic::Ordering::AcqRel);
                     close_state
@@ -592,39 +691,36 @@ pub fn run() {
                         .store(visible && !minimized, Ordering::Release);
                     if minimized != prev_minimized {
                         performance::notify_perf_badge_state_changed();
-                    }
-                    if minimized {
+                        let obscured = minimized || !visible || !focused;
                         let _ = window.app_handle().emit_to(
                             "main",
                             "main-window-visibility",
-                            MainWindowVisibilityPayload { obscured: true },
+                            MainWindowVisibilityPayload {
+                                obscured,
+                                focused,
+                                minimized,
+                                in_tray: !visible,
+                            },
                         );
-                    }
-                    if minimized != prev_minimized {
                         let is_streaming = close_state.is_streaming();
                         let is_in_call = close_state.is_in_call();
-                        std::thread::spawn(move || {
-                            let _ = performance::disable_eco_qos_for_process_tree();
-                            if minimized && is_streaming {
-                                performance::apply_runtime_priority(true, true);
-                            } else if is_in_call || is_streaming {
-                                performance::apply_runtime_priority(is_in_call, is_streaming);
-                            }
-                        });
+                        if minimized && is_streaming {
+                            performance::apply_runtime_priority(true, true);
+                        } else if is_in_call || is_streaming {
+                            performance::apply_runtime_priority(is_in_call, is_streaming);
+                        } else {
+                            performance::request_disable_eco_qos();
+                        }
                     }
                 }
                 WindowEvent::Destroyed => {
-                    let _ = native_stream::stop_native_screen_stream();
-                    let _ = system_audio::stop_system_audio_loopback();
-                    performance::apply_runtime_priority(false, false);
-                    overlay::close_overlay_window(window.app_handle());
-                    incoming_call::close_incoming_call_window(window.app_handle());
+                    shutdown_all_subsystems(window.app_handle());
                 }
                 _ => {}
             }
         });
 
-    let result = builder
+    let app_res = builder
         .manage(runtime_state)
         .invoke_handler(tauri::generate_handler![
             set_ptt_config,
@@ -654,6 +750,7 @@ pub fn run() {
             load_persistent_history,
             save_persistent_history,
             get_current_game,
+            set_game_activity_enabled,
             get_hardware_profile,
             get_build_runtime_info,
             check_update_nocache,
@@ -675,11 +772,37 @@ pub fn run() {
             write_desktop_clipboard_text,
             open_external_url,
         ])
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!());
 
-    if let Err(err) = result {
-        let msg = format!("Tauri runtime error: {err}");
-        storage::append_crash_log(&msg);
-        diagnostics::log_rust_event("APP", "ERROR", &msg);
+    match app_res {
+        Ok(app) => {
+            app.run(|app_handle, event| {
+                if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
+                    shutdown_all_subsystems(app_handle);
+                }
+            });
+        }
+        Err(err) => {
+            let msg = format!("Tauri runtime error: {err}");
+            storage::append_crash_log(&msg);
+            diagnostics::log_rust_event("APP", "ERROR", &msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod url_validation_tests {
+    use super::validate_external_url;
+
+    #[test]
+    fn validates_safe_external_urls_and_rejects_injections() {
+        assert!(validate_external_url("https://github.com/Amigos8888/Andromeda").is_ok());
+        assert!(validate_external_url("http://example.com/path?a=1&b=2").is_ok());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///C:/Windows/calc.exe").is_err());
+        assert!(validate_external_url("https://example.com/\" --flag").is_err());
+        assert!(validate_external_url("https://user:pass@example.com/").is_err());
+        assert!(validate_external_url("https://example.com/a\\b").is_err());
+        assert!(validate_external_url("https://example.com/<script>").is_err());
     }
 }

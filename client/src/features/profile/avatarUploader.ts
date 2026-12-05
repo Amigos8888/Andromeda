@@ -106,14 +106,30 @@ function buildNip98AuthHeader(
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
-  timeoutMs = UPLOAD_TIMEOUT_MS
+  timeoutMs = UPLOAD_TIMEOUT_MS,
+  externalSignal?: AbortSignal
 ): Promise<Response> {
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await fetch(url, {
+      ...init,
+      referrerPolicy: "no-referrer",
+      signal: controller.signal,
+    });
   } finally {
     window.clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 
@@ -121,8 +137,8 @@ function extractHttpsUrlFromResponse(json: unknown): string | null {
   if (!json || typeof json !== "object") return null;
   const obj = json as Record<string, unknown>;
 
-  // 1. Blossom / прямой формат { url: "https://..." }
-  if (typeof obj.url === "string" && /^https?:\/\//i.test(obj.url)) {
+  // 1. Blossom / прямой формат { url: "https://..." } (cleartext http:// запрещён)
+  if (typeof obj.url === "string" && /^https:\/\//i.test(obj.url.trim())) {
     return obj.url.trim();
   }
 
@@ -134,7 +150,7 @@ function extractHttpsUrlFromResponse(json: unknown): string | null {
         Array.isArray(tag) &&
         tag[0] === "url" &&
         typeof tag[1] === "string" &&
-        /^https?:\/\//i.test(tag[1])
+        /^https:\/\//i.test(tag[1].trim())
       ) {
         return tag[1].trim();
       }
@@ -145,12 +161,12 @@ function extractHttpsUrlFromResponse(json: unknown): string | null {
   const data = obj.data;
   if (Array.isArray(data)) {
     const first = data[0] as { url?: unknown } | undefined;
-    if (typeof first?.url === "string" && /^https?:\/\//i.test(first.url)) {
+    if (typeof first?.url === "string" && /^https:\/\//i.test(first.url.trim())) {
       return first.url.trim();
     }
   } else if (data && typeof data === "object") {
     const u = (data as { url?: unknown }).url;
-    if (typeof u === "string" && /^https?:\/\//i.test(u)) {
+    if (typeof u === "string" && /^https:\/\//i.test(u.trim())) {
       return u.trim();
     }
   }
@@ -166,7 +182,8 @@ async function tryUploadBlossomServer(
   blob: Blob,
   mimeType: string,
   fileSha256Hex: string,
-  secretKeyHex?: string
+  secretKeyHex?: string,
+  signal?: AbortSignal
 ): Promise<string | null> {
   try {
     const headers: Record<string, string> = {
@@ -177,11 +194,16 @@ async function tryUploadBlossomServer(
       headers.Authorization = authHeader;
     }
 
-    const res = await fetchWithTimeout(endpointUrl, {
-      method: "PUT",
-      headers,
-      body: blob,
-    });
+    const res = await fetchWithTimeout(
+      endpointUrl,
+      {
+        method: "PUT",
+        headers,
+        body: blob,
+      },
+      UPLOAD_TIMEOUT_MS,
+      signal
+    );
     if (!res.ok) return null;
     const json: unknown = await res.json();
     return extractHttpsUrlFromResponse(json);
@@ -196,7 +218,8 @@ async function tryUploadBlossomServer(
 async function tryUploadNostrBuildNip96(
   blob: Blob,
   mimeType: string,
-  secretKeyHex?: string
+  secretKeyHex?: string,
+  signal?: AbortSignal
 ): Promise<string | null> {
   const endpointUrl = "https://nostr.build/api/v2/nip96/upload";
   try {
@@ -211,11 +234,16 @@ async function tryUploadNostrBuildNip96(
       headers.Authorization = authHeader;
     }
 
-    const res = await fetchWithTimeout(endpointUrl, {
-      method: "POST",
-      headers,
-      body: form,
-    });
+    const res = await fetchWithTimeout(
+      endpointUrl,
+      {
+        method: "POST",
+        headers,
+        body: form,
+      },
+      UPLOAD_TIMEOUT_MS,
+      signal
+    );
     if (!res.ok) return null;
     const json: unknown = await res.json();
     return extractHttpsUrlFromResponse(json);
@@ -232,16 +260,19 @@ async function tryUploadSatelliteEarth(
   blob: Blob,
   mimeType: string,
   fileSha256Hex: string,
-  secretKeyHex?: string
+  secretKeyHex?: string,
+  signal?: AbortSignal
 ): Promise<string | null> {
   const blossomUrl = await tryUploadBlossomServer(
     "https://cdn.satellite.earth/upload",
     blob,
     mimeType,
     fileSha256Hex,
-    secretKeyHex
+    secretKeyHex,
+    signal
   );
   if (blossomUrl) return blossomUrl;
+  if (signal?.aborted) return null;
 
   const mediaEndpoint = "https://cdn.satellite.earth/media";
   try {
@@ -257,11 +288,16 @@ async function tryUploadSatelliteEarth(
     if (authHeader) {
       headers.Authorization = authHeader;
     }
-    const res = await fetchWithTimeout(mediaEndpoint, {
-      method: "PUT",
-      headers,
-      body: blob,
-    });
+    const res = await fetchWithTimeout(
+      mediaEndpoint,
+      {
+        method: "PUT",
+        headers,
+        body: blob,
+      },
+      UPLOAD_TIMEOUT_MS,
+      signal
+    );
     if (!res.ok) return null;
     const json: unknown = await res.json();
     return extractHttpsUrlFromResponse(json);
@@ -275,7 +311,8 @@ async function tryUploadSatelliteEarth(
  */
 async function tryUploadLegacyNostrBuild(
   blob: Blob,
-  mimeType: string
+  mimeType: string,
+  signal?: AbortSignal
 ): Promise<string | null> {
   try {
     const ext = getExtensionFromMime(mimeType);
@@ -286,7 +323,9 @@ async function tryUploadLegacyNostrBuild(
       {
         method: "POST",
         body: form,
-      }
+      },
+      UPLOAD_TIMEOUT_MS,
+      signal
     );
     if (!res.ok) return null;
     const json: unknown = await res.json();
@@ -298,17 +337,23 @@ async function tryUploadLegacyNostrBuild(
 
 async function tryUploadVoidCat(
   blob: Blob,
-  mimeType: string
+  mimeType: string,
+  signal?: AbortSignal
 ): Promise<string | null> {
   try {
-    const res = await fetchWithTimeout("https://void.cat/upload", {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "V-Content-Type": mimeType,
+    const res = await fetchWithTimeout(
+      "https://void.cat/upload",
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "V-Content-Type": mimeType,
+        },
+        body: blob,
       },
-      body: blob,
-    });
+      UPLOAD_TIMEOUT_MS,
+      signal
+    );
     if (!res.ok) return null;
     const json = (await res.json()) as {
       ok?: boolean;
@@ -323,12 +368,36 @@ async function tryUploadVoidCat(
   }
 }
 
+async function raceUploadProviders(
+  providers: Array<{
+    provider: string;
+    run: (signal: AbortSignal) => Promise<string | null>;
+  }>
+): Promise<{ url: string; provider: string } | null> {
+  const raceController = new AbortController();
+  const attempts = providers.map(async ({ provider, run }) => {
+    const url = await run(raceController.signal);
+    if (!url || !/^https:\/\//i.test(url)) {
+      throw new Error(`${provider} returned no valid https URL`);
+    }
+    return { url, provider };
+  });
+
+  try {
+    const winner = await Promise.any(attempts);
+    raceController.abort();
+    return winner;
+  } catch {
+    raceController.abort();
+    return null;
+  }
+}
+
 /**
- * Автоматический перебор цепочки медиа-серверов Nostr / Blossom:
- * 1) https://blossom.primal.net/upload (BUD-02 / kind: 24242)
- * 2) https://nostr.build/api/v2/nip96/upload (NIP-96 / kind: 27235)
- * 3) https://cdn.satellite.earth (Blossom / NIP-98)
- * 4) Резервные nostr.build legacy -> void.cat -> локальный compact data-URL
+ * Параллельная загрузка аватара через Promise.any по основным медиа-хостам Nostr / Blossom:
+ * 1) Параллельно: blossom.primal.net, nostr.build (NIP-96), cdn.satellite.earth
+ * 2) Резерв параллельно: nostr.build legacy, void.cat
+ * 3) Локальный compact data-URL fallback
  */
 export async function uploadAvatarToMediaChain(
   input: AvatarUploadInput,
@@ -336,67 +405,62 @@ export async function uploadAvatarToMediaChain(
 ): Promise<AvatarUploadResult> {
   const fileSha256Hex = await computeBlobSha256Hex(input.blob);
 
-  const primalUrl = await tryUploadBlossomServer(
-    "https://blossom.primal.net/upload",
-    input.blob,
-    input.mimeType,
-    fileSha256Hex,
-    secretKeyHex
-  );
-  if (primalUrl) {
-    return {
-      url: primalUrl,
-      hosted: true,
+  const primaryWinner = await raceUploadProviders([
+    {
       provider: "blossom.primal.net",
-      isAnimated: input.isAnimated,
-    };
-  }
-
-  const nip96Url = await tryUploadNostrBuildNip96(
-    input.blob,
-    input.mimeType,
-    secretKeyHex
-  );
-  if (nip96Url) {
-    return {
-      url: nip96Url,
-      hosted: true,
+      run: (sig) =>
+        tryUploadBlossomServer(
+          "https://blossom.primal.net/upload",
+          input.blob,
+          input.mimeType,
+          fileSha256Hex,
+          secretKeyHex,
+          sig
+        ),
+    },
+    {
       provider: "nostr.build",
-      isAnimated: input.isAnimated,
-    };
-  }
-
-  const satelliteUrl = await tryUploadSatelliteEarth(
-    input.blob,
-    input.mimeType,
-    fileSha256Hex,
-    secretKeyHex
-  );
-  if (satelliteUrl) {
-    return {
-      url: satelliteUrl,
-      hosted: true,
+      run: (sig) =>
+        tryUploadNostrBuildNip96(input.blob, input.mimeType, secretKeyHex, sig),
+    },
+    {
       provider: "cdn.satellite.earth",
+      run: (sig) =>
+        tryUploadSatelliteEarth(
+          input.blob,
+          input.mimeType,
+          fileSha256Hex,
+          secretKeyHex,
+          sig
+        ),
+    },
+  ]);
+
+  if (primaryWinner) {
+    return {
+      url: primaryWinner.url,
+      hosted: true,
+      provider: primaryWinner.provider,
       isAnimated: input.isAnimated,
     };
   }
 
-  const legacyUrl = await tryUploadLegacyNostrBuild(input.blob, input.mimeType);
-  if (legacyUrl) {
-    return {
-      url: legacyUrl,
-      hosted: true,
+  const backupWinner = await raceUploadProviders([
+    {
       provider: "nostr.build",
-      isAnimated: input.isAnimated,
-    };
-  }
-
-  const voidCatUrl = await tryUploadVoidCat(input.blob, input.mimeType);
-  if (voidCatUrl) {
-    return {
-      url: voidCatUrl,
-      hosted: true,
+      run: (sig) => tryUploadLegacyNostrBuild(input.blob, input.mimeType, sig),
+    },
+    {
       provider: "void.cat",
+      run: (sig) => tryUploadVoidCat(input.blob, input.mimeType, sig),
+    },
+  ]);
+
+  if (backupWinner) {
+    return {
+      url: backupWinner.url,
+      hosted: true,
+      provider: backupWinner.provider,
       isAnimated: input.isAnimated,
     };
   }

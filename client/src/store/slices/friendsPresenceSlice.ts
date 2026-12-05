@@ -991,6 +991,21 @@ export function upsertFriendLivePresence(
   const existing = get().friends.find((f) => sameId(f.userId, peer.userId));
   if (!existing) return;
 
+  // INVARIANT: Key Pinning (TOFU) — never overwrite a pinned friend's nostrPubkey or accept presence from a mismatched pubkey (Audit 10.4).
+  if (
+    existing.nostrPubkey &&
+    isValidHexPubkey(existing.nostrPubkey) &&
+    peer.nostrPubkey &&
+    isValidHexPubkey(peer.nostrPubkey) &&
+    existing.nostrPubkey.toLowerCase() !== peer.nostrPubkey.toLowerCase()
+  ) {
+    blackBox.logNostr(
+      "WARN",
+      `KEY_PIN_MISMATCH rejected presence update for ${existing.userId}`
+    );
+    return;
+  }
+
   const peerKey = normKey(peer.userId);
   const now = Date.now();
   if (peer.status === "offline") {
@@ -1033,7 +1048,10 @@ export function upsertFriendLivePresence(
               : peer.currentGame !== undefined
                 ? peer.currentGame
                 : f.currentGame,
-          nostrPubkey: peer.nostrPubkey ?? f.nostrPubkey,
+          nostrPubkey:
+            existing.nostrPubkey && isValidHexPubkey(existing.nostrPubkey)
+              ? existing.nostrPubkey
+              : (peer.nostrPubkey ?? f.nostrPubkey),
           status: peer.status,
           roomId: peer.status === "offline" ? null : peer.roomId,
           roomParticipantCount:

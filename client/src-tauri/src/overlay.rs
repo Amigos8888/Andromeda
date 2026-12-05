@@ -1,9 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex, OnceLock,
-    },
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
     time::Duration,
 };
 use tauri::{
@@ -13,20 +10,20 @@ use tauri::{
 
 pub const OVERLAY_LABEL: &str = "game-overlay";
 
+const STATE_IDLE: u8 = 0;
+const STATE_CREATING: u8 = 1;
+const STATE_CLOSING: u8 = 2;
+
 static OVERLAY_KEEPALIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OVERLAY_KEEPALIVE_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
-static OVERLAY_INIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-static OVERLAY_WINDOW_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+// INVARIANT: Never hold a std::sync::Mutex across WebviewWindowBuilder::build() or Win32 calls — prevents AB-BA deadlock with the Win32 UI thread (Audit 1.1).
+static OVERLAY_LIFECYCLE_STATE: AtomicU8 = AtomicU8::new(STATE_IDLE);
 
-fn overlay_window_lock() -> &'static Mutex<()> {
-    OVERLAY_WINDOW_LOCK.get_or_init(|| Mutex::new(()))
-}
+struct LifecycleStateGuard;
 
-struct InitFlagResetGuard;
-
-impl Drop for InitFlagResetGuard {
+impl Drop for LifecycleStateGuard {
     fn drop(&mut self) {
-        OVERLAY_INIT_IN_PROGRESS.store(false, Ordering::Release);
+        OVERLAY_LIFECYCLE_STATE.store(STATE_IDLE, Ordering::Release);
     }
 }
 
@@ -57,26 +54,129 @@ struct OverlayMonitorMetrics {
     resolution_factor: f64,
 }
 
-fn resolve_active_monitor(app: &AppHandle, overlay: Option<&WebviewWindow>) -> Option<Monitor> {
-    if let Some(main_win) = app.get_webview_window("main") {
-        if let Ok(Some(mon)) = main_win.current_monitor() {
-            return Some(mon);
-        }
-    }
-    if let Some(ov) = overlay {
-        if let Ok(Some(mon)) = ov.primary_monitor() {
-            return Some(mon);
-        }
-        if let Ok(Some(mon)) = ov.current_monitor() {
-            return Some(mon);
-        }
-    }
-    app.primary_monitor().ok().flatten()
+#[derive(Debug, Clone, Copy)]
+struct TargetMonitorRect {
+    pos_x: i32,
+    pos_y: i32,
+    width: u32,
+    height: u32,
+    scale_factor: f64,
 }
 
-fn compute_monitor_metrics(monitor: &Monitor) -> OverlayMonitorMetrics {
-    let scale_factor = monitor.scale_factor().max(1.0);
-    let physical_height = monitor.size().height;
+#[cfg(windows)]
+fn resolve_foreground_monitor_win32(app: &AppHandle) -> Option<TargetMonitorRect> {
+    use windows::Win32::Graphics::Gdi::HMONITOR as WinHmonitor;
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    let self_pid = std::process::id();
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let mut target_hwnd = std::ptr::null_mut();
+
+    // Приоритет: монитор активной игры / стороннего окна (Audit 9.2)
+    if !fg_hwnd.is_null() {
+        let mut fg_pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(fg_hwnd, &mut fg_pid);
+        }
+        if fg_pid != 0 && fg_pid != self_pid {
+            target_hwnd = fg_hwnd;
+        }
+    }
+
+    if target_hwnd.is_null() {
+        if let Some(main_win) = app.get_webview_window("main") {
+            if let Ok(raw) = main_win.hwnd() {
+                target_hwnd = raw.0 as windows_sys::Win32::Foundation::HWND;
+            }
+        }
+    }
+
+    if target_hwnd.is_null() {
+        return None;
+    }
+
+    let hmon = unsafe { MonitorFromWindow(target_hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_null() {
+        return None;
+    }
+
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let ok = unsafe { GetMonitorInfoW(hmon, &mut info) };
+    if ok == 0 {
+        return None;
+    }
+
+    let width = (info.rcMonitor.right - info.rcMonitor.left).max(1) as u32;
+    let height = (info.rcMonitor.bottom - info.rcMonitor.top).max(1) as u32;
+
+    let mut dpi_x: u32 = 96;
+    let mut dpi_y: u32 = 96;
+    let scale_factor = unsafe {
+        if GetDpiForMonitor(
+            WinHmonitor(hmon),
+            MDT_EFFECTIVE_DPI,
+            &mut dpi_x,
+            &mut dpi_y,
+        )
+        .is_ok()
+            && dpi_x >= 96
+        {
+            (dpi_x as f64 / 96.0).clamp(1.0, 4.0)
+        } else {
+            1.0
+        }
+    };
+
+    Some(TargetMonitorRect {
+        pos_x: info.rcMonitor.left,
+        pos_y: info.rcMonitor.top,
+        width,
+        height,
+        scale_factor,
+    })
+}
+
+fn resolve_active_monitor_rect(
+    app: &AppHandle,
+    overlay: Option<&WebviewWindow>,
+) -> Option<TargetMonitorRect> {
+    #[cfg(windows)]
+    if let Some(rect) = resolve_foreground_monitor_win32(app) {
+        return Some(rect);
+    }
+
+    let fallback_mon: Option<Monitor> = app
+        .get_webview_window("main")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| {
+            overlay.and_then(|ov| {
+                ov.primary_monitor()
+                    .ok()
+                    .flatten()
+                    .or_else(|| ov.current_monitor().ok().flatten())
+            })
+        })
+        .or_else(|| app.primary_monitor().ok().flatten());
+
+    fallback_mon.map(|mon| TargetMonitorRect {
+        pos_x: mon.position().x,
+        pos_y: mon.position().y,
+        width: mon.size().width,
+        height: mon.size().height,
+        scale_factor: mon.scale_factor().max(1.0),
+    })
+}
+
+fn compute_monitor_metrics_rect(rect: TargetMonitorRect) -> OverlayMonitorMetrics {
+    let scale_factor = rect.scale_factor.max(1.0);
+    let physical_height = rect.height;
     let screen_height = (physical_height as f64) / scale_factor;
     let resolution_factor = (screen_height / 1080.0).clamp(0.85, 1.75);
     OverlayMonitorMetrics {
@@ -122,7 +222,7 @@ fn compute_logical_dimensions(
 }
 
 #[cfg(windows)]
-fn apply_win32_overlay_styles(overlay: &WebviewWindow) {
+fn apply_win32_overlay_styles(overlay: &WebviewWindow, force_frame_changed: bool) {
     use windows_sys::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{
@@ -141,20 +241,38 @@ fn apply_win32_overlay_styles(overlay: &WebviewWindow) {
                     (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
                         as isize;
                 let next_ex = current_ex | required_ex;
-                if next_ex != current_ex {
+                let style_changed = next_ex != current_ex;
+                if style_changed {
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
                 }
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
+                let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                if style_changed || force_frame_changed {
+                    flags |= SWP_FRAMECHANGED;
+                }
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
             }
         }
+    }
+}
+
+#[cfg(windows)]
+fn show_overlay_no_activate(overlay: &WebviewWindow) {
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE},
+    };
+
+    if let Ok(raw_hwnd) = overlay.hwnd() {
+        let hwnd = raw_hwnd.0 as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            return;
+        }
+    }
+    if let Err(err) = overlay.show() {
+        log_overlay_warning(format!("Overlay show fallback warning: {err}"));
     }
 }
 
@@ -175,7 +293,7 @@ fn enforce_click_through_flags(overlay: &WebviewWindow) {
     let _ = overlay.set_shadow(false);
 
     #[cfg(windows)]
-    apply_win32_overlay_styles(overlay);
+    apply_win32_overlay_styles(overlay, true);
 }
 
 fn start_overlay_topmost_keepalive(app: &AppHandle) {
@@ -188,9 +306,19 @@ fn start_overlay_topmost_keepalive(app: &AppHandle) {
     let spawn_res = std::thread::Builder::new()
         .name("andromeda-overlay-topmost".into())
         .spawn(move || {
-            while OVERLAY_KEEPALIVE_ACTIVE.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_secs(2));
-                if !OVERLAY_KEEPALIVE_ACTIVE.load(Ordering::Acquire) {
+            while OVERLAY_KEEPALIVE_ACTIVE.load(Ordering::Acquire) && !crate::is_app_shutting_down()
+            {
+                for _ in 0..8 {
+                    if !OVERLAY_KEEPALIVE_ACTIVE.load(Ordering::Acquire)
+                        || crate::is_app_shutting_down()
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                if !OVERLAY_KEEPALIVE_ACTIVE.load(Ordering::Acquire)
+                    || crate::is_app_shutting_down()
+                {
                     break;
                 }
                 let Some(overlay) = handle.get_webview_window(OVERLAY_LABEL) else {
@@ -200,7 +328,7 @@ fn start_overlay_topmost_keepalive(app: &AppHandle) {
                 if overlay.is_visible().unwrap_or(false) {
                     let _ = overlay.set_always_on_top(true);
                     #[cfg(windows)]
-                    apply_win32_overlay_styles(&overlay);
+                    apply_win32_overlay_styles(&overlay, false);
                 }
             }
             OVERLAY_KEEPALIVE_THREAD_RUNNING.store(false, Ordering::Release);
@@ -219,20 +347,17 @@ fn stop_overlay_topmost_keepalive() {
 fn apply_overlay_config(app: &AppHandle, overlay: &WebviewWindow, cfg: &OverlayWindowConfig) {
     enforce_click_through_flags(overlay);
 
-    // Используем полные экранные координаты активного монитора (monitor.position() / monitor.size()),
-    // а не work_area, чтобы скрытие панели задач в полноэкранной игре не сдвигало оверлей
-    let monitor = resolve_active_monitor(app, Some(overlay));
+    // Используем полные экранные координаты активного монитора с учётом per-monitor DPI (Audit 9.2)
+    let rect = resolve_active_monitor_rect(app, Some(overlay));
 
-    let Some(monitor) = monitor else {
+    let Some(rect) = rect else {
         let (logical_w, logical_h) = compute_logical_dimensions(Some(cfg), 1.0, 960.0);
         let _ = overlay.set_size(Size::Logical(tauri::LogicalSize::new(logical_w, logical_h)));
         return;
     };
 
-    let metrics = compute_monitor_metrics(&monitor);
+    let metrics = compute_monitor_metrics_rect(rect);
     let scale = metrics.scale_factor;
-    let mon_pos = monitor.position();
-    let mon_size = monitor.size();
 
     let offset_y_logical = cfg.offset_y.clamp(8, 128) as f64;
     let max_logical_h = (metrics.screen_height - offset_y_logical - 16.0).max(160.0);
@@ -248,25 +373,25 @@ fn apply_overlay_config(app: &AppHandle, overlay: &WebviewWindow, cfg: &OverlayW
     let margin_x = (cfg.offset_x.clamp(8, 128) as f64 * scale).round() as i32;
     let margin_y = (offset_y_logical * scale).round() as i32;
 
-    let mon_w = mon_size.width as i32;
-    let mon_h = mon_size.height as i32;
+    let mon_w = rect.width as i32;
+    let mon_h = rect.height as i32;
     let win_w = phys_w as i32;
     let win_h = phys_h as i32;
 
     let (x, y) = match cfg.corner.as_str() {
         "top-right" => (
-            mon_pos.x + (mon_w - win_w - margin_x).max(0),
-            mon_pos.y + margin_y,
+            rect.pos_x + (mon_w - win_w - margin_x).max(0),
+            rect.pos_y + margin_y,
         ),
         "bottom-left" => (
-            mon_pos.x + margin_x,
-            mon_pos.y + (mon_h - win_h - margin_y).max(0),
+            rect.pos_x + margin_x,
+            rect.pos_y + (mon_h - win_h - margin_y).max(0),
         ),
         "bottom-right" => (
-            mon_pos.x + (mon_w - win_w - margin_x).max(0),
-            mon_pos.y + (mon_h - win_h - margin_y).max(0),
+            rect.pos_x + (mon_w - win_w - margin_x).max(0),
+            rect.pos_y + (mon_h - win_h - margin_y).max(0),
         ),
-        _ => (mon_pos.x + margin_x, mon_pos.y + margin_y),
+        _ => (rect.pos_x + margin_x, rect.pos_y + margin_y),
     };
 
     if let Err(err) = overlay.set_position(Position::Physical(PhysicalPosition::new(x, y))) {
@@ -281,14 +406,8 @@ fn is_already_exists_error(err: &tauri::Error) -> bool {
     lower.contains("already exists") || lower.contains("webview with label")
 }
 
-/**
- * Ленивое создание прозрачного click-through окна game-overlay по требованию
- * (только во время активного звонка или 5-сек теста).
- * Копирует точные additionalBrowserArgs главного окна, чтобы WebView2 на Windows
- * разделял общую среду без ошибки ERROR_INVALID_STATE (0x8007139F).
- * Вызывается строго под OVERLAY_WINDOW_LOCK для исключения гонки параллельных syncGameOverlayNow.
- */
-fn ensure_overlay_window_locked(
+/// Ленивое создание прозрачного click-through окна game-overlay без удержания Mutex (lock-free atomic state machine).
+fn ensure_overlay_window(
     app: &AppHandle,
     cfg: Option<&OverlayWindowConfig>,
 ) -> Result<WebviewWindow, String> {
@@ -297,33 +416,43 @@ fn ensure_overlay_window_locked(
         return Ok(existing);
     }
 
-    if OVERLAY_INIT_IN_PROGRESS.swap(true, Ordering::AcqRel) {
-        // Если инициализация уже идёт в другом потоке, ждём её завершения и переиспользуем окно
-        for _ in 0..10 {
-            if let Some(existing) = app.get_webview_window(OVERLAY_LABEL) {
-                enforce_click_through_flags(&existing);
-                return Ok(existing);
-            }
-            if !OVERLAY_INIT_IN_PROGRESS.load(Ordering::Acquire) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
+    // Ждём завершения параллельного создания/закрытия через атомарный state-machine БЕЗ Mutex (Audit 1.1)
+    let mut acquired = false;
+    for _ in 0..40 {
         if let Some(existing) = app.get_webview_window(OVERLAY_LABEL) {
             enforce_click_through_flags(&existing);
             return Ok(existing);
         }
-        OVERLAY_INIT_IN_PROGRESS.store(true, Ordering::Release);
+        if OVERLAY_LIFECYCLE_STATE
+            .compare_exchange(
+                STATE_IDLE,
+                STATE_CREATING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            acquired = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
     }
-    let _init_guard = InitFlagResetGuard;
+    if !acquired {
+        if let Some(existing) = app.get_webview_window(OVERLAY_LABEL) {
+            enforce_click_through_flags(&existing);
+            return Ok(existing);
+        }
+        return Err("game-overlay window transition busy".to_string());
+    }
+    let _state_guard = LifecycleStateGuard;
 
     if let Some(existing) = app.get_webview_window(OVERLAY_LABEL) {
         enforce_click_through_flags(&existing);
         return Ok(existing);
     }
 
-    let initial_res_factor = resolve_active_monitor(app, None)
-        .map(|m| compute_monitor_metrics(&m).resolution_factor)
+    let initial_res_factor = resolve_active_monitor_rect(app, None)
+        .map(|r| compute_monitor_metrics_rect(r).resolution_factor)
         .unwrap_or(1.0);
     let (logical_w, logical_h) = compute_logical_dimensions(cfg, initial_res_factor, 960.0);
 
@@ -378,9 +507,9 @@ fn ensure_overlay_window_locked(
 }
 
 pub fn configure_overlay(app: &AppHandle, cfg: &OverlayWindowConfig) -> Result<(), String> {
-    let _guard = overlay_window_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if OVERLAY_LIFECYCLE_STATE.load(Ordering::Acquire) == STATE_CLOSING {
+        return Ok(());
+    }
     if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
         apply_overlay_config(app, &overlay, cfg);
     }
@@ -392,17 +521,21 @@ pub fn set_overlay_visible(
     visible: bool,
     cfg: Option<OverlayWindowConfig>,
 ) -> Result<(), String> {
-    let _guard = overlay_window_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if crate::is_app_shutting_down() {
+        stop_overlay_topmost_keepalive();
+        return Ok(());
+    }
 
     if visible {
-        let overlay = ensure_overlay_window_locked(app, cfg.as_ref())?;
+        let overlay = ensure_overlay_window(app, cfg.as_ref())?;
         if let Some(ref config) = cfg {
             apply_overlay_config(app, &overlay, config);
         } else {
             enforce_click_through_flags(&overlay);
         }
+        #[cfg(windows)]
+        show_overlay_no_activate(&overlay);
+        #[cfg(not(windows))]
         if let Err(err) = overlay.show() {
             log_overlay_warning(format!("Overlay show warning: {err}"));
         }
@@ -429,10 +562,17 @@ pub fn emit_overlay_state(app: &AppHandle, payload: serde_json::Value) {
 }
 
 pub fn close_overlay_window(app: &AppHandle) {
-    let _guard = overlay_window_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     stop_overlay_topmost_keepalive();
+    // Не берём блокирующий Mutex: безопасно закрываем окно даже если вызвано с Win32 UI thread (Audit 1.1)
+    let acquired = OVERLAY_LIFECYCLE_STATE
+        .compare_exchange(
+            STATE_IDLE,
+            STATE_CLOSING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok();
+    let _guard = acquired.then_some(LifecycleStateGuard);
     if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
         if overlay.close().is_err() {
             let _ = overlay.destroy();

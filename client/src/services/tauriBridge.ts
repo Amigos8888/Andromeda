@@ -32,6 +32,17 @@ export interface GameActivityEvent {
 
 export interface MainWindowVisibilityEvent {
   obscured: boolean;
+  focused?: boolean;
+  minimized?: boolean;
+  inTray?: boolean;
+}
+
+export interface SystemPowerEvent {
+  kind: "lock" | "unlock" | "suspend" | "resume";
+}
+
+export interface NativeStreamEndedEvent {
+  reason: string;
 }
 
 export interface PersistentAvatarSavePayload {
@@ -192,6 +203,31 @@ export async function onPttKeyCaptured(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<PttKeyCapturedEvent>("ptt-key-captured", (event) =>
+    handler(event.payload)
+  );
+}
+
+export async function onPttKeyCaptureCancelled(
+  handler: () => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen("ptt-key-capture-cancelled", () => handler());
+}
+
+export async function onSystemPowerEvent(
+  handler: (payload: SystemPowerEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<SystemPowerEvent>("system-power-event", (event) =>
+    handler(event.payload)
+  );
+}
+
+export async function onNativeStreamEnded(
+  handler: (payload: NativeStreamEndedEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<NativeStreamEndedEvent>("native-stream-ended", (event) =>
     handler(event.payload)
   );
 }
@@ -379,13 +415,15 @@ export async function loadPersistentAppConfig(): Promise<PersistedAppConfigSnaps
 
 export async function savePersistentAppConfig(
   config: PersistedAppConfigSnapshot
-): Promise<void> {
-  if (!isTauriRuntime()) return;
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
   try {
     await invoke("save_persistent_app_config", { config });
+    return true;
   } catch (err) {
     console.warn("[Storage] savePersistentAppConfig failed:", err);
     reportBridgeError("tauri_save_persistent_app_config", err);
+    return false;
   }
 }
 
@@ -535,11 +573,14 @@ export async function readDesktopClipboard(options?: {
   });
 }
 
-export async function writeDesktopClipboardText(text: string): Promise<void> {
+export async function writeDesktopClipboardText(
+  text: string,
+  sensitive = false
+): Promise<void> {
   if (!isTauriRuntime()) {
     throw new Error("Native desktop clipboard write is unavailable in browser mode");
   }
-  await invoke("write_desktop_clipboard_text", { text });
+  await invoke("write_desktop_clipboard_text", { text, sensitive });
 }
 
 /**
@@ -647,6 +688,15 @@ export async function getCurrentGame(): Promise<string | null> {
   } catch (err) {
     console.warn("[GameActivity] getCurrentGame failed:", err);
     return null;
+  }
+}
+
+export async function setGameActivityEnabled(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("set_game_activity_enabled", { enabled });
+  } catch (err) {
+    console.warn("[GameActivity] setGameActivityEnabled failed:", err);
   }
 }
 

@@ -39,6 +39,7 @@ import {
   sameId,
   sanitizeOverlaySettings,
   STORAGE_KEYS,
+  writeNetworkStorage,
   writeStorage,
 } from "./storeShared";
 import type {
@@ -48,12 +49,10 @@ import type {
   StoreGet,
 } from "./types";
 
-const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1_000; // Резервный опрос каждые 15 минут
 const STARTUP_UPDATE_CHECK_DELAY_MS = 6_000; // После первого кадра и прогрева Nostr-релеев
 const REALTIME_VERIFY_COOLDOWN_MS = 30_000; // Антиспам-окно при входящих WebSocket-пушах
 
 let startupUpdateTimer: number | null = null;
-let updateCheckTimer: number | null = null;
 let overlayTestTimer: number | null = null;
 let lastOverlayVisible = false;
 let overlayWindowAllocated = false;
@@ -272,12 +271,7 @@ export function startUpdateCheckTimers(get: StoreGet): void {
       window.setTimeout(runCheck, 0);
     }
   }, STARTUP_UPDATE_CHECK_DELAY_MS);
-  if (updateCheckTimer !== null) {
-    window.clearInterval(updateCheckTimer);
-  }
-  updateCheckTimer = window.setInterval(() => {
-    void get().checkForUpdates(true);
-  }, UPDATE_CHECK_INTERVAL_MS);
+  // INVARIANT: No duplicate 15-minute JS update poller — periodic checks live exclusively in Rust updater_watch (>= 30 min) + signed Nostr push (Audit 11.1).
 }
 
 export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
@@ -288,6 +282,9 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
   overlaySettings: initialOverlay,
   overlayTestSecondsLeft: 0,
   mainWindowObscured: false,
+  mainWindowFocused: true,
+  mainWindowMinimized: false,
+  mainWindowInTray: false,
   showPerfBadge: initialShowPerfBadge,
 
   settingsOpen: false,
@@ -323,7 +320,7 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
       relays: nextRelays,
       forceRelay: false,
     };
-    writeStorage(STORAGE_KEYS.network, next);
+    writeNetworkStorage(next);
     set({ networkSettings: next });
     meshManager.updateSettings(get().audioSettings, next);
 
@@ -453,10 +450,11 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
           (await fetchReleaseNotesForVersion(update.version, update.body)) ??
           (update.body && update.body.trim() ? update.body.trim() : null);
         const prevDismissed = get().dismissedUpdateModalVersion;
+        const inActiveCall = get().activeRoomId !== null;
         const shouldAutoOpen =
-          !silent ||
-          (Boolean(options?.autoOpenModal) && prevDismissed !== update.version) ||
-          prevDismissed !== update.version;
+          !inActiveCall &&
+          (!silent ||
+            (Boolean(options?.autoOpenModal) && prevDismissed !== update.version));
         set({
           updateStatus: "available",
           availableUpdate: update,
@@ -473,7 +471,7 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
           "INFO",
           `Update available via Tauri updater: v${update.version} (current=v${currentVersion})`
         );
-        nostrSignaling.publishAppUpdateAvailable(update.version, resolvedNotes);
+        // INVARIANT: Clients never rebroadcast app:update_available over Nostr — only the official CI release bot signs announcements (Audit 10.3).
         if (!silent) {
           get().pushToast(`Найдена новая версия v${update.version}`, "success");
         }
@@ -491,11 +489,12 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
           );
           if (isNewerSemver(resolved.version, currentVersion)) {
             const prevDismissed = get().dismissedUpdateModalVersion;
+            const inActiveCall = get().activeRoomId !== null;
             const shouldAutoOpen =
-              !silent ||
-              (Boolean(options?.autoOpenModal) &&
-                prevDismissed !== resolved.version) ||
-              prevDismissed !== resolved.version;
+              !inActiveCall &&
+              (!silent ||
+                (Boolean(options?.autoOpenModal) &&
+                  prevDismissed !== resolved.version));
             set({
               updateStatus: "available",
               availableUpdate: null,
@@ -512,10 +511,6 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
               "INFO",
               `Update available via ${resolved.source}: v${resolved.version} (current=v${currentVersion})`
             );
-            nostrSignaling.publishAppUpdateAvailable(
-              resolved.version,
-              resolved.notes
-            );
             if (!silent) {
               get().pushToast(
                 `Найдена новая версия v${resolved.version}`,
@@ -529,6 +524,11 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
         }
       }
 
+      if (prevUpdate) {
+        void prevUpdate.close().catch((err) => {
+          blackBox.logUiActionError("updater_close_stale_handle", err);
+        });
+      }
       blackBox.logUpdater("INFO", `Up to date (v${currentVersion})`);
       set({
         updateStatus: "up_to_date",
@@ -575,7 +575,7 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
 
     const st = get();
     if (st.updateVersion === cleanVersion) {
-      if (st.dismissedUpdateModalVersion !== cleanVersion) {
+      if (st.dismissedUpdateModalVersion !== cleanVersion && st.activeRoomId === null) {
         set({ updateModalOpen: true });
       }
       return;

@@ -14,6 +14,7 @@ import {
   HISTORY_SYNC_EVENT_KIND,
   HISTORY_SYNC_TAG,
   INBOX_SUB_ID,
+  isTrustedReleaseAnnouncerPubkey,
   isValidHexPubkey,
   LOOKUP_SUB_PREFIX,
   normalizeId,
@@ -295,7 +296,12 @@ function processRawFrame(
     (t) => t[0] === "t" && t[1] === APP_UPDATE_TAG
   );
   if (subId === APP_UPDATE_SUB_ID || hasAppUpdateTag) {
-    if (Math.abs(nowSec - event.created_at) <= 300 && verifyEvent(event)) {
+    // INVARIANT: Drop unverified or untrusted app:update_available pushes (Audit 10.3).
+    if (
+      isTrustedReleaseAnnouncerPubkey(event.pubkey) &&
+      Math.abs(nowSec - event.created_at) <= 300 &&
+      verifyEvent(event)
+    ) {
       out.push({ type: "app_update", event });
     }
     return;

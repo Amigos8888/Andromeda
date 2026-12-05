@@ -70,12 +70,20 @@ export const createScreenStreamSlice: AppSliceCreator<ScreenStreamSlice> = (
 
   startScreenShare: async (config) => {
     if (screenShareStartInFlight) return;
+    const roomBefore = get().activeRoomId;
+    if (!roomBefore) return;
     screenShareStartInFlight = true;
     const safeConfig = sanitizeStreamConfig(config);
     get().setStreamConfig(safeConfig);
     try {
       const { stream, audioFallback, encoderName } =
         await meshManager.startScreenShare(safeConfig);
+      // Защита от гонки: пользователь мог выйти из звонка пока стартовал нативный энкодер (Audit 6.2)
+      if (!get().activeRoomId || get().activeRoomId !== roomBefore) {
+        meshManager.stopScreenShare();
+        void setScreenSharePriority(false);
+        return;
+      }
       void setScreenSharePriority(true);
       set({
         localScreenStream: stream,

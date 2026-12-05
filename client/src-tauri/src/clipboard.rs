@@ -34,13 +34,14 @@ mod win_clipboard {
     use super::{ClipboardAvailability, DesktopClipboardContent};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
     use std::thread;
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree};
+    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HWND};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
-        OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -54,17 +55,39 @@ mod win_clipboard {
     const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
     const MAX_CLIPBOARD_TEXT_UTF16_UNITS: usize = 512 * 1024;
     const MAX_CLIPBOARD_WRITE_UTF16_UNITS: usize = 2 * 1024 * 1024;
+    const SENSITIVE_CLIPBOARD_TTL_SECS: u64 = 45;
 
     static PNG_FORMAT_ID: OnceLock<u32> = OnceLock::new();
+    static EXCLUDE_MONITOR_FORMAT_ID: OnceLock<u32> = OnceLock::new();
+    static CLIPBOARD_HISTORY_FORMAT_ID: OnceLock<u32> = OnceLock::new();
+    static CLOUD_CLIPBOARD_FORMAT_ID: OnceLock<u32> = OnceLock::new();
+    static SENSITIVE_CLEAR_GEN: AtomicU64 = AtomicU64::new(0);
+
+    fn register_format_wide(name: &str) -> u32 {
+        let wide: Vec<u16> = OsStr::new(name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
+    }
 
     fn png_clipboard_format() -> u32 {
-        *PNG_FORMAT_ID.get_or_init(|| {
-            let name: Vec<u16> = OsStr::new("PNG")
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            unsafe { RegisterClipboardFormatW(name.as_ptr()) }
-        })
+        *PNG_FORMAT_ID.get_or_init(|| register_format_wide("PNG"))
+    }
+
+    fn exclude_monitor_format() -> u32 {
+        *EXCLUDE_MONITOR_FORMAT_ID
+            .get_or_init(|| register_format_wide("ExcludeClipboardContentFromMonitorProcessing"))
+    }
+
+    fn clipboard_history_format() -> u32 {
+        *CLIPBOARD_HISTORY_FORMAT_ID
+            .get_or_init(|| register_format_wide("CanIncludeInClipboardHistory"))
+    }
+
+    fn cloud_clipboard_format() -> u32 {
+        *CLOUD_CLIPBOARD_FORMAT_ID
+            .get_or_init(|| register_format_wide("CanUploadClipboardContentToCloud"))
     }
 
     struct ClipboardGuard;
@@ -77,10 +100,15 @@ mod win_clipboard {
         }
     }
 
-    fn open_clipboard_with_retry() -> Result<ClipboardGuard, String> {
+    // INVARIANT: Pass a valid process HWND into OpenClipboard so EmptyClipboard owns the clipboard properly (Audit 9.3).
+    fn open_clipboard_with_retry(owner_hwnd: Option<isize>) -> Result<ClipboardGuard, String> {
+        let hwnd = owner_hwnd
+            .filter(|&raw| raw != 0)
+            .map(|raw| raw as HWND)
+            .unwrap_or(std::ptr::null_mut());
         let mut last_err = 0u32;
         for attempt in 0..8 {
-            let ok = unsafe { OpenClipboard(std::ptr::null_mut()) != 0 };
+            let ok = unsafe { OpenClipboard(hwnd) != 0 };
             if ok {
                 return Ok(ClipboardGuard);
             }
@@ -90,6 +118,75 @@ mod win_clipboard {
             }
         }
         Err(format!("Win32 OpenClipboard failed (code={last_err})"))
+    }
+
+    fn set_clipboard_dword_format(format: u32, value: u32) {
+        if format == 0 {
+            return;
+        }
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>()) };
+        if hmem.is_null() {
+            return;
+        }
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+            return;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                value.to_le_bytes().as_ptr(),
+                ptr as *mut u8,
+                std::mem::size_of::<u32>(),
+            );
+            let _ = GlobalUnlock(hmem);
+        }
+        let set_res = unsafe { SetClipboardData(format, hmem) };
+        if set_res.is_null() {
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+        }
+    }
+
+    fn schedule_sensitive_clipboard_clear(expected_seq: u32, owner_hwnd: Option<isize>) {
+        let my_gen = SENSITIVE_CLEAR_GEN
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let _ = thread::Builder::new()
+            .name("andromeda-clipboard-clear".into())
+            .spawn(move || {
+                let steps = SENSITIVE_CLIPBOARD_TTL_SECS * 2;
+                for _ in 0..steps {
+                    thread::sleep(Duration::from_millis(500));
+                    if SENSITIVE_CLEAR_GEN.load(Ordering::Acquire) != my_gen
+                        || crate::is_app_shutting_down()
+                    {
+                        return;
+                    }
+                    let cur_seq = unsafe { GetClipboardSequenceNumber() };
+                    if cur_seq != expected_seq {
+                        return;
+                    }
+                }
+                if SENSITIVE_CLEAR_GEN.load(Ordering::Acquire) != my_gen {
+                    return;
+                }
+                let cur_seq = unsafe { GetClipboardSequenceNumber() };
+                if cur_seq != expected_seq {
+                    return;
+                }
+                if let Ok(_guard) = open_clipboard_with_retry(owner_hwnd) {
+                    let seq_inside = unsafe { GetClipboardSequenceNumber() };
+                    if seq_inside == expected_seq {
+                        unsafe {
+                            let _ = EmptyClipboard();
+                        }
+                    }
+                }
+            });
     }
 
     fn read_clipboard_bytes(format: u32, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -267,8 +364,11 @@ mod win_clipboard {
         }
     }
 
-    pub fn read_desktop_clipboard(text_only: bool) -> Result<DesktopClipboardContent, String> {
-        let _guard = open_clipboard_with_retry()?;
+    pub fn read_desktop_clipboard(
+        text_only: bool,
+        owner_hwnd: Option<isize>,
+    ) -> Result<DesktopClipboardContent, String> {
+        let _guard = open_clipboard_with_retry(owner_hwnd)?;
         let mut last_read_error: Option<String> = None;
 
         // Извлекаем текст заранее (если он присутствует одновременно с картинкой,
@@ -362,7 +462,11 @@ mod win_clipboard {
         Ok(DesktopClipboardContent::empty())
     }
 
-    pub fn write_desktop_clipboard_text(text: &str) -> Result<(), String> {
+    pub fn write_desktop_clipboard_text(
+        text: &str,
+        sensitive: bool,
+        owner_hwnd: Option<isize>,
+    ) -> Result<(), String> {
         let mut utf16: Vec<u16> = text.encode_utf16().collect();
         if utf16.len() > MAX_CLIPBOARD_WRITE_UTF16_UNITS {
             return Err("Clipboard text exceeds maximum supported size".to_string());
@@ -373,42 +477,70 @@ mod win_clipboard {
             .checked_mul(std::mem::size_of::<u16>())
             .ok_or_else(|| "Clipboard buffer size overflow".to_string())?;
 
-        let _guard = open_clipboard_with_retry()?;
+        let seq_after_write = {
+            let _guard = open_clipboard_with_retry(owner_hwnd)?;
 
-        if unsafe { EmptyClipboard() == 0 } {
-            let code = unsafe { GetLastError() };
-            return Err(format!("Win32 EmptyClipboard failed (code={code})"));
-        }
-
-        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
-        if hmem.is_null() {
-            let code = unsafe { GetLastError() };
-            return Err(format!("Win32 GlobalAlloc failed (code={code})"));
-        }
-
-        let ptr = unsafe { GlobalLock(hmem) };
-        if ptr.is_null() {
-            let code = unsafe { GetLastError() };
-            unsafe {
-                let _ = GlobalFree(hmem);
+            if unsafe { EmptyClipboard() == 0 } {
+                let code = unsafe { GetLastError() };
+                return Err(format!("Win32 EmptyClipboard failed (code={code})"));
             }
-            return Err(format!("Win32 GlobalLock failed (code={code})"));
-        }
 
-        unsafe {
-            std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr as *mut u16, utf16.len());
-            let _ = GlobalUnlock(hmem);
-        }
-
-        let set_res = unsafe { SetClipboardData(CF_UNICODETEXT, hmem) };
-        if set_res.is_null() {
-            let code = unsafe { GetLastError() };
-            unsafe {
-                let _ = GlobalFree(hmem);
+            let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
+            if hmem.is_null() {
+                let code = unsafe { GetLastError() };
+                return Err(format!("Win32 GlobalAlloc failed (code={code})"));
             }
-            return Err(format!(
-                "Win32 SetClipboardData(CF_UNICODETEXT) failed (code={code})"
-            ));
+
+            let ptr = unsafe { GlobalLock(hmem) };
+            if ptr.is_null() {
+                let code = unsafe { GetLastError() };
+                unsafe {
+                    let _ = GlobalFree(hmem);
+                }
+                return Err(format!("Win32 GlobalLock failed (code={code})"));
+            }
+
+            unsafe {
+                std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr as *mut u16, utf16.len());
+                let _ = GlobalUnlock(hmem);
+            }
+
+            let set_res = unsafe { SetClipboardData(CF_UNICODETEXT, hmem) };
+            if set_res.is_null() {
+                let code = unsafe { GetLastError() };
+                unsafe {
+                    let _ = GlobalFree(hmem);
+                }
+                return Err(format!(
+                    "Win32 SetClipboardData(CF_UNICODETEXT) failed (code={code})"
+                ));
+            }
+
+            // INVARIANT: Sensitive secrets (nsec) MUST set ExcludeClipboardContentFromMonitorProcessing
+            // and CanIncludeInClipboardHistory = 0 and auto-clear after 45s (Audit 10.5).
+            if sensitive {
+                set_clipboard_dword_format(exclude_monitor_format(), 0);
+                set_clipboard_dword_format(clipboard_history_format(), 0);
+                set_clipboard_dword_format(cloud_clipboard_format(), 0);
+            }
+
+            // Затираем временный буфер UTF-16 с секретом в памяти
+            if sensitive {
+                for unit in &mut utf16 {
+                    unsafe {
+                        std::ptr::write_volatile(unit, 0);
+                    }
+                }
+            }
+
+            unsafe { GetClipboardSequenceNumber() }
+        };
+
+        if sensitive {
+            schedule_sensitive_clipboard_clear(seq_after_write, owner_hwnd);
+        } else {
+            // Обычное копирование отменяет ранее запланированную очистку секрета
+            SENSITIVE_CLEAR_GEN.fetch_add(1, Ordering::AcqRel);
         }
 
         // После успешного SetClipboardData памятью владеет система — GlobalFree вызывать нельзя.
@@ -431,28 +563,35 @@ pub fn check_clipboard_availability() -> ClipboardAvailability {
     }
 }
 
-pub fn read_desktop_clipboard(text_only: bool) -> Result<DesktopClipboardContent, String> {
+pub fn read_desktop_clipboard(
+    text_only: bool,
+    owner_hwnd: Option<isize>,
+) -> Result<DesktopClipboardContent, String> {
     #[cfg(windows)]
     {
-        win_clipboard::read_desktop_clipboard(text_only)
+        win_clipboard::read_desktop_clipboard(text_only, owner_hwnd)
     }
 
     #[cfg(not(windows))]
     {
-        let _ = text_only;
+        let _ = (text_only, owner_hwnd);
         Ok(DesktopClipboardContent::empty())
     }
 }
 
-pub fn write_desktop_clipboard_text(text: &str) -> Result<(), String> {
+pub fn write_desktop_clipboard_text(
+    text: &str,
+    sensitive: bool,
+    owner_hwnd: Option<isize>,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
-        win_clipboard::write_desktop_clipboard_text(text)
+        win_clipboard::write_desktop_clipboard_text(text, sensitive, owner_hwnd)
     }
 
     #[cfg(not(windows))]
     {
-        let _ = text;
+        let _ = (text, sensitive, owner_hwnd);
         Err("Native desktop clipboard write is only supported on Windows".to_string())
     }
 }

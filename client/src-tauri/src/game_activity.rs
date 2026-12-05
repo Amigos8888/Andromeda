@@ -1,5 +1,8 @@
 use serde::Serialize;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex, OnceLock,
+};
 use tauri::{AppHandle, Emitter};
 
 #[derive(Debug, Clone, Serialize)]
@@ -8,6 +11,7 @@ struct GameActivityPayload {
     game: Option<String>,
 }
 
+static GAME_ACTIVITY_ENABLED: AtomicBool = AtomicBool::new(true);
 static CURRENT_GAME: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 #[cfg(windows)]
 static STICKY_FOREGROUND_GAME: OnceLock<Mutex<Option<(u32, String, String)>>> = OnceLock::new();
@@ -21,8 +25,30 @@ fn sticky_foreground_cell() -> &'static Mutex<Option<(u32, String, String)>> {
     STICKY_FOREGROUND_GAME.get_or_init(|| Mutex::new(None))
 }
 
+/// Включает или полностью приостанавливает фоновое сканирование игр (синхронизировано с `showGameActivity`, Audit 6.3).
+pub fn set_game_activity_enabled(app: &AppHandle, enabled: bool) {
+    GAME_ACTIVITY_ENABLED.store(enabled, Ordering::Release);
+    if !enabled {
+        let had_game = if let Ok(mut guard) = current_game_cell().lock() {
+            guard.take().is_some()
+        } else {
+            false
+        };
+        if had_game {
+            let _ = app.emit_to(
+                "main",
+                "game-activity-changed",
+                GameActivityPayload { game: None },
+            );
+        }
+    }
+}
+
 /// Возвращает название текущей запущенной игры на Windows.
 pub fn get_current_game() -> Option<String> {
+    if !GAME_ACTIVITY_ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
     current_game_cell()
         .lock()
         .ok()
@@ -31,6 +57,9 @@ pub fn get_current_game() -> Option<String> {
 
 #[cfg(windows)]
 fn refresh_and_emit_now(app: &AppHandle) {
+    if !GAME_ACTIVITY_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
     let detected = win_detector::detect_running_game();
     let changed = if let Ok(mut guard) = current_game_cell().lock() {
         if *guard != detected {
@@ -43,7 +72,8 @@ fn refresh_and_emit_now(app: &AppHandle) {
         false
     };
     if changed {
-        let _ = app.emit(
+        let _ = app.emit_to(
+            "main",
             "game-activity-changed",
             GameActivityPayload { game: detected },
         );
@@ -57,10 +87,25 @@ pub fn start_game_activity_monitor(app_handle: AppHandle) {
     let spawn_res = std::thread::Builder::new()
         .name("andromeda-game-activity".into())
         .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(4));
+            for _ in 0..4 {
+                if crate::is_app_shutting_down() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
             loop {
-                refresh_and_emit_now(&app_handle);
-                std::thread::sleep(std::time::Duration::from_secs(10));
+                if crate::is_app_shutting_down() {
+                    return;
+                }
+                if GAME_ACTIVITY_ENABLED.load(Ordering::Acquire) {
+                    refresh_and_emit_now(&app_handle);
+                }
+                for _ in 0..10 {
+                    if crate::is_app_shutting_down() {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
             }
         });
 

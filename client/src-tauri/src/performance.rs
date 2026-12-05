@@ -349,12 +349,22 @@ mod win_perf {
         let str_start = us.buffer as usize;
         let str_bytes = us.length as usize;
         let str_end = str_start.saturating_add(str_bytes);
-        if str_start < buf_start || str_end > buf_end || str_bytes < 2 {
+        // INVARIANT: Verify slice bounds and read UTF-16 via read_unaligned to prevent UB (Audit 1.10).
+        if str_start < buf_start
+            || str_end > buf_end
+            || str_bytes < 2
+            || !str_bytes.is_multiple_of(2)
+        {
             return None;
         }
 
-        let utf16_slice = unsafe { std::slice::from_raw_parts(us.buffer, str_bytes / 2) };
-        let cmd = String::from_utf16_lossy(utf16_slice).trim().to_string();
+        let unit_count = str_bytes / 2;
+        let mut utf16_units = Vec::with_capacity(unit_count);
+        for i in 0..unit_count {
+            let unit = unsafe { std::ptr::read_unaligned(us.buffer.add(i)) };
+            utf16_units.push(unit);
+        }
+        let cmd = String::from_utf16_lossy(&utf16_units).trim().to_string();
         if cmd.is_empty() {
             None
         } else {
@@ -676,7 +686,16 @@ mod win_perf {
         }
     }
 
-    pub fn apply_runtime_priority(in_call: bool, streaming: bool) -> bool {
+    enum PowerCommand {
+        ApplyPriority { in_call: bool, streaming: bool },
+        DisableEcoQos,
+        Shutdown,
+    }
+
+    static POWER_WORKER_TX: std::sync::OnceLock<std::sync::mpsc::Sender<PowerCommand>> =
+        std::sync::OnceLock::new();
+
+    fn execute_runtime_priority_on_worker(in_call: bool, streaming: bool) {
         let class = if streaming {
             HIGH_PRIORITY_CLASS
         } else if in_call {
@@ -686,15 +705,16 @@ mod win_perf {
         };
 
         let self_handle = unsafe { GetCurrentProcess() };
-        let priority_ok = unsafe { SetPriorityClass(self_handle, class) != 0 };
+        let _ = unsafe { SetPriorityClass(self_handle, class) };
         // Даже в режиме простоя в трее оставляем выключенным IGNORE_TIMER_RESOLUTION/EcoQoS,
         // чтобы Windows 11 не усыпляла таймеры WebView2 и WebSocket-соединения Nostr.
         let disable_throttling = true;
-        let qos_ok = set_power_throttling_for_handle(self_handle, disable_throttling);
+        let _ = set_power_throttling_for_handle(self_handle, disable_throttling);
 
         apply_to_webview_descendants(class, disable_throttling);
         set_high_res_timer(streaming);
 
+        // INVARIANT: SetThreadExecutionState is per-thread on Windows and MUST run on this single long-lived thread (Audit 1.4).
         unsafe {
             let exec_flags = if streaming || in_call {
                 ES_CONTINUOUS | ES_SYSTEM_REQUIRED
@@ -703,8 +723,99 @@ mod win_perf {
             };
             let _ = SetThreadExecutionState(exec_flags);
         }
+    }
 
-        priority_ok || qos_ok
+    fn power_worker_sender() -> Option<&'static std::sync::mpsc::Sender<PowerCommand>> {
+        if let Some(tx) = POWER_WORKER_TX.get() {
+            return Some(tx);
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<PowerCommand>();
+        if POWER_WORKER_TX.set(tx).is_err() {
+            return POWER_WORKER_TX.get();
+        }
+        let _ = std::thread::Builder::new()
+            .name("andromeda-power-worker".to_string())
+            .spawn(move || {
+                use std::time::{Duration, Instant};
+
+                const ECO_DEBOUNCE: Duration = Duration::from_millis(1_000);
+                let mut last_prio: Option<(bool, bool)> = None;
+                let mut last_scan_at: Option<Instant> = None;
+
+                while let Ok(first_cmd) = rx.recv() {
+                    let mut pending_prio: Option<(bool, bool)> = None;
+                    let mut want_eco = false;
+                    let mut shutdown = false;
+
+                    let mut consume = |cmd: PowerCommand| match cmd {
+                        PowerCommand::ApplyPriority { in_call, streaming } => {
+                            pending_prio = Some((in_call, streaming));
+                        }
+                        PowerCommand::DisableEcoQos => {
+                            want_eco = true;
+                        }
+                        PowerCommand::Shutdown => {
+                            shutdown = true;
+                        }
+                    };
+
+                    consume(first_cmd);
+                    while let Ok(next_cmd) = rx.try_recv() {
+                        consume(next_cmd);
+                    }
+
+                    if shutdown {
+                        set_high_res_timer(false);
+                        unsafe {
+                            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+                        }
+                        return;
+                    }
+
+                    if let Some((in_call, streaming)) = pending_prio {
+                        let state_changed = last_prio != Some((in_call, streaming));
+                        let debounced_ok = last_scan_at
+                            .map(|t| t.elapsed() >= ECO_DEBOUNCE)
+                            .unwrap_or(true);
+                        if state_changed || debounced_ok {
+                            execute_runtime_priority_on_worker(in_call, streaming);
+                            last_prio = Some((in_call, streaming));
+                            last_scan_at = Some(Instant::now());
+                        }
+                    } else if want_eco {
+                        let debounced_ok = last_scan_at
+                            .map(|t| t.elapsed() >= ECO_DEBOUNCE)
+                            .unwrap_or(true);
+                        if debounced_ok {
+                            let _ = disable_eco_qos_for_process_tree();
+                            last_scan_at = Some(Instant::now());
+                        }
+                    }
+                }
+            });
+        POWER_WORKER_TX.get()
+    }
+
+    pub fn apply_runtime_priority(in_call: bool, streaming: bool) -> bool {
+        if let Some(tx) = power_worker_sender() {
+            return tx
+                .send(PowerCommand::ApplyPriority { in_call, streaming })
+                .is_ok();
+        }
+        false
+    }
+
+    pub fn request_disable_eco_qos() {
+        if let Some(tx) = power_worker_sender() {
+            let _ = tx.send(PowerCommand::DisableEcoQos);
+        }
+    }
+
+    pub fn shutdown_power_worker() {
+        set_high_res_timer(false);
+        if let Some(tx) = POWER_WORKER_TX.get() {
+            let _ = tx.send(PowerCommand::Shutdown);
+        }
     }
 
     pub(super) fn parse_pdh_gpu_instance_name(name: &str) -> Option<(u32, String)> {
@@ -787,6 +898,34 @@ mod win_perf {
             pid = pid.checked_mul(10)?.checked_add((ch - b'0' as u16) as u32)?;
         }
         None
+    }
+
+    /// Безопасно читает NUL-терминированную UTF-16 строку из PDH-буфера со строгой проверкой границ и `read_unaligned` (Audit 1.10).
+    fn read_bounded_pdh_utf16(ptr: *const u16, buf_start: usize, buf_end: usize) -> Option<Vec<u16>> {
+        if ptr.is_null() {
+            return None;
+        }
+        let addr = ptr as usize;
+        if addr < buf_start || addr >= buf_end {
+            return None;
+        }
+        let max_units = ((buf_end - addr) / size_of::<u16>()).min(512);
+        if max_units == 0 {
+            return None;
+        }
+        let mut units = Vec::with_capacity(max_units.min(128));
+        for i in 0..max_units {
+            let ch = unsafe { std::ptr::read_unaligned(ptr.add(i)) };
+            if ch == 0 {
+                break;
+            }
+            units.push(ch);
+        }
+        if units.is_empty() {
+            None
+        } else {
+            Some(units)
+        }
     }
 
     struct PdhGpuSampler {
@@ -897,7 +1036,16 @@ mod win_perf {
                 return PdhGpuSample::empty();
             }
 
-            let max_items = (raw_buf.len() * size_of::<u64>()) / size_of::<PdhFmtCounterValueItemW>();
+            let buf_bytes = raw_buf.len() * size_of::<u64>();
+            let item_align = std::mem::align_of::<PdhFmtCounterValueItemW>();
+            if (buf_size as usize) > buf_bytes
+                || !(raw_buf.as_ptr() as usize).is_multiple_of(item_align)
+            {
+                return PdhGpuSample::empty();
+            }
+            let buf_start = raw_buf.as_ptr() as usize;
+            let buf_end = buf_start.saturating_add(buf_bytes);
+            let max_items = (buf_size as usize) / size_of::<PdhFmtCounterValueItemW>();
             let count = (item_count as usize).min(max_items);
             let items = unsafe {
                 std::slice::from_raw_parts(
@@ -920,20 +1068,12 @@ mod win_perf {
                 }
                 let clamped = val.clamp(0.0, 100.0);
 
-                // Читаем NUL-терминированное UTF-16 имя экземпляра с безопасным лимитом
-                let mut len = 0usize;
-                while len < 512 {
-                    let ch = unsafe { *item.sz_name.add(len) };
-                    if ch == 0 {
-                        break;
-                    }
-                    len += 1;
-                }
-                if len == 0 {
+                // Читаем NUL-терминированное UTF-16 имя экземпляра в пределах выделенного буфера (Audit 1.10)
+                let Some(name_units) = read_bounded_pdh_utf16(item.sz_name, buf_start, buf_end)
+                else {
                     continue;
-                }
-                let name_slice = unsafe { std::slice::from_raw_parts(item.sz_name, len) };
-                let name = String::from_utf16_lossy(name_slice);
+                };
+                let name = String::from_utf16_lossy(&name_units);
                 if let Some((pid, engine_key)) = parse_pdh_gpu_instance_name(&name) {
                     *sys_by_engine.entry(engine_key.clone()).or_insert(0.0) += clamped;
                     let pid_engines = by_pid_engine.entry(pid).or_default();
@@ -1003,8 +1143,16 @@ mod win_perf {
                 return 0.0;
             }
 
-            let max_items =
-                (self.raw_buf.len() * size_of::<u64>()) / size_of::<PdhFmtCounterValueItemW>();
+            let buf_bytes = self.raw_buf.len() * size_of::<u64>();
+            let item_align = std::mem::align_of::<PdhFmtCounterValueItemW>();
+            if (buf_size as usize) > buf_bytes
+                || !(self.raw_buf.as_ptr() as usize).is_multiple_of(item_align)
+            {
+                return 0.0;
+            }
+            let buf_start = self.raw_buf.as_ptr() as usize;
+            let buf_end = buf_start.saturating_add(buf_bytes);
+            let max_items = (buf_size as usize) / size_of::<PdhFmtCounterValueItemW>();
             let count = (item_count as usize).min(max_items);
             let items = unsafe {
                 std::slice::from_raw_parts(
@@ -1024,26 +1172,18 @@ mod win_perf {
                     continue;
                 }
 
-                let mut len = 0usize;
-                while len < 512 {
-                    let ch = unsafe { *item.sz_name.add(len) };
-                    if ch == 0 {
-                        break;
-                    }
-                    len += 1;
-                }
-                if len == 0 {
+                let Some(name_units) = read_bounded_pdh_utf16(item.sz_name, buf_start, buf_end)
+                else {
                     continue;
-                }
-                let name_slice = unsafe { std::slice::from_raw_parts(item.sz_name, len) };
-                let Some(pid) = parse_pdh_pid_prefix_utf16(name_slice) else {
+                };
+                let Some(pid) = parse_pdh_pid_prefix_utf16(&name_units) else {
                     continue;
                 };
                 if !target_pids.contains(&pid) {
                     continue;
                 }
 
-                let name = String::from_utf16_lossy(name_slice);
+                let name = String::from_utf16_lossy(&name_units);
                 if let Some((_p, engine_key)) = parse_pdh_gpu_instance_name(&name) {
                     let entry = engine_totals.entry(engine_key).or_insert(0.0);
                     *entry = (*entry + val.clamp(0.0, 100.0)).min(100.0);
@@ -1825,6 +1965,13 @@ pub fn start_system_load_monitor(state: std::sync::Arc<crate::state::AppRuntimeS
             let mut last_sys_warn_at: Option<Instant> = None;
 
             loop {
+                if crate::is_app_shutting_down() {
+                    return;
+                }
+                if RESUME_BASELINE_RESET.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    tracker = win_perf::SystemLoadTracker::new();
+                    last_perf_at = Instant::now();
+                }
                 let in_call = state.is_in_call();
                 let streaming = state.is_streaming();
                 let active = in_call || streaming;
@@ -1978,6 +2125,18 @@ pub fn start_system_load_monitor(state: std::sync::Arc<crate::state::AppRuntimeS
 #[cfg(not(windows))]
 pub fn start_system_load_monitor(_state: std::sync::Arc<crate::state::AppRuntimeState>) {}
 
+static RESUME_BASELINE_RESET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static BADGE_RESUME_BASELINE_RESET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Сбрасывает накопленные счётчики CPU/GPU после пробуждения ПК из сна, чтобы не было ложного 100% всплеска (Audit 1.5).
+pub fn reset_baseline_after_resume() {
+    RESUME_BASELINE_RESET.store(true, std::sync::atomic::Ordering::Release);
+    BADGE_RESUME_BASELINE_RESET.store(true, std::sync::atomic::Ordering::Release);
+    notify_perf_badge_state_changed();
+}
+
 static PERF_BADGE_WAKE: std::sync::OnceLock<
     std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
 > = std::sync::OnceLock::new();
@@ -2050,6 +2209,14 @@ pub fn start_app_perf_badge_ticker(
             };
 
             loop {
+                if crate::is_app_shutting_down() {
+                    tracker.pause();
+                    return;
+                }
+                if BADGE_RESUME_BASELINE_RESET.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    tracker.pause();
+                    active = false;
+                }
                 let enabled = state.is_perf_badge_enabled();
                 let window_visible = if enabled {
                     let live_vis = app
@@ -2126,6 +2293,23 @@ pub fn disable_eco_qos_for_process_tree() -> usize {
 pub fn disable_eco_qos_for_process_tree() -> usize {
     0
 }
+
+#[cfg(windows)]
+pub fn request_disable_eco_qos() {
+    win_perf::request_disable_eco_qos();
+}
+
+#[cfg(not(windows))]
+pub fn request_disable_eco_qos() {}
+
+#[cfg(windows)]
+pub fn shutdown_power_worker() {
+    win_perf::shutdown_power_worker();
+    notify_perf_badge_state_changed();
+}
+
+#[cfg(not(windows))]
+pub fn shutdown_power_worker() {}
 
 /// Возвращает дерево и роли процессов `msedgewebview2.exe` текущего экземпляра Andromeda.
 #[cfg(windows)]

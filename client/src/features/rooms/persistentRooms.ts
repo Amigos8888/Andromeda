@@ -5,9 +5,10 @@ import { blackBox } from "../diagnostics/blackBox";
 
 export const PERSISTENT_ROOM_MAX_PARTICIPANTS = MAX_ROOM_PARTICIPANTS;
 export const SOLO_ROOM_TIMEOUT_MS = 180_000; // 3 минуты (180 секунд)
-export const ROOM_HEARTBEAT_INTERVAL_MS = 20_000; // 20 секунд (ping/pong)
-export const ROOM_PEER_HEARTBEAT_TIMEOUT_MS = 48_000; // ~2.4 цикла без pong при отсутствии ICE
-export const ROOM_PEER_HARD_TIMEOUT_MS = 70_000; // Жёсткий порог без единого pong
+export const ROOM_HEARTBEAT_INTERVAL_MS = 10_000; // 10 секунд (быстрый ping/pong, Audit 5.4)
+export const ROOM_PEER_HEARTBEAT_TIMEOUT_MS = 22_000; // ~2.2 цикла без pong при отсутствии ICE (Audit 5.4)
+export const ROOM_PEER_ICE_FAILED_EVICT_MS = 14_000; // Ускоренная эвикция при ICE failed + тишине pong (Audit 5.4)
+export const ROOM_PEER_HARD_TIMEOUT_MS = 50_000; // Жёсткий порог без единого pong
 export const ROOM_CLOSED_SOLO_TIMEOUT_MESSAGE =
   "Разговор завершён, так как в комнате никого не осталось";
 

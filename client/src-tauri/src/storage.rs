@@ -3,7 +3,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicIsize, Ordering},
+        Mutex, OnceLock,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
@@ -11,6 +14,14 @@ use tauri::{AppHandle, Manager};
 static CRASH_LOG_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static CONFIG_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static HISTORY_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+// Предварительно открытый Win32 HANDLE для crash.log — позволяет писать из panic-хука и SEH
+// полностью без мьютексов и аллокаций (Audit 1.2).
+static CRASH_LOG_WIN32_HANDLE: AtomicIsize = AtomicIsize::new(0);
+
+const MAX_CRASH_LOG_BYTES: u64 = 512 * 1024;
+const CRASH_LOG_KEEP_TAIL_BYTES: usize = 256 * 1024;
+const DPAPI_PREFIX: &str = "dpapi:v1:";
+const DPAPI_ENTROPY: &[u8] = b"andromeda-sparta-dpapi-v1";
 
 fn crash_dir_cell() -> &'static Mutex<Option<PathBuf>> {
     CRASH_LOG_DIR.get_or_init(|| Mutex::new(None))
@@ -133,38 +144,175 @@ fn replace_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
     })
 }
 
-pub fn append_crash_log(message: &str) {
-    let dir = crash_dir_cell()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-        .or_else(fallback_appdata_dir);
+#[cfg(windows)]
+fn reopen_lockfree_crash_handle(dir: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 
-    let Some(dir) = dir else {
-        return;
-    };
-    if fs::create_dir_all(&dir).is_err() {
-        return;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: HANDLE,
+        ) -> HANDLE;
     }
 
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const FILE_SHARE_ALL: u32 = 0x0001 | 0x0002 | 0x0004;
+    const OPEN_ALWAYS: u32 = 4;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
     let path = dir.join("crash.log");
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_APPEND_DATA,
+            FILE_SHARE_ALL,
+            std::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+    let prev = CRASH_LOG_WIN32_HANDLE.swap(handle as isize, Ordering::AcqRel);
+    if prev != 0 && prev != INVALID_HANDLE_VALUE as isize {
+        unsafe {
+            let _ = CloseHandle(prev as HANDLE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn reopen_lockfree_crash_handle(_dir: &Path) {}
+
+/// Полностью lock-free и без-аллокационная запись в заранее открытый Win32 HANDLE `crash.log`.
+/// Безопасна внутри panic-хука и Windows SEH `SetUnhandledExceptionFilter`.
+#[cfg(windows)]
+pub fn write_crash_log_lockfree(bytes: &[u8]) -> bool {
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WriteFile(
+            h_file: HANDLE,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    let raw = CRASH_LOG_WIN32_HANDLE.load(Ordering::Acquire);
+    if raw == 0 || raw == INVALID_HANDLE_VALUE as isize || bytes.is_empty() {
+        return false;
+    }
+    let len = bytes.len().min(u32::MAX as usize) as u32;
+    let mut written: u32 = 0;
+    unsafe {
+        WriteFile(
+            raw as HANDLE,
+            bytes.as_ptr(),
+            len,
+            &mut written,
+            std::ptr::null_mut(),
+        ) != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn write_crash_log_lockfree(_bytes: &[u8]) -> bool {
+    false
+}
+
+fn trim_crash_log_if_oversized(path: &Path) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= MAX_CRASH_LOG_BYTES {
+        return;
+    }
+    if let Ok(content) = fs::read(path) {
+        if content.len() > CRASH_LOG_KEEP_TAIL_BYTES {
+            let start = content.len() - CRASH_LOG_KEEP_TAIL_BYTES;
+            let aligned_start = content[start..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|off| start + off + 1)
+                .unwrap_or(start);
+            let _ = atomic_write_bytes(path, &content[aligned_start..]);
+            if let Some(parent) = path.parent() {
+                reopen_lockfree_crash_handle(parent);
+            }
+        }
+    }
+}
+
+pub fn append_crash_log(message: &str) {
+    let scrubbed = crate::diagnostics::scrub_sensitive_secrets(message);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or_default();
+    let line = format!(
+        "[v:{}][unix:{ts}] {scrubbed}\n",
+        env!("CARGO_PKG_VERSION")
+    );
 
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "[v:{}][unix:{ts}] {message}", env!("CARGO_PKG_VERSION"));
+    // INVARIANT: Never block on CRASH_LOG_DIR mutex; fall back to lock-free HANDLE (Audit 1.2).
+    let dir = match crash_dir_cell().try_lock() {
+        Ok(guard) => guard.clone().or_else(fallback_appdata_dir),
+        Err(_) => {
+            let _ = write_crash_log_lockfree(line.as_bytes());
+            return;
+        }
+    };
+
+    let Some(dir) = dir else {
+        let _ = write_crash_log_lockfree(line.as_bytes());
+        return;
+    };
+    if fs::create_dir_all(&dir).is_err() {
+        let _ = write_crash_log_lockfree(line.as_bytes());
+        return;
+    }
+
+    let path = dir.join("crash.log");
+    trim_crash_log_if_oversized(&path);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(line.as_bytes());
+    } else {
+        let _ = write_crash_log_lockfree(line.as_bytes());
     }
 }
 
 pub fn install_early_crash_logger() {
+    let init_dir = fallback_appdata_dir();
     if let Ok(mut guard) = crash_dir_cell().lock() {
         if guard.is_none() {
-            *guard = fallback_appdata_dir();
+            *guard = init_dir.clone();
         }
     }
+    if let Some(ref dir) = init_dir {
+        reopen_lockfree_crash_handle(dir);
+    }
 
+    // INVARIANT: Panic hook MUST be lock-free / try_lock() only to prevent self-deadlock before abort (Audit 1.2).
     std::panic::set_hook(Box::new(|info| {
         let location = info
             .location()
@@ -177,15 +325,332 @@ pub fn install_early_crash_logger() {
         } else {
             "non-string panic payload".to_string()
         };
-        append_crash_log(&format!("PANIC at {location}: {payload}"));
-        crate::diagnostics::append_rust_panic_event(&location, &payload);
+        let safe_loc = crate::diagnostics::scrub_sensitive_secrets(&location);
+        let safe_payload = crate::diagnostics::scrub_sensitive_secrets(&payload);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        let line = format!(
+            "[v:{}][unix:{ts}] PANIC at {safe_loc}: {safe_payload}\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        if !write_crash_log_lockfree(line.as_bytes()) {
+            append_crash_log(&format!("PANIC at {safe_loc}: {safe_payload}"));
+        }
+        crate::diagnostics::append_rust_panic_event(&safe_loc, &safe_payload);
     }));
 }
 
+#[cfg(windows)]
+unsafe extern "system" fn seh_unhandled_exception_filter(
+    exception_info: *const windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+    // Полностью стек-буферное форматирование без heap-аллокаций и мьютексов (async-signal-safe).
+    let (code, addr) = if !exception_info.is_null() {
+        let rec = (*exception_info).ExceptionRecord;
+        if !rec.is_null() {
+            ((*rec).ExceptionCode.0 as u32, (*rec).ExceptionAddress as usize)
+        } else {
+            (0u32, 0usize)
+        }
+    } else {
+        (0u32, 0usize)
+    };
+
+    let mut buf = [0u8; 160];
+    let mut pos = 0usize;
+
+    let push_bytes = |dst: &mut [u8], idx: &mut usize, src: &[u8]| {
+        for &b in src {
+            if *idx < dst.len() {
+                dst[*idx] = b;
+                *idx += 1;
+            }
+        }
+    };
+    let push_hex_u64 = |dst: &mut [u8], idx: &mut usize, val: u64, digits: usize| {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut shift = digits.saturating_mul(4);
+        while shift >= 4 {
+            shift -= 4;
+            let nib = ((val >> shift) & 0xF) as usize;
+            if *idx < dst.len() {
+                dst[*idx] = HEX[nib];
+                *idx += 1;
+            }
+        }
+    };
+
+    push_bytes(&mut buf, &mut pos, b"[v:");
+    push_bytes(&mut buf, &mut pos, env!("CARGO_PKG_VERSION").as_bytes());
+    push_bytes(&mut buf, &mut pos, b"] NATIVE_SEH_CRASH code=0x");
+    push_hex_u64(&mut buf, &mut pos, code as u64, 8);
+    push_bytes(&mut buf, &mut pos, b" addr=0x");
+    push_hex_u64(&mut buf, &mut pos, addr as u64, 16);
+    push_bytes(&mut buf, &mut pos, b"\r\n");
+
+    let _ = write_crash_log_lockfree(&buf[..pos]);
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Устанавливает Windows SEH-обработчик (`SetUnhandledExceptionFilter`) для фиксации
+/// нативных крэшей FFI/DXGI/NVENC/COM в `crash.log` без аллокаций и мьютексов (Audit 1.2).
+#[cfg(windows)]
+pub fn install_windows_seh_handler() {
+    use windows::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter;
+    unsafe {
+        let _ = SetUnhandledExceptionFilter(Some(seh_unhandled_exception_filter));
+    }
+}
+
+#[cfg(not(windows))]
+pub fn install_windows_seh_handler() {}
+
 pub fn update_crash_logger_dir(app: &AppHandle) {
     if let Ok(dir) = resolve_persistent_dir(app) {
+        reopen_lockfree_crash_handle(&dir);
         if let Ok(mut guard) = crash_dir_cell().lock() {
             *guard = Some(dir);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Шифрование секретов (nostrSecretKeyHex, turnCredential) через Windows DPAPI
+// (CryptProtectData / CryptUnprotectData, привязка к текущему пользователю Windows)
+// ---------------------------------------------------------------------------
+
+// INVARIANT: nostrSecretKeyHex, nsec, and turnCredential MUST only be persisted encrypted via Windows DPAPI (Audit 10.2).
+#[cfg(windows)]
+fn dpapi_encrypt_secret(plaintext: &str) -> Result<String, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    if plaintext.is_empty() {
+        return Ok(String::new());
+    }
+    let mut in_bytes = plaintext.as_bytes().to_vec();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(in_bytes.len())
+            .map_err(|_| "DPAPI plaintext too large".to_string())?,
+        pbData: in_bytes.as_mut_ptr(),
+    };
+    let mut entropy_bytes = DPAPI_ENTROPY.to_vec();
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: entropy_bytes.len() as u32,
+        pbData: entropy_bytes.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+
+    let res = unsafe {
+        CryptProtectData(
+            &in_blob,
+            windows::core::PCWSTR::null(),
+            Some(&entropy_blob),
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+
+    for b in &mut in_bytes {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+
+    res.map_err(|e| format!("DPAPI CryptProtectData failed: {e}"))?;
+    if out_blob.pbData.is_null() || out_blob.cbData == 0 {
+        return Err("DPAPI CryptProtectData returned empty buffer".to_string());
+    }
+    let encrypted_slice =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let encoded = format!("{DPAPI_PREFIX}{}", base64_encode(encrypted_slice));
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut std::ffi::c_void)));
+    }
+    Ok(encoded)
+}
+
+#[cfg(windows)]
+fn dpapi_decrypt_secret(encoded: &str) -> Result<String, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let b64 = encoded
+        .strip_prefix(DPAPI_PREFIX)
+        .ok_or_else(|| "Unsupported DPAPI secret prefix".to_string())?;
+    let mut cipher_bytes = base64_decode(b64)?;
+    if cipher_bytes.is_empty() {
+        return Ok(String::new());
+    }
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(cipher_bytes.len())
+            .map_err(|_| "DPAPI ciphertext too large".to_string())?,
+        pbData: cipher_bytes.as_mut_ptr(),
+    };
+    let mut entropy_bytes = DPAPI_ENTROPY.to_vec();
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: entropy_bytes.len() as u32,
+        pbData: entropy_bytes.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+
+    unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            Some(&entropy_blob),
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    }
+    .map_err(|e| format!("DPAPI CryptUnprotectData failed: {e}"))?;
+
+    if out_blob.pbData.is_null() {
+        return Err("DPAPI CryptUnprotectData returned null buffer".to_string());
+    }
+    let plain_slice =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let plain_vec = plain_slice.to_vec();
+    // Затираем буфер ОС перед освобождением
+    unsafe {
+        std::ptr::write_bytes(out_blob.pbData, 0, out_blob.cbData as usize);
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut std::ffi::c_void)));
+    }
+    String::from_utf8(plain_vec).map_err(|_| "DPAPI decrypted secret is not valid UTF-8".to_string())
+}
+
+#[cfg(not(windows))]
+fn dpapi_encrypt_secret(plaintext: &str) -> Result<String, String> {
+    if plaintext.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("plain:v1:{}", base64_encode(plaintext.as_bytes())))
+}
+
+#[cfg(not(windows))]
+fn dpapi_decrypt_secret(encoded: &str) -> Result<String, String> {
+    let b64 = encoded
+        .strip_prefix("plain:v1:")
+        .ok_or_else(|| "Unsupported secret prefix".to_string())?;
+    let bytes = base64_decode(b64)?;
+    String::from_utf8(bytes).map_err(|_| "Decoded secret is not valid UTF-8".to_string())
+}
+
+/// Защищает все секреты в `PersistedAppConfig` перед записью на диск:
+/// - шифрует открытые `profile.nostrSecretKeyHex` и `networkSettings.turnCredential` через DPAPI;
+/// - удаляет любые открытые поля `nostrSecretKeyHex`, `nsec` и `turnCredential` из JSON на диске.
+///
+/// Возвращает `Ok(true)`, если были обнаружены и смигрированы открытые секреты.
+fn protect_config_secrets_for_disk(cfg: &mut PersistedAppConfig) -> Result<bool, String> {
+    let mut migrated = false;
+
+    if let Some(ref mut prof_val) = cfg.profile {
+        if let Some(prof_map) = prof_val.as_object_mut() {
+            let plain_hex = prof_map
+                .remove("nostrSecretKeyHex")
+                .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty());
+            if prof_map.remove("nsec").is_some() {
+                migrated = true;
+            }
+            if let Some(secret_hex) = plain_hex {
+                let encrypted = dpapi_encrypt_secret(&secret_hex)?;
+                prof_map.insert(
+                    "nostrSecretKeyDpapi".to_string(),
+                    serde_json::Value::String(encrypted),
+                );
+                migrated = true;
+            }
+        }
+    }
+
+    if let Some(net_map) = cfg.network_settings.as_object_mut() {
+        if let Some(raw_cred_val) = net_map.remove("turnCredential") {
+            migrated = true;
+            match raw_cred_val.as_str().map(str::trim) {
+                Some(cred) if !cred.is_empty() => {
+                    let encrypted = dpapi_encrypt_secret(cred)?;
+                    net_map.insert(
+                        "turnCredentialDpapi".to_string(),
+                        serde_json::Value::String(encrypted),
+                    );
+                }
+                Some(_) | None => {
+                    net_map.remove("turnCredentialDpapi");
+                }
+            }
+        }
+        if matches!(
+            net_map.get("turnCredentialDpapi"),
+            Some(serde_json::Value::Null)
+        ) {
+            net_map.remove("turnCredentialDpapi");
+        }
+    }
+
+    Ok(migrated)
+}
+
+/// Расшифровывает DPAPI-секреты исключительно в оперативной памяти для передачи во фронтенд.
+fn unprotect_config_secrets_for_runtime(cfg: &mut PersistedAppConfig) {
+    if let Some(ref mut prof_val) = cfg.profile {
+        if let Some(prof_map) = prof_val.as_object_mut() {
+            if let Some(dpapi_val) = prof_map
+                .remove("nostrSecretKeyDpapi")
+                .and_then(|v| v.as_str().map(ToString::to_string))
+            {
+                match dpapi_decrypt_secret(&dpapi_val) {
+                    Ok(secret_hex) if !secret_hex.is_empty() => {
+                        prof_map.insert(
+                            "nostrSecretKeyHex".to_string(),
+                            serde_json::Value::String(secret_hex),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        crate::diagnostics::log_rust_event(
+                            "APP",
+                            "ERROR",
+                            &format!("Failed to decrypt profile secret via DPAPI: {err}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(net_map) = cfg.network_settings.as_object_mut() {
+        if let Some(dpapi_val) = net_map
+            .remove("turnCredentialDpapi")
+            .and_then(|v| v.as_str().map(ToString::to_string))
+        {
+            match dpapi_decrypt_secret(&dpapi_val) {
+                Ok(cred) => {
+                    net_map.insert(
+                        "turnCredential".to_string(),
+                        serde_json::Value::String(cred),
+                    );
+                }
+                Err(err) => {
+                    crate::diagnostics::log_rust_event(
+                        "APP",
+                        "WARN",
+                        &format!("Failed to decrypt TURN credential via DPAPI: {err}"),
+                    );
+                }
+            }
         }
     }
 }
@@ -195,7 +660,7 @@ pub fn update_crash_logger_dir(app: &AppHandle) {
 // с безопасным deep merge, #[serde(default)] и атомарной записью через .tmp
 // ---------------------------------------------------------------------------
 
-const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 4;
+const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -504,6 +969,26 @@ fn read_config_from_path(path: &Path) -> Option<PersistedAppConfig> {
     parse_resilient_config(&raw)
 }
 
+fn quarantine_corrupt_config(primary_dir: &Path, path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let corrupt_path = primary_dir.join(format!("config.corrupt.{ts}.json"));
+    let _ = fs::rename(path, &corrupt_path);
+    crate::diagnostics::log_rust_event(
+        "APP",
+        "WARN",
+        &format!(
+            "Quarantined unreadable config.json to {}",
+            corrupt_path.file_name().and_then(|n| n.to_str()).unwrap_or("config.corrupt.json")
+        ),
+    );
+}
+
 pub fn load_persistent_app_config(
     app: &AppHandle,
 ) -> Result<Option<PersistedAppConfig>, String> {
@@ -513,16 +998,31 @@ pub fn load_persistent_app_config(
 
     let primary_dir = resolve_persistent_dir(app)?;
     let primary_path = primary_dir.join("config.json");
+    let backup_path = primary_dir.join("config.json.bak");
+    let legacy_v1_bak = primary_dir.join("config.json.v1.bak");
+
     if let Some(mut cfg) = read_config_from_path(&primary_path) {
         let was_legacy = cfg.schema_version < CURRENT_CONFIG_SCHEMA_VERSION;
-        if sanitize_and_migrate_config(&mut cfg) {
-            if was_legacy {
-                let legacy_bak = primary_dir.join("config.json.v1.bak");
-                if !legacy_bak.exists() {
-                    if let Ok(orig_bytes) = fs::read(&primary_path) {
-                        let _ = atomic_write_bytes(&legacy_bak, &orig_bytes);
-                    }
+        let schema_changed = sanitize_and_migrate_config(&mut cfg);
+        let secrets_migrated = protect_config_secrets_for_disk(&mut cfg)?;
+        if schema_changed || secrets_migrated {
+            if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
+                let _ = atomic_write_bytes(&primary_path, &bytes);
+                if cfg.profile.is_some() {
+                    let _ = atomic_write_bytes(&backup_path, &bytes);
                 }
+            }
+            if secrets_migrated {
+                // Удаляем старый v1 бэкап, чтобы на диске не оставались открытые ключи
+                if legacy_v1_bak.exists() {
+                    let _ = fs::remove_file(&legacy_v1_bak);
+                }
+                crate::diagnostics::log_rust_event(
+                    "APP",
+                    "INFO",
+                    "Auto-migrated plaintext secrets in config.json to Windows DPAPI",
+                );
+            } else if was_legacy {
                 crate::diagnostics::log_rust_event(
                     "APP",
                     "INFO",
@@ -533,32 +1033,28 @@ pub fn load_persistent_app_config(
                     ),
                 );
             }
-            if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
-                let _ = atomic_write_bytes(&primary_path, &bytes);
-            }
         }
+        unprotect_config_secrets_for_runtime(&mut cfg);
         return Ok(Some(cfg));
+    }
+
+    // Если config.json существует, но полностью повреждён — убираем в карантин до восстановления из .bak (Audit 1.9)
+    if primary_path.exists() {
+        quarantine_corrupt_config(&primary_dir, &primary_path);
     }
 
     // Резервное восстановление из config.json.bak при сбое питания/перезаписи
-    let backup_path = primary_dir.join("config.json.bak");
     if let Some(mut cfg) = read_config_from_path(&backup_path) {
         let _ = sanitize_and_migrate_config(&mut cfg);
+        let secrets_migrated = protect_config_secrets_for_disk(&mut cfg)?;
         if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
             let _ = atomic_write_bytes(&primary_path, &bytes);
+            if secrets_migrated {
+                let _ = atomic_write_bytes(&backup_path, &bytes);
+            }
         }
+        unprotect_config_secrets_for_runtime(&mut cfg);
         return Ok(Some(cfg));
-    }
-
-    // Если config.json существует, но полностью повреждён и не читается — убираем в карантин
-    if primary_path.exists() {
-        let corrupt_path = primary_dir.join("config.json.corrupt");
-        let _ = fs::rename(&primary_path, &corrupt_path);
-        crate::diagnostics::log_rust_event(
-            "APP",
-            "WARN",
-            "Quarantined unreadable config.json to config.json.corrupt",
-        );
     }
 
     // Безопасная миграция с legacy app_config_dir(), если файл был создан старой версией
@@ -567,9 +1063,14 @@ pub fn load_persistent_app_config(
             let legacy_path = legacy_dir.join("config.json");
             if let Some(mut cfg) = read_config_from_path(&legacy_path) {
                 let _ = sanitize_and_migrate_config(&mut cfg);
+                let _ = protect_config_secrets_for_disk(&mut cfg)?;
                 if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
                     let _ = atomic_write_bytes(&primary_path, &bytes);
+                    if cfg.profile.is_some() {
+                        let _ = atomic_write_bytes(&backup_path, &bytes);
+                    }
                 }
+                unprotect_config_secrets_for_runtime(&mut cfg);
                 return Ok(Some(cfg));
             }
         }
@@ -586,36 +1087,89 @@ pub fn save_persistent_app_config(
         .lock()
         .map_err(|_| "Config lock poisoned".to_string())?;
 
+    // INVARIANT: Refuse non-object root patches to prevent wiping config.json (Audit 1.9).
+    if !incoming.is_object() {
+        return Err("Config update payload must be a JSON object".to_string());
+    }
+
     let primary_dir = resolve_persistent_dir(app)?;
     let config_path = primary_dir.join("config.json");
     let backup_path = primary_dir.join("config.json.bak");
+    let legacy_v1_bak = primary_dir.join("config.json.v1.bak");
 
-    let existing = read_config_from_path(&config_path)
+    let primary_existing = read_config_from_path(&config_path);
+    if primary_existing.is_none() && config_path.exists() {
+        // Не стираем битый config.json молча — сначала сохраняем его в карантин (Audit 1.9)
+        quarantine_corrupt_config(&primary_dir, &config_path);
+    }
+
+    let mut existing = primary_existing
         .or_else(|| read_config_from_path(&backup_path))
         .unwrap_or_default();
+    let _ = protect_config_secrets_for_disk(&mut existing)?;
 
-    // Защита от случайного затирания профиля/ключей (nsec/npub) пустым состоянием до гидратации:
-    // очищать существующий profile разрешается только при явном выходе из аккаунта (explicitLogout: true).
+    // INVARIANT: Never wipe existing profile with null unless explicitLogout == true (Audit 1.9).
     let explicit_logout = incoming
         .as_object()
         .and_then(|map| map.get("explicitLogout"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+
     if let Some(map) = incoming.as_object_mut() {
         map.remove("explicitLogout");
         if !explicit_logout && existing.profile.is_some() {
-            if let Some(serde_json::Value::Null) = map.get("profile") {
-                map.remove("profile");
+            match map.get("profile") {
+                Some(serde_json::Value::Null) => {
+                    map.remove("profile");
+                }
+                Some(val) if !is_valid_profile_value(val) => {
+                    map.remove("profile");
+                }
+                _ => {}
+            }
+        }
+
+        // Шифруем входящие секреты через DPAPI до слияния, чтобы не сохранять открытый текст
+        if let Some(prof_map) = map.get_mut("profile").and_then(|v| v.as_object_mut()) {
+            let plain_hex = prof_map
+                .remove("nostrSecretKeyHex")
+                .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty());
+            prof_map.remove("nsec");
+            if let Some(secret_hex) = plain_hex {
+                let encrypted = dpapi_encrypt_secret(&secret_hex)?;
+                prof_map.insert(
+                    "nostrSecretKeyDpapi".to_string(),
+                    serde_json::Value::String(encrypted),
+                );
+            }
+        }
+
+        if let Some(net_map) = map
+            .get_mut("networkSettings")
+            .and_then(|v| v.as_object_mut())
+        {
+            if let Some(raw_cred) = net_map.remove("turnCredential") {
+                match raw_cred.as_str().map(str::trim) {
+                    Some(cred) if !cred.is_empty() => {
+                        let encrypted = dpapi_encrypt_secret(cred)?;
+                        net_map.insert(
+                            "turnCredentialDpapi".to_string(),
+                            serde_json::Value::String(encrypted),
+                        );
+                    }
+                    _ => {
+                        net_map.insert("turnCredentialDpapi".to_string(), serde_json::Value::Null);
+                    }
+                }
             }
         }
     }
 
-    // Перед заменой рабочего конфига сохраняем предыдущий валидный снимок в config.json.bak
-    if existing.profile.is_some() && config_path.exists() {
-        if let Ok(prev_bytes) = fs::read(&config_path) {
-            if !prev_bytes.is_empty() {
-                let _ = atomic_write_bytes(&backup_path, &prev_bytes);
-            }
+    // Перед заменой рабочего конфига сохраняем предыдущий валидный DPAPI-снимок в config.json.bak
+    if !explicit_logout && existing.profile.is_some() {
+        if let Ok(prev_safe_bytes) = serde_json::to_vec_pretty(&existing) {
+            let _ = atomic_write_bytes(&backup_path, &prev_safe_bytes);
         }
     }
 
@@ -627,8 +1181,12 @@ pub fn save_persistent_app_config(
     let mut final_cfg: PersistedAppConfig = serde_json::from_value(merged_val.clone())
         .ok()
         .or_else(|| parse_resilient_config(&merged_val.to_string()))
-        .unwrap_or_default();
+        .ok_or_else(|| "Failed to construct merged config".to_string())?;
     let _ = sanitize_and_migrate_config(&mut final_cfg);
+    let _ = protect_config_secrets_for_disk(&mut final_cfg)?;
+    if explicit_logout {
+        final_cfg.profile = None;
+    }
     final_cfg.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
     final_cfg.updated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -637,7 +1195,15 @@ pub fn save_persistent_app_config(
 
     let bytes = serde_json::to_vec_pretty(&final_cfg)
         .map_err(|e| format!("Failed to encode config.json: {e}"))?;
-    atomic_write_bytes(&config_path, &bytes)
+    atomic_write_bytes(&config_path, &bytes)?;
+
+    if explicit_logout {
+        // INVARIANT: On explicit logout remove backup snapshots so no protected/legacy key remains on disk (Audit 10.2).
+        let _ = fs::remove_file(&backup_path);
+        let _ = fs::remove_file(&legacy_v1_bak);
+    }
+
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,4 +1694,62 @@ pub fn clear_persistent_avatar(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpapi_roundtrip_and_plaintext_migration() {
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let turn_cred = "super-secret-turn-token-42";
+
+        let mut cfg = PersistedAppConfig {
+            profile: Some(serde_json::json!({
+                "userId": "Hero#1234",
+                "nickname": "Hero",
+                "nostrSecretKeyHex": secret,
+                "nostrPubkey": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            })),
+            network_settings: serde_json::json!({
+                "turnEnabled": true,
+                "turnUsername": "user1",
+                "turnCredential": turn_cred
+            }),
+            ..PersistedAppConfig::default()
+        };
+
+        let migrated = match protect_config_secrets_for_disk(&mut cfg) {
+            Ok(v) => v,
+            Err(err) => {
+                assert!(err.is_empty(), "DPAPI protect failed: {err}");
+                false
+            }
+        };
+        assert!(migrated);
+
+        let disk_json = serde_json::to_string(&cfg).unwrap_or_default();
+        assert!(!disk_json.contains(secret));
+        assert!(!disk_json.contains(turn_cred));
+        assert!(!disk_json.contains("nostrSecretKeyHex"));
+        assert!(!disk_json.contains("\"turnCredential\""));
+        assert!(disk_json.contains("nostrSecretKeyDpapi"));
+        assert!(disk_json.contains("turnCredentialDpapi"));
+
+        unprotect_config_secrets_for_runtime(&mut cfg);
+        assert_eq!(
+            cfg.profile
+                .as_ref()
+                .and_then(|p| p.get("nostrSecretKeyHex"))
+                .and_then(|v| v.as_str()),
+            Some(secret)
+        );
+        assert_eq!(
+            cfg.network_settings
+                .get("turnCredential")
+                .and_then(|v| v.as_str()),
+            Some(turn_cred)
+        );
+    }
 }

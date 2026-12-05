@@ -40,6 +40,7 @@ export const UserAvatar = memo(function UserAvatar({
           height={hiDpi ? 128 : undefined}
           loading="eager"
           decoding={hiDpi ? "sync" : "auto"}
+          referrerPolicy="no-referrer"
           draggable={false}
           onError={() => setFailed(true)}
           className="h-full w-full object-cover"

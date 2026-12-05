@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
-use tauri::ipc::{Channel, InvokeResponseBody};
+use std::sync::Arc;
+use tauri::{
+    ipc::{Channel, InvokeResponseBody},
+    AppHandle,
+};
 
 fn default_viewer_count() -> u32 {
     1
@@ -75,6 +79,7 @@ mod win_stream {
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
     use tauri::ipc::{Channel, InvokeResponseBody};
+    use tauri::{AppHandle, Emitter};
     use windows::core::{Interface, PWSTR};
     use windows::Graphics::Capture::{
         Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -254,6 +259,57 @@ mod win_stream {
 
     static ACTIVE_STREAM: OnceLock<Mutex<Option<ActiveStreamSession>>> = OnceLock::new();
     static STREAM_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+    static SYSTEM_PAUSED: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Debug, Clone, serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct NativeStreamEndedPayload {
+        reason: &'static str,
+    }
+
+    /// RAII-гард сессии нативного стрима (Audit 6.1):
+    /// гарантированно сбрасывает `state.streaming`, приоритет процесса, освобождённую память
+    /// и уведомляет фронтенд `native-stream-ended` СТРОГО ПОСЛЕ освобождения D3D11/WGC/MFT ресурсов.
+    struct StreamSessionGuard {
+        app: AppHandle,
+        state: Arc<crate::state::AppRuntimeState>,
+        session_gen: u64,
+        started_ok: bool,
+        end_reason: &'static str,
+    }
+
+    impl Drop for StreamSessionGuard {
+        fn drop(&mut self) {
+            if !self.started_ok {
+                return;
+            }
+            self.state.streaming.store(false, Ordering::Release);
+            let in_call = self.state.is_in_call();
+            crate::performance::apply_runtime_priority(in_call, false);
+
+            // Если сессия не была остановлена явным stop() / новым start() — чистим ACTIVE_STREAM и уведомляем UI
+            if STREAM_SESSION_GEN.load(Ordering::Acquire) == self.session_gen {
+                if let Ok(mut guard) = stream_lock().try_lock() {
+                    let _ = guard.take();
+                }
+                let _ = self.app.emit_to(
+                    "main",
+                    "native-stream-ended",
+                    NativeStreamEndedPayload {
+                        reason: self.end_reason,
+                    },
+                );
+            }
+            crate::diagnostics::log_memory_snapshot("stream_stop");
+        }
+    }
+
+    pub fn set_system_paused(paused: bool) {
+        let prev = SYSTEM_PAUSED.swap(paused, Ordering::AcqRel);
+        if prev && !paused {
+            let _ = force_keyframe();
+        }
+    }
 
     fn stream_lock() -> &'static Mutex<Option<ActiveStreamSession>> {
         ACTIVE_STREAM.get_or_init(|| Mutex::new(None))
@@ -2183,10 +2239,13 @@ mod win_stream {
     }
 
     pub fn start(
+        app: AppHandle,
+        state: Arc<crate::state::AppRuntimeState>,
         config: NativeStreamConfig,
         on_frame: Channel<InvokeResponseBody>,
     ) -> Result<NativeStreamStartInfo, String> {
         stop();
+        SYSTEM_PAUSED.store(false, Ordering::Release);
         let session_gen = STREAM_SESSION_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
 
         let clamped_w = (config.width.clamp(640, 3840) & !1).max(640);
@@ -2229,7 +2288,15 @@ mod win_stream {
         let join = std::thread::Builder::new()
             .name("andromeda-native-stream".to_string())
             .spawn(move || {
-                run_capture_encode_loop(sanitized, thread_ctrl, on_frame, tx);
+                run_capture_encode_loop(
+                    app,
+                    state,
+                    session_gen,
+                    sanitized,
+                    thread_ctrl,
+                    on_frame,
+                    tx,
+                );
             })
             .map_err(|e| format!("Не удалось запустить поток нативного стрима: {e}"))?;
 
@@ -2274,11 +2341,23 @@ mod win_stream {
     }
 
     fn run_capture_encode_loop(
+        app: AppHandle,
+        state: Arc<crate::state::AppRuntimeState>,
+        session_gen: u64,
         config: NativeStreamConfig,
         control: Arc<SharedControl>,
         on_frame: Channel<InvokeResponseBody>,
         ready_tx: SyncSender<Result<NativeStreamStartInfo, String>>,
     ) {
+        // StreamSessionGuard объявляется ДО всех D3D11/WGC/MFT-объектов, поэтому его Drop выполнится
+        // СТРОГО ПОСЛЕ их уничтожения (LIFO-порядок Drop в Rust, Audit 6.1).
+        let mut session_guard = StreamSessionGuard {
+            app,
+            state,
+            session_gen,
+            started_ok: false,
+            end_reason: "stopped_by_user",
+        };
         let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
         let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
         let mf_ok = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.is_ok();
@@ -2467,6 +2546,8 @@ mod win_stream {
         );
 
         let _ = ready_tx.send(Ok(start_info));
+        session_guard.started_ok = true;
+        session_guard.state.streaming.store(true, Ordering::Release);
         crate::diagnostics::log_memory_snapshot("stream_start");
 
         let mut staging: Option<(ID3D11Texture2D, u32, u32)> = None;
@@ -2503,10 +2584,24 @@ mod win_stream {
         let mut wgc_low_fps_since: Option<Instant> = None;
         let mut dxgi_fallback_attempted = method != CaptureMethod::WgcMonitor;
         let mut dxgi_reinit_failures = 0u32;
+        let mut was_system_paused = false;
 
         while !control.stop_flag.load(Ordering::Acquire) {
             let active_fps = control.target_fps.load(Ordering::Acquire).clamp(15, 60);
             let frame_interval = Duration::from_nanos(1_000_000_000 / (active_fps as u64));
+
+            // При блокировке экрана (Win+L) или сне ПК ставим захват/кодирование на паузу без спина DXGI_ACCESS_LOST (Audit 1.5)
+            if SYSTEM_PAUSED.load(Ordering::Acquire) {
+                was_system_paused = true;
+                std::thread::sleep(Duration::from_millis(100));
+                next_deadline = Instant::now() + frame_interval;
+                continue;
+            }
+            if was_system_paused {
+                was_system_paused = false;
+                control.force_keyframe.store(true, Ordering::Release);
+                next_deadline = Instant::now() + frame_interval;
+            }
 
             let target_br = control.target_bitrate_kbps.load(Ordering::Acquire);
             encoder.set_bitrate_kbps(target_br);
@@ -2562,7 +2657,10 @@ mod win_stream {
             } else {
                 let outcome = match capture.as_mut() {
                     Some(src) => src.acquire_texture(),
-                    None => break,
+                    None => {
+                        session_guard.end_reason = "capture_lost";
+                        break;
+                    }
                 };
 
                 match outcome {
@@ -2836,6 +2934,7 @@ mod win_stream {
                                 dropped_frames,
                             );
                             if on_frame.send(InvokeResponseBody::Raw(raw_pkt)).is_err() {
+                                session_guard.end_reason = "channel_closed";
                                 control.stop_flag.store(true, Ordering::Release);
                                 break;
                             }
@@ -2968,6 +3067,7 @@ mod win_stream {
                                             "Failed to restore WGC_MONITOR after DXGI_DD fallback error: {re_err}"
                                         ),
                                     );
+                                    session_guard.end_reason = "capture_lost";
                                     break;
                                 }
                             }
@@ -3097,23 +3197,31 @@ mod win_stream {
             "RUST-CAPTURE",
             "INFO",
             &format!(
-                "Native Rust stream stopped: method={} encoder={} total_frames={} dropped_frames={}",
+                "Native Rust stream stopped: method={} encoder={} total_frames={} dropped_frames={} reason={}",
                 method.as_str(),
                 encoder.kind.as_str(),
                 frame_id,
-                dropped_frames
+                dropped_frames,
+                session_guard.end_reason
             ),
         );
-        crate::diagnostics::log_memory_snapshot("stream_stop");
+        // Снимок памяти stream_stop выполняется в StreamSessionGuard::drop СТРОГО после освобождения D3D11/WGC/MFT (Audit 6.1)
     }
 }
 
 #[cfg(windows)]
 pub fn start_native_screen_stream(
+    app: AppHandle,
+    state: Arc<crate::state::AppRuntimeState>,
     config: NativeStreamConfig,
     on_frame: Channel<InvokeResponseBody>,
 ) -> Result<NativeStreamStartInfo, String> {
-    win_stream::start(config, on_frame)
+    win_stream::start(app, state, config, on_frame)
+}
+
+#[cfg(windows)]
+pub fn set_system_paused(paused: bool) {
+    win_stream::set_system_paused(paused);
 }
 
 #[cfg(windows)]
@@ -3143,11 +3251,16 @@ pub fn list_available_video_encoders() -> Vec<VideoEncoderInfo> {
 
 #[cfg(not(windows))]
 pub fn start_native_screen_stream(
+    _app: AppHandle,
+    _state: Arc<crate::state::AppRuntimeState>,
     _config: NativeStreamConfig,
     _on_frame: Channel<InvokeResponseBody>,
 ) -> Result<NativeStreamStartInfo, String> {
     Err("Нативный Rust-стриминг доступен только на Windows Desktop".to_string())
 }
+
+#[cfg(not(windows))]
+pub fn set_system_paused(_paused: bool) {}
 
 #[cfg(not(windows))]
 pub fn stop_native_screen_stream() -> bool {

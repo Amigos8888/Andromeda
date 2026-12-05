@@ -185,11 +185,13 @@ function migrateLegacyV1StorageOnce(): void {
       const migratedProfile = isPlainObject(rawV1Profile)
         ? ensureProfileKeys(rawV1Profile as Partial<UserProfile>)
         : null;
-      if (migratedProfile) {
+      if (migratedProfile && !isTauriRuntime()) {
         localStorage.setItem(STORAGE_KEYS.profile, JSON.stringify(migratedProfile));
         actions.push("migrated:profile:v1->v2");
       }
-      safeRemove(STORAGE_KEYS.legacyProfile);
+      if (!isTauriRuntime()) {
+        safeRemove(STORAGE_KEYS.legacyProfile);
+      }
     }
 
     // 3. Друзья: перенос sparta:friends:v1 -> sparta:friends:v2 и фильтрация битых записей
@@ -323,6 +325,78 @@ export function writeStorage(key: string, value: unknown): void {
   }
 }
 
+// INVARIANT: Never persist nostrSecretKeyHex or nsec in localStorage in Tauri runtime — secrets live exclusively in Windows DPAPI (Audit 10.2).
+export function writeProfileStorage(profile: UserProfile | null): void {
+  if (isTauriRuntime()) {
+    try {
+      localStorage.removeItem(STORAGE_KEYS.profile);
+      localStorage.removeItem(STORAGE_KEYS.legacyProfile);
+    } catch {
+      // Игнорируем сбой доступа к localStorage
+    }
+    return;
+  }
+  if (!profile) {
+    try {
+      localStorage.removeItem(STORAGE_KEYS.profile);
+      localStorage.removeItem(STORAGE_KEYS.legacyProfile);
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  writeStorage(STORAGE_KEYS.profile, profile);
+}
+
+// INVARIANT: Never persist turnCredential in plaintext localStorage in Tauri runtime — stored exclusively in Windows DPAPI (Audit 10.2).
+export function writeNetworkStorage(network: NetworkSettings): void {
+  if (isTauriRuntime()) {
+    writeStorage(STORAGE_KEYS.network, {
+      ...network,
+      turnCredential: "",
+    });
+    return;
+  }
+  writeStorage(STORAGE_KEYS.network, network);
+}
+
+/**
+ * Вызывается СТРОГО ПОСЛЕ успешного сохранения/шифрования секретов через Rust DPAPI:
+ * безвозвратно удаляет старые открытые ключи (`nostrSecretKeyHex`, `turnCredential`) из localStorage.
+ */
+export function purgeLegacyPlaintextSecretsFromLocalStorage(
+  currentNetwork: NetworkSettings
+): boolean {
+  if (!isTauriRuntime() || typeof window === "undefined" || !window.localStorage) {
+    return false;
+  }
+  let purged = false;
+  try {
+    if (localStorage.getItem(STORAGE_KEYS.profile) !== null) {
+      localStorage.removeItem(STORAGE_KEYS.profile);
+      purged = true;
+    }
+    if (localStorage.getItem(STORAGE_KEYS.legacyProfile) !== null) {
+      localStorage.removeItem(STORAGE_KEYS.legacyProfile);
+      purged = true;
+    }
+    const rawNet = readStorageObject<Partial<NetworkSettings>>(
+      STORAGE_KEYS.network,
+      {}
+    );
+    if (
+      typeof rawNet.turnCredential === "string" &&
+      rawNet.turnCredential.trim().length > 0
+    ) {
+      writeNetworkStorage(currentNetwork);
+      purged = true;
+    }
+  } catch {
+    // Игнорируем ошибку localStorage
+  }
+  return purged;
+}
+
 export function normKey(id: string): string {
   return id.trim().toLowerCase();
 }
@@ -443,6 +517,8 @@ export function sanitizeOverlaySettings(
 
 // ---------------------------------------------------------------------------
 // Начальные значения, восстанавливаемые из localStorage при холодном старте
+// (в Tauri секреты читаются из localStorage ТОЛЬКО одноразово для бесшовной
+// автомиграции со старой v4.1.0 в Windows DPAPI и никогда не пишутся обратно).
 // ---------------------------------------------------------------------------
 
 const rawInitialProfileCandidate =
@@ -452,10 +528,17 @@ const rawInitialProfile = isPlainObject(rawInitialProfileCandidate)
   ? (rawInitialProfileCandidate as Partial<UserProfile>)
   : null;
 
+export const hasLegacyLocalProfileSecret: boolean = Boolean(
+  isTauriRuntime() &&
+    rawInitialProfile &&
+    typeof rawInitialProfile.nostrSecretKeyHex === "string" &&
+    rawInitialProfile.nostrSecretKeyHex.trim().length === 64
+);
+
 export const initialProfile: UserProfile | null = rawInitialProfile
   ? ensureProfileKeys(rawInitialProfile)
   : null;
-if (initialProfile) {
+if (initialProfile && !isTauriRuntime()) {
   writeStorage(STORAGE_KEYS.profile, initialProfile);
 }
 
@@ -467,6 +550,11 @@ export const initialAudio: AudioSettings = {
 const storedNetwork = readStorageObject<
   Partial<NetworkSettings> & { forceTurnRelay?: boolean }
 >(STORAGE_KEYS.network, {});
+export const hasLegacyLocalTurnCredential: boolean = Boolean(
+  isTauriRuntime() &&
+    typeof storedNetwork.turnCredential === "string" &&
+    storedNetwork.turnCredential.trim().length > 0
+);
 const storedTurnUrls =
   typeof storedNetwork.turnUrls === "string"
     ? storedNetwork.turnUrls.trim()
@@ -488,8 +576,14 @@ export const initialNetwork: NetworkSettings = {
     ? {
         turnEnabled: true,
         turnUrls: DEFAULT_NETWORK_SETTINGS.turnUrls,
-        turnUsername: DEFAULT_NETWORK_SETTINGS.turnUsername,
-        turnCredential: DEFAULT_NETWORK_SETTINGS.turnCredential,
+        turnUsername:
+          typeof storedNetwork.turnUsername === "string"
+            ? storedNetwork.turnUsername
+            : DEFAULT_NETWORK_SETTINGS.turnUsername,
+        turnCredential:
+          typeof storedNetwork.turnCredential === "string"
+            ? storedNetwork.turnCredential
+            : DEFAULT_NETWORK_SETTINGS.turnCredential,
       }
     : {}),
   // Принудительно сбрасываем устаревший ручной Force TURN Relay: переключение на TURN теперь 100% автоматическое
@@ -501,7 +595,7 @@ if ("forceTurnRelay" in initialNetwork) {
 if (initialNetwork.relays.length === 0) {
   initialNetwork.relays = [...DEFAULT_NOSTR_RELAYS];
 }
-if (needsDefaultTurnMigration || hadLegacyForceRelay) {
+if ((needsDefaultTurnMigration || hadLegacyForceRelay) && !isTauriRuntime()) {
   writeStorage(STORAGE_KEYS.network, initialNetwork);
 }
 
@@ -693,9 +787,9 @@ export function buildPersistedConfigSnapshot(
 export function flushPersistentAppConfigNow(
   state: AppStoreState,
   explicitLogout = false
-): Promise<void> {
+): Promise<boolean> {
   if (!diskConfigHydrated && !explicitLogout) {
-    return Promise.resolve();
+    return Promise.resolve(false);
   }
   if (configPersistTimer !== null) {
     window.clearTimeout(configPersistTimer);

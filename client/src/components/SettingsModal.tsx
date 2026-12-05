@@ -764,14 +764,19 @@ export function SettingsModal() {
                   </div>
 
                   {(() => {
-                    const nsec = encodeNsec(profile.nostrSecretKeyHex);
+                    // INVARIANT: Never render real nsec into DOM <input value> while hidden (Audit 10.5).
+                    const displayedKeyValue = showRecoveryKey
+                      ? encodeNsec(profile.nostrSecretKeyHex)
+                      : "nsec1••••••••••••••••••••••••••••••••••••••••••••••••••••••";
                     return (
                       <div className="space-y-2.5">
                         <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                           <input
                             type={showRecoveryKey ? "text" : "password"}
                             readOnly
-                            value={nsec}
+                            autoComplete="off"
+                            spellCheck={false}
+                            value={displayedKeyValue}
                             className="min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-[#14171c] px-3 py-2 font-mono text-[11px] text-zinc-200 outline-none"
                           />
                           <div className="flex shrink-0 items-center gap-2">
@@ -795,14 +800,18 @@ export function SettingsModal() {
                             <button
                               type="button"
                               onClick={() => {
+                                const nsecToCopy = encodeNsec(
+                                  profile.nostrSecretKeyHex
+                                );
                                 void writeClipboardText(
-                                  nsec,
-                                  "settings_copy_nsec"
+                                  nsecToCopy,
+                                  "settings_copy_nsec",
+                                  { sensitive: true }
                                 ).then((res) => {
                                   if (res.ok) {
                                     setCopiedRecoveryKey(true);
                                     pushToast(
-                                      "Секретный ключ nsec скопирован",
+                                      "Секретный ключ nsec скопирован (буфер очистится через 45 с)",
                                       "success"
                                     );
                                     window.setTimeout(

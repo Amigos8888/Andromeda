@@ -238,6 +238,7 @@ jobs:
         env:
           VERSION: ${{ steps.prep.outputs.version }}
           TAG: ${{ steps.prep.outputs.tag }}
+          NOSTR_RELEASE_BOT_NSEC: ${{ secrets.NOSTR_RELEASE_BOT_NSEC }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/andromeda-push
@@ -245,7 +246,9 @@ jobs:
           npm init -y > /dev/null 2>&1
           npm install --no-save --no-audit --no-fund nostr-tools@2.26.1 > /dev/null 2>&1
           node <<'NODE'
-          const { generateSecretKey, finalizeEvent } = require("nostr-tools/pure");
+          const { generateSecretKey, getPublicKey, finalizeEvent } = require("nostr-tools/pure");
+          const nip19 = require("nostr-tools/nip19");
+          const { hexToBytes } = require("nostr-tools/utils");
           const relays = [
             "wss://nostr.mom",
             "wss://nos.lol",
@@ -262,7 +265,26 @@ jobs:
             tag,
             pubDate: new Date().toISOString(),
           };
-          const sk = generateSecretKey();
+          // INVARIANT: Sign app:update_available with persistent NOSTR_RELEASE_BOT_NSEC when configured (Audit 10.3).
+          function resolveBotSecretKey() {
+            const raw = String(process.env.NOSTR_RELEASE_BOT_NSEC || "").trim();
+            if (raw) {
+              if (/^nsec1[0-9a-z]+$/i.test(raw)) {
+                const decoded = nip19.decode(raw.toLowerCase());
+                if (decoded.type === "nsec" && decoded.data instanceof Uint8Array) {
+                  return decoded.data;
+                }
+              } else if (/^[0-9a-f]{64}$/i.test(raw)) {
+                return hexToBytes(raw.toLowerCase());
+              }
+              throw new Error("NOSTR_RELEASE_BOT_NSEC secret has invalid format");
+            }
+            console.warn("NOSTR_RELEASE_BOT_NSEC is not configured — falling back to ephemeral key");
+            return generateSecretKey();
+          }
+          const sk = resolveBotSecretKey();
+          const pubkey = getPublicKey(sk);
+          console.log(`Signing app:update_available with release announcer pubkey=${pubkey}`);
           const ev = finalizeEvent(
             {
               kind: 24242,

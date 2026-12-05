@@ -8,6 +8,7 @@ import {
   getRoomRuntimeTimings,
   logRoomDiagnostic,
   ROOM_CLOSED_SOLO_TIMEOUT_MESSAGE,
+  ROOM_PEER_ICE_FAILED_EVICT_MS,
   type RoomClosedReason,
 } from "../../features/rooms/persistentRooms";
 import { nostrSignaling } from "../../services/nostrSignaling";
@@ -132,17 +133,134 @@ const ringTimeouts = new Map<string, number>();
 const ringRepeatTimers = new Map<string, number>();
 let incomingExpireTimer: number | null = null;
 
-// Состояние постоянной комнаты: 3-минутный таймер одиночества, 20с ping/pong и защита от ghost-сессий
+// Состояние постоянной комнаты: 3-минутный таймер одиночества, 10с ping/pong и защита от ghost-сессий
 let soloTimerTimeout: number | null = null;
 let soloTimerWatcher: BackgroundTicker | null = null;
 let soloTimerActiveRoomId: string | null = null;
 let soloTimerEndsAtLocal: number | null = null;
 let roomHeartbeatTicker: BackgroundTicker | null = null;
 let joinHandshakeConfirmed = false;
+// INVARIANT: Use monotonic performance.now() for peer heartbeat timeouts + recovery grace window (Audit 1.5, 1.11).
 const peerLastHeartbeatAt = new Map<string, number>();
 const peerSessionIds = new Map<string, string>();
 const visitedRoomIds = new Set<string>();
 const roomFormerPeers = new Set<string>();
+const recentRoomJoinTargets = new Map<string, number>(); // `${roomId}:${normPeerId}` -> performance.now()
+let callPeerRecoveryGraceUntilMono = 0;
+let wasHeartbeatNetworkOnline = true;
+
+function monoNow(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
+function markRecentRoomJoinTarget(roomId: string, peerId: string): void {
+  const nowMono = monoNow();
+  recentRoomJoinTargets.set(`${roomId}:${normKey(peerId)}`, nowMono);
+  for (const [k, ts] of recentRoomJoinTargets.entries()) {
+    if (nowMono - ts > 15_000) {
+      recentRoomJoinTargets.delete(k);
+    }
+  }
+}
+
+function wasRecentRoomJoinTarget(roomId: string, peerId: string): boolean {
+  const key = `${roomId}:${normKey(peerId)}`;
+  const ts = recentRoomJoinTargets.get(key);
+  if (ts === undefined) return false;
+  if (monoNow() - ts > 15_000) {
+    recentRoomJoinTargets.delete(key);
+    return false;
+  }
+  return true;
+}
+
+// INVARIANT: Verify signal sender authorization for call_invite, chat_notify, room_closed, room_full, room_sync (Audit 10.4).
+function isConfirmedFriendSender(
+  state: AppStoreState,
+  fromId: string,
+  fromPubkey: string
+): boolean {
+  const pk = fromPubkey.trim().toLowerCase();
+  const matched = state.friends.find(
+    (f) =>
+      sameId(f.userId, fromId) ||
+      (Boolean(f.nostrPubkey) && f.nostrPubkey?.trim().toLowerCase() === pk)
+  );
+  if (!matched) return false;
+  if (
+    matched.nostrPubkey &&
+    matched.nostrPubkey.trim().length === 64 &&
+    matched.nostrPubkey.trim().toLowerCase() !== pk
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isAuthorizedRoomControlSender(
+  state: AppStoreState,
+  roomId: string,
+  fromId: string,
+  fromPubkey: string
+): boolean {
+  if (!roomId || state.activeRoomId !== roomId) return false;
+  const pk = fromPubkey.trim().toLowerCase();
+  const matchedParticipant = state.participants.find((p) =>
+    sameId(p.userId, fromId)
+  );
+  if (matchedParticipant) {
+    if (
+      matchedParticipant.nostrPubkey &&
+      matchedParticipant.nostrPubkey.trim().length === 64 &&
+      matchedParticipant.nostrPubkey.trim().toLowerCase() !== pk
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (
+    state.pendingCallTargets.some((id) => sameId(id, fromId)) &&
+    isConfirmedFriendSender(state, fromId, fromPubkey)
+  ) {
+    return true;
+  }
+  if (wasRecentRoomJoinTarget(roomId, fromId)) {
+    return true;
+  }
+  return false;
+}
+
+export function grantCallPeerRecoveryGrace(durationMs = 25_000): void {
+  const nowMono = monoNow();
+  callPeerRecoveryGraceUntilMono = Math.max(
+    callPeerRecoveryGraceUntilMono,
+    nowMono + Math.max(5_000, durationMs)
+  );
+  for (const key of peerLastHeartbeatAt.keys()) {
+    peerLastHeartbeatAt.set(key, nowMono);
+  }
+}
+
+export function sendImmediateRoomPingToAllPeers(get: StoreGet): void {
+  const st = get();
+  const profile = st.profile;
+  const roomId = st.activeRoomId;
+  if (!profile || !roomId || !activeSessionId) return;
+  const now = Date.now();
+  for (const peer of st.participants) {
+    if (sameId(peer.userId, profile.userId)) continue;
+    nostrSignaling.sendDirect(
+      peer.userId,
+      {
+        type: "room_ping",
+        roomId,
+        sessionId: activeSessionId,
+        ts: now,
+      },
+      peer.nostrPubkey
+    );
+  }
+}
 
 export function getActiveCallSessionId(): string | null {
   return activeSessionId;
@@ -216,6 +334,9 @@ function clearRoomTrackingMaps(): void {
   peerLastHeartbeatAt.clear();
   peerSessionIds.clear();
   roomFormerPeers.clear();
+  recentRoomJoinTargets.clear();
+  callPeerRecoveryGraceUntilMono = 0;
+  wasHeartbeatNetworkOnline = true;
   joinHandshakeConfirmed = false;
   activeSessionId = null;
 }
@@ -456,6 +577,9 @@ function startRoomHeartbeatLoop(
   stopRoomHeartbeatLoop();
   const { heartbeatIntervalMs, peerHeartbeatTimeoutMs, peerHardTimeoutMs } =
     getRoomRuntimeTimings();
+  wasHeartbeatNetworkOnline =
+    (typeof navigator === "undefined" || navigator.onLine !== false) &&
+    nostrSignaling.getConnectedCount() > 0;
 
   roomHeartbeatTicker = startBackgroundInterval(() => {
     const st = get();
@@ -465,10 +589,17 @@ function startRoomHeartbeatLoop(
       return;
     }
 
-    const now = Date.now();
+    const nowWall = Date.now();
+    const nowMono = monoNow();
     const networkOnline =
       (typeof navigator === "undefined" || navigator.onLine !== false) &&
       nostrSignaling.getConnectedCount() > 0;
+
+    // При переходе сети offline -> online выдаём 25с grace-окно без эвикции пиров (Audit 1.11)
+    if (networkOnline && !wasHeartbeatNetworkOnline) {
+      grantCallPeerRecoveryGrace(25_000);
+    }
+    wasHeartbeatNetworkOnline = networkOnline;
 
     const remotePeers = st.participants.filter(
       (p) => !sameId(p.userId, profile.userId)
@@ -482,18 +613,29 @@ function startRoomHeartbeatLoop(
             type: "room_ping",
             roomId,
             sessionId: activeSessionId,
-            ts: now,
+            ts: nowWall,
           },
           peer.nostrPubkey
         );
       }
 
+      const inRecoveryGrace = nowMono < callPeerRecoveryGraceUntilMono;
+      if (inRecoveryGrace) {
+        return;
+      }
+
       for (const peer of remotePeers) {
         const key = normKey(peer.userId);
-        const lastSeen = peerLastHeartbeatAt.get(key) ?? peer.joinedAt ?? now;
-        const silentMs = now - lastSeen;
+        let lastSeenMono = peerLastHeartbeatAt.get(key);
+        if (lastSeenMono === undefined) {
+          lastSeenMono = nowMono;
+          peerLastHeartbeatAt.set(key, nowMono);
+        }
+        const silentMs = nowMono - lastSeenMono;
         const iceAlive = meshManager.isCallPeerConnected(peer.userId);
+        const iceFailed = meshManager.isCallPeerFailed(peer.userId);
         if (
+          (iceFailed && silentMs >= ROOM_PEER_ICE_FAILED_EVICT_MS) ||
           (!iceAlive && silentMs >= peerHeartbeatTimeoutMs) ||
           silentMs >= peerHardTimeoutMs
         ) {
@@ -807,6 +949,14 @@ export function handleIncomingSignal(
 
     case "call_invite":
     case "call_incoming": {
+      // INVARIANT: Only accept call invites from confirmed friends matching pinned pubkey (Audit 10.4).
+      if (!isConfirmedFriendSender(st, fromId, fromPubkey)) {
+        blackBox.logEvent("UNAUTHORIZED_SIGNAL_DROPPED", {
+          signalType: body.type,
+          fromId,
+        });
+        return;
+      }
       touchFriendHeartbeat(fromId, get, set, {
         promoteIfOffline: true,
         roomId: body.roomId,
@@ -845,10 +995,14 @@ export function handleIncomingSignal(
         soundFX.startRingtone();
       }
       // Если главное окно свёрнуто, в трее или не в фокусе — лениво открываем плавающее окно входящего вызова
-      void isMainWindowForeground().then((isFg) => {
-        set({ mainWindowObscured: !isFg });
-        syncIncomingCallWindowNow(get(), true);
-      });
+      void isMainWindowForeground()
+        .then((isFg) => {
+          set({ mainWindowObscured: !isFg });
+          syncIncomingCallWindowNow(get(), true);
+        })
+        .catch(() => {
+          // Игнорируем сбой IPC при закрытии окна
+        });
 
       incomingExpireTimer = window.setTimeout(() => {
         incomingExpireTimer = null;
@@ -934,7 +1088,7 @@ export function handleIncomingSignal(
       soundFX.playPeerJoined();
       joinHandshakeConfirmed = true;
       const peerNorm = normKey(peerWithKey.userId);
-      peerLastHeartbeatAt.set(peerNorm, Date.now());
+      peerLastHeartbeatAt.set(peerNorm, monoNow());
       if (peerWithKey.sessionId) {
         peerSessionIds.set(peerNorm, peerWithKey.sessionId);
       }
@@ -1050,13 +1204,29 @@ export function handleIncomingSignal(
       }
 
       const ghostCleaned = existingIdx !== -1;
+      const prevParticipant = ghostCleaned ? st.participants[existingIdx] : null;
+      const prevSessionId = peerSessionIds.get(peerNorm);
+      const existingIceState = meshManager.getCallPeerState(peerWithKey.userId);
+      const isSameSession =
+        ghostCleaned &&
+        ((Boolean(body.sessionId) && prevSessionId === body.sessionId) ||
+          (!body.sessionId &&
+            (existingIceState === "connected" ||
+              existingIceState === "completed")));
+      const isHealthyExistingPc =
+        existingIceState !== null &&
+        existingIceState !== "failed" &&
+        existingIceState !== "closed";
+      const reuseHealthyPeer = isSameSession && isHealthyExistingPc;
       const wasFormer = roomFormerPeers.delete(peerNorm);
 
       clearRingTimeout(fromId);
       soundFX.stopDialtone();
-      soundFX.playPeerJoined();
+      if (!reuseHealthyPeer) {
+        soundFX.playPeerJoined();
+      }
       joinHandshakeConfirmed = true;
-      peerLastHeartbeatAt.set(peerNorm, Date.now());
+      peerLastHeartbeatAt.set(peerNorm, monoNow());
       if (body.sessionId) {
         peerSessionIds.set(peerNorm, body.sessionId);
       }
@@ -1084,16 +1254,21 @@ export function handleIncomingSignal(
         ),
       }));
 
-      // Защита от ghost-сессий и чистое переподключение: всегда сбрасываем старый пир и создаём новый RTCPeerConnection
-      meshManager.replaceCallPeerFresh(
-        peerWithKey.userId,
-        peerWithKey.nickname
-      );
+      // Устранение шторма room_join: пересоздаём RTCPeerConnection только при смене sessionId или упавшем PC (Audit 5.2)
+      if (reuseHealthyPeer) {
+        meshManager.addCallPeer(peerWithKey.userId, peerWithKey.nickname);
+      } else {
+        meshManager.replaceCallPeerFresh(
+          peerWithKey.userId,
+          peerWithKey.nickname
+        );
+      }
 
       logRoomDiagnostic("user_rejoined", {
         roomId: body.roomId,
         userId: peerWithKey.userId,
         ghostCleaned,
+        reused: reuseHealthyPeer,
         returning: wasFormer,
         peers: nextParticipants.length,
       });
@@ -1112,36 +1287,54 @@ export function handleIncomingSignal(
         },
         fromPubkey
       );
-      for (const other of nextParticipants) {
-        if (
-          sameId(other.userId, profile.userId) ||
-          sameId(other.userId, peerWithKey.userId)
-        ) {
-          continue;
+      const participantsChanged =
+        !ghostCleaned ||
+        (Boolean(body.sessionId) && body.sessionId !== prevSessionId) ||
+        prevParticipant?.nickname !== peerWithKey.nickname;
+      if (participantsChanged) {
+        for (const other of nextParticipants) {
+          if (
+            sameId(other.userId, profile.userId) ||
+            sameId(other.userId, peerWithKey.userId)
+          ) {
+            continue;
+          }
+          nostrSignaling.sendDirect(
+            other.userId,
+            {
+              type: "room_sync",
+              roomId: body.roomId,
+              participants: nextParticipants,
+              roomCreatedAt,
+            },
+            other.nostrPubkey
+          );
         }
-        nostrSignaling.sendDirect(
-          other.userId,
-          {
-            type: "room_sync",
-            roomId: body.roomId,
-            participants: nextParticipants,
-            roomCreatedAt,
-          },
-          other.nostrPubkey
-        );
       }
       return;
     }
 
     case "room_sync": {
+      if (st.activeRoomId !== body.roomId) return;
+      // INVARIANT: Only accept room_sync from current room participants, pending targets, recent room_join targets, or confirmed friends (Audit 10.4).
+      if (
+        !isAuthorizedRoomControlSender(st, body.roomId, fromId, fromPubkey) &&
+        !isConfirmedFriendSender(st, fromId, fromPubkey)
+      ) {
+        blackBox.logEvent("UNAUTHORIZED_SIGNAL_DROPPED", {
+          signalType: "room_sync",
+          fromId,
+          roomId: body.roomId,
+        });
+        return;
+      }
       touchFriendHeartbeat(fromId, get, set, {
         promoteIfOffline: true,
         roomId: body.roomId,
       });
-      if (st.activeRoomId !== body.roomId) return;
-      const now = Date.now();
+      const nowMono = monoNow();
       joinHandshakeConfirmed = true;
-      peerLastHeartbeatAt.set(normKey(fromId), now);
+      peerLastHeartbeatAt.set(normKey(fromId), nowMono);
 
       const merged = [...st.participants];
       const newlyDiscovered: RoomParticipant[] = [];
@@ -1163,9 +1356,9 @@ export function handleIncomingSignal(
             merged[idx] = {
               ...merged[idx],
               ...peer,
-              nostrPubkey: peer.nostrPubkey ?? merged[idx].nostrPubkey,
+              nostrPubkey: merged[idx].nostrPubkey ?? peer.nostrPubkey,
             };
-            peerLastHeartbeatAt.set(pNorm, now);
+            peerLastHeartbeatAt.set(pNorm, nowMono);
             if (peer.sessionId) {
               peerSessionIds.set(pNorm, peer.sessionId);
             }
@@ -1175,7 +1368,7 @@ export function handleIncomingSignal(
         if (merged.length >= MAX_ROOM_PARTICIPANTS) continue;
         merged.push(peer);
         if (!sameId(peer.userId, profile.userId)) {
-          peerLastHeartbeatAt.set(pNorm, now);
+          peerLastHeartbeatAt.set(pNorm, nowMono);
           if (peer.sessionId) {
             peerSessionIds.set(pNorm, peer.sessionId);
           }
@@ -1202,6 +1395,7 @@ export function handleIncomingSignal(
         if (selfParticipant) {
           for (const discovered of newlyDiscovered) {
             if (sameId(discovered.userId, fromId)) continue;
+            markRecentRoomJoinTarget(body.roomId, discovered.userId);
             nostrSignaling.sendDirect(
               discovered.userId,
               {
@@ -1236,7 +1430,7 @@ export function handleIncomingSignal(
         return;
       }
       const key = normKey(fromId);
-      peerLastHeartbeatAt.set(key, Date.now());
+      peerLastHeartbeatAt.set(key, monoNow());
       joinHandshakeConfirmed = true;
       if (body.sessionId) {
         peerSessionIds.set(key, body.sessionId);
@@ -1262,7 +1456,7 @@ export function handleIncomingSignal(
       if (st.activeRoomId !== body.roomId) return;
       if (Math.abs(Date.now() - body.ts) > 30_000) return;
       const key = normKey(fromId);
-      peerLastHeartbeatAt.set(key, Date.now());
+      peerLastHeartbeatAt.set(key, monoNow());
       joinHandshakeConfirmed = true;
       if (body.sessionId) {
         peerSessionIds.set(key, body.sessionId);
@@ -1271,11 +1465,29 @@ export function handleIncomingSignal(
     }
 
     case "room_closed": {
+      // INVARIANT: Only accept room_closed from authorized room participants or recent room_join targets (Audit 10.4).
+      if (!isAuthorizedRoomControlSender(st, body.roomId, fromId, fromPubkey)) {
+        blackBox.logEvent("UNAUTHORIZED_SIGNAL_DROPPED", {
+          signalType: "room_closed",
+          fromId,
+          roomId: body.roomId,
+        });
+        return;
+      }
       handleRoomClosed(body.roomId, body.reason, get, set, fromId);
       return;
     }
 
     case "room_full": {
+      // INVARIANT: Only accept room_full from authorized room participants or recent room_join targets (Audit 10.4).
+      if (!isAuthorizedRoomControlSender(st, body.roomId, fromId, fromPubkey)) {
+        blackBox.logEvent("UNAUTHORIZED_SIGNAL_DROPPED", {
+          signalType: "room_full",
+          fromId,
+          roomId: body.roomId,
+        });
+        return;
+      }
       handleRoomClosed(body.roomId, "room_full", get, set, fromId);
       return;
     }
@@ -1360,7 +1572,7 @@ export function handleIncomingSignal(
         roomId: body.roomId,
       });
       if (st.activeRoomId !== body.roomId) return;
-      peerLastHeartbeatAt.set(normKey(fromId), Date.now());
+      peerLastHeartbeatAt.set(normKey(fromId), monoNow());
       set((prev) => ({
         participants: prev.participants.map((p) =>
           sameId(p.userId, fromId)
@@ -1379,7 +1591,7 @@ export function handleIncomingSignal(
     case "rtc_offer": {
       touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
       if (body.scope === "call" && body.roomId && body.roomId === st.activeRoomId) {
-        peerLastHeartbeatAt.set(normKey(fromId), Date.now());
+        peerLastHeartbeatAt.set(normKey(fromId), monoNow());
         joinHandshakeConfirmed = true;
       }
       void meshManager.handleRemoteOffer(
@@ -1394,7 +1606,7 @@ export function handleIncomingSignal(
     case "rtc_answer": {
       touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
       if (body.scope === "call" && body.roomId && body.roomId === st.activeRoomId) {
-        peerLastHeartbeatAt.set(normKey(fromId), Date.now());
+        peerLastHeartbeatAt.set(normKey(fromId), monoNow());
         joinHandshakeConfirmed = true;
       }
       void meshManager.handleRemoteAnswer(
@@ -1409,7 +1621,7 @@ export function handleIncomingSignal(
     case "rtc_ice_batch": {
       touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
       if (body.scope === "call" && body.roomId && body.roomId === st.activeRoomId) {
-        peerLastHeartbeatAt.set(normKey(fromId), Date.now());
+        peerLastHeartbeatAt.set(normKey(fromId), monoNow());
       }
       void meshManager.handleRemoteIceBatch(
         body.scope,
@@ -1443,6 +1655,17 @@ export function handleIncomingSignal(
     }
 
     case "chat_notify": {
+      // INVARIANT: Only accept chat_notify from confirmed friends or active room participants (Audit 10.4).
+      const inCurrentRoom = st.participants.some((p) =>
+        sameId(p.userId, fromId)
+      );
+      if (!isConfirmedFriendSender(st, fromId, fromPubkey) && !inCurrentRoom) {
+        blackBox.logEvent("UNAUTHORIZED_SIGNAL_DROPPED", {
+          signalType: "chat_notify",
+          fromId,
+        });
+        return;
+      }
       touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
       const canonicalChannel = resolveCanonicalChannelKey(fromId, st.friends);
       const matchedFriend = st.friends.find((f) => sameId(f.userId, fromId));
@@ -1510,6 +1733,20 @@ export function handleIncomingSignal(
     }
 
     case "profile_update": {
+      const senderPk = fromPubkey.trim().toLowerCase();
+      const existingFriend = st.friends.find((f) => sameId(f.userId, fromId));
+      // INVARIANT: Key Pinning (TOFU) — never apply profile_update or overwrite nostrPubkey on key mismatch (Audit 10.4).
+      if (
+        existingFriend?.nostrPubkey &&
+        existingFriend.nostrPubkey.trim().length === 64 &&
+        existingFriend.nostrPubkey.trim().toLowerCase() !== senderPk
+      ) {
+        blackBox.logEvent("KEY_PIN_MISMATCH", {
+          scope: "profile_update",
+          fromId,
+        });
+        return;
+      }
       touchFriendHeartbeat(fromId, get, set, { promoteIfOffline: true });
       const nextAvatarUrl = body.avatarUrl ?? undefined;
       let changedFriend = false;
@@ -1522,7 +1759,7 @@ export function handleIncomingSignal(
           avatarColor: body.avatarColor || f.avatarColor,
           avatarUrl: nextAvatarUrl,
           about: body.about !== undefined ? body.about : f.about,
-          nostrPubkey: fromPubkey || f.nostrPubkey,
+          nostrPubkey: f.nostrPubkey || fromPubkey,
         };
       });
       if (changedFriend) {
@@ -1565,6 +1802,28 @@ export function configureMeshForProfile(
         set((prev) => ({
           peerMeta: { ...prev.peerMeta, [key]: meta },
         }));
+      },
+      onPeerIceStateChange: (peerId, iceState) => {
+        const st = get();
+        const roomId = st.activeRoomId;
+        if (!roomId || !activeSessionId) return;
+        if (iceState === "disconnected" || iceState === "failed") {
+          const matchedPeer = st.participants.find((p) =>
+            sameId(p.userId, peerId)
+          );
+          if (matchedPeer) {
+            nostrSignaling.sendDirect(
+              matchedPeer.userId,
+              {
+                type: "room_ping",
+                roomId,
+                sessionId: activeSessionId,
+                ts: Date.now(),
+              },
+              matchedPeer.nostrPubkey
+            );
+          }
+        }
       },
       onRemoteScreenAdded: (screen) => {
         const key = normKey(screen.peerId);
@@ -1772,7 +2031,10 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
 
     void audioEngine
       .ensureContext(st.audioSettings.outputDeviceId)
-      .then(() => audioEngine.resumeContextIfNeeded());
+      .then(() => audioEngine.resumeContextIfNeeded())
+      .catch((err) => {
+        blackBox.logUiActionError("start_call_audio_ctx", err);
+      });
 
     if (st.connectionState !== "connected") {
       st.pushToast(
@@ -1931,6 +2193,16 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
             get
           );
         }
+      })
+      .catch((err) => {
+        blackBox.logUiActionError("start_call_enter_room", err, { roomId });
+        if (get().activeRoomId === roomId) {
+          teardownLocalRoomSession(get, set);
+          get().pushToast(
+            "Не удалось инициализировать звонок — проверьте аудиоустройства",
+            "error"
+          );
+        }
       });
   },
 
@@ -1943,7 +2215,10 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
 
     void audioEngine
       .ensureContext(st.audioSettings.outputDeviceId)
-      .then(() => audioEngine.resumeContextIfNeeded());
+      .then(() => audioEngine.resumeContextIfNeeded())
+      .catch((err) => {
+        blackBox.logUiActionError("start_call_audio_ctx", err);
+      });
 
     if (st.connectionState !== "connected") {
       st.pushToast(
@@ -2048,9 +2323,10 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
       string,
       { userId: string; nickname: string }
     >();
+    const nowMono = monoNow();
     for (const p of initialRemotePeers) {
       const pNorm = normKey(p.userId);
-      peerLastHeartbeatAt.set(pNorm, now);
+      peerLastHeartbeatAt.set(pNorm, nowMono);
       nostrSignaling.rememberPeerPubkey(p.userId, p.nostrPubkey);
       remotePeersMetaMap.set(pNorm, {
         userId: p.userId,
@@ -2101,6 +2377,7 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
       .then(() => {
         if (get().activeRoomId !== cleanRoomId) return;
         for (const peer of initialRemotePeers) {
+          markRecentRoomJoinTarget(cleanRoomId, peer.userId);
           nostrSignaling.sendDirect(
             peer.userId,
             {
@@ -2110,6 +2387,18 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
               sessionId,
             },
             peer.nostrPubkey
+          );
+        }
+      })
+      .catch((err) => {
+        blackBox.logUiActionError("join_room_enter_room", err, {
+          roomId: cleanRoomId,
+        });
+        if (get().activeRoomId === cleanRoomId) {
+          teardownLocalRoomSession(get, set);
+          get().pushToast(
+            "Не удалось подключиться к комнате — попробуйте снова",
+            "error"
           );
         }
       });
@@ -2199,7 +2488,10 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
     // Разблокируем AudioContext прямо внутри пользовательского клика «Принять»
     void audioEngine
       .ensureContext(st.audioSettings.outputDeviceId)
-      .then(() => audioEngine.resumeContextIfNeeded());
+      .then(() => audioEngine.resumeContextIfNeeded())
+      .catch((err) => {
+        blackBox.logUiActionError("start_call_audio_ctx", err);
+      });
 
     dismissIncomingCallArtifacts();
     set({ incomingCall: null });
@@ -2244,9 +2536,10 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
       string,
       { userId: string; nickname: string }
     >();
+    const nowMono = monoNow();
     for (const p of existingPeers) {
       const pNorm = normKey(p.userId);
-      peerLastHeartbeatAt.set(pNorm, now);
+      peerLastHeartbeatAt.set(pNorm, nowMono);
       if (p.sessionId) {
         peerSessionIds.set(pNorm, p.sessionId);
       }
@@ -2257,7 +2550,7 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
       });
     }
     if (remotePeersMap.size === 0) {
-      peerLastHeartbeatAt.set(normKey(incomingCall.from.userId), now);
+      peerLastHeartbeatAt.set(normKey(incomingCall.from.userId), nowMono);
       remotePeersMap.set(normKey(incomingCall.from.userId), {
         userId: incomingCall.from.userId,
         nickname: incomingCall.from.nickname,
@@ -2312,6 +2605,18 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
               peer: selfParticipant,
             },
             peer.nostrPubkey
+          );
+        }
+      })
+      .catch((err) => {
+        blackBox.logUiActionError("accept_call_enter_room", err, {
+          roomId: incomingCall.roomId,
+        });
+        if (get().activeRoomId === incomingCall.roomId) {
+          teardownLocalRoomSession(get, set);
+          get().pushToast(
+            "Не удалось принять звонок — проверьте аудиоустройства",
+            "error"
           );
         }
       });

@@ -246,13 +246,24 @@ export async function processAvatarFile(file: File): Promise<ProcessedAvatar> {
   };
 }
 
+// INVARIANT: Disallow cleartext http:// avatar URLs (Audit 10.6); only https:// or safe raster data: URLs.
 export function isValidAvatarUrl(url?: string): url is string {
   if (!url || typeof url !== "string") return false;
   const trimmed = url.trim();
-  return (
-    /^https?:\/\//i.test(trimmed) ||
-    /^data:image\/(webp|jpeg|jpg|png|gif);base64,/i.test(trimmed)
-  );
+  if (!trimmed || trimmed.length > 400_000) return false;
+  if (/^data:image\/(webp|jpeg|jpg|png|gif);base64,/i.test(trimmed)) {
+    return true;
+  }
+  if (/^https:\/\//i.test(trimmed)) {
+    if (/[\s"'<>\\`\x00-\x1f\x7f]/.test(trimmed)) return false;
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "https:" && parsed.hostname.length > 0;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 /**

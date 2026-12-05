@@ -23,11 +23,15 @@ import {
   onIncomingCallAction,
   onIncomingCallReady,
   onMainWindowVisibility,
+  onNativeStreamEnded,
   onNotificationOpenChat,
+  onPttKeyCaptureCancelled,
   onPttKeyCaptured,
   onPttState,
+  onSystemPowerEvent,
   onTrayAction,
   savePersistentAvatar,
+  setGameActivityEnabled,
   setPerfBadgeEnabled,
   setPttConfig,
 } from "../../services/tauriBridge";
@@ -60,7 +64,9 @@ import {
   clearAllCallRuntimeOnLogout,
   configureMeshForProfile,
   getActiveCallSessionId,
+  grantCallPeerRecoveryGrace,
   handleIncomingSignal,
+  sendImmediateRoomPingToAllPeers,
   syncIncomingCallWindowNow,
 } from "./callWebRtcSlice";
 import {
@@ -96,10 +102,13 @@ import {
 import {
   flushPersistentAppConfigNow,
   getLegacyMigrationSummary,
+  hasLegacyLocalProfileSecret,
+  hasLegacyLocalTurnCredential,
   initialProfile,
   initialSelfStatus,
   initialShowGameActivity,
   isPlainObject,
+  purgeLegacyPlaintextSecretsFromLocalStorage,
   resolvePublishedPresence,
   sameId,
   sanitizeOverlaySettings,
@@ -107,6 +116,8 @@ import {
   setDiskConfigHydrated,
   STORAGE_KEYS,
   subscribeStore,
+  writeNetworkStorage,
+  writeProfileStorage,
   writeStorage,
 } from "./storeShared";
 import type {
@@ -136,7 +147,7 @@ async function hydratePersistentAvatarOnStart(
   }
   if (diskAvatar && !current.avatarUrl) {
     const updated: UserProfile = { ...current, avatarUrl: diskAvatar };
-    writeStorage(STORAGE_KEYS.profile, updated);
+    writeProfileStorage(updated);
     set((prev) => ({
       profile: updated,
       participants: prev.participants.map((p) =>
@@ -219,7 +230,7 @@ function handleSelfProfileRestore(
     about: nextAbout,
   };
 
-  writeStorage(STORAGE_KEYS.profile, updated);
+  writeProfileStorage(updated);
   set((prev) => ({
     profile: updated,
     participants: prev.participants.map((p) =>
@@ -293,11 +304,24 @@ async function hydratePersistentAppConfigOnStart(
     const current = get();
 
     if (!diskCfg) {
-      // Первая миграция (например, обновление со старой версии):
-      // сохраняем все текущие данные из WebView в постоянный app_data_dir()/config.json
+      // Первая миграция (например, обновление со старой версии v4.1.0):
+      // сохраняем текущие данные в app_data_dir()/config.json (с шифрованием DPAPI на стороне Rust)
+      // и СТРОГО ПОСЛЕ успешной записи удаляем старые открытые секреты из localStorage (Audit 10.2).
       setDiskConfigHydrated(true);
       set({ configHydrating: false });
-      schedulePersistAppConfig(current, true);
+      void setGameActivityEnabled(current.showGameActivity);
+      const savedOk = await flushPersistentAppConfigNow(current);
+      if (
+        savedOk &&
+        (hasLegacyLocalProfileSecret || hasLegacyLocalTurnCredential)
+      ) {
+        if (purgeLegacyPlaintextSecretsFromLocalStorage(current.networkSettings)) {
+          blackBox.logApp(
+            "INFO",
+            "DPAPI secret migration completed (initial config.json created)"
+          );
+        }
+      }
       return;
     }
 
@@ -320,10 +344,19 @@ async function hydratePersistentAppConfigOnStart(
           (r): r is string => typeof r === "string" && r.trim().length > 0
         )
       : [];
+    // INVARIANT: Sanitized localStorage strips turnCredential to ""; always preserve DPAPI-decrypted diskNet.turnCredential (Audit 10.2).
+    const resolvedTurnCredential =
+      (typeof current.networkSettings.turnCredential === "string" &&
+      current.networkSettings.turnCredential.trim().length > 0
+        ? current.networkSettings.turnCredential
+        : typeof diskNet.turnCredential === "string"
+          ? diskNet.turnCredential
+          : "") || DEFAULT_NETWORK_SETTINGS.turnCredential;
     const mergedNetwork: NetworkSettings = {
       ...DEFAULT_NETWORK_SETTINGS,
       ...diskNet,
       ...(hasLocalNetwork ? current.networkSettings : {}),
+      turnCredential: resolvedTurnCredential,
       relays:
         hasLocalNetwork && current.networkSettings.relays.length > 0
           ? current.networkSettings.relays
@@ -408,7 +441,7 @@ async function hydratePersistentAppConfigOnStart(
       if (candidate) {
         restoredProfile = candidate;
         profileRestoredFromDisk = true;
-        writeStorage(STORAGE_KEYS.profile, candidate);
+        writeProfileStorage(candidate);
       }
     }
 
@@ -451,7 +484,7 @@ async function hydratePersistentAppConfigOnStart(
     }
 
     writeStorage(STORAGE_KEYS.audio, mergedAudio);
-    writeStorage(STORAGE_KEYS.network, mergedNetwork);
+    writeNetworkStorage(mergedNetwork);
     writeStorage(STORAGE_KEYS.stream, mergedStream);
     writeStorage(STORAGE_KEYS.overlay, mergedOverlay);
     writeStorage(STORAGE_KEYS.peerVolumes, mergedPeerVolumes);
@@ -504,10 +537,12 @@ async function hydratePersistentAppConfigOnStart(
     });
 
     void setPerfBadgeEnabled(mergedShowPerfBadge);
+    void setGameActivityEnabled(mergedShowGame);
 
     audioEngine.hydratePeerVolumes(mergedPeerVolumes);
     audioEngine.setStreamVolume(mergedStreamVolume);
     audioEngine.updateSettings(mergedAudio);
+    meshManager.updateSettings(mergedAudio, mergedNetwork);
     meshManager.setStreamQualityConfig(mergedStream);
     soundFX.setOutputDevice(mergedAudio.outputDeviceId);
     soundFX.setUiSoundSettings(
@@ -522,6 +557,7 @@ async function hydratePersistentAppConfigOnStart(
         set,
         { replaceExisting: true }
       );
+      nostrSignaling.setHistorySyncSinceSec(getLastHistorySyncSec());
       configureMeshForProfile(restoredProfile, get, set);
       nostrSignaling.start(
         restoredProfile,
@@ -533,7 +569,20 @@ async function hydratePersistentAppConfigOnStart(
       void hydratePersistentAvatarOnStart(restoredProfile, get, set);
     }
 
-    schedulePersistAppConfig(get(), true);
+    if (hasLegacyLocalProfileSecret || hasLegacyLocalTurnCredential) {
+      const savedOk = await flushPersistentAppConfigNow(get());
+      if (
+        savedOk &&
+        purgeLegacyPlaintextSecretsFromLocalStorage(get().networkSettings)
+      ) {
+        blackBox.logApp(
+          "INFO",
+          "DPAPI secret migration completed: purged legacy plaintext secrets from localStorage"
+        );
+      }
+    } else {
+      schedulePersistAppConfig(get(), true);
+    }
   } finally {
     setDiskConfigHydrated(true);
     if (get().configHydrating) {
@@ -561,12 +610,13 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       set({ appVersion: version });
       blackBox.setAppStateProvider(() => {
         const st = get();
-        const winState: "fg" | "bg" | "tray" =
-          typeof document !== "undefined" && document.hidden
+        const winState: "fg" | "bg" | "tray" = st.mainWindowInTray
+          ? "tray"
+          : st.mainWindowMinimized ||
+              !st.mainWindowFocused ||
+              (typeof document !== "undefined" && document.hidden)
             ? "bg"
-            : st.mainWindowObscured
-              ? "tray"
-              : "fg";
+            : "fg";
         const hasStream =
           Boolean(st.localScreenStream) ||
           Object.keys(st.remoteScreens).length > 0;
@@ -607,6 +657,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       get().audioSettings.pttVkCode
     );
     void setPerfBadgeEnabled(get().showPerfBadge);
+    void setGameActivityEnabled(get().showGameActivity);
 
     audioEngine.onSpeakingChange((speakingMap) => {
       set({ speakingPeers: speakingMap });
@@ -726,8 +777,13 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
 
     const onWindowOnline = () => {
       markPresenceResumeGrace(15_000);
+      grantCallPeerRecoveryGrace(25_000);
       meshManager.resetSessionTurnPreference("online");
       nostrSignaling.reconnectDisconnectedRelaysImmediately();
+      if (get().activeRoomId) {
+        meshManager.handleSignalingRelaysRecovered();
+        sendImmediateRoomPingToAllPeers(get);
+      }
     };
     const onWindowOffline = () => {
       meshManager.closeIdleOfflineDmPeers();
@@ -743,21 +799,30 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     ).connection;
     if (navConn && typeof navConn.addEventListener === "function") {
       navConn.addEventListener("change", () => {
+        grantCallPeerRecoveryGrace(25_000);
         meshManager.resetSessionTurnPreference("connection_change");
+        if (get().activeRoomId) {
+          sendImmediateRoomPingToAllPeers(get);
+        }
       });
     }
 
     const onWindowBlur = () => {
-      set({ mainWindowObscured: true });
+      set({ mainWindowObscured: true, mainWindowFocused: false });
     };
     const onWindowFocus = () => {
       if (!document.hidden) {
-        set({ mainWindowObscured: false });
+        set({
+          mainWindowObscured: false,
+          mainWindowFocused: true,
+          mainWindowMinimized: false,
+          mainWindowInTray: false,
+        });
       }
     };
     const onVisibilityChange = () => {
       if (document.hidden) {
-        set({ mainWindowObscured: true });
+        set({ mainWindowObscured: true, mainWindowFocused: false });
         flushPresenceLastSeenCache();
         schedulePersistHistory(get, true);
         void flushPersistentAppConfigNow(get());
@@ -777,16 +842,67 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       schedulePersistAppConfig(nextState, false);
     });
 
-    void isMainWindowForeground().then((isFg) => {
-      set({ mainWindowObscured: !isFg });
-    });
+    void isMainWindowForeground()
+      .then((isFg) => {
+        set({
+          mainWindowObscured: !isFg,
+          mainWindowFocused: isFg,
+          mainWindowInTray: false,
+        });
+      })
+      .catch(() => {
+        // Игнорируем ошибку IPC в не-Tauri среде
+      });
 
-    void onMainWindowVisibility(({ obscured }) => {
-      set({ mainWindowObscured: obscured });
+    void onMainWindowVisibility(({ obscured, focused, minimized, inTray }) => {
+      set((prev) => ({
+        mainWindowObscured: obscured,
+        mainWindowFocused: focused ?? !obscured,
+        mainWindowMinimized: minimized ?? (obscured ? prev.mainWindowMinimized : false),
+        mainWindowInTray: inTray ?? (obscured ? prev.mainWindowInTray : false),
+      }));
       if (!obscured) {
         markPresenceResumeGrace(15_000);
         nostrSignaling.broadcastPresencePing();
         nostrSignaling.probeAllFriends();
+      }
+    });
+
+    void onPttKeyCaptureCancelled(() => {
+      set({ capturingPttKey: false });
+    });
+
+    void onNativeStreamEnded(({ reason }) => {
+      if (!get().localScreenStream) return;
+      blackBox.logRustCapture("WARN", `Native stream ended by backend: ${reason}`);
+      get().stopScreenShare();
+      if (reason && reason !== "stopped_by_user") {
+        get().pushToast(
+          reason === "target_closed"
+            ? "Стрим завершён — захваченное окно было закрыто"
+            : "Стрим завершён — потеряно устройство захвата",
+          "info"
+        );
+      }
+    });
+
+    // INVARIANT: Handle Windows Win+L (lock/unlock) and sleep/resume cleanly — release PTT and grant 25s peer grace (Audit 1.5).
+    void onSystemPowerEvent(({ kind }) => {
+      blackBox.logApp("INFO", `Windows system power/session event: ${kind}`);
+      if (kind === "lock" || kind === "suspend") {
+        set({ pttHeld: false });
+        audioEngine.setPttActive(false);
+        flushPresenceLastSeenCache();
+        schedulePersistHistory(get, true);
+        void flushPersistentAppConfigNow(get());
+      } else if (kind === "unlock" || kind === "resume") {
+        markPresenceResumeGrace(15_000);
+        grantCallPeerRecoveryGrace(25_000);
+        nostrSignaling.reconnectDisconnectedRelaysImmediately();
+        if (get().activeRoomId) {
+          meshManager.handleSignalingRelaysRecovered();
+          sendImmediateRoomPingToAllPeers(get);
+        }
       }
     });
 
@@ -903,9 +1019,14 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
         void hydratePersistentAvatarOnStart(activeProfile, get, set);
       });
     }
-    scheduleAfterFirstPaint(() => {
+    if (isTauriRuntime() && !profile) {
+      // В Tauri после DPAPI-миграции профиль хранится только в зашифрованном config.json — гидратируем мгновенно
       void hydratePersistentAppConfigOnStart(get, set);
-    });
+    } else {
+      scheduleAfterFirstPaint(() => {
+        void hydratePersistentAppConfigOnStart(get, set);
+      });
+    }
   },
 
   completeOnboarding: (nickname, avatarColor) => {
@@ -913,9 +1034,11 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     setDiskConfigHydrated(true);
     const profile = generateUserProfile(nickname, avatarColor);
     markHistoryHydratedForNewAccount(profile.nostrPubkey);
-    writeStorage(STORAGE_KEYS.profile, profile);
+    writeProfileStorage(profile);
     set({ profile, configHydrating: false });
 
+    // Перезапускаем sweep-таймер присутствия (мог быть остановлен при logoutProfile, Audit 6.3)
+    startPresenceSweepTimer(get, set);
     configureMeshForProfile(profile, get, set);
     nostrSignaling.start(
       profile,
@@ -924,7 +1047,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       resolvePublishedPresence(get().selfStatus, get().activeRoomId)
     );
 
-    schedulePersistAppConfig(get(), true);
+    void flushPersistentAppConfigNow(get());
     get().pushToast(`Готово! Ваш ID: ${profile.userId}`, "success");
   },
 
@@ -944,7 +1067,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     }
 
     setDiskConfigHydrated(true);
-    writeStorage(STORAGE_KEYS.profile, profile);
+    writeProfileStorage(profile);
     writeStorage(STORAGE_KEYS.friends, []);
     writeStorage(STORAGE_KEYS.friendEdges, {});
     writeStorage(STORAGE_KEYS.pendingFriendActions, []);
@@ -970,6 +1093,8 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       replaceExisting: true,
     });
 
+    // Перезапускаем sweep-таймер присутствия (мог быть остановлен при logoutProfile, Audit 6.3)
+    startPresenceSweepTimer(get, set);
     configureMeshForProfile(profile, get, set);
     // НЕ перезаписываем существующий kind: 0 и справочник пустым профилем — сперва подтягиваем данные с релеев
     nostrSignaling.start(
@@ -980,7 +1105,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       { skipInitialProfilePublish: true, skipDirectoryPublishUntilRestore: true }
     );
 
-    schedulePersistAppConfig(get(), true);
+    await flushPersistentAppConfigNow(get());
     get().pushToast(
       "Вход выполнен! Восстанавливаем профиль, аватар и контакты из Nostr...",
       "success"
@@ -1002,6 +1127,8 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     nostrSignaling.stop();
     meshManager.destroy();
 
+    writeProfileStorage(null);
+    writeNetworkStorage(get().networkSettings);
     try {
       localStorage.removeItem(STORAGE_KEYS.profile);
       localStorage.removeItem(STORAGE_KEYS.legacyProfile);
@@ -1075,7 +1202,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       about: nextAbout,
     };
     const nextStatus = status ?? get().selfStatus;
-    writeStorage(STORAGE_KEYS.profile, updated);
+    writeProfileStorage(updated);
     if (status !== undefined) {
       writeStorage(STORAGE_KEYS.selfStatus, nextStatus);
     }
@@ -1133,6 +1260,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
   setShowGameActivity: (enabled) => {
     writeStorage(STORAGE_KEYS.showGameActivity, enabled);
     set({ showGameActivity: enabled });
+    void setGameActivityEnabled(enabled);
     const st = get();
     const publishedGame =
       enabled && st.selfStatus !== "invisible" ? st.selfCurrentGame : null;

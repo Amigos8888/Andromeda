@@ -1,10 +1,11 @@
 use crate::state::AppRuntimeState;
 use serde::Serialize;
 use std::sync::{
-    atomic::Ordering,
-    mpsc::{self, SyncSender},
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    mpsc::{self, SyncSender, TrySendError},
     Arc, OnceLock,
 };
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 #[derive(Debug, Clone, Serialize)]
@@ -25,6 +26,7 @@ pub struct PttKeyCapturedPayload {
 enum HookEvent {
     PttState { active: bool, vk_code: u32 },
     KeyCaptured { vk_code: u32 },
+    KeyCaptureCancelled,
 }
 
 struct PttHookContext {
@@ -33,6 +35,12 @@ struct PttHookContext {
 }
 
 static HOOK_CTX: OnceLock<PttHookContext> = OnceLock::new();
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static PTT_PENDING_RELEASE: AtomicBool = AtomicBool::new(false);
+static PTT_PENDING_RELEASE_VK: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(windows)]
+const WM_REINSTALL_HOOKS: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 10;
 
 /// Преобразует Win32 Virtual-Key код в понятное пользователю название клавиши.
 pub fn vk_code_to_label(vk: u32) -> String {
@@ -99,8 +107,9 @@ fn process_input_edge(vk_code: u32, is_down: bool) {
     // Режим «Нажмите любую клавишу для назначения PTT» в настройках
     if is_down && ctx.state.is_capturing_key() {
         if vk_code == 0x1B {
-            // Esc отменяет захват клавиши
+            // Esc отменяет захват клавиши и уведомляет UI (Audit 6.3)
             ctx.state.ptt_capturing.store(false, Ordering::Release);
+            let _ = ctx.tx.try_send(HookEvent::KeyCaptureCancelled);
             return;
         }
         if is_bindable_vk(vk_code) {
@@ -124,16 +133,21 @@ fn process_input_edge(vk_code: u32, is_down: bool) {
     if is_down {
         // Игнорируем автоповтор зажатой клавиши Windows (WM_KEYDOWN каждые 30 мс)
         if !ctx.state.ptt_pressed.swap(true, Ordering::AcqRel) {
+            PTT_PENDING_RELEASE.store(false, Ordering::Release);
             let _ = ctx.tx.try_send(HookEvent::PttState {
                 active: true,
                 vk_code,
             });
         }
     } else if ctx.state.ptt_pressed.swap(false, Ordering::AcqRel) {
-        let _ = ctx.tx.try_send(HookEvent::PttState {
+        if let Err(TrySendError::Full(_)) = ctx.tx.try_send(HookEvent::PttState {
             active: false,
             vk_code,
-        });
+        }) {
+            // Гарантируем доставку отпускания клавиши, чтобы микрофон не залип открытым
+            PTT_PENDING_RELEASE_VK.store(vk_code, Ordering::Release);
+            PTT_PENDING_RELEASE.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -196,6 +210,59 @@ unsafe extern "system" fn mouse_hook_proc(
     CallNextHookEx(std::ptr::null_mut(), code, w_param, l_param)
 }
 
+/// Принудительно сбрасывает зажатый Push-to-Talk (Win+L, сон, отключение PTT в настройках — Audit 1.5, 6.3).
+pub fn force_release_ptt(app: &AppHandle, state: &AppRuntimeState) {
+    PTT_PENDING_RELEASE.store(false, Ordering::Release);
+    let was_pressed = state.ptt_pressed.swap(false, Ordering::AcqRel);
+    let vk_code = state.ptt_vk();
+    if was_pressed || !state.is_ptt_enabled() {
+        let _ = app.emit_to(
+            "main",
+            "ptt-state",
+            PttStatePayload {
+                active: false,
+                vk_code,
+            },
+        );
+    }
+}
+
+/// Переустанавливает Win32 low-level хуки после пробуждения Windows из сна (Audit 1.5).
+pub fn reinstall_hooks_after_resume() {
+    #[cfg(windows)]
+    {
+        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                    tid,
+                    WM_REINSTALL_HOOKS,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+}
+
+/// Корректно завершает поток Win32-хуков с гарантированным вызовом `UnhookWindowsHookEx` (Audit 1.3).
+pub fn shutdown_ptt_listener() {
+    #[cfg(windows)]
+    {
+        let tid = HOOK_THREAD_ID.swap(0, Ordering::AcqRel);
+        if tid != 0 {
+            unsafe {
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                    tid,
+                    windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+}
+
 /// Запускает выделенный поток Win32 Low-Level Hooks для Push-to-Talk поверх полноэкранных игр.
 /// Потребление CPU в ожидании: 0.00% (поток спит в блокирующем вызове GetMessageW).
 pub fn start_ptt_listener(app_handle: AppHandle, state: Arc<AppRuntimeState>) {
@@ -215,23 +282,47 @@ pub fn start_ptt_listener(app_handle: AppHandle, state: Arc<AppRuntimeState>) {
     std::thread::Builder::new()
         .name("sparta-ptt-emitter".into())
         .spawn(move || {
-            while let Ok(event) = rx.recv() {
-                match event {
-                    HookEvent::PttState { active, vk_code } => {
-                        let _ = app_handle.emit(
-                            "ptt-state",
-                            PttStatePayload { active, vk_code },
-                        );
+            loop {
+                if crate::is_app_shutting_down() {
+                    return;
+                }
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(event) => match event {
+                        HookEvent::PttState { active, vk_code } => {
+                            let _ = app_handle.emit_to(
+                                "main",
+                                "ptt-state",
+                                PttStatePayload { active, vk_code },
+                            );
+                        }
+                        HookEvent::KeyCaptured { vk_code } => {
+                            let _ = app_handle.emit_to(
+                                "main",
+                                "ptt-key-captured",
+                                PttKeyCapturedPayload {
+                                    vk_code,
+                                    label: vk_code_to_label(vk_code),
+                                },
+                            );
+                        }
+                        HookEvent::KeyCaptureCancelled => {
+                            let _ = app_handle.emit_to("main", "ptt-key-capture-cancelled", ());
+                        }
+                    },
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if PTT_PENDING_RELEASE.swap(false, Ordering::AcqRel) {
+                            let vk_code = PTT_PENDING_RELEASE_VK.load(Ordering::Acquire);
+                            let _ = app_handle.emit_to(
+                                "main",
+                                "ptt-state",
+                                PttStatePayload {
+                                    active: false,
+                                    vk_code,
+                                },
+                            );
+                        }
                     }
-                    HookEvent::KeyCaptured { vk_code } => {
-                        let _ = app_handle.emit(
-                            "ptt-key-captured",
-                            PttKeyCapturedPayload {
-                                vk_code,
-                                label: vk_code_to_label(vk_code),
-                            },
-                        );
-                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             }
         })
@@ -242,18 +333,21 @@ pub fn start_ptt_listener(app_handle: AppHandle, state: Arc<AppRuntimeState>) {
         std::thread::Builder::new()
             .name("sparta-win32-hooks".into())
             .spawn(|| unsafe {
+                use windows_sys::Win32::System::Threading::GetCurrentThreadId;
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
                     GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, MSG, WH_KEYBOARD_LL,
                     WH_MOUSE_LL,
                 };
 
-                let kb_hook = SetWindowsHookExW(
+                HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
+
+                let mut kb_hook = SetWindowsHookExW(
                     WH_KEYBOARD_LL,
                     Some(keyboard_hook_proc),
                     std::ptr::null_mut(),
                     0,
                 );
-                let mouse_hook = SetWindowsHookExW(
+                let mut mouse_hook = SetWindowsHookExW(
                     WH_MOUSE_LL,
                     Some(mouse_hook_proc),
                     std::ptr::null_mut(),
@@ -262,15 +356,35 @@ pub fn start_ptt_listener(app_handle: AppHandle, state: Arc<AppRuntimeState>) {
 
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    // Win32 доставляет события LL-хуков автоматически во время ожидания GetMessageW
+                    if msg.message == WM_REINSTALL_HOOKS {
+                        if !kb_hook.is_null() {
+                            let _ = UnhookWindowsHookEx(kb_hook);
+                        }
+                        if !mouse_hook.is_null() {
+                            let _ = UnhookWindowsHookEx(mouse_hook);
+                        }
+                        kb_hook = SetWindowsHookExW(
+                            WH_KEYBOARD_LL,
+                            Some(keyboard_hook_proc),
+                            std::ptr::null_mut(),
+                            0,
+                        );
+                        mouse_hook = SetWindowsHookExW(
+                            WH_MOUSE_LL,
+                            Some(mouse_hook_proc),
+                            std::ptr::null_mut(),
+                            0,
+                        );
+                    }
                 }
 
                 if !kb_hook.is_null() {
-                    UnhookWindowsHookEx(kb_hook);
+                    let _ = UnhookWindowsHookEx(kb_hook);
                 }
                 if !mouse_hook.is_null() {
-                    UnhookWindowsHookEx(mouse_hook);
+                    let _ = UnhookWindowsHookEx(mouse_hook);
                 }
+                HOOK_THREAD_ID.store(0, Ordering::Release);
             })
             .ok();
     }

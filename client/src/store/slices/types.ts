@@ -184,6 +184,9 @@ export interface SettingsUiSlice {
   overlaySettings: OverlaySettings;
   overlayTestSecondsLeft: number;
   mainWindowObscured: boolean;
+  mainWindowFocused: boolean;
+  mainWindowMinimized: boolean;
+  mainWindowInTray: boolean;
   showPerfBadge: boolean;
 
   settingsOpen: boolean;

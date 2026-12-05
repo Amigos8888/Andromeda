@@ -17,14 +17,20 @@ export function LogoutConfirmModal() {
 
   if (!open || !profile) return null;
 
-  const nsec = encodeNsec(profile.nostrSecretKeyHex);
-  const maskedNsec = `${nsec.slice(0, 10)}${"•".repeat(26)}${nsec.slice(-6)}`;
+  // INVARIANT: Do not render real nsec prefix/suffix into DOM; encode on-demand for sensitive clipboard copy (Audit 10.5).
+  const maskedNsec = "nsec1••••••••••••••••••••••••••••••••••••••••••••••••••••••";
 
   const handleCopyKey = async () => {
-    const res = await writeClipboardText(nsec, "logout_modal_copy_nsec");
+    const nsec = encodeNsec(profile.nostrSecretKeyHex);
+    const res = await writeClipboardText(nsec, "logout_modal_copy_nsec", {
+      sensitive: true,
+    });
     if (res.ok) {
       setCopied(true);
-      pushToast("Секретный ключ nsec скопирован в буфер обмена", "success");
+      pushToast(
+        "Секретный ключ nsec скопирован (буфер очистится через 45 с)",
+        "success"
+      );
       window.setTimeout(() => setCopied(false), 2_000);
     } else {
       pushToast("Не удалось скопировать ключ", "error");

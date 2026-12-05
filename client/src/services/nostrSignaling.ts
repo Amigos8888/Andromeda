@@ -39,8 +39,10 @@ import {
   EVENT_MAX_AGE_SEC,
   INBOX_SUB_ID,
   inboxTagHash,
+  isTrustedReleaseAnnouncerPubkey,
   LOOKUP_SUB_PREFIX,
   normalizeId,
+  OFFICIAL_RELEASE_ANNOUNCER_PUBKEY,
   PING_SUB_ID,
   PROFILE_EVENT_KIND,
   SPARTA_EVENT_KIND,
@@ -100,6 +102,8 @@ const HISTORY_INITIAL_LOOKBACK_SEC = 30 * 24 * 60 * 60;
 const ICE_BATCH_DELAY_MS = 140;
 const ICE_BATCH_MAX_SIZE = 12;
 const SEEN_IDS_LIMIT = 1_200;
+const CRITICAL_OUTBOX_MAX_EVENTS = 32;
+const CRITICAL_OUTBOX_TTL_MS = 12_000;
 const MAX_INLINE_AVATAR_LEN = 45_000; // Безопасный лимит для NIP-44 (< 65 KB plaintext)
 const MAX_KIND0_AVATAR_LEN = 360_000; // Лимит для kind: 0 (вмещает GIF data-URL до 250 КБ)
 
@@ -225,7 +229,10 @@ export class NostrSignalingTransport {
   private relays = new Map<string, ManagedRelaySocket>();
   private friendIds = new Map<string, string>(); // normalizedId -> display userId
   private friendHashToId = new Map<string, string>(); // statusTagHash -> display userId
-  private knownPubkeys = new Map<string, string>(); // normalizedId -> 64-hex pubkey
+  private knownPubkeys = new Map<string, string>(); // normalizedId -> 64-hex pubkey (TOFU)
+  // INVARIANT: Key Pinning (TOFU) map for confirmed friends — never overwritten by incoming beacons/signals (Audit 10.4).
+  private pinnedFriendPubkeys = new Map<string, string>(); // normalizedId -> pinned lowercase 64-hex pubkey
+  private criticalOutbox: Array<{ event: NostrEvent; queuedAt: number }> = [];
 
   private seenEventIds = new Set<string>();
   private conversationKeyCache = new Map<string, Uint8Array>();
@@ -236,7 +243,11 @@ export class NostrSignalingTransport {
   private workerSessionGen = 0;
   private pendingWorkerFrames: Array<{ relayUrl: string; raw: string }> = [];
   private pendingWorkerBatchTimer: number | null = null;
-  private workerDispatchQueue: NostrWorkerProcessedItem[] = [];
+  // Строго FIFO-очереди с указателем головы (без unshift), чтобы срочные WebRTC-пакеты не обгоняли друг друга (Audit 5.5)
+  private workerUrgentQueue: NostrWorkerProcessedItem[] = [];
+  private workerUrgentHead = 0;
+  private workerDeferredQueue: NostrWorkerProcessedItem[] = [];
+  private workerDeferredHead = 0;
   private workerDispatchTimer: number | null = null;
   private fallbackRawQueue: Array<{ raw: string; managed: ManagedRelaySocket }> = [];
   private fallbackRawTimer: number | null = null;
@@ -763,11 +774,28 @@ export class NostrSignalingTransport {
   }
 
   public rememberPeerPubkey(userId: string, pubkey?: string): void {
-    if (!pubkey || pubkey.length !== 64) return;
+    if (!pubkey || !isValidHexPubkey(pubkey)) return;
     const norm = normalizeId(userId);
+    const normPk = pubkey.trim().toLowerCase();
+    // INVARIANT: Key Pinning (TOFU) — never overwrite a pinned or previously observed pubkey (Audit 10.4).
+    const pinned = this.pinnedFriendPubkeys.get(norm);
+    if (pinned && pinned !== normPk) {
+      blackBox.logEvent("KEY_PIN_MISMATCH", {
+        scope: "rememberPeerPubkey_pinned",
+        userId,
+      });
+      return;
+    }
     const prev = this.knownPubkeys.get(norm);
-    this.knownPubkeys.set(norm, pubkey);
-    if (prev !== pubkey) {
+    if (prev && prev.toLowerCase() !== normPk) {
+      blackBox.logEvent("KEY_PIN_MISMATCH", {
+        scope: "rememberPeerPubkey_tofu",
+        userId,
+      });
+      return;
+    }
+    this.knownPubkeys.set(norm, normPk);
+    if (prev !== normPk) {
       for (const managed of this.relays.values()) {
         if (managed.ws && managed.ws.readyState === WebSocket.OPEN) {
           this.subscribeFriendProfiles(managed.ws);
@@ -777,7 +805,8 @@ export class NostrSignalingTransport {
   }
 
   public getPeerPubkey(userId: string): string | undefined {
-    return this.knownPubkeys.get(normalizeId(userId));
+    const norm = normalizeId(userId);
+    return this.pinnedFriendPubkeys.get(norm) ?? this.knownPubkeys.get(norm);
   }
 
   public syncFriends(
@@ -787,6 +816,7 @@ export class NostrSignalingTransport {
     const prevSet = new Set(this.friendIds.keys());
     this.friendIds.clear();
     this.friendHashToId.clear();
+    this.pinnedFriendPubkeys.clear();
 
     const newlyAdded: string[] = [];
 
@@ -794,11 +824,20 @@ export class NostrSignalingTransport {
       const norm = normalizeId(f.userId);
       this.friendIds.set(norm, f.userId);
       this.friendHashToId.set(statusTagHash(f.userId), f.userId);
-      if (f.nostrPubkey && f.nostrPubkey.length === 64) {
-        this.knownPubkeys.set(norm, f.nostrPubkey);
+      if (f.nostrPubkey && isValidHexPubkey(f.nostrPubkey)) {
+        const pk = f.nostrPubkey.trim().toLowerCase();
+        this.pinnedFriendPubkeys.set(norm, pk);
+        this.knownPubkeys.set(norm, pk);
       }
       if (!prevSet.has(norm)) {
         newlyAdded.push(f.userId);
+      }
+    }
+
+    // Очищаем knownPubkeys для удалённых друзей, чтобы не держать устаревшие привязки
+    for (const oldNorm of prevSet) {
+      if (!this.friendIds.has(oldNorm)) {
+        this.knownPubkeys.delete(oldNorm);
       }
     }
 
@@ -932,8 +971,21 @@ export class NostrSignalingTransport {
     const normTarget = normalizeId(targetId);
     if (normTarget === normalizeId(this.profile.userId)) return false;
 
-    const targetPubkey = explicitPubkey ?? this.knownPubkeys.get(normTarget);
-    if (targetPubkey && targetPubkey === this.profile.nostrPubkey) return false;
+    // INVARIANT: Confirmed friends with a pinned pubkey always encrypt via NIP-44 to that pinned key
+    // and never downgrade to encMode:"id" or an unverified explicitPubkey (Audit 10.4).
+    const pinnedPubkey = this.pinnedFriendPubkeys.get(normTarget);
+    const normalizedExplicit =
+      explicitPubkey && isValidHexPubkey(explicitPubkey)
+        ? explicitPubkey.trim().toLowerCase()
+        : undefined;
+    const targetPubkey =
+      pinnedPubkey ?? normalizedExplicit ?? this.knownPubkeys.get(normTarget);
+    if (
+      targetPubkey &&
+      targetPubkey.toLowerCase() === this.profile.nostrPubkey.toLowerCase()
+    ) {
+      return false;
+    }
 
     const envelope: DirectSignalEnvelope = {
       v: 2,
@@ -983,7 +1035,54 @@ export class NostrSignalingTransport {
       this.secretKey
     );
 
-    return this.broadcastEvent(event);
+    const sent = this.broadcastEvent(event);
+    if (
+      !sent &&
+      (body.type === "rtc_offer" ||
+        body.type === "rtc_answer" ||
+        body.type === "rtc_ice_batch" ||
+        body.type === "room_leave" ||
+        body.type === "room_join" ||
+        body.type === "call_invite" ||
+        body.type === "call_accept" ||
+        body.type === "call_cancel")
+    ) {
+      this.enqueueCriticalOutbox(event);
+    }
+    return sent;
+  }
+
+  private enqueueCriticalOutbox(event: NostrEvent): void {
+    const now = Date.now();
+    this.criticalOutbox = this.criticalOutbox.filter(
+      (item) => now - item.queuedAt <= CRITICAL_OUTBOX_TTL_MS
+    );
+    this.criticalOutbox.push({ event, queuedAt: now });
+    if (this.criticalOutbox.length > CRITICAL_OUTBOX_MAX_EVENTS) {
+      this.criticalOutbox.splice(
+        0,
+        this.criticalOutbox.length - CRITICAL_OUTBOX_MAX_EVENTS
+      );
+    }
+  }
+
+  private flushCriticalOutbox(ws: WebSocket): void {
+    if (ws.readyState !== WebSocket.OPEN || this.criticalOutbox.length === 0) {
+      return;
+    }
+    const now = Date.now();
+    const pending = this.criticalOutbox.filter(
+      (item) => now - item.queuedAt <= CRITICAL_OUTBOX_TTL_MS
+    );
+    this.criticalOutbox.length = 0;
+    for (const item of pending) {
+      try {
+        ws.send(JSON.stringify(["EVENT", item.event]));
+      } catch {
+        // Если сокет успел оборваться — возвращаем неотправленное событие в очередь
+        this.enqueueCriticalOutbox(item.event);
+      }
+    }
   }
 
   /**
@@ -1605,7 +1704,12 @@ export class NostrSignalingTransport {
       window.clearTimeout(this.pendingWorkerBatchTimer);
       this.pendingWorkerBatchTimer = null;
     }
-    this.workerDispatchQueue.length = 0;
+    this.workerUrgentQueue.length = 0;
+    this.workerUrgentHead = 0;
+    this.workerDeferredQueue.length = 0;
+    this.workerDeferredHead = 0;
+    this.criticalOutbox.length = 0;
+    this.pinnedFriendPubkeys.clear();
     if (this.workerDispatchTimer !== null) {
       window.clearTimeout(this.workerDispatchTimer);
       this.workerDispatchTimer = null;
@@ -1713,6 +1817,7 @@ export class NostrSignalingTransport {
       this.subscribeOwnInbox(ws);
       this.subscribeFriendStatuses(ws);
       this.subscribeAppUpdatePush(ws);
+      this.flushCriticalOutbox(ws);
       this.emitHealth();
 
       // 2) Тяжёлые исторические подписки разводим по времени, чтобы все 6 релеев не сбрасывали
@@ -2035,18 +2140,15 @@ export class NostrSignalingTransport {
   private subscribeAppUpdatePush(ws: WebSocket): void {
     if (ws.readyState !== WebSocket.OPEN) return;
     const since = Math.floor(Date.now() / 1000) - 180;
+    const officialAuthor = OFFICIAL_RELEASE_ANNOUNCER_PUBKEY.trim().toLowerCase();
+    const filter: Record<string, unknown> = {
+      kinds: [SPARTA_EVENT_KIND],
+      "#t": [APP_UPDATE_TAG],
+      since,
+      ...(officialAuthor.length === 64 ? { authors: [officialAuthor] } : {}),
+    };
     try {
-      ws.send(
-        JSON.stringify([
-          "REQ",
-          APP_UPDATE_SUB_ID,
-          {
-            kinds: [SPARTA_EVENT_KIND],
-            "#t": [APP_UPDATE_TAG],
-            since,
-          },
-        ])
-      );
+      ws.send(JSON.stringify(["REQ", APP_UPDATE_SUB_ID, filter]));
     } catch (err) {
       console.warn("[Nostr] Failed to subscribe app update push:", err);
     }
@@ -2083,8 +2185,15 @@ export class NostrSignalingTransport {
       worker.onmessage = (ev: MessageEvent<NostrWorkerOutMessage>) => {
         this.handleWorkerOutMessage(ev.data);
       };
-      worker.onerror = () => {
+      worker.onerror = (errEv) => {
         this.cryptoWorkerFailed = true;
+        blackBox.logEvent("NOSTR_CRYPTO_WORKER_ERROR", {
+          message:
+            typeof errEv?.message === "string"
+              ? errEv.message.slice(0, 160)
+              : "worker_error",
+          pendingFrames: this.pendingWorkerFrames.length,
+        });
         if (this.cryptoWorker) {
           try {
             this.cryptoWorker.terminate();
@@ -2092,6 +2201,24 @@ export class NostrSignalingTransport {
             // ignore
           }
           this.cryptoWorker = null;
+        }
+        // Спасаем накопленные фреймы, переводя их в main-thread fallback очередь (Audit 5.5)
+        if (this.running && this.pendingWorkerFrames.length > 0) {
+          const rescued = this.pendingWorkerFrames.splice(0);
+          for (const frame of rescued) {
+            const managed = this.relays.get(frame.relayUrl);
+            if (managed) {
+              this.fallbackRawQueue.push({ raw: frame.raw, managed });
+            }
+          }
+          if (
+            this.fallbackRawTimer === null &&
+            this.fallbackRawQueue.length > 0
+          ) {
+            this.fallbackRawTimer = window.setTimeout(() => {
+              this.drainFallbackRawQueue();
+            }, 0);
+          }
         }
       };
       this.cryptoWorker = worker;
@@ -2168,7 +2295,21 @@ export class NostrSignalingTransport {
     }
     if (this.pendingWorkerFrames.length === 0) return;
     const frames = this.pendingWorkerFrames.splice(0);
-    if (!this.running || !this.cryptoWorker || this.cryptoWorkerFailed) return;
+    if (!this.running) return;
+    if (!this.cryptoWorker || this.cryptoWorkerFailed) {
+      for (const frame of frames) {
+        const managed = this.relays.get(frame.relayUrl);
+        if (managed) {
+          this.fallbackRawQueue.push({ raw: frame.raw, managed });
+        }
+      }
+      if (this.fallbackRawTimer === null && this.fallbackRawQueue.length > 0) {
+        this.fallbackRawTimer = window.setTimeout(() => {
+          this.drainFallbackRawQueue();
+        }, 0);
+      }
+      return;
+    }
     const msg: NostrWorkerInMessage = {
       type: "raw_batch",
       sessionGen: this.workerSessionGen,
@@ -2220,9 +2361,8 @@ export class NostrSignalingTransport {
     if (!this.running || msg.sessionGen !== this.workerSessionGen) return;
     if (!Array.isArray(msg.items) || msg.items.length === 0) return;
 
-    // Приоритетные live-сигналы (звонки, WebRTC SDP/ICE, ping, поиск) ставим перед историей
-    const urgent: NostrWorkerProcessedItem[] = [];
-    const deferred: NostrWorkerProcessedItem[] = [];
+    // Строго FIFO: срочные live-сигналы идут в workerUrgentQueue, история — в workerDeferredQueue.
+    // Запрещён unshift(), чтобы ICE/SDP-сигналы из разных батчей не менялись местами (Audit 5.5).
     for (const item of msg.items) {
       if (
         item.type === "direct_signal" ||
@@ -2231,16 +2371,10 @@ export class NostrSignalingTransport {
         item.type === "lookup_event" ||
         item.type === "status_beacon"
       ) {
-        urgent.push(item);
+        this.workerUrgentQueue.push(item);
       } else {
-        deferred.push(item);
+        this.workerDeferredQueue.push(item);
       }
-    }
-    if (urgent.length > 0) {
-      this.workerDispatchQueue.unshift(...urgent);
-    }
-    if (deferred.length > 0) {
-      this.workerDispatchQueue.push(...deferred);
     }
 
     if (this.workerDispatchTimer === null) {
@@ -2250,15 +2384,50 @@ export class NostrSignalingTransport {
     }
   }
 
+  private hasQueuedWorkerItems(): boolean {
+    return (
+      this.workerUrgentHead < this.workerUrgentQueue.length ||
+      this.workerDeferredHead < this.workerDeferredQueue.length
+    );
+  }
+
   private drainWorkerDispatchQueue(): void {
     this.workerDispatchTimer = null;
     if (!this.running) {
-      this.workerDispatchQueue.length = 0;
+      this.workerUrgentQueue.length = 0;
+      this.workerUrgentHead = 0;
+      this.workerDeferredQueue.length = 0;
+      this.workerDeferredHead = 0;
       return;
     }
     const startedAt = performance.now();
-    while (this.workerDispatchQueue.length > 0) {
-      const item = this.workerDispatchQueue.shift();
+    while (this.hasQueuedWorkerItems()) {
+      let item: NostrWorkerProcessedItem | undefined;
+      if (this.workerUrgentHead < this.workerUrgentQueue.length) {
+        item = this.workerUrgentQueue[this.workerUrgentHead];
+        this.workerUrgentHead += 1;
+        if (this.workerUrgentHead >= this.workerUrgentQueue.length) {
+          this.workerUrgentQueue.length = 0;
+          this.workerUrgentHead = 0;
+        } else if (this.workerUrgentHead >= 64) {
+          this.workerUrgentQueue = this.workerUrgentQueue.slice(
+            this.workerUrgentHead
+          );
+          this.workerUrgentHead = 0;
+        }
+      } else {
+        item = this.workerDeferredQueue[this.workerDeferredHead];
+        this.workerDeferredHead += 1;
+        if (this.workerDeferredHead >= this.workerDeferredQueue.length) {
+          this.workerDeferredQueue.length = 0;
+          this.workerDeferredHead = 0;
+        } else if (this.workerDeferredHead >= 64) {
+          this.workerDeferredQueue = this.workerDeferredQueue.slice(
+            this.workerDeferredHead
+          );
+          this.workerDeferredHead = 0;
+        }
+      }
       if (item) {
         this.dispatchWorkerItem(item);
       }
@@ -2266,7 +2435,7 @@ export class NostrSignalingTransport {
         break;
       }
     }
-    if (this.workerDispatchQueue.length > 0 && this.running) {
+    if (this.hasQueuedWorkerItems() && this.running) {
       this.workerDispatchTimer = window.setTimeout(() => {
         this.drainWorkerDispatchQueue();
       }, 0);
@@ -2469,7 +2638,12 @@ export class NostrSignalingTransport {
     );
     if (subId === APP_UPDATE_SUB_ID || hasAppUpdateTag) {
       const nowSec = Math.floor(Date.now() / 1000);
-      if (Math.abs(nowSec - event.created_at) <= 300 && verifyEvent(event)) {
+      // INVARIANT: Verify official release bot pubkey before accepting app:update_available (Audit 10.3).
+      if (
+        isTrustedReleaseAnnouncerPubkey(event.pubkey) &&
+        Math.abs(nowSec - event.created_at) <= 300 &&
+        verifyEvent(event)
+      ) {
         this.handleIncomingAppUpdatePush(event);
       }
       return;
@@ -2500,7 +2674,14 @@ export class NostrSignalingTransport {
     edge: FriendActionEdge,
     isEphemeral: boolean
   ): void {
-    this.knownPubkeys.set(normalizeId(edge.peer.userId), edge.peerPubkey);
+    const norm = normalizeId(edge.peer.userId);
+    const peerPk = edge.peerPubkey.toLowerCase();
+    const pinned = this.pinnedFriendPubkeys.get(norm);
+    if (!pinned || pinned === peerPk) {
+      if (!this.knownPubkeys.has(norm)) {
+        this.knownPubkeys.set(norm, peerPk);
+      }
+    }
     for (const listener of this.friendRelationListeners) {
       listener(edge, { isEphemeral });
     }
@@ -2881,6 +3062,10 @@ export class NostrSignalingTransport {
   }
 
   private handleIncomingAppUpdatePush(event: NostrEvent): void {
+    // INVARIANT: Reject spoofed app:update_available pushes from untrusted pubkeys (Audit 10.3).
+    if (!isTrustedReleaseAnnouncerPubkey(event.pubkey)) {
+      return;
+    }
     let parsed: Partial<AppUpdatePushPayload>;
     try {
       parsed = JSON.parse(event.content) as Partial<AppUpdatePushPayload>;
@@ -3018,12 +3203,36 @@ export class NostrSignalingTransport {
     }
 
     // Дополнительная защита от эхо собственного ID
-    if (normalizeId(envelope.fromId) === normalizeId(this.profile.userId)) {
+    const fromNorm = normalizeId(envelope.fromId);
+    if (fromNorm === normalizeId(this.profile.userId)) {
       return;
     }
 
-    // Сохраняем реальный публичный ключ отправителя для последующего ECDH NIP-44
-    this.knownPubkeys.set(normalizeId(envelope.fromId), event.pubkey);
+    // INVARIANT: Key Pinning (TOFU) & anti-downgrade — confirmed friends with a pinned pubkey
+    // cannot be impersonated by a different pubkey or downgraded to encMode:"id" (Audit 10.4).
+    const senderPk = event.pubkey.toLowerCase();
+    const pinnedPk = this.pinnedFriendPubkeys.get(fromNorm);
+    if (pinnedPk) {
+      if (senderPk !== pinnedPk) {
+        blackBox.logEvent("KEY_PIN_MISMATCH", {
+          scope: "direct_signal",
+          fromId: envelope.fromId,
+          signalType: envelope.body?.type ?? "unknown",
+        });
+        return;
+      }
+      if (encMode === "id") {
+        blackBox.logEvent("KEY_PIN_DOWNGRADE_BLOCKED", {
+          scope: "direct_signal",
+          fromId: envelope.fromId,
+          signalType: envelope.body?.type ?? "unknown",
+        });
+        return;
+      }
+    } else if (!this.knownPubkeys.has(fromNorm)) {
+      // TOFU: запоминаем реальный публичный ключ отправителя при первом контакте, не перезаписывая существующий
+      this.knownPubkeys.set(fromNorm, senderPk);
+    }
 
     // Если идёт поиск позывного и пользователь ответил presence_pong (в т.ч. с v1.4.6),
     // сразу засчитываем его как подтверждённый профиль.
@@ -3128,7 +3337,20 @@ export class NostrSignalingTransport {
       return;
     }
 
-    this.knownPubkeys.set(normalizeId(payload.userId), event.pubkey);
+    // INVARIANT: Key Pinning (TOFU) — drop spoofed status beacons from mismatched pubkeys (Audit 10.4).
+    const normUserId = normalizeId(payload.userId);
+    const senderPk = event.pubkey.toLowerCase();
+    const pinnedPk = this.pinnedFriendPubkeys.get(normUserId);
+    if (pinnedPk && pinnedPk !== senderPk) {
+      blackBox.logEvent("KEY_PIN_MISMATCH", {
+        scope: "status_beacon",
+        userId: payload.userId,
+      });
+      return;
+    }
+    if (!this.knownPubkeys.has(normUserId)) {
+      this.knownPubkeys.set(normUserId, senderPk);
+    }
 
     const parsedRoomId =
       payload.status === "offline" ? null : payload.roomId ?? null;

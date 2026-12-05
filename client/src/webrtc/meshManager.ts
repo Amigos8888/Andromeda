@@ -119,6 +119,7 @@ function peerKey(peerId: string): string {
 
 export interface MeshManagerCallbacks {
   onPeerMetaChange: (peerId: string, meta: PeerConnectionMeta) => void;
+  onPeerIceStateChange?: (peerId: string, state: RTCIceConnectionState) => void;
   onRemoteScreenAdded: (screen: RemoteScreenStream) => void;
   onRemoteScreenRemoved: (peerId: string) => void;
   onLocalScreenEnded: () => void;
@@ -152,6 +153,7 @@ interface ManagedPeer {
   dataChannel: RTCDataChannel | null;
   dataSession: P2PDataChannelSession | null;
   nativeVideoChannel: RTCDataChannel | null;
+  nativeVideoFallbackTimer: number | null;
   remoteNativeDecoder: NativeH264CanvasDecoder | null;
   awaitingNativeKeyframe: boolean;
   voiceSender: RTCRtpSender | null;
@@ -314,6 +316,24 @@ export class WebRtcMeshManager {
     );
   }
 
+  public isCallPeerFailed(peerId: string): boolean {
+    if (!this.activeRoomId) return false;
+    const peer = this.callPeers.get(peerKey(peerId));
+    if (!peer || peer.pc.signalingState === "closed") return true;
+    return (
+      peer.pc.iceConnectionState === "failed" ||
+      peer.pc.connectionState === "failed"
+    );
+  }
+
+  public getCallPeerState(peerId: string): RTCIceConnectionState | null {
+    if (!this.activeRoomId) return null;
+    const peer = this.callPeers.get(peerKey(peerId));
+    if (!peer) return null;
+    if (peer.pc.signalingState === "closed") return "closed";
+    return peer.pc.iceConnectionState;
+  }
+
   public hasDisconnectedCallPeers(): boolean {
     if (!this.activeRoomId) return false;
     for (const peer of this.callPeers.values()) {
@@ -412,6 +432,16 @@ export class WebRtcMeshManager {
     const rawTurnUrls =
       net.turnUrls.trim() || DEFAULT_NETWORK_SETTINGS.turnUrls;
     if (!rawTurnUrls) return false;
+    const effectiveUsername =
+      net.turnUrls.trim().length > 0
+        ? net.turnUsername.trim()
+        : DEFAULT_NETWORK_SETTINGS.turnUsername;
+    const effectiveCredential =
+      net.turnUrls.trim().length > 0
+        ? net.turnCredential.trim()
+        : DEFAULT_NETWORK_SETTINGS.turnCredential;
+    // INVARIANT: Never treat TURN as configured when credentials are empty (Audit 10.1).
+    if (!effectiveUsername || !effectiveCredential) return false;
     return rawTurnUrls
       .split(/[\n,;]+/)
       .map((s) => s.trim().replace(/^['"]+|['"]+$/g, ""))
@@ -422,7 +452,7 @@ export class WebRtcMeshManager {
     const iceServers: RTCIceServer[] = [...DEFAULT_STUN_SERVERS];
     let hasCustomTurn = false;
 
-    // Объединяем базовые STUN-серверы и встроенный/пользовательский TURN (Metered / автоматический обход NAT)
+    // Объединяем базовые STUN-серверы и пользовательский TURN (только при наличии кредов, Audit 10.1)
     const net = this.networkSettings ?? DEFAULT_NETWORK_SETTINGS;
     const rawTurnUrls =
       net.turnUrls.trim() ||
@@ -449,16 +479,13 @@ export class WebRtcMeshManager {
         iceServers.push({ urls: customStunUrls });
       }
 
-      if (turnUrls.length > 0) {
+      if (turnUrls.length > 0 && effectiveUsername && effectiveCredential) {
         hasCustomTurn = true;
-        const turnEntry: RTCIceServer = { urls: turnUrls };
-        if (effectiveUsername) {
-          turnEntry.username = effectiveUsername;
-        }
-        if (effectiveCredential) {
-          turnEntry.credential = effectiveCredential;
-        }
-        iceServers.push(turnEntry);
+        iceServers.push({
+          urls: turnUrls,
+          username: effectiveUsername,
+          credential: effectiveCredential,
+        });
       }
     }
 
@@ -1384,25 +1411,34 @@ export class WebRtcMeshManager {
       return;
     }
 
-    for (const init of normalizedBatch) {
-      if (
-        !peer.pc.remoteDescription ||
-        peer.isSettingRemoteDescription ||
-        peer.pc.signalingState === "closed"
-      ) {
-        peer.pendingIceCandidates.push(init);
-        continue;
-      }
-
-      try {
-        await peer.pc.addIceCandidate(init);
-      } catch {
-        // Если SDP в процессе смены (rollback/renegotiation), сохраняем в очередь вместо отбрасывания
-        if ((peer.pc.signalingState as RTCSignalingState) !== "closed") {
+    await this.enqueueSignaling(peer, async () => {
+      for (const init of normalizedBatch) {
+        if (peer.pc.signalingState === "closed") return;
+        if (!peer.pc.remoteDescription || peer.isSettingRemoteDescription) {
           peer.pendingIceCandidates.push(init);
+          continue;
+        }
+
+        try {
+          await peer.pc.addIceCandidate(init);
+        } catch (err) {
+          // Устаревшие/битые ICE-кандидаты (OperationError/InvalidStateError при стабильном remoteDescription)
+          // не зацикливаем бесконечно; сохраняем только если remoteDescription пропал в процессе rollback (Audit 5.3).
+          if (
+            (peer.pc.signalingState as RTCSignalingState) !== "closed" &&
+            (!peer.pc.remoteDescription || peer.isSettingRemoteDescription)
+          ) {
+            peer.pendingIceCandidates.push(init);
+          } else {
+            const msg = err instanceof Error ? err.message : String(err);
+            blackBox.logWebRtcNet(
+              "WARN",
+              `Dropped invalid/stale ICE candidate (${peer.peerId}): ${msg}`
+            );
+          }
         }
       }
-    }
+    });
   }
 
   public async getStreamTelemetry(
@@ -1641,15 +1677,8 @@ export class WebRtcMeshManager {
   }
 
   private computeIsPolite(peerId: string): boolean {
-    const remotePubkey = nostrSignaling.getPeerPubkey(peerId);
-    if (
-      this.localNostrPubkey.length === 64 &&
-      remotePubkey &&
-      remotePubkey.length === 64
-    ) {
-      return this.localNostrPubkey.toLowerCase() < remotePubkey.toLowerCase();
-    }
-    // Детерминированное сравнение без зависимости от локали ОС
+    // INVARIANT: Perfect Negotiation symmetry — ALWAYS compare canonical normalized userId on both sides
+    // (never mix nostrPubkey vs userId conditionally, Audit 5.1).
     return this.localUserId.trim().toLowerCase() < peerId.trim().toLowerCase();
   }
 
@@ -1842,6 +1871,7 @@ export class WebRtcMeshManager {
       dataChannel: null,
       dataSession: null,
       nativeVideoChannel: null,
+      nativeVideoFallbackTimer: null,
       remoteNativeDecoder: null,
       awaitingNativeKeyframe: true,
       voiceSender: null,
@@ -1902,17 +1932,13 @@ export class WebRtcMeshManager {
       }
     }
 
+    const initialScreenStream =
+      scope === "call" && this.localScreenStream && this.localScreenConfig
+        ? { stream: this.localScreenStream, config: this.localScreenConfig }
+        : null;
+
     if (scope === "call") {
       this.ensureLocalAudioTrackAttached(managed);
-
-      if (this.localScreenStream && this.localScreenConfig) {
-        void this.attachLocalScreenToPeer(
-          managed,
-          this.localScreenStream,
-          this.localScreenConfig,
-          false
-        );
-      }
     }
 
     pc.onicecandidate = (event) => {
@@ -1969,6 +1995,18 @@ export class WebRtcMeshManager {
     managed.suppressNegotiation = false;
 
     // Стартовое согласование без встречного glare:
+    // Если локальный стрим уже активен, привязываем его аудио-трансивер строго внутри signalingChain ДО Offer (Audit 5.3).
+    if (initialScreenStream) {
+      void this.enqueueSignaling(managed, () =>
+        this.attachLocalScreenToPeer(
+          managed,
+          initialScreenStream.stream,
+          initialScreenStream.config,
+          false
+        )
+      );
+    }
+
     // Impolite-пир сразу отправляет Offer; Polite-пир ждёт Offer (с резервным таймером на случай потери пакета).
     if (!polite) {
       void this.enqueueSignaling(managed, () => this.negotiateOffer(managed));
@@ -2316,6 +2354,10 @@ export class WebRtcMeshManager {
     peer.awaitingNativeKeyframe = true;
 
     dc.onopen = () => {
+      if (peer.nativeVideoFallbackTimer !== null) {
+        window.clearTimeout(peer.nativeVideoFallbackTimer);
+        peer.nativeVideoFallbackTimer = null;
+      }
       peer.awaitingNativeKeyframe = true;
       if (this.localScreenStream) {
         requestNativeStreamKeyframe();
@@ -3509,6 +3551,8 @@ export class WebRtcMeshManager {
       }
 
       if (peer.scope === "call") {
+        this.callbacks?.onPeerIceStateChange?.(peer.peerId, iceState);
+        this.armNativeVideoFallbackWatchdog(peer);
         void this.verifyPeerAudioAfterReconnect(peer);
         void this.pollPeerLinkQuality(peer);
       }
@@ -3516,6 +3560,9 @@ export class WebRtcMeshManager {
     }
 
     if (iceState === "failed" || connState === "failed") {
+      if (peer.scope === "call") {
+        this.callbacks?.onPeerIceStateChange?.(peer.peerId, "failed");
+      }
       if (peer.iceDisconnectedDebounceTimer !== null) {
         window.clearTimeout(peer.iceDisconnectedDebounceTimer);
         peer.iceDisconnectedDebounceTimer = null;
@@ -3585,6 +3632,9 @@ export class WebRtcMeshManager {
     }
 
     if (iceState === "disconnected" || connState === "disconnected") {
+      if (peer.scope === "call") {
+        this.callbacks?.onPeerIceStateChange?.(peer.peerId, "disconnected");
+      }
       if (peer.scope === "dm" && !this.isNetworkReadyForSignaling()) {
         this.clearIceRestartTimers(peer);
         if (!this.activeRoomId) {
@@ -3720,9 +3770,58 @@ export class WebRtcMeshManager {
     }
   }
 
+  private armNativeVideoFallbackWatchdog(peer: ManagedPeer): void {
+    if (peer.scope !== "call") return;
+    if (
+      peer.nativeVideoChannel &&
+      peer.nativeVideoChannel.readyState === "open"
+    ) {
+      return;
+    }
+    if (peer.nativeVideoFallbackTimer !== null) return;
+    // Фолбэк для защиты от потери динамического sparta-native-video при асимметрии с legacy-клиентами (Audit 5.1)
+    peer.nativeVideoFallbackTimer = window.setTimeout(() => {
+      peer.nativeVideoFallbackTimer = null;
+      if (peer.pc.signalingState === "closed") return;
+      if (
+        peer.pc.iceConnectionState !== "connected" &&
+        peer.pc.iceConnectionState !== "completed"
+      ) {
+        return;
+      }
+      if (
+        peer.nativeVideoChannel &&
+        peer.nativeVideoChannel.readyState === "open"
+      ) {
+        return;
+      }
+      try {
+        const fallbackDc = peer.pc.createDataChannel("sparta-native-video", {
+          ordered: true,
+          negotiated: true,
+          id: 7,
+        });
+        this.bindNativeVideoChannel(peer, fallbackDc);
+        blackBox.logWebRtcNet(
+          "INFO",
+          `Opened pre-negotiated fallback sparta-native-video (id=7) for ${peer.peerId}`
+        );
+      } catch (err) {
+        blackBox.logWebRtcNet(
+          "WARN",
+          `Pre-negotiated sparta-native-video fallback failed (${peer.peerId}): ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }, 2_500);
+  }
+
   private teardownPeer(peer: ManagedPeer): void {
     this.clearCallConnectTimeout(peer);
     this.clearDmConnectTimeout(peer);
+    if (peer.nativeVideoFallbackTimer !== null) {
+      window.clearTimeout(peer.nativeVideoFallbackTimer);
+      peer.nativeVideoFallbackTimer = null;
+    }
     if (peer.initialOfferFallbackTimer !== null) {
       window.clearTimeout(peer.initialOfferFallbackTimer);
       peer.initialOfferFallbackTimer = null;

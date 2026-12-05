@@ -3,10 +3,31 @@ import type { ChatMessage } from "../types/app";
 
 export const FILE_CHUNK_SIZE = 16_384; // 16 КБ — безопасно для всех SCTP-стеков WebRTC
 export const MAX_P2P_FILE_BYTES = 256 * 1024 * 1024; // 256 МБ напрямую P2P
+const MAX_P2P_FILE_CHUNKS = Math.ceil(MAX_P2P_FILE_BYTES / FILE_CHUNK_SIZE); // 16 384
+const MAX_CONCURRENT_INCOMING_FILES = 3;
+const MAX_TOTAL_INCOMING_BYTES = MAX_P2P_FILE_BYTES;
+const INCOMING_FILE_IDLE_TIMEOUT_MS = 60_000;
 const HIGH_WATER_MARK = 1_048_576; // 1 МБ буфер backpressure
 const LOW_WATER_MARK = 262_144; // 256 КБ
 const FILE_ID_HEADER_BYTES = 36; // UUID v4 (36 ASCII-байт)
 const BINARY_HEADER_BYTES = FILE_ID_HEADER_BYTES + 4; // 36 + uint32 chunkIndex
+
+// INVARIANT: Only raster image MIME types are allowed for inline preview; everything else is forced to application/octet-stream (Audit 10.6).
+const SAFE_PREVIEW_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+function sanitizeIncomingMimeType(rawMime: unknown): string {
+  if (typeof rawMime !== "string") return "application/octet-stream";
+  const base = rawMime.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (SAFE_PREVIEW_IMAGE_MIMES.has(base)) {
+    return base;
+  }
+  return "application/octet-stream";
+}
 
 export type DataChannelControlPacket =
   | {
@@ -62,10 +83,13 @@ interface IncomingFileAssembly {
   channelKey: string;
   name: string;
   mimeType: string;
+  expectedSize: number;
+  receivedBytes: number;
   totalChunks: number;
   receivedCount: number;
   chunks: Array<Uint8Array | undefined>;
   lastReportedProgress: number;
+  idleTimer: number | null;
 }
 
 const textEncoder = new TextEncoder();
@@ -268,8 +292,39 @@ export class P2PDataChannelSession {
   public dispose(): void {
     this.channel.removeEventListener("close", this.handleChannelAbort);
     this.channel.removeEventListener("error", this.handleChannelAbort);
+    for (const assembly of this.incomingFiles.values()) {
+      if (assembly.idleTimer !== null) {
+        window.clearTimeout(assembly.idleTimer);
+      }
+    }
     this.incomingFiles.clear();
     this.channel.onmessage = null;
+  }
+
+  private getTotalBufferedIncomingBytes(): number {
+    let total = 0;
+    for (const assembly of this.incomingFiles.values()) {
+      total += assembly.receivedBytes;
+    }
+    return total;
+  }
+
+  private armIncomingFileIdleTimer(assembly: IncomingFileAssembly): void {
+    if (assembly.idleTimer !== null) {
+      window.clearTimeout(assembly.idleTimer);
+    }
+    assembly.idleTimer = window.setTimeout(() => {
+      assembly.idleTimer = null;
+      const current = this.incomingFiles.get(assembly.fileId);
+      if (current !== assembly) return;
+      this.incomingFiles.delete(assembly.fileId);
+      this.events.onFileProgress(
+        assembly.channelKey,
+        assembly.fileId,
+        0,
+        "failed"
+      );
+    }, INCOMING_FILE_IDLE_TIMEOUT_MS);
   }
 
   private failPendingIncomingFiles(): void {
@@ -277,6 +332,10 @@ export class P2PDataChannelSession {
     const pending = Array.from(this.incomingFiles.values());
     this.incomingFiles.clear();
     for (const assembly of pending) {
+      if (assembly.idleTimer !== null) {
+        window.clearTimeout(assembly.idleTimer);
+        assembly.idleTimer = null;
+      }
       this.events.onFileProgress(
         assembly.channelKey,
         assembly.fileId,
@@ -327,20 +386,61 @@ export class P2PDataChannelSession {
       }
 
       case "file_meta": {
-        if (packet.size > MAX_P2P_FILE_BYTES || packet.totalChunks <= 0) {
+        // Strict OOM DoS & MIME validation (Audit 5.6 & 10.6)
+        if (
+          typeof packet.fileId !== "string" ||
+          !packet.fileId.trim() ||
+          packet.fileId.length > 64 ||
+          this.incomingFiles.has(packet.fileId) ||
+          this.incomingFiles.size >= MAX_CONCURRENT_INCOMING_FILES
+        ) {
           return;
         }
+        if (
+          typeof packet.size !== "number" ||
+          !Number.isFinite(packet.size) ||
+          packet.size <= 0 ||
+          packet.size > MAX_P2P_FILE_BYTES
+        ) {
+          return;
+        }
+        const expectedChunks = Math.ceil(packet.size / FILE_CHUNK_SIZE);
+        if (
+          typeof packet.totalChunks !== "number" ||
+          !Number.isInteger(packet.totalChunks) ||
+          packet.totalChunks <= 0 ||
+          packet.totalChunks > MAX_P2P_FILE_CHUNKS ||
+          packet.totalChunks !== expectedChunks
+        ) {
+          return;
+        }
+        if (
+          this.getTotalBufferedIncomingBytes() + packet.size >
+          MAX_TOTAL_INCOMING_BYTES
+        ) {
+          return;
+        }
+        const safeMimeType = sanitizeIncomingMimeType(packet.mimeType);
+        const safeName =
+          typeof packet.name === "string" && packet.name.trim()
+            ? packet.name.trim().slice(0, 240)
+            : "file";
         const channelKey = packet.channel === "call" ? "call" : this.peerId;
-        this.incomingFiles.set(packet.fileId, {
+        const assembly: IncomingFileAssembly = {
           fileId: packet.fileId,
           channelKey,
-          name: packet.name,
-          mimeType: packet.mimeType,
+          name: safeName,
+          mimeType: safeMimeType,
+          expectedSize: packet.size,
+          receivedBytes: 0,
           totalChunks: packet.totalChunks,
           receivedCount: 0,
           chunks: new Array<Uint8Array | undefined>(packet.totalChunks),
           lastReportedProgress: 0,
-        });
+          idleTimer: null,
+        };
+        this.incomingFiles.set(packet.fileId, assembly);
+        this.armIncomingFileIdleTimer(assembly);
 
         this.events.onChatMessage(this.peerId, {
           id: packet.id,
@@ -352,8 +452,8 @@ export class P2PDataChannelSession {
           timestamp: packet.timestamp,
           attachment: {
             fileId: packet.fileId,
-            name: packet.name,
-            mimeType: packet.mimeType,
+            name: safeName,
+            mimeType: safeMimeType,
             size: packet.size,
             progress: 0,
             status: "receiving",
@@ -388,11 +488,33 @@ export class P2PDataChannelSession {
     if (!assembly) return;
 
     if (
+      parsed.payload.byteLength > FILE_CHUNK_SIZE ||
+      assembly.receivedBytes + parsed.payload.byteLength > assembly.expectedSize ||
+      this.getTotalBufferedIncomingBytes() + parsed.payload.byteLength >
+        MAX_TOTAL_INCOMING_BYTES
+    ) {
+      if (assembly.idleTimer !== null) {
+        window.clearTimeout(assembly.idleTimer);
+        assembly.idleTimer = null;
+      }
+      this.incomingFiles.delete(assembly.fileId);
+      this.events.onFileProgress(
+        assembly.channelKey,
+        assembly.fileId,
+        0,
+        "failed"
+      );
+      return;
+    }
+
+    if (
       parsed.chunkIndex < assembly.totalChunks &&
       assembly.chunks[parsed.chunkIndex] === undefined
     ) {
       assembly.chunks[parsed.chunkIndex] = parsed.payload;
       assembly.receivedCount += 1;
+      assembly.receivedBytes += parsed.payload.byteLength;
+      this.armIncomingFileIdleTimer(assembly);
 
       const percent = Math.round(
         (assembly.receivedCount / assembly.totalChunks) * 100
@@ -415,6 +537,10 @@ export class P2PDataChannelSession {
 
   private finalizeIncomingFile(assembly: IncomingFileAssembly): void {
     if (!this.incomingFiles.has(assembly.fileId)) return;
+    if (assembly.idleTimer !== null) {
+      window.clearTimeout(assembly.idleTimer);
+      assembly.idleTimer = null;
+    }
     this.incomingFiles.delete(assembly.fileId);
 
     const parts: BlobPart[] = [];
@@ -435,7 +561,9 @@ export class P2PDataChannelSession {
       parts.push(copy.buffer);
     }
 
-    const blob = new Blob(parts, { type: assembly.mimeType });
+    const blob = new Blob(parts, {
+      type: sanitizeIncomingMimeType(assembly.mimeType),
+    });
     const objectUrl = URL.createObjectURL(blob);
     this.events.onFileProgress(
       assembly.channelKey,

@@ -18,9 +18,9 @@ mod win_toast {
                 NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
             },
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer,
-                LoadIconW, PostMessageW, RegisterClassExW, SetTimer, TranslateMessage,
-                IDI_APPLICATION, MSG, WM_APP, WM_TIMER, WNDCLASSEXW,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+                KillTimer, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
+                TranslateMessage, IDI_APPLICATION, MSG, WM_APP, WM_CLOSE, WM_TIMER, WNDCLASSEXW,
             },
         },
     };
@@ -49,6 +49,7 @@ mod win_toast {
     }
 
     static RUNTIME: OnceLock<ToastRuntime> = OnceLock::new();
+    static RUNTIME_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
     static PENDING_TOAST: OnceLock<Mutex<Option<PendingToast>>> = OnceLock::new();
     static ACTIVE_CHANNEL_KEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -205,12 +206,26 @@ mod win_toast {
                 }
                 0
             }
+            WM_CLOSE => {
+                delete_toast_icon(hwnd);
+                let _ = DestroyWindow(hwnd);
+                PostQuitMessage(0);
+                0
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 
     fn ensure_runtime(app: &AppHandle) -> Option<&'static ToastRuntime> {
         let _ = APP_HANDLE.set(app.clone());
+        if let Some(rt) = RUNTIME.get() {
+            return Some(rt);
+        }
+        // Сериализуем ленивую инициализацию, чтобы два параллельных уведомления не создали 2 окна/иконки (Audit 1.9)
+        let _init_guard = RUNTIME_INIT_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .ok()?;
         if let Some(rt) = RUNTIME.get() {
             return Some(rt);
         }
@@ -302,7 +317,28 @@ mod win_toast {
         }
         unsafe { PostMessageW(rt.hwnd_raw as HWND, WM_SHOW_TOAST, 0, 0) != 0 }
     }
+
+    /// Удаляет иконку уведомлений (`NIM_DELETE`) и завершает скрытое Win32-окно при выходе (Audit 1.3).
+    pub fn shutdown() {
+        if let Some(rt) = RUNTIME.get() {
+            let hwnd = rt.hwnd_raw as HWND;
+            if !hwnd.is_null() {
+                delete_toast_icon(hwnd);
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+        }
+    }
 }
+
+#[cfg(windows)]
+pub fn shutdown_notifications() {
+    win_toast::shutdown();
+}
+
+#[cfg(not(windows))]
+pub fn shutdown_notifications() {}
 
 #[cfg(windows)]
 pub fn show_system_notification(

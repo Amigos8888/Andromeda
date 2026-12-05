@@ -104,16 +104,23 @@ const AUTO_RECOVERY_WARN_EVENTS = new Set([
 const NSEC_PATTERN = /nsec1[0-9a-z]{20,}/gi;
 const BEARER_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const KV_SECRET_PATTERN =
-  /((?:nostrSecretKeyHex|secretKeyHex|privateKey|turnCredential|credential|password|token|authorization|sharedSecret|conversationKey|bootstrapKey|chatText|messageBody|plaintext|bodyText|ciphertext)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,}&;]+)/gi;
+  /((?:nostrSecretKeyHex|secretKeyHex|secret_?key|api_?key|privateKey|turnCredential|credential|password|token|authorization|sharedSecret|conversationKey|bootstrapKey|chatText|messageBody|plaintext|bodyText|ciphertext)(?:\\["']|["'])?\s*[:=]\s*)(?:\\"(?:[^"\\]|\\.)*\\"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,}&;]+)/gi;
 const SENSITIVE_KEY_PATTERN =
-  /(nsec|secret|password|credential|token|privatekey|convkey|conversationkey|bootstrapkey|sharedsecret|keyhex|chattext|messagebody|plaintext|bodytext|ciphertext)/i;
+  /(nsec|secret|password|credential|token|api_?key|privatekey|convkey|conversationkey|bootstrapkey|sharedsecret|keyhex|chattext|messagebody|plaintext|bodytext|ciphertext)/i;
+const WINDOWS_USER_PATH_PATTERN = /([A-Za-z]:\\Users\\)([^\\/:*?"<>|\s]+)/gi;
+const IPV4_PATTERN =
+  /\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g;
 
 export function scrubSensitiveSecrets(raw: string): string {
   if (!raw) return "";
   return raw
     .replace(NSEC_PATTERN, "[REDACTED_NSEC]")
     .replace(BEARER_PATTERN, "Bearer [REDACTED_TOKEN]")
-    .replace(KV_SECRET_PATTERN, "$1[REDACTED]");
+    .replace(KV_SECRET_PATTERN, "$1[REDACTED]")
+    .replace(WINDOWS_USER_PATH_PATTERN, "$1<USER>")
+    .replace(IPV4_PATTERN, (ip) =>
+      ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[REDACTED_IP]"
+    );
 }
 
 function sanitizeDetailsObject(

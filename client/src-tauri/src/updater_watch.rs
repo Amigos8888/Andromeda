@@ -11,9 +11,10 @@ const UNIFIED_OTA_MANIFEST_URL: &str =
     "https://github.com/Amigos8888/Andromeda/releases/latest/download/latest.json";
 const GITHUB_RELEASES_API_LATEST_URL: &str =
     "https://api.github.com/repos/Amigos8888/Andromeda/releases/latest";
-const INITIAL_WATCHER_DELAY_SECS: u64 = 5;
-const WATCHER_POLL_INTERVAL_SECS: u64 = 25;
-const WATCHER_BACKOFF_SECS: [u64; 3] = [25, 60, 300];
+const INITIAL_WATCHER_DELAY_SECS: u64 = 30;
+// INVARIANT: GitHub update watcher poll interval MUST be >= 30 minutes (Audit 11.1).
+const WATCHER_POLL_INTERVAL_SECS: u64 = 45 * 60;
+const WATCHER_BACKOFF_SECS: [u64; 4] = [300, 900, 2700, 5400];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -488,68 +489,182 @@ pub async fn check_update_nocache(webview: Webview) -> Result<Option<UpdateCheck
     }))
 }
 
-/// Запускает лёгкий фоновый наблюдатель обновлений в Rust-ядре (25 с в норме;
-/// экспоненциальный backoff 25 с → 1 мин → 5 мин при сетевых сбоях без повторных WARN).
-/// При обнаружении новой версии немедленно отправляет событие `app:update_available` в окно приложения.
+enum ConditionalProbeOutcome {
+    NotModified,
+    Changed {
+        tag_version: Option<String>,
+        etag: Option<String>,
+    },
+    RateLimited(u16),
+    Error(String),
+}
+
+async fn probe_latest_release_conditional(
+    last_etag: Option<&str>,
+    timeout_secs: u64,
+) -> ConditionalProbeOutcome {
+    let client = match build_http_client(false, timeout_secs) {
+        Ok(c) => c,
+        Err(err) => return ConditionalProbeOutcome::Error(err),
+    };
+    let mut req = client
+        .head(GITHUB_LATEST_REDIRECT_URL)
+        .header("User-Agent", UPDATER_USER_AGENT);
+    if let Some(etag) = last_etag {
+        if !etag.trim().is_empty() {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => return ConditionalProbeOutcome::Error(format!("Redirect probe failed: {err}")),
+    };
+    let status = resp.status().as_u16();
+    if status == 304 {
+        return ConditionalProbeOutcome::NotModified;
+    }
+    if status == 403 || status == 429 {
+        return ConditionalProbeOutcome::RateLimited(status);
+    }
+    let next_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let tag_version = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_version_from_release_url)
+        .or_else(|| extract_version_from_release_url(resp.url().as_str()));
+    ConditionalProbeOutcome::Changed {
+        tag_version,
+        etag: next_etag,
+    }
+}
+
+fn sleep_interruptible(total_secs: u64) -> bool {
+    for _ in 0..total_secs {
+        if crate::is_app_shutting_down() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    !crate::is_app_shutting_down()
+}
+
+/// Запускает лёгкий фоновый наблюдатель обновлений в Rust-ядре с интервалом 45 мин
+/// (`If-None-Match` / `ETag` + `304 Not Modified`, экспоненциальный backoff 5м → 15м → 45м → 90м).
+/// При обнаружении новой версии отправляет событие `app:update_available` в окно `"main"`.
 pub fn start_update_watcher(app: AppHandle) {
     let _ = std::thread::Builder::new()
         .name("andromeda-update-watcher".to_string())
         .spawn(move || {
-            std::thread::sleep(Duration::from_secs(INITIAL_WATCHER_DELAY_SECS));
+            if !sleep_interruptible(INITIAL_WATCHER_DELAY_SECS) {
+                return;
+            }
             let mut last_notified_version: Option<String> = None;
+            let mut cached_etag: Option<String> = None;
             let mut consecutive_failures: u32 = 0;
 
             loop {
-                let check_res = tauri::async_runtime::block_on(async {
-                    let resolved_tag = resolve_latest_tag_via_redirect(8, false).await;
-                    let updater = build_nocache_updater(&app, 12, resolved_tag.as_deref())?;
-                    updater
-                        .check()
-                        .await
-                        .map_err(|err| format!("Background update check failed: {err}"))
-                });
+                if crate::is_app_shutting_down() {
+                    return;
+                }
 
-                let sleep_secs = match check_res {
-                    Ok(Some(update)) => {
+                let probe = tauri::async_runtime::block_on(probe_latest_release_conditional(
+                    cached_etag.as_deref(),
+                    10,
+                ));
+
+                let sleep_secs = match probe {
+                    ConditionalProbeOutcome::NotModified => {
                         consecutive_failures = 0;
-                        let next_ver = update.version.trim().to_string();
-                        let already_sent =
-                            last_notified_version.as_deref() == Some(next_ver.as_str());
-                        if !next_ver.is_empty() && !already_sent {
-                            last_notified_version = Some(next_ver.clone());
-                            crate::diagnostics::log_rust_event(
-                                "UPDATER",
-                                "INFO",
-                                &format!("Background watcher detected v{next_ver}"),
-                            );
-                            let payload = AppUpdateAvailablePayload {
-                                version: next_ver,
-                                notes: update.body.clone(),
-                                source: "backend_poller".to_string(),
-                            };
-                            let _ = app.emit_to("main", "app:update_available", payload);
-                        }
                         WATCHER_POLL_INTERVAL_SECS
                     }
-                    Err(err) => {
+                    ConditionalProbeOutcome::RateLimited(code) => {
                         if consecutive_failures == 0 {
                             crate::diagnostics::log_rust_event(
                                 "UPDATER",
                                 "WARN",
-                                &format!("{err} (backing off 25s->60s->300s while offline)"),
+                                &format!("Background update watcher rate-limited (HTTP {code}), backing off"),
                             );
                         }
                         let idx = (consecutive_failures as usize).min(WATCHER_BACKOFF_SECS.len() - 1);
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         WATCHER_BACKOFF_SECS[idx]
                     }
-                    Ok(None) => {
-                        consecutive_failures = 0;
-                        WATCHER_POLL_INTERVAL_SECS
+                    ConditionalProbeOutcome::Error(err) => {
+                        if consecutive_failures == 0 {
+                            crate::diagnostics::log_rust_event(
+                                "UPDATER",
+                                "WARN",
+                                &format!("{err} (backing off 5m->15m->45m->90m)"),
+                            );
+                        }
+                        let idx = (consecutive_failures as usize).min(WATCHER_BACKOFF_SECS.len() - 1);
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        WATCHER_BACKOFF_SECS[idx]
+                    }
+                    ConditionalProbeOutcome::Changed { tag_version, etag } => {
+                        if let Some(next_etag) = etag {
+                            cached_etag = Some(next_etag);
+                        }
+                        let check_res = tauri::async_runtime::block_on(async {
+                            let updater =
+                                build_nocache_updater(&app, 12, tag_version.as_deref())?;
+                            updater
+                                .check()
+                                .await
+                                .map_err(|err| format!("Background update check failed: {err}"))
+                        });
+
+                        match check_res {
+                            Ok(Some(update)) => {
+                                consecutive_failures = 0;
+                                let next_ver = update.version.trim().to_string();
+                                let already_sent =
+                                    last_notified_version.as_deref() == Some(next_ver.as_str());
+                                if !next_ver.is_empty() && !already_sent {
+                                    last_notified_version = Some(next_ver.clone());
+                                    crate::diagnostics::log_rust_event(
+                                        "UPDATER",
+                                        "INFO",
+                                        &format!("Background watcher detected v{next_ver}"),
+                                    );
+                                    let payload = AppUpdateAvailablePayload {
+                                        version: next_ver,
+                                        notes: update.body.clone(),
+                                        source: "backend_poller".to_string(),
+                                    };
+                                    let _ = app.emit_to("main", "app:update_available", payload);
+                                }
+                                WATCHER_POLL_INTERVAL_SECS
+                            }
+                            Err(err) => {
+                                if consecutive_failures == 0 {
+                                    crate::diagnostics::log_rust_event(
+                                        "UPDATER",
+                                        "WARN",
+                                        &format!("{err} (backing off 5m->15m->45m->90m)"),
+                                    );
+                                }
+                                let idx = (consecutive_failures as usize)
+                                    .min(WATCHER_BACKOFF_SECS.len() - 1);
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                WATCHER_BACKOFF_SECS[idx]
+                            }
+                            Ok(None) => {
+                                consecutive_failures = 0;
+                                WATCHER_POLL_INTERVAL_SECS
+                            }
+                        }
                     }
                 };
 
-                std::thread::sleep(Duration::from_secs(sleep_secs));
+                if !sleep_interruptible(sleep_secs) {
+                    return;
+                }
             }
         });
 }

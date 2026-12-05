@@ -47,9 +47,9 @@ const DEDUP_WINDOW_MS: u64 = 5_000; // 5 секунд (xN)
 const PRUNE_EVERY_N_WRITES: u64 = 50;
 const VERSION_MARKER_FILE: &str = "last_logged_version.txt";
 
-#[cfg(windows)]
+#[cfg(all(windows, debug_assertions))]
 const DEV_DIAGNOSTICS_DIR: &str = r"d:\sparta\diagnostics";
-#[cfg(windows)]
+#[cfg(all(windows, debug_assertions))]
 const DEV_REPO_MARKER: &str = r"d:\sparta\AGENTS.md";
 
 static SESSION_FILENAME: OnceLock<String> = OnceLock::new();
@@ -162,6 +162,10 @@ fn normalize_level(raw: &str) -> String {
 const SENSITIVE_KV_KEYS_LOWER: &[&str] = &[
     "nostrsecretkeyhex",
     "secretkeyhex",
+    "secret_key",
+    "secretkey",
+    "api_key",
+    "apikey",
     "privatekey",
     "turncredential",
     "credential",
@@ -180,14 +184,128 @@ const SENSITIVE_KV_KEYS_LOWER: &[&str] = &[
 ];
 
 /// Автоматически маскирует приватные ключи `nsec1...`, `Bearer`-токены, hex-секреты,
-/// TURN-пароли, ключи NIP-44 и поля текста переписок (синхронно с фронтендом `blackBox.ts`).
+/// TURN-пароли, ключи NIP-44, пути с именем пользователя Windows, IPv4 и поля текста переписок
+/// (синхронно с фронтендом `blackBox.ts`, Audit 10.5).
 pub fn scrub_sensitive_secrets(input: &str) -> String {
     let mut text = scrub_nsec_bech32(input);
     text = scrub_bearer_tokens(&text);
     for key_lower in SENSITIVE_KV_KEYS_LOWER {
         text = redact_kv_field_ci(&text, key_lower);
     }
-    text
+    text = scrub_windows_user_paths(&text);
+    scrub_ipv4_addresses(&text)
+}
+
+fn scrub_windows_user_paths(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    if !lower.contains(":\\users\\") {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 9 <= lower_bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && &lower_bytes[i + 1..i + 9] == b":\\users\\"
+        {
+            out.push_str(&input[i..i + 9]);
+            let mut j = i + 9;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if b == b'\\'
+                    || b == b'/'
+                    || b == b':'
+                    || b == b'*'
+                    || b == b'?'
+                    || b == b'"'
+                    || b == b'<'
+                    || b == b'>'
+                    || b == b'|'
+                    || b.is_ascii_whitespace()
+                {
+                    break;
+                }
+                j += 1;
+            }
+            if j > i + 9 {
+                out.push_str("<USER>");
+                i = j;
+                continue;
+            }
+            i += 9;
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn scrub_ipv4_addresses(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.');
+        if prev_boundary && bytes[i].is_ascii_digit() {
+            if let Some((end_idx, is_loopback)) = match_ipv4_at(bytes, i) {
+                let next_boundary = end_idx >= bytes.len()
+                    || !(bytes[end_idx].is_ascii_alphanumeric() || bytes[end_idx] == b'.');
+                if next_boundary {
+                    if is_loopback {
+                        out.push_str(&input[i..end_idx]);
+                    } else {
+                        out.push_str("[REDACTED_IP]");
+                    }
+                    i = end_idx;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn match_ipv4_at(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let mut idx = start;
+    let mut octets = [0u16; 4];
+    for (part, slot) in octets.iter_mut().enumerate() {
+        let mut digits = 0usize;
+        let mut val = 0u16;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() && digits < 3 {
+            val = val * 10 + (bytes[idx] - b'0') as u16;
+            idx += 1;
+            digits += 1;
+        }
+        if digits == 0 || val > 255 {
+            return None;
+        }
+        // Не принимаем ведущие нули вроде 01.02.03.04
+        if digits > 1 && bytes[idx - digits] == b'0' {
+            return None;
+        }
+        *slot = val;
+        if part < 3 {
+            if idx >= bytes.len() || bytes[idx] != b'.' {
+                return None;
+            }
+            idx += 1;
+        }
+    }
+    let is_loopback = (octets == [127, 0, 0, 1]) || (octets == [0, 0, 0, 0]);
+    Some((idx, is_loopback))
 }
 
 fn is_bearer_token_byte(b: u8) -> bool {
@@ -277,9 +395,9 @@ fn redact_kv_field_ci(input: &str, key_lower: &str) -> String {
         result.push_str(&input[pos_offset..end_key]);
         pos_offset = end_key;
 
-        // Ищем разделитель `:` или `=` после имени поля (в т.ч. JSON `"key": "val"`)
+        // Ищем разделитель `:` или `=` после имени поля (в т.ч. JSON `"key": "val"` и экранированный `\"key\":\"val\"`)
         let rest = &input[pos_offset..];
-        let trimmed = rest.trim_start_matches(['"', '\'', ' ']);
+        let trimmed = rest.trim_start_matches(['\\', '"', '\'', ' ']);
         let consumed_ws = rest.len() - trimmed.len();
         if trimmed.starts_with(':') || trimmed.starts_with('=') {
             result.push_str(&rest[..consumed_ws + 1]);
@@ -292,7 +410,13 @@ fn redact_kv_field_ci(input: &str, key_lower: &str) -> String {
             pos_offset += ws2;
 
             let val_rest = &input[pos_offset..];
-            if let Some(after_quote) = val_rest.strip_prefix('"') {
+            if let Some(after_escaped) = val_rest.strip_prefix("\\\"") {
+                if let Some(close_q) = after_escaped.find("\\\"") {
+                    result.push_str("\\\"[REDACTED]\\\"");
+                    pos_offset += 2 + close_q + 2;
+                    continue;
+                }
+            } else if let Some(after_quote) = val_rest.strip_prefix('"') {
                 if let Some(close_q) = after_quote.find('"') {
                     result.push_str("\"[REDACTED]\"");
                     pos_offset += 1 + close_q + 1;
@@ -482,7 +606,15 @@ pub fn start_memory_telemetry_monitor(state: Arc<crate::state::AppRuntimeState>)
         .spawn(move || {
             let mut active_secs: u64 = 0;
             loop {
-                std::thread::sleep(Duration::from_secs(5));
+                for _ in 0..5 {
+                    if crate::is_app_shutting_down() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                if crate::is_app_shutting_down() {
+                    return;
+                }
                 let in_call = state.is_in_call();
                 let streaming = state.is_streaming();
                 if !in_call && !streaming {
@@ -504,14 +636,79 @@ pub fn start_memory_telemetry_monitor(state: Arc<crate::state::AppRuntimeState>)
 }
 
 /// Записывает панику Rust-бэкенда напрямую в Чёрный ящик v2 (`[APP]`).
+/// INVARIANT: Panic hook diagnostics path MUST be strictly non-blocking (try_lock only, never blocking .lock() or perf queries, Audit 1.2).
 pub fn append_rust_panic_event(location: &str, payload: &str) {
-    let safe_loc = scrub_sensitive_secrets(location);
-    let safe_msg = scrub_sensitive_secrets(payload);
-    log_rust_event(
-        "APP",
-        "ERROR",
-        &format!("RUST_PANIC at {safe_loc}: {safe_msg}"),
-    );
+    let safe_loc = scrub_sensitive_secrets(location).replace(['\r', '\n'], " ");
+    let safe_msg = scrub_sensitive_secrets(payload).replace(['\r', '\n'], " ");
+    let full_msg = format!("RUST_PANIC at {safe_loc}: {safe_msg}");
+    let ts_ms = unix_millis_now();
+
+    if let Some(lock) = RING_BUFFER.get() {
+        if let Ok(mut buf) = lock.try_lock() {
+            if buf.len() >= RING_MAX_ENTRIES {
+                let _ = buf.pop_front();
+            }
+            buf.push_back(RingEntry {
+                ts_ms,
+                last_ts_ms: ts_ms,
+                tag: "APP".to_string(),
+                level: "ERROR".to_string(),
+                message: full_msg.clone(),
+                count: 1,
+            });
+        }
+    }
+
+    let Ok(jsonl_line) = serde_json::to_string(&serde_json::json!({
+        "v": current_app_version(),
+        "ts_ms": ts_ms,
+        "tag": "APP",
+        "level": "ERROR",
+        "msg": full_msg,
+    })) else {
+        return;
+    };
+
+    if let Some(wl) = WRITE_LOCK.get() {
+        if let Ok(_guard) = wl.try_lock() {
+            let file_name = session_file_name();
+            if let Some(dir_lock) = DIAGNOSTICS_DIR_CACHE.get() {
+                if let Ok(dir_guard) = dir_lock.try_lock() {
+                    if let Some(primary_dir) = dir_guard.as_ref() {
+                        let _ = append_line_to_dir(primary_dir, file_name, &jsonl_line, false);
+                    }
+                }
+            }
+            if let Some(dev_dir) = resolve_dev_mirror_dir() {
+                let _ = append_line_to_dir(&dev_dir, file_name, &jsonl_line, false);
+            }
+        }
+    }
+}
+
+/// Завершающий сброс состояния диагностики при выходе из приложения (`shutdown_all_subsystems`, Audit 1.3).
+pub fn flush() {
+    let ts_ms = unix_millis_now();
+    if let Ok(jsonl_line) = serde_json::to_string(&serde_json::json!({
+        "v": current_app_version(),
+        "ts_ms": ts_ms,
+        "tag": "APP",
+        "level": "INFO",
+        "msg": "App shutdown: diagnostics flushed cleanly",
+    })) {
+        if let Some(wl) = WRITE_LOCK.get() {
+            if let Ok(_guard) = wl.try_lock() {
+                let file_name = session_file_name();
+                if let Some(dir_lock) = DIAGNOSTICS_DIR_CACHE.get() {
+                    if let Ok(dir_guard) = dir_lock.try_lock() {
+                        if let Some(primary_dir) = dir_guard.as_ref() {
+                            let _ = append_line_to_dir(primary_dir, file_name, &jsonl_line, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn append_black_box_log(
@@ -1200,7 +1397,8 @@ fn resolve_primary_diagnostics_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-#[cfg(windows)]
+// INVARIANT: Hardcoded dev mirror path d:\sparta\diagnostics is allowed ONLY under #[cfg(debug_assertions)] (Audit 7.5).
+#[cfg(all(windows, debug_assertions))]
 fn resolve_dev_mirror_dir() -> Option<PathBuf> {
     let dir = PathBuf::from(DEV_DIAGNOSTICS_DIR);
     if dir.exists() {
@@ -1212,7 +1410,7 @@ fn resolve_dev_mirror_dir() -> Option<PathBuf> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(all(windows, debug_assertions)))]
 fn resolve_dev_mirror_dir() -> Option<PathBuf> {
     None
 }
@@ -1573,6 +1771,9 @@ mod tests {
             "Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig ",
             "token=abc12345 privateKey=deadbeef sharedSecret=\"s3cr3t\" ",
             "conversationKey='k123' bootstrapKey=boot99 ",
+            "api_key=my_api_key_99 \\\"secret_key\\\":\\\"esc_secret\\\" ",
+            "path=C:\\Users\\AliceSmith\\AppData\\Local\\Temp ",
+            "peer=203.0.113.42 local=127.0.0.1 ver=4.1.0 ",
             "\"chatText\": \"Привет секрет\" messageBody=\"hello\" plaintext=topsecret"
         );
         let cleaned = scrub_sensitive_secrets(sample);
@@ -1585,6 +1786,14 @@ mod tests {
         assert!(!cleaned.contains("s3cr3t"));
         assert!(!cleaned.contains("k123"));
         assert!(!cleaned.contains("boot99"));
+        assert!(!cleaned.contains("my_api_key_99"));
+        assert!(!cleaned.contains("esc_secret"));
+        assert!(!cleaned.contains("AliceSmith"));
+        assert!(cleaned.contains("C:\\Users\\<USER>\\AppData"));
+        assert!(!cleaned.contains("203.0.113.42"));
+        assert!(cleaned.contains("[REDACTED_IP]"));
+        assert!(cleaned.contains("127.0.0.1"));
+        assert!(cleaned.contains("4.1.0"));
         assert!(!cleaned.contains("Привет секрет"));
         assert!(!cleaned.contains("hello"));
         assert!(!cleaned.contains("topsecret"));

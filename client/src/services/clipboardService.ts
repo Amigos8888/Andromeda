@@ -191,17 +191,19 @@ function tryExecCommandCopy(text: string): { ok: boolean; error?: string } {
  */
 export async function writeClipboardText(
   text: string,
-  context: string
+  context: string,
+  options?: { sensitive?: boolean }
 ): Promise<ClipboardTextWriteResult> {
   if (!text) {
     return { ok: false, error: "Пустой текст для копирования" };
   }
 
+  const sensitive = Boolean(options?.sensitive);
   const failures: string[] = [];
 
   if (isDesktopTauri()) {
     try {
-      await writeDesktopClipboardText(text);
+      await writeDesktopClipboardText(text, sensitive);
       return { ok: true, via: "native_win32" };
     } catch (err) {
       failures.push(`native_win32: ${formatDiagnosticError(err)}`);

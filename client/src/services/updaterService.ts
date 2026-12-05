@@ -17,11 +17,15 @@ export const UNIFIED_OTA_MANIFEST_URL =
 export const GITHUB_RELEASES_API_BASE =
   "https://api.github.com/repos/Amigos8888/Andromeda/releases";
 
-export const FALLBACK_APP_VERSION = "4.1.0";
+export const FALLBACK_APP_VERSION =
+  typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "4.1.0";
 
-export const NO_CACHE_REQUEST_HEADERS: Record<string, string> = {
+// Заголовки только для нативного Rust plugin-updater (в браузерном fetch User-Agent запрещён спецификацией Fetch, Audit 11.1)
+export const NATIVE_UPDATER_REQUEST_HEADERS: Record<string, string> = {
   "User-Agent": UPDATER_USER_AGENT,
 };
+
+export const NO_CACHE_REQUEST_HEADERS: Record<string, string> = {};
 
 export const DEFAULT_PATCH_NOTES_LINES: readonly string[] = [
   "Доступна новая версия Andromeda с улучшениями стабильности и удобства работы.",
@@ -143,7 +147,6 @@ export async function fetchJsonNoCache<T>(
       cache: "no-store",
       headers: {
         Accept: acceptHeader,
-        ...NO_CACHE_REQUEST_HEADERS,
       },
       signal,
     });
@@ -164,27 +167,7 @@ export async function fetchJsonNoCache<T>(
     if (signal?.aborted) {
       throw err;
     }
-    // CORS-фолбэк для строгих редиректов (например, objects.githubusercontent.com)
-    try {
-      const retryRes = await fetch(appendCacheBuster(url), {
-        cache: "no-store",
-        headers: {
-          Accept: acceptHeader,
-        },
-        signal,
-      });
-      if (!retryRes.ok) {
-        blackBox.logUpdater(
-          retryRes.status === 403 || retryRes.status === 429 ? "WARN" : "WARN",
-          `HTTP ${retryRes.status} (fallback) fetching ${url}`
-        );
-        return { ok: false, status: retryRes.status, data: null };
-      }
-      const data = (await retryRes.json()) as T;
-      return { ok: true, status: retryRes.status, data };
-    } catch {
-      return { ok: false, status: 0, data: null };
-    }
+    return { ok: false, status: 0, data: null };
   }
 }
 
@@ -305,14 +288,11 @@ export async function fetchManifestReleaseFromUrl(
 export async function resolveVersionViaGitHubRedirect(
   signal?: AbortSignal
 ): Promise<string | null> {
-  const tryFetch = async (withExtraHeaders: boolean): Promise<string | null> => {
+  try {
     const res = await fetch(appendCacheBuster(GITHUB_LATEST_REDIRECT_URL), {
       method: "GET",
       redirect: "follow",
       cache: "no-store",
-      headers: withExtraHeaders
-        ? { ...NO_CACHE_REQUEST_HEADERS }
-        : undefined,
       signal,
     });
     const fromUrl = extractVersionFromReleaseUrl(res.url);
@@ -321,17 +301,9 @@ export async function resolveVersionViaGitHubRedirect(
     const fromLoc = extractVersionFromReleaseUrl(loc);
     if (fromLoc) return fromLoc;
     return null;
-  };
-
-  try {
-    return await tryFetch(true);
   } catch (err) {
     if (signal?.aborted) throw err;
-    try {
-      return await tryFetch(false);
-    } catch {
-      return null;
-    }
+    return null;
   }
 }
 
@@ -559,7 +531,7 @@ export async function checkForAppUpdate(): Promise<Update | null> {
   } catch {
     return check({
       timeout: 15_000,
-      headers: NO_CACHE_REQUEST_HEADERS,
+      headers: NATIVE_UPDATER_REQUEST_HEADERS,
     });
   }
 }
@@ -620,7 +592,7 @@ export async function downloadAndInstallUpdate(
         }
       }
     },
-    { headers: NO_CACHE_REQUEST_HEADERS }
+    { headers: NATIVE_UPDATER_REQUEST_HEADERS }
   );
 
   if (beforeInstall) {

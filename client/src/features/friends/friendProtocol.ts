@@ -1,5 +1,6 @@
 import * as nip19 from "nostr-tools/nip19";
 import { USER_ID_REGEX } from "../../types/signaling";
+import { isValidAvatarUrl } from "../../utils/avatar";
 import {
   FRIEND_RELATION_EVENT_KIND,
   FRIEND_RELATION_TAG,
@@ -400,7 +401,7 @@ export function sanitizePersistedEdgesMap(
             ? e.peer.avatarColor.trim()
             : "#3b82f6",
         avatarUrl:
-          typeof e.peer.avatarUrl === "string" && e.peer.avatarUrl.trim()
+          typeof e.peer.avatarUrl === "string" && isValidAvatarUrl(e.peer.avatarUrl)
             ? e.peer.avatarUrl.trim()
             : undefined,
         about:
@@ -475,7 +476,8 @@ export function sanitizePersistedQueuedActions(
             ? q.target.avatarColor.trim()
             : "#3b82f6",
         avatarUrl:
-          typeof q.target.avatarUrl === "string" && q.target.avatarUrl.trim()
+          typeof q.target.avatarUrl === "string" &&
+          isValidAvatarUrl(q.target.avatarUrl)
             ? q.target.avatarUrl.trim()
             : undefined,
         about:
