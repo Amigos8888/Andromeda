@@ -2375,7 +2375,8 @@ struct CachedSystemLoad {
     high_load: bool,
 }
 
-struct PerfTriggerState {
+struct TelemetryWakeState {
+    seq: u64,
     pending_reason: Option<String>,
     last_immediate_at: Option<std::time::Instant>,
 }
@@ -2385,10 +2386,12 @@ static LATEST_SYSTEM_LOAD: std::sync::OnceLock<std::sync::Mutex<Option<CachedSys
 static LATEST_WEBVIEW2_FRONTEND: std::sync::OnceLock<
     std::sync::Mutex<Option<(WebView2FrontendMetrics, std::time::Instant)>>,
 > = std::sync::OnceLock::new();
-static PERF_TRIGGER: std::sync::OnceLock<
-    std::sync::Arc<(std::sync::Mutex<PerfTriggerState>, std::sync::Condvar)>,
+static TELEMETRY_WAKE: std::sync::OnceLock<
+    std::sync::Arc<(std::sync::Mutex<TelemetryWakeState>, std::sync::Condvar)>,
 > = std::sync::OnceLock::new();
-static PERF_MONITOR_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+static UNIFIED_TELEMETRY_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+static RESUME_BASELINE_RESET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 const WEBVIEW2_FRONTEND_METRICS_TTL: std::time::Duration = std::time::Duration::from_secs(25);
 
@@ -2432,10 +2435,12 @@ pub fn get_fresh_webview2_frontend_metrics() -> Option<WebView2FrontendMetrics> 
     }
 }
 
-fn perf_trigger_pair() -> &'static std::sync::Arc<(std::sync::Mutex<PerfTriggerState>, std::sync::Condvar)> {
-    PERF_TRIGGER.get_or_init(|| {
+fn telemetry_wake_pair(
+) -> &'static std::sync::Arc<(std::sync::Mutex<TelemetryWakeState>, std::sync::Condvar)> {
+    TELEMETRY_WAKE.get_or_init(|| {
         std::sync::Arc::new((
-            std::sync::Mutex::new(PerfTriggerState {
+            std::sync::Mutex::new(TelemetryWakeState {
+                seq: 0,
                 pending_reason: None,
                 last_immediate_at: None,
             }),
@@ -2463,7 +2468,7 @@ pub fn is_system_under_high_load() -> bool {
 
 /// Немедленно запрашивает внеочередной снимок `[PERF]` (при `ERROR` или `reset_request_idr`, с троттлингом 2 с).
 pub fn trigger_immediate_perf_snapshot(reason: &str) {
-    let pair = perf_trigger_pair();
+    let pair = telemetry_wake_pair();
     let Ok(mut state) = pair.0.lock() else {
         return;
     };
@@ -2475,32 +2480,65 @@ pub fn trigger_immediate_perf_snapshot(reason: &str) {
     }
     state.last_immediate_at = Some(now);
     state.pending_reason = Some(reason.to_string());
+    state.seq = state.seq.wrapping_add(1);
     pair.1.notify_one();
 }
 
-/// Запускает фоновый системный монитор нагрузки (`[PERF]`) и периодическую 15-секундную
-/// анти-EcoQoS защиту дерева процессов во время активного звонка/стрима.
+/// Мгновенно пробуждает единый цикл телеметрии при смене видимости окна, тумблера бейджа или состояния звонка/стрима.
+pub fn notify_perf_badge_state_changed() {
+    let pair = telemetry_wake_pair();
+    if let Ok(mut state) = pair.0.lock() {
+        state.seq = state.seq.wrapping_add(1);
+        pair.1.notify_all();
+    }
+}
+
+/// Сбрасывает накопленные счётчики CPU/GPU после пробуждения ПК из сна, чтобы не было ложного 100% всплеска (Audit 1.5).
+pub fn reset_baseline_after_resume() {
+    RESUME_BASELINE_RESET.store(true, std::sync::atomic::Ordering::Release);
+    notify_perf_badge_state_changed();
+}
+
+/// Единый координированный цикл телеметрии Andromeda (Audit 2.4, 7.5):
+/// объединяет в одном потоке ОС и на одном Condvar:
+/// 1) 1-секундный `AppPerfBadge` (`app-perf-stats`) строго при видимом окне и включённом индикаторе;
+/// 2) периодический системный снимок `[PERF]` (10 с в звонке/стриме, 30 с в простое, 120 с в трее) + немедленный триггер;
+/// 3) 15-секундную анти-EcoQoS защиту дерева процессов во время активного звонка/стрима;
+/// 4) 60-секундный снимок памяти `[APP] Memory` во время активного звонка/стрима (переиспользуя данные `[PERF]`).
 #[cfg(windows)]
-pub fn start_system_load_monitor(state: std::sync::Arc<crate::state::AppRuntimeState>) {
-    if PERF_MONITOR_STARTED.set(()).is_err() {
+pub fn start_unified_telemetry_monitor(
+    app: tauri::AppHandle,
+    state: std::sync::Arc<crate::state::AppRuntimeState>,
+) {
+    use tauri::{Emitter, Manager};
+
+    if UNIFIED_TELEMETRY_STARTED.set(()).is_err() {
         return;
     }
 
-    let trigger_pair = std::sync::Arc::clone(perf_trigger_pair());
+    let wake_pair = std::sync::Arc::clone(telemetry_wake_pair());
     let _ = std::thread::Builder::new()
-        .name("andromeda-perf-monitor".to_string())
+        .name("andromeda-telemetry".to_string())
         .spawn(move || {
             use std::time::{Duration, Instant};
 
+            const BADGE_TICK_INTERVAL: Duration = Duration::from_millis(1_000);
+            const RESUME_PRIME_WAIT: Duration = Duration::from_millis(350);
             const ACTIVE_PERF_INTERVAL: Duration = Duration::from_secs(10);
             const IDLE_PERF_INTERVAL: Duration = Duration::from_secs(30);
+            const TRAY_PERF_INTERVAL: Duration = Duration::from_secs(120);
             const ACTIVE_ECO_QOS_INTERVAL: Duration = Duration::from_secs(15);
+            const MEMORY_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(60);
             const WARN_ALERT_COOLDOWN: Duration = Duration::from_secs(30);
 
-            let mut tracker = win_perf::SystemLoadTracker::new();
+            let mut sys_tracker = win_perf::SystemLoadTracker::new();
+            let mut badge_tracker = win_perf::AppOnlyPerfTracker::new();
             std::thread::sleep(Duration::from_millis(600));
+            if crate::is_app_shutting_down() {
+                return;
+            }
 
-            let initial = tracker.sample();
+            let initial = sys_tracker.sample();
             if let Ok(mut cache) = latest_system_load_lock().lock() {
                 *cache = Some(CachedSystemLoad {
                     error_attachment: initial.format_error_attachment(),
@@ -2518,52 +2556,30 @@ pub fn start_system_load_monitor(state: std::sync::Arc<crate::state::AppRuntimeS
             let mut last_eco_warn_at: Option<Instant> = None;
             let mut last_wv2_warn_at: Option<Instant> = None;
             let mut last_sys_warn_at: Option<Instant> = None;
+            let mut active_mem_elapsed = Duration::ZERO;
+            let mut last_active_mem_tick: Option<Instant> = None;
+            let mut badge_active = false;
+            let mut next_badge_at = Instant::now();
 
             loop {
                 if crate::is_app_shutting_down() {
+                    badge_tracker.pause();
                     return;
                 }
+
                 if RESUME_BASELINE_RESET.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                    tracker = win_perf::SystemLoadTracker::new();
+                    sys_tracker = win_perf::SystemLoadTracker::new();
+                    badge_tracker.pause();
+                    badge_active = false;
                     last_perf_at = Instant::now();
+                    last_active_mem_tick = None;
                 }
-                let in_call = state.is_in_call();
-                let streaming = state.is_streaming();
-                let active = in_call || streaming;
-                let window_visible = state.is_main_window_visible();
-                let perf_interval = if active {
-                    ACTIVE_PERF_INTERVAL
-                } else if window_visible {
-                    IDLE_PERF_INTERVAL
-                } else {
-                    // В трее вне звонка снижаем фоновые снимки до 1 раз в 120 с (Audit 2.4)
-                    Duration::from_secs(120)
-                };
 
-                let until_perf = perf_interval.saturating_sub(last_perf_at.elapsed());
-                let until_eco = if active {
-                    ACTIVE_ECO_QOS_INTERVAL.saturating_sub(last_eco_qos_at.elapsed())
-                } else {
-                    until_perf
-                };
-                let wait_dur = until_perf.min(until_eco);
-
-                let immediate_reason: Option<String> = match trigger_pair.0.lock() {
-                    Ok(mut guard) => {
-                        if let Some(reason) = guard.pending_reason.take() {
-                            Some(reason)
-                        } else if !wait_dur.is_zero() {
-                            match trigger_pair.1.wait_timeout(guard, wait_dur) {
-                                Ok((mut woken, _)) => woken.pending_reason.take(),
-                                Err(poisoned) => poisoned.into_inner().0.pending_reason.take(),
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    Err(_) => {
-                        std::thread::sleep(Duration::from_secs(1));
-                        None
+                let (last_seq, immediate_reason) = match wake_pair.0.lock() {
+                    Ok(mut guard) => (guard.seq, guard.pending_reason.take()),
+                    Err(poisoned) => {
+                        let mut guard = poisoned.into_inner();
+                        (guard.seq, guard.pending_reason.take())
                     }
                 };
 
@@ -2571,223 +2587,8 @@ pub fn start_system_load_monitor(state: std::sync::Arc<crate::state::AppRuntimeS
                 let in_call = state.is_in_call();
                 let streaming = state.is_streaming();
                 let active = in_call || streaming;
-
-                if active && now.duration_since(last_eco_qos_at) >= ACTIVE_ECO_QOS_INTERVAL {
-                    let _ = disable_eco_qos_for_process_tree();
-                    last_eco_qos_at = now;
-                }
-
-                let active_interval = if active {
-                    ACTIVE_PERF_INTERVAL
-                } else {
-                    IDLE_PERF_INTERVAL
-                };
-                let periodic_due = now.duration_since(last_perf_at) >= active_interval;
-
-                if immediate_reason.is_none() && !periodic_due {
-                    continue;
-                }
-
-                let trigger_label = match immediate_reason {
-                    Some(reason) => reason,
-                    None if streaming => "periodic_stream_10s".to_string(),
-                    None if in_call => "periodic_call_10s".to_string(),
-                    None => "periodic_idle_30s".to_string(),
-                };
-
-                let snap = tracker.sample();
-                last_perf_at = Instant::now();
-
-                if let Ok(mut cache) = latest_system_load_lock().lock() {
-                    *cache = Some(CachedSystemLoad {
-                        error_attachment: snap.format_error_attachment(),
-                        high_load: snap.is_system_bottleneck() || snap.is_webview2_high_load(),
-                    });
-                }
-
-                crate::diagnostics::log_rust_event(
-                    "PERF",
-                    "INFO",
-                    &snap.format_perf_log_line(&trigger_label),
-                );
-
-                // Автодиагностика узких мест во время звонка или стрима (с 30с дедупликацией)
-                if active {
-                    let alert_now = Instant::now();
-                    if snap.is_eco_qos_active() {
-                        let _ = disable_eco_qos_for_process_tree();
-                        last_eco_qos_at = alert_now;
-                        let should_warn = last_eco_warn_at
-                            .map(|t| alert_now.duration_since(t) >= WARN_ALERT_COOLDOWN)
-                            .unwrap_or(true);
-                        if should_warn {
-                            last_eco_warn_at = Some(alert_now);
-                            crate::diagnostics::log_rust_event(
-                                "PERF",
-                                "WARN",
-                                &format!(
-                                    "EFFICIENCY_MODE_ACTIVE: app_eco_qos={} webview2_eco_qos={} — re-applied disable_eco_qos_for_process_tree",
-                                    snap.app_eco_qos, snap.webview2_eco_qos
-                                ),
-                            );
-                        }
-                    }
-
-                    if snap.is_webview2_high_load() {
-                        let should_warn = last_wv2_warn_at
-                            .map(|t| alert_now.duration_since(t) >= WARN_ALERT_COOLDOWN)
-                            .unwrap_or(true);
-                        if should_warn {
-                            last_wv2_warn_at = Some(alert_now);
-                            let gpu_pid = snap.webview2_gpu_proc.as_ref().map(|g| g.pid).unwrap_or(0);
-                            let fe_part = snap.format_webview2_frontend_part(&trigger_label);
-                            crate::diagnostics::log_rust_event(
-                                "PERF",
-                                "WARN",
-                                &format!(
-                                    "ANDROMEDA_WEBVIEW2_HIGH_LOAD: webview2_cpu_pct={:.1}% webview2_gpu_pct={:.1}% webview2_ram_mb={:.1} webview2_count={} webview2_gpu_pid={}{}",
-                                    snap.webview2_cpu_pct,
-                                    snap.webview2_gpu_pct,
-                                    snap.webview2_ram_mb,
-                                    snap.webview2_count,
-                                    gpu_pid,
-                                    fe_part
-                                ),
-                            );
-                        }
-                    }
-
-                    if snap.is_system_bottleneck() {
-                        let should_warn = last_sys_warn_at
-                            .map(|t| alert_now.duration_since(t) >= WARN_ALERT_COOLDOWN)
-                            .unwrap_or(true);
-                        if should_warn {
-                            last_sys_warn_at = Some(alert_now);
-                            crate::diagnostics::log_rust_event(
-                                "PERF",
-                                "WARN",
-                                &format!(
-                                    "SYSTEM_RESOURCE_BOTTLENECK: sys_cpu_pct={:.1}% sys_gpu_pct={:.1}% sys_ram_free_mb={} top5=[{}]",
-                                    snap.sys_cpu_pct,
-                                    snap.sys_gpu_pct,
-                                    snap.sys_ram_free_mb,
-                                    snap.format_top_processes()
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
-        });
-}
-
-#[cfg(not(windows))]
-pub fn start_system_load_monitor(_state: std::sync::Arc<crate::state::AppRuntimeState>) {}
-
-static RESUME_BASELINE_RESET: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static BADGE_RESUME_BASELINE_RESET: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Сбрасывает накопленные счётчики CPU/GPU после пробуждения ПК из сна, чтобы не было ложного 100% всплеска (Audit 1.5).
-pub fn reset_baseline_after_resume() {
-    RESUME_BASELINE_RESET.store(true, std::sync::atomic::Ordering::Release);
-    BADGE_RESUME_BASELINE_RESET.store(true, std::sync::atomic::Ordering::Release);
-    notify_perf_badge_state_changed();
-}
-
-static PERF_BADGE_WAKE: std::sync::OnceLock<
-    std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
-> = std::sync::OnceLock::new();
-static PERF_BADGE_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-
-fn perf_badge_wake_pair() -> &'static std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)> {
-    PERF_BADGE_WAKE.get_or_init(|| {
-        std::sync::Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()))
-    })
-}
-
-/// Мгновенно пробуждает 1-секундный тикер индикатора нагрузки при показе окна или включении тумблера.
-pub fn notify_perf_badge_state_changed() {
-    let pair = perf_badge_wake_pair();
-    if let Ok(mut seq) = pair.0.lock() {
-        *seq = seq.wrapping_add(1);
-        pair.1.notify_one();
-    }
-}
-
-/// Запускает лёгкий 1-секундный фоновый тикер, отправляющий событие `app-perf-stats`
-/// строго при видимом (не свёрнутом в трей) главном окне и включённой настройке индикатора.
-#[cfg(windows)]
-pub fn start_app_perf_badge_ticker(
-    app: tauri::AppHandle,
-    state: std::sync::Arc<crate::state::AppRuntimeState>,
-) {
-    use tauri::{Emitter, Manager};
-
-    if PERF_BADGE_STARTED.set(()).is_err() {
-        return;
-    }
-
-    let wake_pair = std::sync::Arc::clone(perf_badge_wake_pair());
-    let _ = std::thread::Builder::new()
-        .name("andromeda-app-perf-badge".to_string())
-        .spawn(move || {
-            use std::time::{Duration, Instant};
-
-            const TICK_INTERVAL: Duration = Duration::from_millis(1000);
-            const RESUME_PRIME_WAIT: Duration = Duration::from_millis(350);
-
-            let mut tracker = win_perf::AppOnlyPerfTracker::new();
-            let mut active = false;
-            let mut last_seq = 0u64;
-
-            let wait_for = |dur: Option<Duration>, seen_seq: &mut u64| {
-                match wake_pair.0.lock() {
-                    Ok(guard) => {
-                        if *guard != *seen_seq {
-                            *seen_seq = *guard;
-                            return;
-                        }
-                        match dur {
-                            Some(timeout) if !timeout.is_zero() => {
-                                match wake_pair.1.wait_timeout(guard, timeout) {
-                                    Ok((woken, _)) => {
-                                        *seen_seq = *woken;
-                                    }
-                                    Err(poisoned) => {
-                                        *seen_seq = *poisoned.into_inner().0;
-                                    }
-                                }
-                            }
-                            None => match wake_pair.1.wait(guard) {
-                                Ok(woken) => {
-                                    *seen_seq = *woken;
-                                }
-                                Err(poisoned) => {
-                                    *seen_seq = *poisoned.into_inner();
-                                }
-                            },
-                            _ => {}
-                        }
-                    }
-                    Err(_) => {
-                        std::thread::sleep(dur.unwrap_or(Duration::from_secs(5)));
-                    }
-                }
-            };
-
-            loop {
-                if crate::is_app_shutting_down() {
-                    tracker.pause();
-                    return;
-                }
-                if BADGE_RESUME_BASELINE_RESET.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                    tracker.pause();
-                    active = false;
-                }
-                let enabled = state.is_perf_badge_enabled();
-                let window_visible = if enabled {
+                let badge_enabled = state.is_perf_badge_enabled();
+                let window_visible = if badge_enabled {
                     let live_vis = app
                         .get_webview_window("main")
                         .map(|w| {
@@ -2799,40 +2600,201 @@ pub fn start_app_perf_badge_ticker(
                         .store(live_vis, std::sync::atomic::Ordering::Release);
                     live_vis
                 } else {
-                    false
+                    state.is_main_window_visible()
                 };
+                let badge_should_run = badge_enabled && window_visible;
 
-                if !enabled || !window_visible {
+                // 1. Живой бейдж нагрузки AppPerfBadge (1 Гц только при видимом окне и включённом тумблере)
+                if !badge_should_run {
+                    if badge_active {
+                        badge_tracker.pause();
+                        badge_active = false;
+                    }
+                } else if !badge_active {
+                    badge_tracker.prime();
+                    badge_active = true;
+                    next_badge_at = now + RESUME_PRIME_WAIT;
+                } else if now >= next_badge_at {
+                    let payload = badge_tracker.sample();
+                    let _ = app.emit_to("main", "app-perf-stats", payload);
+                    next_badge_at = Instant::now() + BADGE_TICK_INTERVAL;
+                }
+
+                // 2. Периодическая анти-EcoQoS защита дерева процессов во время активного звонка/стрима
+                if active && now.duration_since(last_eco_qos_at) >= ACTIVE_ECO_QOS_INTERVAL {
+                    let _ = disable_eco_qos_for_process_tree();
+                    last_eco_qos_at = now;
+                }
+
+                // 3. Накопление активного времени для 60-секундного снимка памяти [APP]
+                if active {
+                    if let Some(prev_tick) = last_active_mem_tick {
+                        active_mem_elapsed = active_mem_elapsed
+                            .saturating_add(now.saturating_duration_since(prev_tick));
+                    }
+                    last_active_mem_tick = Some(now);
+                } else {
+                    active_mem_elapsed = Duration::ZERO;
+                    last_active_mem_tick = None;
+                }
+
+                // 4. Системный снимок [PERF] (10 с активный / 30 с видимый простой / 120 с трей / немедленный триггер)
+                let perf_interval = if active {
+                    ACTIVE_PERF_INTERVAL
+                } else if window_visible {
+                    IDLE_PERF_INTERVAL
+                } else {
+                    TRAY_PERF_INTERVAL
+                };
+                let periodic_perf_due = now.duration_since(last_perf_at) >= perf_interval;
+                let mut sampled_mem: Option<(f64, f64)> = None;
+
+                if immediate_reason.is_some() || periodic_perf_due {
+                    let trigger_label = match immediate_reason {
+                        Some(reason) => reason,
+                        None if streaming => "periodic_stream_10s".to_string(),
+                        None if in_call => "periodic_call_10s".to_string(),
+                        None if window_visible => "periodic_idle_30s".to_string(),
+                        None => "periodic_tray_120s".to_string(),
+                    };
+
+                    let snap = sys_tracker.sample();
+                    last_perf_at = Instant::now();
+                    sampled_mem = Some((snap.app_ram_mb, snap.webview2_ram_mb));
+
+                    if let Ok(mut cache) = latest_system_load_lock().lock() {
+                        *cache = Some(CachedSystemLoad {
+                            error_attachment: snap.format_error_attachment(),
+                            high_load: snap.is_system_bottleneck() || snap.is_webview2_high_load(),
+                        });
+                    }
+
+                    crate::diagnostics::log_rust_event(
+                        "PERF",
+                        "INFO",
+                        &snap.format_perf_log_line(&trigger_label),
+                    );
+
+                    // Автодиагностика узких мест во время звонка или стрима (с 30с дедупликацией)
                     if active {
-                        tracker.pause();
-                        active = false;
+                        let alert_now = Instant::now();
+                        if snap.is_eco_qos_active() {
+                            let _ = disable_eco_qos_for_process_tree();
+                            last_eco_qos_at = alert_now;
+                            let should_warn = last_eco_warn_at
+                                .map(|t| alert_now.duration_since(t) >= WARN_ALERT_COOLDOWN)
+                                .unwrap_or(true);
+                            if should_warn {
+                                last_eco_warn_at = Some(alert_now);
+                                crate::diagnostics::log_rust_event(
+                                    "PERF",
+                                    "WARN",
+                                    &format!(
+                                        "EFFICIENCY_MODE_ACTIVE: app_eco_qos={} webview2_eco_qos={} — re-applied disable_eco_qos_for_process_tree",
+                                        snap.app_eco_qos, snap.webview2_eco_qos
+                                    ),
+                                );
+                            }
+                        }
+
+                        if snap.is_webview2_high_load() {
+                            let should_warn = last_wv2_warn_at
+                                .map(|t| alert_now.duration_since(t) >= WARN_ALERT_COOLDOWN)
+                                .unwrap_or(true);
+                            if should_warn {
+                                last_wv2_warn_at = Some(alert_now);
+                                let gpu_pid =
+                                    snap.webview2_gpu_proc.as_ref().map(|g| g.pid).unwrap_or(0);
+                                let fe_part = snap.format_webview2_frontend_part(&trigger_label);
+                                crate::diagnostics::log_rust_event(
+                                    "PERF",
+                                    "WARN",
+                                    &format!(
+                                        "ANDROMEDA_WEBVIEW2_HIGH_LOAD: webview2_cpu_pct={:.1}% webview2_gpu_pct={:.1}% webview2_ram_mb={:.1} webview2_count={} webview2_gpu_pid={}{}",
+                                        snap.webview2_cpu_pct,
+                                        snap.webview2_gpu_pct,
+                                        snap.webview2_ram_mb,
+                                        snap.webview2_count,
+                                        gpu_pid,
+                                        fe_part
+                                    ),
+                                );
+                            }
+                        }
+
+                        if snap.is_system_bottleneck() {
+                            let should_warn = last_sys_warn_at
+                                .map(|t| alert_now.duration_since(t) >= WARN_ALERT_COOLDOWN)
+                                .unwrap_or(true);
+                            if should_warn {
+                                last_sys_warn_at = Some(alert_now);
+                                crate::diagnostics::log_rust_event(
+                                    "PERF",
+                                    "WARN",
+                                    &format!(
+                                        "SYSTEM_RESOURCE_BOTTLENECK: sys_cpu_pct={:.1}% sys_gpu_pct={:.1}% sys_ram_free_mb={} top5=[{}]",
+                                        snap.sys_cpu_pct,
+                                        snap.sys_gpu_pct,
+                                        snap.sys_ram_free_mb,
+                                        snap.format_top_processes()
+                                    ),
+                                );
+                            }
+                        }
                     }
-                    // Спим на Condvar без периодических пробуждений до показа окна / включения бейджа (Audit 2.4)
-                    wait_for(None, &mut last_seq);
-                    continue;
                 }
 
-                if !active {
-                    tracker.prime();
-                    active = true;
-                    wait_for(Some(RESUME_PRIME_WAIT), &mut last_seq);
-                    if !state.is_perf_badge_enabled() || !state.is_main_window_visible() {
-                        continue;
+                // 5. 60-секундный снимок памяти [APP] во время активного звонка/стрима
+                if active && active_mem_elapsed >= MEMORY_SNAPSHOT_INTERVAL {
+                    active_mem_elapsed = Duration::ZERO;
+                    let ctx = if streaming {
+                        "streaming_60s"
+                    } else {
+                        "in_call_60s"
+                    };
+                    if let Some((app_mb, wv2_mb)) = sampled_mem {
+                        crate::diagnostics::log_memory_snapshot_values(ctx, app_mb, wv2_mb);
+                    } else {
+                        crate::diagnostics::log_memory_snapshot(ctx);
                     }
                 }
 
-                let tick_start = Instant::now();
-                let payload = tracker.sample();
-                let _ = app.emit_to("main", "app-perf-stats", payload);
+                // 6. Единое ожидание на Condvar до ближайшего дедлайна (без лишних пробуждений)
+                let sleep_now = Instant::now();
+                let mut wait_dur =
+                    perf_interval.saturating_sub(sleep_now.saturating_duration_since(last_perf_at));
+                if active {
+                    let until_eco = ACTIVE_ECO_QOS_INTERVAL
+                        .saturating_sub(sleep_now.saturating_duration_since(last_eco_qos_at));
+                    let until_mem = MEMORY_SNAPSHOT_INTERVAL.saturating_sub(active_mem_elapsed);
+                    wait_dur = wait_dur.min(until_eco).min(until_mem);
+                }
+                if badge_should_run {
+                    let until_badge = next_badge_at.saturating_duration_since(sleep_now);
+                    wait_dur = wait_dur.min(until_badge);
+                }
 
-                let remaining = TICK_INTERVAL.saturating_sub(tick_start.elapsed());
-                wait_for(Some(remaining), &mut last_seq);
+                if !wait_dur.is_zero() {
+                    match wake_pair.0.lock() {
+                        Ok(guard) => {
+                            if guard.seq == last_seq
+                                && guard.pending_reason.is_none()
+                                && !crate::is_app_shutting_down()
+                            {
+                                let _ = wake_pair.1.wait_timeout(guard, wait_dur);
+                            }
+                        }
+                        Err(_) => {
+                            std::thread::sleep(wait_dur.min(Duration::from_secs(1)));
+                        }
+                    }
+                }
             }
         });
 }
 
 #[cfg(not(windows))]
-pub fn start_app_perf_badge_ticker(
+pub fn start_unified_telemetry_monitor(
     _app: tauri::AppHandle,
     _state: std::sync::Arc<crate::state::AppRuntimeState>,
 ) {
@@ -2884,8 +2846,6 @@ pub fn request_enable_tray_eco_qos() {}
 pub fn shutdown_power_worker() {
     win_perf::shutdown_power_worker();
     notify_perf_badge_state_changed();
-    let pair = perf_trigger_pair();
-    pair.1.notify_all();
 }
 
 #[cfg(not(windows))]

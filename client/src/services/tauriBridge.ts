@@ -1000,11 +1000,21 @@ export async function reportWebView2PerfMetrics(
 export async function appendBlackBoxLog(
   tag: string,
   level: "INFO" | "WARN" | "ERROR",
-  message: string
+  message: string,
+  repeat?: number
 ): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
-    await invoke("append_black_box_log", { tag, level, message });
+    const safeRepeat =
+      typeof repeat === "number" && Number.isFinite(repeat) && repeat > 1
+        ? Math.floor(repeat)
+        : null;
+    await invoke("append_black_box_log", {
+      tag,
+      level,
+      message,
+      repeat: safeRepeat,
+    });
   } catch {
     // Избегаем рекурсивного логирования ошибок самой диагностики
   }

@@ -2181,9 +2181,12 @@ export class AudioEngine {
 
   private startVadLoop(): void {
     if (this.vadTicker !== null) return;
+    // INVARIANT: VAD and Noise Gate must tick at 20 Hz (50 ms) with allowHighFrequency
+    // so the gate opens promptly without clipping initial syllables (Audit 4.6).
     this.vadTicker = startBackgroundInterval(
       () => this.tickVad(),
-      VAD_INTERVAL_MS
+      VAD_INTERVAL_MS,
+      { allowHighFrequency: true }
     );
   }
 

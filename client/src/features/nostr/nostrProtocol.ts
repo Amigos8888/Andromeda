@@ -23,8 +23,9 @@ export const APP_UPDATE_TAG = "andromeda-app-update";
 export const PING_SUB_ID = "sparta-ping";
 
 // INVARIANT: Official CI release announcer pubkey (64-hex) for app:update_available verification (Audit 10.3).
-// When set to a non-empty 64-hex key, any app:update_available event signed by another pubkey MUST be dropped.
-export const OFFICIAL_RELEASE_ANNOUNCER_PUBKEY = "";
+// Any app:update_available event signed by another pubkey MUST be dropped.
+export const OFFICIAL_RELEASE_ANNOUNCER_PUBKEY =
+  "f177f69670ee0cf5e0a46dccd21ab82bda9f9d5738216ae737d6839664781c98";
 
 export const EVENT_MAX_AGE_SEC = 120;
 
@@ -41,10 +42,7 @@ export function isTrustedReleaseAnnouncerPubkey(
 ): boolean {
   if (!isValidHexPubkey(pubkey)) return false;
   const pinned = OFFICIAL_RELEASE_ANNOUNCER_PUBKEY.trim().toLowerCase();
-  if (!pinned) {
-    // Совместимость с v4.1.0 до прописывания постоянного ключа NOSTR_RELEASE_BOT_NSEC в GitHub Secrets
-    return true;
-  }
+  if (!isValidHexPubkey(pinned)) return false;
   return pubkey.trim().toLowerCase() === pinned;
 }
 

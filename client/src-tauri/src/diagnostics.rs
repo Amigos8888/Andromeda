@@ -7,9 +7,9 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        atomic::{AtomicIsize, AtomicU64, Ordering},
-        mpsc::{self, SyncSender, TrySendError},
-        Arc, OnceLock,
+        atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering},
+        mpsc::{self, Sender, SyncSender, TrySendError},
+        OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -50,6 +50,7 @@ struct DiagEntry {
     tag: String,
     level: String,
     message: String,
+    repeat: Option<u32>,
     is_panic: bool,
 }
 
@@ -59,6 +60,7 @@ enum WriterCmd {
         ts_ms: u64,
         message: String,
     },
+    WakePriority,
     InitDirs {
         primary_dir: PathBuf,
         dev_dir: Option<PathBuf>,
@@ -66,6 +68,11 @@ enum WriterCmd {
     },
     FlushSync(mpsc::SyncSender<()>),
     SnapshotRing(mpsc::SyncSender<Vec<RingEntry>>),
+}
+
+struct DiagWriterChannels {
+    normal: SyncSender<WriterCmd>,
+    priority: Sender<WriterCmd>,
 }
 
 const MAX_ACTIVE_SEGMENT_BYTES: u64 = 8 * 1024 * 1024; // 8 МБ на активный сегмент (Audit 7.4)
@@ -76,6 +83,7 @@ const RING_MAX_ENTRIES: usize = 4_000;
 const DEDUP_WINDOW_MS: u64 = 5_000; // 5 секунд (xN / "repeat": N)
 const DEDUP_LOOKBACK: usize = 16;
 const WRITER_CHANNEL_CAPACITY: usize = 2_048;
+const PRIORITY_QUEUE_SAFETY_CAP: usize = 16_384;
 const WRITER_FLUSH_INTERVAL: Duration = Duration::from_millis(300);
 const DEDUP_SWEEP_INTERVAL: Duration = Duration::from_millis(1_000);
 const MAX_EARLY_BUFFERED_LINES: usize = 512;
@@ -91,10 +99,11 @@ static SESSION_BASE_STEM: OnceLock<String> = OnceLock::new();
 static PRIMARY_DIAGNOSTICS_DIR: OnceLock<PathBuf> = OnceLock::new();
 #[cfg(debug_assertions)]
 static DEV_MIRROR_DIR_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
-static WRITER_TX: OnceLock<SyncSender<WriterCmd>> = OnceLock::new();
+static WRITER_CHANNELS: OnceLock<DiagWriterChannels> = OnceLock::new();
 static STARTUP_SNAPSHOT_LOGGED: OnceLock<()> = OnceLock::new();
 static STATIC_HW_CACHE: OnceLock<HardwareProfileInfo> = OnceLock::new();
 static DROPPED_DIAG_EVENTS: AtomicU64 = AtomicU64::new(0);
+static PENDING_PRIORITY_EVENTS: AtomicUsize = AtomicUsize::new(0);
 static PANIC_JSONL_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
 fn current_app_version() -> &'static str {
@@ -605,6 +614,18 @@ impl DedupRing {
         message: String,
         ts_ms: u64,
     ) -> Vec<String> {
+        self.push_event_with_repeat(tag, level, message, ts_ms, None)
+    }
+
+    /// Записывает событие с поддержкой пересылки JS-повторов (`repeat = Some(N > 1)`, Audit 7.4).
+    fn push_event_with_repeat(
+        &mut self,
+        tag: String,
+        level: String,
+        message: String,
+        ts_ms: u64,
+        repeat: Option<u32>,
+    ) -> Vec<String> {
         let single_line = message.replace(['\r', '\n'], " ");
         let safe_msg = scrub_sensitive_secrets(single_line.trim());
         if safe_msg.is_empty() {
@@ -612,6 +633,62 @@ impl DedupRing {
         }
 
         let mut out = self.sweep_expired_repeats(ts_ms);
+
+        // Если JS-дедупликатор прислал итоговый счётчик повторов ("repeat": N), обновляем
+        // существующую запись в кольце и пишем одну сводную строку с полем "repeat": N.
+        if let Some(repeat_n) = repeat.filter(|&n| n > 1) {
+            let len = self.entries.len();
+            let search_start = len.saturating_sub(DEDUP_LOOKBACK * 2);
+            for existing in self.entries.iter_mut().skip(search_start).rev() {
+                let msg_matches = existing.message == safe_msg
+                    || existing
+                        .message
+                        .strip_prefix(&safe_msg)
+                        .is_some_and(|rest| rest.starts_with(" | perf_snapshot={"));
+                if existing.tag == tag && existing.level == level && msg_matches {
+                    let final_count = existing.count.max(repeat_n);
+                    existing.count = final_count;
+                    existing.last_ts_ms = ts_ms;
+                    existing.dedup_closed = true;
+                    if existing.count > existing.flushed_count {
+                        if let Some(line) = format_jsonl_record(
+                            ts_ms,
+                            &existing.tag,
+                            &existing.level,
+                            &existing.message,
+                            Some(existing.count),
+                        ) {
+                            out.push(line);
+                        }
+                        existing.flushed_count = existing.count;
+                    }
+                    return out;
+                }
+            }
+
+            if let Some(line) = format_jsonl_record(ts_ms, &tag, &level, &safe_msg, Some(repeat_n))
+            {
+                out.push(line);
+            }
+            if self.entries.len() >= RING_MAX_ENTRIES {
+                if let Some(mut evicted) = self.entries.pop_front() {
+                    if !evicted.dedup_closed && evicted.count > evicted.flushed_count {
+                        Self::flush_entry_repeat(&mut evicted, &mut out);
+                    }
+                }
+            }
+            self.entries.push_back(RingEntry {
+                ts_ms,
+                last_ts_ms: ts_ms,
+                tag,
+                level,
+                message: safe_msg,
+                count: repeat_n,
+                flushed_count: repeat_n,
+                dedup_closed: true,
+            });
+            return out;
+        }
 
         // Проверяем дедупликацию в пределах последних DEDUP_LOOKBACK записей и 5 с
         let len = self.entries.len();
@@ -912,10 +989,11 @@ impl DiagWriterActor {
         } else {
             normalize_level(&entry.level)
         };
+        let is_repeat_summary = entry.repeat.is_some_and(|n| n > 1);
         let is_error = (norm_level == "ERROR" || entry.is_panic) && norm_tag != "PERF";
         let is_idr_reset = norm_tag != "PERF" && entry.message.contains("reset_request_idr");
 
-        let enriched_msg = if is_error && !entry.is_panic {
+        let enriched_msg = if is_error && !entry.is_panic && !is_repeat_summary {
             if let Some(perf_snap) = crate::performance::get_latest_system_load_summary() {
                 format!("{} | perf_snapshot={{{perf_snap}}}", entry.message)
             } else {
@@ -925,7 +1003,7 @@ impl DiagWriterActor {
             entry.message
         };
 
-        if !entry.is_panic {
+        if !entry.is_panic && !is_repeat_summary {
             if is_error {
                 crate::performance::trigger_immediate_perf_snapshot("error_event");
             } else if is_idr_reset {
@@ -933,9 +1011,13 @@ impl DiagWriterActor {
             }
         }
 
-        let lines = self
-            .ring
-            .push_event(norm_tag, norm_level.clone(), enriched_msg, entry.ts_ms);
+        let lines = self.ring.push_event_with_repeat(
+            norm_tag,
+            norm_level.clone(),
+            enriched_msg,
+            entry.ts_ms,
+            entry.repeat,
+        );
         if !lines.is_empty() {
             self.write_lines(&lines);
         }
@@ -952,6 +1034,7 @@ impl DiagWriterActor {
             WriterCmd::RecordPanicRingOnly { ts_ms, message } => {
                 self.ring.push_panic_ring_only(ts_ms, message);
             }
+            WriterCmd::WakePriority => {}
             WriterCmd::InitDirs {
                 primary_dir,
                 dev_dir,
@@ -989,29 +1072,63 @@ impl DiagWriterActor {
     }
 }
 
-fn writer_sender() -> &'static SyncSender<WriterCmd> {
-    WRITER_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<WriterCmd>(WRITER_CHANNEL_CAPACITY);
+fn drain_priority_queue(
+    actor: &mut DiagWriterActor,
+    priority_rx: &mpsc::Receiver<WriterCmd>,
+    normal_rx: &mpsc::Receiver<WriterCmd>,
+) {
+    while let Ok(prio_cmd) = priority_rx.try_recv() {
+        PENDING_PRIORITY_EVENTS.fetch_sub(1, Ordering::AcqRel);
+        match prio_cmd {
+            WriterCmd::FlushSync(ack) => {
+                // Сначала дренируем уже поставленные в normal_rx записи, затем сбрасываем буфер на диск
+                while let Ok(norm_cmd) = normal_rx.try_recv() {
+                    actor.handle_cmd(norm_cmd);
+                }
+                actor.handle_cmd(WriterCmd::FlushSync(ack));
+            }
+            WriterCmd::SnapshotRing(ack) => {
+                while let Ok(norm_cmd) = normal_rx.try_recv() {
+                    actor.handle_cmd(norm_cmd);
+                }
+                actor.handle_cmd(WriterCmd::SnapshotRing(ack));
+            }
+            other => actor.handle_cmd(other),
+        }
+    }
+}
+
+fn writer_channels() -> &'static DiagWriterChannels {
+    WRITER_CHANNELS.get_or_init(|| {
+        let (normal_tx, normal_rx) = mpsc::sync_channel::<WriterCmd>(WRITER_CHANNEL_CAPACITY);
+        let (priority_tx, priority_rx) = mpsc::channel::<WriterCmd>();
         let _ = std::thread::Builder::new()
             .name("andromeda-diag-writer".to_string())
             .spawn(move || {
                 let mut actor = DiagWriterActor::new();
                 loop {
+                    drain_priority_queue(&mut actor, &priority_rx, &normal_rx);
+
                     let wait_res = if actor.dirty {
                         let rem = WRITER_FLUSH_INTERVAL.saturating_sub(actor.last_flush.elapsed());
-                        rx.recv_timeout(rem)
+                        normal_rx.recv_timeout(rem)
                     } else if actor.ring.has_pending_repeats() {
-                        rx.recv_timeout(DEDUP_SWEEP_INTERVAL)
+                        normal_rx.recv_timeout(DEDUP_SWEEP_INTERVAL)
                     } else {
-                        rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                        normal_rx
+                            .recv()
+                            .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
                     };
+
+                    drain_priority_queue(&mut actor, &priority_rx, &normal_rx);
 
                     match wait_res {
                         Ok(first_cmd) => {
                             actor.handle_cmd(first_cmd);
-                            // Дренируем накопленный пакет сообщений без лишних sleep
+                            // Дренируем накопленный пакет сообщений, отдавая приоритет ERROR-каналу
                             for _ in 0..64 {
-                                match rx.try_recv() {
+                                drain_priority_queue(&mut actor, &priority_rx, &normal_rx);
+                                match normal_rx.try_recv() {
                                     Ok(cmd) => actor.handle_cmd(cmd),
                                     Err(_) => break,
                                 }
@@ -1019,6 +1136,7 @@ fn writer_sender() -> &'static SyncSender<WriterCmd> {
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            drain_priority_queue(&mut actor, &priority_rx, &normal_rx);
                             let repeat_lines = actor.ring.flush_all_pending_repeats();
                             if !repeat_lines.is_empty() {
                                 actor.write_lines(&repeat_lines);
@@ -1038,23 +1156,55 @@ fn writer_sender() -> &'static SyncSender<WriterCmd> {
                     }
                 }
             });
-        tx
+        DiagWriterChannels {
+            normal: normal_tx,
+            priority: priority_tx,
+        }
     })
 }
 
-/// Неблокирующая запись события Чёрного ящика v3 через ограниченный MPSC-канал (`SyncSender`).
-/// INVARIANT: diagnostics::record MUST be strictly non-blocking (bounded SyncSender::try_send, zero locks and zero disk I/O on calling thread, Audit 7.1).
-pub fn record(tag: &str, level: &str, message: &str) {
+fn send_priority_cmd(channels: &DiagWriterChannels, cmd: WriterCmd) -> bool {
+    let queued = PENDING_PRIORITY_EVENTS.fetch_add(1, Ordering::AcqRel);
+    if queued >= PRIORITY_QUEUE_SAFETY_CAP {
+        PENDING_PRIORITY_EVENTS.fetch_sub(1, Ordering::AcqRel);
+        DROPPED_DIAG_EVENTS.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    if channels.priority.send(cmd).is_err() {
+        PENDING_PRIORITY_EVENTS.fetch_sub(1, Ordering::AcqRel);
+        return false;
+    }
+    // Если normal-очередь пуста/не заполнена — будим актор; если полна — он уже активен и вычитает priority_rx первым.
+    let _ = channels.normal.try_send(WriterCmd::WakePriority);
+    true
+}
+
+/// Неблокирующая запись события Чёрного ящика v3 через двухприоритетный MPSC-канал:
+/// - `ERROR` события идут в выделенный приоритетный MPSC-канал без потерь при переполнении обычной очереди;
+/// - `INFO`/`WARN` события идут через ограниченный `SyncSender::try_send` без блокировки горячих потоков.
+///
+/// INVARIANT: diagnostics::record MUST be strictly non-blocking (bounded SyncSender::try_send + priority ERROR lane, zero locks and zero disk I/O on calling thread, Audit 7.1).
+pub fn record_with_repeat(tag: &str, level: &str, message: &str, repeat: Option<u32>) {
+    let is_priority = normalize_level(level) == "ERROR";
     let entry = DiagEntry {
         ts_ms: unix_millis_now(),
         tag: tag.to_string(),
         level: level.to_string(),
         message: message.to_string(),
+        repeat: repeat.filter(|&n| n > 1),
         is_panic: false,
     };
-    if let Err(TrySendError::Full(_)) = writer_sender().try_send(WriterCmd::Record(entry)) {
+    let channels = writer_channels();
+    if is_priority {
+        let _ = send_priority_cmd(channels, WriterCmd::Record(entry));
+    } else if let Err(TrySendError::Full(_)) = channels.normal.try_send(WriterCmd::Record(entry)) {
         DROPPED_DIAG_EVENTS.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Неблокирующая запись события Чёрного ящика v3.
+pub fn record(tag: &str, level: &str, message: &str) {
+    record_with_repeat(tag, level, message, None);
 }
 
 /// Записывает событие из любого Rust-модуля (`[APP]`, `[UPDATER]`, `[RUST-CAPTURE]`, `[RUST-AUDIO]`, `[PERF]`)
@@ -1108,51 +1258,19 @@ pub fn log_startup_environment_once() {
 /// Фиксирует суммарный Private Working Set процесса `sparta.exe` и дочерних `msedgewebview2.exe`.
 pub fn log_memory_snapshot(context: &str) {
     let mem = crate::performance::query_process_tree_memory();
+    log_memory_snapshot_values(context, mem.app_mb, mem.webview2_mb);
+}
+
+/// Фиксирует уже измеренные значения памяти (переиспользуется единым циклом телеметрии без повторного системного вызова, Audit 7.5).
+pub fn log_memory_snapshot_values(context: &str, app_mb: f64, webview2_mb: f64) {
+    let total_mb = app_mb + webview2_mb;
     record(
         "APP",
         "INFO",
         &format!(
-            "Memory: app={:.1}MB webview2={:.1}MB total={:.1}MB ({context})",
-            mem.app_mb, mem.webview2_mb, mem.total_mb
+            "Memory: app={app_mb:.1}MB webview2={webview2_mb:.1}MB total={total_mb:.1}MB ({context})"
         ),
     );
-}
-
-/// Фоновый 60-секундный мониторинг памяти `sparta.exe` + `msedgewebview2.exe`
-/// во время активного звонка или трансляции (при простое спит без нагрузки).
-pub fn start_memory_telemetry_monitor(state: Arc<crate::state::AppRuntimeState>) {
-    let _ = std::thread::Builder::new()
-        .name("andromeda-mem-telemetry".to_string())
-        .spawn(move || {
-            let mut active_secs: u64 = 0;
-            loop {
-                for _ in 0..5 {
-                    if crate::is_app_shutting_down() {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-                if crate::is_app_shutting_down() {
-                    return;
-                }
-                let in_call = state.is_in_call();
-                let streaming = state.is_streaming();
-                if !in_call && !streaming {
-                    active_secs = 0;
-                    continue;
-                }
-                active_secs = active_secs.saturating_add(5);
-                if active_secs >= 60 {
-                    active_secs = 0;
-                    let ctx = if streaming {
-                        "streaming_60s"
-                    } else {
-                        "in_call_60s"
-                    };
-                    log_memory_snapshot(ctx);
-                }
-            }
-        });
 }
 
 /// Записывает панику Rust-бэкенда напрямую в Чёрный ящик v3 (`[APP]`).
@@ -1167,20 +1285,27 @@ pub fn append_rust_panic_event(location: &str, payload: &str) {
         jsonl_line.push('\n');
         // При panic = "abort" пишем немедленно в заранее открытый lock-free HANDLE активного session-*.jsonl
         let written_direct = write_panic_jsonl_lockfree(jsonl_line.as_bytes());
-        if let Some(tx) = WRITER_TX.get() {
+        if let Some(channels) = WRITER_CHANNELS.get() {
             if written_direct {
-                let _ = tx.try_send(WriterCmd::RecordPanicRingOnly {
-                    ts_ms,
-                    message: full_msg,
-                });
+                let _ = send_priority_cmd(
+                    channels,
+                    WriterCmd::RecordPanicRingOnly {
+                        ts_ms,
+                        message: full_msg,
+                    },
+                );
             } else {
-                let _ = tx.try_send(WriterCmd::Record(DiagEntry {
-                    ts_ms,
-                    tag: "APP".to_string(),
-                    level: "ERROR".to_string(),
-                    message: full_msg,
-                    is_panic: true,
-                }));
+                let _ = send_priority_cmd(
+                    channels,
+                    WriterCmd::Record(DiagEntry {
+                        ts_ms,
+                        tag: "APP".to_string(),
+                        level: "ERROR".to_string(),
+                        message: full_msg,
+                        repeat: None,
+                        is_panic: true,
+                    }),
+                );
             }
         }
     }
@@ -1188,11 +1313,11 @@ pub fn append_rust_panic_event(location: &str, payload: &str) {
 
 /// Синхронно сбрасывает накопленные пакеты дедупликатора (`"repeat": N`) и `BufWriter<File>` на диск (Audit 7.1).
 pub fn flush_sync() {
-    let Some(tx) = WRITER_TX.get() else {
+    let Some(channels) = WRITER_CHANNELS.get() else {
         return;
     };
     let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-    if tx.send(WriterCmd::FlushSync(ack_tx)).is_ok() {
+    if send_priority_cmd(channels, WriterCmd::FlushSync(ack_tx)) {
         let _ = ack_rx.recv_timeout(Duration::from_secs(2));
     }
 }
@@ -1208,11 +1333,12 @@ pub fn append_black_box_log(
     tag: String,
     level: String,
     message: String,
+    repeat: Option<u32>,
 ) -> Result<(), String> {
     if PRIMARY_DIAGNOSTICS_DIR.get().is_none() {
         update_diagnostics_dir_cache(app);
     }
-    record(&tag, &level, &message);
+    record_with_repeat(&tag, &level, &message, repeat);
     Ok(())
 }
 
@@ -1284,7 +1410,7 @@ pub fn get_black_box_report() -> String {
 
     let entries = {
         let (ack_tx, ack_rx) = mpsc::sync_channel::<Vec<RingEntry>>(1);
-        if writer_sender().send(WriterCmd::SnapshotRing(ack_tx)).is_ok() {
+        if send_priority_cmd(writer_channels(), WriterCmd::SnapshotRing(ack_tx)) {
             ack_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
         } else {
             Vec::new()
@@ -1378,11 +1504,14 @@ pub fn update_diagnostics_dir_cache(app: &AppHandle) {
     if let Ok(primary_dir) = resolve_primary_diagnostics_dir(app) {
         let dev_dir = resolve_dev_mirror_dir();
         let persistent_dir = crate::storage::resolve_persistent_dir(app).ok();
-        let _ = writer_sender().send(WriterCmd::InitDirs {
-            primary_dir,
-            dev_dir,
-            persistent_dir,
-        });
+        let _ = send_priority_cmd(
+            writer_channels(),
+            WriterCmd::InitDirs {
+                primary_dir,
+                dev_dir,
+                persistent_dir,
+            },
+        );
     }
     log_startup_environment_once();
 }
@@ -2338,5 +2467,50 @@ mod tests {
         assert!(report.contains("HAGS: "));
         assert!(report.contains("Monitors: "));
         assert!(report.contains("stage3-mpsc-smoke-event"));
+    }
+
+    #[test]
+    fn forwarded_js_repeat_updates_existing_entry_and_emits_repeat_json() {
+        let mut ring = DedupRing::new();
+        let initial = ring.push_event(
+            "WEBRTC-NET".to_string(),
+            "ERROR".to_string(),
+            "VideoDecoder decode failed | perf_snapshot={sys_cpu=12%}".to_string(),
+            10_000,
+        );
+        assert_eq!(initial.len(), 1);
+
+        let summary = ring.push_event_with_repeat(
+            "WEBRTC-NET".to_string(),
+            "ERROR".to_string(),
+            "VideoDecoder decode failed".to_string(),
+            15_200,
+            Some(9),
+        );
+        assert_eq!(summary.len(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&summary[0]).expect("valid jsonl");
+        assert_eq!(parsed["repeat"].as_u64(), Some(9));
+        assert!(parsed["msg"]
+            .as_str()
+            .expect("msg str")
+            .starts_with("VideoDecoder decode failed"));
+
+        let snap = ring.snapshot_recent(16_000);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].count, 9);
+    }
+
+    #[test]
+    fn priority_error_lane_delivers_errors_without_loss_under_burst() {
+        for i in 0..300 {
+            record("APP", "INFO", &format!("burst-info-{i}"));
+        }
+        record("APP", "ERROR", "priority-critical-error-must-not-drop");
+        super::record_with_repeat("VOICE", "WARN", "js-repeat-forwarded-check", Some(7));
+        flush_sync();
+
+        let report = get_black_box_report();
+        assert!(report.contains("priority-critical-error-must-not-drop"));
+        assert!(report.contains("js-repeat-forwarded-check (x7)"));
     }
 }

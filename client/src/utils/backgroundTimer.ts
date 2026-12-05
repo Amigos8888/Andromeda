@@ -113,6 +113,14 @@ function ensureSharedWorker(): Worker | null {
   }
 }
 
+export interface BackgroundIntervalOptions {
+  /**
+   * Разрешает высокочастотный интервал (от 20 мс) для аудио-обработки
+   * реального времени (VAD / Noise Gate @ 20 Гц), снимая общий зажим 250 мс.
+   */
+  allowHighFrequency?: boolean;
+}
+
 /**
  * Создаёт интервальный таймер на базе ЕДИНОГО общего Web Worker (с фолбэком на window.setInterval).
  * Мультиплексирование в один воркер экономит сотни мегабайт RAM в WebView2 (не создаются
@@ -120,9 +128,11 @@ function ensureSharedWorker(): Worker | null {
  */
 export function startBackgroundInterval(
   callback: () => void,
-  intervalMs: number
+  intervalMs: number,
+  options?: BackgroundIntervalOptions
 ): BackgroundTicker {
-  const safeInterval = Math.max(250, Math.round(intervalMs));
+  const minIntervalMs = options?.allowHighFrequency ? 20 : 250;
+  const safeInterval = Math.max(minIntervalMs, Math.round(intervalMs));
   const id = nextTimerId++;
   let stopped = false;
 

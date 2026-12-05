@@ -42,6 +42,8 @@ interface RingEntry {
   level: BlackBoxLevel;
   message: string;
   count: number;
+  flushedCount: number;
+  dedupClosed: boolean;
 }
 
 interface PerformanceWithMemory extends Performance {
@@ -323,6 +325,7 @@ class UniversalBlackBoxV2 {
   private uiPerfWindowStartMs = 0;
   private uiPerfLastSampledFps = 0;
   private uiPerfVisibilityBound = false;
+  private dedupFlushTimer: number | null = null;
 
   public setWindowObscured(obscured: boolean): void {
     this.windowObscured = obscured;
@@ -583,6 +586,69 @@ class UniversalBlackBoxV2 {
     );
   }
 
+  private flushEntryRepeatToRust(entry: RingEntry, closeWindow: boolean): Promise<void> | null {
+    if (closeWindow) {
+      entry.dedupClosed = true;
+    }
+    if (entry.count <= entry.flushedCount) {
+      return null;
+    }
+    const repeatTotal = entry.count;
+    entry.flushedCount = repeatTotal;
+    if (isTauriRuntime()) {
+      return appendBlackBoxLog(entry.tag, entry.level, entry.message, repeatTotal);
+    }
+    return null;
+  }
+
+  private scheduleDedupFlushSweep(): void {
+    if (!isTauriRuntime() || typeof window === "undefined") return;
+    if (this.dedupFlushTimer !== null) return;
+    this.dedupFlushTimer = window.setTimeout(() => {
+      this.dedupFlushTimer = null;
+      this.sweepExpiredJsRepeats(Date.now());
+    }, DEDUP_WINDOW_MS + 150);
+  }
+
+  private clearDedupFlushTimer(): void {
+    if (this.dedupFlushTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(this.dedupFlushTimer);
+      this.dedupFlushTimer = null;
+    }
+  }
+
+  private sweepExpiredJsRepeats(now: number): void {
+    const startIdx = Math.max(0, this.ringBuffer.length - 16);
+    let hasPending = false;
+    for (let i = startIdx; i < this.ringBuffer.length; i += 1) {
+      const entry = this.ringBuffer[i];
+      if (!entry || entry.dedupClosed) continue;
+      if (now - entry.lastTsMs > DEDUP_WINDOW_MS) {
+        const p = this.flushEntryRepeatToRust(entry, true);
+        if (p) void p;
+      } else if (entry.count > entry.flushedCount) {
+        hasPending = true;
+      }
+    }
+    if (hasPending) {
+      this.scheduleDedupFlushSweep();
+    }
+  }
+
+  private async flushAllPendingJsRepeats(): Promise<void> {
+    this.clearDedupFlushTimer();
+    const pending: Array<Promise<void>> = [];
+    for (const entry of this.ringBuffer) {
+      if (!entry.dedupClosed && entry.count > entry.flushedCount) {
+        const p = this.flushEntryRepeatToRust(entry, true);
+        if (p) pending.push(p);
+      }
+    }
+    if (pending.length > 0) {
+      await Promise.all(pending);
+    }
+  }
+
   public log(
     tag: BlackBoxTag,
     level: BlackBoxLevel,
@@ -595,25 +661,31 @@ class UniversalBlackBoxV2 {
       if (!safeMsg) return;
 
       const now = Date.now();
+      this.sweepExpiredJsRepeats(now);
+
       const cutoff = now - RING_WINDOW_MS;
 
-      // Очистка записей старше 15 минут
+      // Очистка записей старше 15 минут с пересылкой несброшенных JS-повторов в Rust (Audit 7.4)
       while (
         this.ringBuffer.length > 0 &&
         ((this.ringBuffer[0]?.lastTsMs ?? 0) < cutoff ||
           this.ringBuffer.length >= RING_MAX_ENTRIES)
       ) {
-        this.ringBuffer.shift();
+        const evicted = this.ringBuffer.shift();
+        if (evicted && !evicted.dedupClosed && evicted.count > evicted.flushedCount) {
+          const p = this.flushEntryRepeatToRust(evicted, true);
+          if (p) void p;
+        }
       }
 
-      // 5-секундная дедупликация -> (xN)
+      // 5-секундная дедупликация -> (xN) и отложенная пересылка "repeat": N в Rust (Audit 7.4, 7.5)
       let deduplicated = false;
       const startIdx = Math.max(0, this.ringBuffer.length - 16);
       for (let i = this.ringBuffer.length - 1; i >= startIdx; i -= 1) {
         const entry = this.ringBuffer[i];
-        if (!entry) continue;
+        if (!entry || entry.dedupClosed) continue;
         if (now - entry.lastTsMs > DEDUP_WINDOW_MS) {
-          break;
+          continue;
         }
         if (
           entry.tag === tag &&
@@ -623,11 +695,21 @@ class UniversalBlackBoxV2 {
           entry.count += 1;
           entry.lastTsMs = now;
           deduplicated = true;
+          this.scheduleDedupFlushSweep();
           break;
         }
       }
 
       if (!deduplicated) {
+        // Если новая запись выталкивает 16-ю с конца из lookback-окна — сбрасываем её "repeat": N в Rust
+        if (this.ringBuffer.length >= 16) {
+          const leaving = this.ringBuffer[this.ringBuffer.length - 16];
+          if (leaving && !leaving.dedupClosed) {
+            const p = this.flushEntryRepeatToRust(leaving, true);
+            if (p) void p;
+          }
+        }
+
         this.ringBuffer.push({
           tsMs: now,
           lastTsMs: now,
@@ -635,6 +717,8 @@ class UniversalBlackBoxV2 {
           level,
           message: safeMsg,
           count: 1,
+          flushedCount: 1,
+          dedupClosed: false,
         });
 
         // Отправляем IPC appendBlackBoxLog только для неподавленных записей (Audit 7.5)
@@ -1040,6 +1124,7 @@ class UniversalBlackBoxV2 {
    */
   public async buildBlackBoxReport(): Promise<string> {
     if (isTauriRuntime()) {
+      await this.flushAllPendingJsRepeats();
       const rustReport = await getBlackBoxReport();
       if (rustReport && rustReport.trim().length > 0) {
         return rustReport;
@@ -1055,6 +1140,7 @@ class UniversalBlackBoxV2 {
    */
   public async exportTextReport(): Promise<string> {
     if (isTauriRuntime()) {
+      await this.flushAllPendingJsRepeats();
       return exportBlackBoxTxt();
     }
     const report = this.buildLocalReportSync();
@@ -1076,6 +1162,7 @@ class UniversalBlackBoxV2 {
   public async exportZipArchive(label?: string): Promise<string> {
     if (isTauriRuntime()) {
       // В Tauri сборка отчёта, однопроходный скраббинг и упаковка .zip выполняются целиком в Rust (Audit 7.5).
+      await this.flushAllPendingJsRepeats();
       return exportBlackBoxZip(label);
     }
     const report = this.buildLocalReportSync();
@@ -1084,6 +1171,7 @@ class UniversalBlackBoxV2 {
 
   public dispose(): void {
     try {
+      void this.flushAllPendingJsRepeats();
       this.stopCallTelemetry();
       for (const fn of this.cleanupHooks) {
         try {

@@ -2174,18 +2174,6 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
             },
             friend?.nostrPubkey
           );
-          // Обратная совместимость с клиентами <= v1.3.2 (v1.3.3 дедуплицирует по roomId)
-          nostrSignaling.sendDirect(
-            targetId,
-            {
-              type: "call_incoming",
-              roomId,
-              from: callerProfile,
-              participants: [selfParticipant],
-              expiresAt,
-            },
-            friend?.nostrPubkey
-          );
           scheduleOutgoingRingTimeout(roomId, targetId, get, set);
           scheduleOutgoingInviteRepeat(
             roomId,
@@ -2455,17 +2443,6 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
       },
       friend?.nostrPubkey
     );
-    nostrSignaling.sendDirect(
-      targetId,
-      {
-        type: "call_incoming",
-        roomId: activeRoomId,
-        from: callerProfile,
-        participants,
-        expiresAt,
-      },
-      friend?.nostrPubkey
-    );
 
     set((prev) => ({
       pendingCallTargets: prev.pendingCallTargets.some((id) =>
@@ -2665,15 +2642,6 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
         peer.userId,
         {
           type: "call_reject",
-          roomId: incomingCall.roomId,
-          reason: "declined",
-        },
-        peer.nostrPubkey
-      );
-      nostrSignaling.sendDirect(
-        peer.userId,
-        {
-          type: "call_decline",
           roomId: incomingCall.roomId,
           reason: "declined",
         },

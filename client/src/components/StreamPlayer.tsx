@@ -466,13 +466,18 @@ export const StreamPlayer = memo(function StreamPlayer() {
                 <span className="inline-flex items-center gap-1">
                   <span>{telemetry.codec}</span>
                   <span
+                    title={
+                      telemetry.encoderFriendlyName || telemetry.implementation
+                    }
                     className={`rounded px-1 py-0.5 text-[9px] font-bold leading-none ${
                       telemetry.hardwareMode === "GPU"
                         ? "bg-[#10b981]/20 text-[#34d399]"
                         : "bg-amber-500/20 text-amber-300"
                     }`}
                   >
-                    {telemetry.implementation || telemetry.hardwareMode}
+                    {!isLocal && telemetry.hardwareMode === "CPU"
+                      ? "SW"
+                      : telemetry.implementation || telemetry.hardwareMode}
                   </span>
                 </span>
                 {droppedFrames > 0 && (
@@ -580,14 +585,34 @@ export const StreamPlayer = memo(function StreamPlayer() {
                 {telemetry.codec} ({telemetry.hardwareMode})
               </span>
             </div>
-            {telemetry.implementation && (
+            {(telemetry.encoderFriendlyName || telemetry.implementation) && (
               <div className="flex justify-between gap-2">
-                <span className="font-sans text-zinc-400">Реализация</span>
-                <span className="truncate text-right text-zinc-300">
-                  {telemetry.implementation}
+                <span className="font-sans text-zinc-400">
+                  {isLocal ? "Активный энкодер" : "Реализация"}
+                </span>
+                <span
+                  data-testid="stream-encoder-friendly-name"
+                  title={
+                    telemetry.encoderFriendlyName || telemetry.implementation
+                  }
+                  className="truncate text-right text-zinc-300"
+                >
+                  {telemetry.encoderFriendlyName || telemetry.implementation}
                 </span>
               </div>
             )}
+            {!isLocal &&
+              telemetry.implementation &&
+              telemetry.implementation !== telemetry.encoderFriendlyName && (
+                <div className="flex justify-between gap-2">
+                  <span className="font-sans text-zinc-400">
+                    Энкодер источника
+                  </span>
+                  <span className="truncate text-right text-zinc-300">
+                    {telemetry.implementation}
+                  </span>
+                </div>
+              )}
             {telemetry.captureMethod && (
               <div className="flex justify-between gap-2">
                 <span className="font-sans text-zinc-400">Захват</span>

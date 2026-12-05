@@ -110,6 +110,7 @@ export interface StreamTelemetry {
   bitrateMbps: number;
   codec: string;
   implementation: string;
+  encoderFriendlyName?: string;
   hardwareMode: "GPU" | "CPU";
   rttMs: number;
   transportType: "p2p" | "turn" | "unknown";

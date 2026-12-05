@@ -201,6 +201,21 @@ export function syncedPayloadToChatMessage(
   };
 }
 
+function revokeEvictedBlobUrl(url?: string): void {
+  if (
+    url &&
+    url.startsWith("blob:") &&
+    typeof URL !== "undefined" &&
+    typeof URL.revokeObjectURL === "function"
+  ) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Игнорируем ошибку освобождения ObjectURL
+    }
+  }
+}
+
 export function mergeChatMessageChronologically(
   existing: ChatMessage[] | undefined,
   incoming: ChatMessage
@@ -245,12 +260,28 @@ export function mergeChatMessageChronologically(
     return a.id.localeCompare(b.id);
   });
 
-  const bounded =
-    next.length > MAX_PERSISTED_MESSAGES_PER_CHANNEL
-      ? next.slice(next.length - MAX_PERSISTED_MESSAGES_PER_CHANNEL)
-      : next;
+  if (next.length > MAX_PERSISTED_MESSAGES_PER_CHANNEL) {
+    const overflow = next.length - MAX_PERSISTED_MESSAGES_PER_CHANNEL;
+    const evicted = next.slice(0, overflow);
+    const bounded = next.slice(overflow);
+    const retainedBlobUrls = new Set<string>();
+    for (const msg of bounded) {
+      const u = msg.attachment?.url;
+      if (u && u.startsWith("blob:")) {
+        retainedBlobUrls.add(u);
+      }
+    }
+    // INVARIANT: Revoke evicted blob: ObjectURLs when messages fall out of the 300-message ring cache (Audit 1.8).
+    for (const msg of evicted) {
+      const u = msg.attachment?.url;
+      if (u && u.startsWith("blob:") && !retainedBlobUrls.has(u)) {
+        revokeEvictedBlobUrl(u);
+      }
+    }
+    return { list: bounded, added: true };
+  }
 
-  return { list: bounded, added: true };
+  return { list: next, added: true };
 }
 
 export function mergeCallLogChronologically(

@@ -20,6 +20,9 @@ class SoundSynthesizer {
   private dialtoneTimer: number | null = null;
   private dialtoneMasterGain: GainNode | null = null;
   private idleSuspendTimer: number | null = null;
+  private suspendedByIdle = false;
+  private resumeInFlight = false;
+  private autoplayBlocked = false;
   private deafened = false;
   private uiVolume = 100; // 0..100 (%)
   private uiMuted = false;
@@ -46,7 +49,12 @@ class SoundSynthesizer {
         return;
       }
       if (this.ctx && this.ctx.state === "running") {
-        void this.ctx.suspend().catch(() => {
+        const targetCtx = this.ctx;
+        this.suspendedByIdle = true;
+        void targetCtx.suspend().catch(() => {
+          if (this.ctx === targetCtx) {
+            this.suspendedByIdle = false;
+          }
           // Игнорируем сбой suspend при закрытии контекста
         });
       }
@@ -117,6 +125,17 @@ class SoundSynthesizer {
 
         this.ctx = ctx;
         this.masterGain = master;
+        this.suspendedByIdle = false;
+        this.resumeInFlight = false;
+        this.autoplayBlocked = false;
+        ctx.onstatechange = () => {
+          if (this.ctx !== ctx) return;
+          if (ctx.state === "running") {
+            this.suspendedByIdle = false;
+            this.resumeInFlight = false;
+            this.autoplayBlocked = false;
+          }
+        };
 
         if (
           this.outputDeviceId !== "default" &&
@@ -130,11 +149,29 @@ class SoundSynthesizer {
 
       this.cancelIdleSuspend();
       if (this.ctx.state === "suspended") {
-        void this.ctx.resume().catch((err) => {
-          if (!(err instanceof DOMException && err.name === "NotAllowedError")) {
-            blackBox.logUiActionError("sound_fx_ctx_resume", err);
-          }
-        });
+        const targetCtx = this.ctx;
+        this.resumeInFlight = true;
+        void targetCtx
+          .resume()
+          .then(() => {
+            if (this.ctx === targetCtx) {
+              this.suspendedByIdle = false;
+              this.resumeInFlight = false;
+              this.autoplayBlocked = false;
+            }
+          })
+          .catch((err) => {
+            if (this.ctx === targetCtx) {
+              this.resumeInFlight = false;
+            }
+            if (err instanceof DOMException && err.name === "NotAllowedError") {
+              if (this.ctx === targetCtx) {
+                this.autoplayBlocked = true;
+              }
+            } else {
+              blackBox.logUiActionError("sound_fx_ctx_resume", err);
+            }
+          });
       }
 
       return this.masterGain ? { ctx: this.ctx, bus: this.masterGain } : null;
@@ -190,7 +227,13 @@ class SoundSynthesizer {
     this.scheduleIdleSuspend(
       Math.ceil(((options?.delaySec ?? 0) + durationSec) * 1000)
     );
-    return ctx.state === "running";
+    // INVARIANT: Returning false synchronously while AudioContext is waking up from our
+    // own idle auto-suspend causes callers to fire a duplicate OS notification sound (Audit 4.6).
+    const wakingFromSuspend =
+      ctx.state === "suspended" &&
+      !this.autoplayBlocked &&
+      (this.suspendedByIdle || this.resumeInFlight);
+    return ctx.state === "running" || wakingFromSuspend;
   }
 
   /**

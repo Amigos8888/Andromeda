@@ -81,6 +81,11 @@ const NATIVE_VIDEO_TX_DROP_DELTA_BYTES = 262_144; // 256 KB — сбрасыва
 const NATIVE_VIDEO_TX_DROP_KEYFRAME_BYTES = 786_432; // 768 KB — сбрасываем и keyframe при критическом заторе
 const NATIVE_VIDEO_TX_RESUME_IDR_BYTES = 131_072; // 128 KB — буфер очистился, запрашиваем свежий IDR
 const NATIVE_VIDEO_TX_IDR_COOLDOWN_MS = 1_500;
+// INVARIANT: Unordered SCTP video DataChannel with bounded packet lifetime prevents Head-of-Line blocking (Audit 3.5).
+const NATIVE_VIDEO_DC_INIT: RTCDataChannelInit = {
+  ordered: false,
+  maxPacketLifeTime: 180,
+};
 
 export type DmConnectionState =
   | "idle"
@@ -160,6 +165,7 @@ interface ManagedPeer {
   awaitingNativeKeyframe: boolean;
   voiceSender: RTCRtpSender | null;
   screenAudioSender: RTCRtpSender | null;
+  screenAudioTransceiver: RTCRtpTransceiver | null;
   expectedScreenStreamId: string | null;
   remoteVoiceStreamId: string | null;
   remoteScreenStream: MediaStream | null;
@@ -850,16 +856,37 @@ export class WebRtcMeshManager {
     for (const peer of this.callPeers.values()) {
       peer.awaitingNativeKeyframe = false;
       peer.nativeOutboundBytesInSlice = 0;
-      let removedAny = false;
+      let deactivatedAny = false;
+      const reusableTx =
+        peer.screenAudioTransceiver &&
+        peer.screenAudioTransceiver.sender !== peer.voiceSender &&
+        peer.screenAudioTransceiver.direction !== "stopped" &&
+        peer.screenAudioTransceiver.currentDirection !== "stopped"
+          ? peer.screenAudioTransceiver
+          : null;
       peer.suppressNegotiation = true;
       try {
-        if (
+        if (reusableTx) {
+          // INVARIANT: Keep screenAudioTransceiver alive (inactive + replaceTrack(null)) for reuse
+          // instead of removing and re-adding duplicate m=audio transceivers (Audit 1.8).
+          try {
+            if (reusableTx.direction !== "inactive") {
+              reusableTx.direction = "inactive";
+              deactivatedAny = true;
+            }
+          } catch (err) {
+            blackBox.logWebRtcNet(
+              "WARN",
+              `deactivate screenAudioTransceiver warning (${peer.peerId}): ${formatDiagnosticError(err)}`
+            );
+          }
+        } else if (
           peer.screenAudioSender &&
           peer.screenAudioSender !== peer.voiceSender
         ) {
           try {
             peer.pc.removeTrack(peer.screenAudioSender);
-            removedAny = true;
+            deactivatedAny = true;
           } catch (err) {
             blackBox.logWebRtcNet(
               "WARN",
@@ -867,6 +894,7 @@ export class WebRtcMeshManager {
             );
           }
           peer.screenAudioSender = null;
+          peer.screenAudioTransceiver = null;
         }
       } finally {
         peer.suppressNegotiation = false;
@@ -875,8 +903,22 @@ export class WebRtcMeshManager {
       // Гарантируем неприкосновенность голосового канала микрофона после остановки стрима
       this.ensureLocalAudioTrackAttached(peer);
       peer.dataSession?.sendStreamMeta(null, false);
-      if (removedAny && peer.pc.signalingState !== "closed") {
-        void this.enqueueSignaling(peer, () => this.negotiateOffer(peer));
+      if (
+        (deactivatedAny || reusableTx) &&
+        peer.pc.signalingState !== "closed"
+      ) {
+        void this.enqueueSignaling(peer, async () => {
+          if (reusableTx && peer.pc.signalingState !== "closed") {
+            try {
+              await reusableTx.sender.replaceTrack(null);
+            } catch {
+              // ignore
+            }
+          }
+          if (deactivatedAny && peer.pc.signalingState !== "closed") {
+            await this.negotiateOffer(peer);
+          }
+        });
       }
     }
 
@@ -1145,10 +1187,31 @@ export class WebRtcMeshManager {
       }
       for (const peer of this.callPeers.values()) {
         if (peer.pc.signalingState === "closed") continue;
-        let removedAny = false;
+        let deactivatedAny = false;
+        const reusableTx =
+          peer.screenAudioTransceiver &&
+          peer.screenAudioTransceiver.sender !== peer.voiceSender &&
+          peer.screenAudioTransceiver.direction !== "stopped" &&
+          peer.screenAudioTransceiver.currentDirection !== "stopped"
+            ? peer.screenAudioTransceiver
+            : null;
         peer.suppressNegotiation = true;
         try {
-          if (
+          if (reusableTx) {
+            try {
+              await reusableTx.sender.replaceTrack(null);
+            } catch {
+              // ignore
+            }
+            try {
+              if (reusableTx.direction !== "inactive") {
+                reusableTx.direction = "inactive";
+                deactivatedAny = true;
+              }
+            } catch {
+              // ignore
+            }
+          } else if (
             peer.screenAudioSender &&
             peer.screenAudioSender !== peer.voiceSender
           ) {
@@ -1159,17 +1222,18 @@ export class WebRtcMeshManager {
             }
             try {
               peer.pc.removeTrack(peer.screenAudioSender);
-              removedAny = true;
+              deactivatedAny = true;
             } catch {
               // ignore
             }
             peer.screenAudioSender = null;
+            peer.screenAudioTransceiver = null;
           }
         } finally {
           peer.suppressNegotiation = false;
         }
         peer.dataSession?.sendStreamMeta(stream.id, false, Date.now());
-        if (removedAny) {
+        if (deactivatedAny) {
           await this.enqueueSignaling(peer, () => this.negotiateOffer(peer));
         }
       }
@@ -1514,6 +1578,10 @@ export class WebRtcMeshManager {
         bitrateMbps: nativeStats.bitrateMbps,
         codec: "H264",
         implementation: nativeStats.encoderName || "NativeRust",
+        encoderFriendlyName:
+          nativeStats.encoderFriendlyName ||
+          nativeStats.encoderName ||
+          "NativeRust",
         hardwareMode: nativeStats.hardwareMode,
         rttMs,
         transportType,
@@ -1534,6 +1602,8 @@ export class WebRtcMeshManager {
         bitrateMbps: dec.bitrateMbps,
         codec: "H264",
         implementation: dec.encoderName || "WebCodecs",
+        encoderFriendlyName:
+          dec.encoderFriendlyName || dec.encoderName || "WebCodecs",
         hardwareMode: dec.hardwareMode,
         rttMs: link.rttMs,
         transportType: link.transportType,
@@ -1547,6 +1617,7 @@ export class WebRtcMeshManager {
       bitrateMbps: 0,
       codec: "H264",
       implementation: "NativeRust",
+      encoderFriendlyName: "WebCodecs H.264",
       hardwareMode: "GPU",
       rttMs: link.rttMs,
       transportType: link.transportType,
@@ -1718,9 +1789,10 @@ export class WebRtcMeshManager {
             !peer.nativeVideoChannel ||
             peer.nativeVideoChannel.readyState === "closed"
           ) {
-            const videoDc = peer.pc.createDataChannel("sparta-native-video", {
-              ordered: true,
-            });
+            const videoDc = peer.pc.createDataChannel(
+              "sparta-native-video",
+              NATIVE_VIDEO_DC_INIT
+            );
             this.bindNativeVideoChannel(peer, videoDc);
           }
         } finally {
@@ -1770,6 +1842,7 @@ export class WebRtcMeshManager {
           .find(
             (t) =>
               t.receiver.track?.kind === "audio" &&
+              t !== peer.screenAudioTransceiver &&
               t.sender !== peer.screenAudioSender &&
               !t.sender.track
           );
@@ -1805,7 +1878,12 @@ export class WebRtcMeshManager {
       // Режим слушателя (микрофон недоступен): гарантируем хотя бы recvonly audio-трансивер
       const hasAudioTransceiver = peer.pc
         .getTransceivers()
-        .some((t) => t.receiver.track?.kind === "audio");
+        .some(
+          (t) =>
+            t.receiver.track?.kind === "audio" &&
+            t !== peer.screenAudioTransceiver &&
+            t.sender !== peer.screenAudioSender
+        );
       if (!hasAudioTransceiver) {
         try {
           peer.pc.addTransceiver("audio", { direction: "recvonly" });
@@ -1859,6 +1937,7 @@ export class WebRtcMeshManager {
       awaitingNativeKeyframe: true,
       voiceSender: null,
       screenAudioSender: null,
+      screenAudioTransceiver: null,
       expectedScreenStreamId: null,
       remoteVoiceStreamId: null,
       remoteScreenStream: null,
@@ -1908,9 +1987,10 @@ export class WebRtcMeshManager {
       const dc = pc.createDataChannel(dcLabel, { ordered: true });
       this.bindDataChannel(managed, dc);
       if (scope === "call") {
-        const videoDc = pc.createDataChannel("sparta-native-video", {
-          ordered: true,
-        });
+        const videoDc = pc.createDataChannel(
+          "sparta-native-video",
+          NATIVE_VIDEO_DC_INIT
+        );
         this.bindNativeVideoChannel(managed, videoDc);
       }
     }
@@ -2443,25 +2523,53 @@ export class WebRtcMeshManager {
     peer.suppressNegotiation = true;
     try {
       if (audioTrack) {
-        if (
-          peer.screenAudioSender &&
-          peer.screenAudioSender !== peer.voiceSender
-        ) {
-          try {
-            peer.pc.removeTrack(peer.screenAudioSender);
-          } catch (err) {
-            blackBox.logWebRtcNet(
-              "WARN",
-              `removeTrack(old screenAudio) warning (${peer.peerId}): ${formatDiagnosticError(err)}`
-            );
-          }
-          peer.screenAudioSender = null;
+        let reusableTx =
+          peer.screenAudioTransceiver &&
+          peer.screenAudioTransceiver.sender !== peer.voiceSender &&
+          peer.screenAudioTransceiver.direction !== "stopped" &&
+          peer.screenAudioTransceiver.currentDirection !== "stopped"
+            ? peer.screenAudioTransceiver
+            : null;
+
+        if (!reusableTx) {
+          reusableTx =
+            peer.pc
+              .getTransceivers()
+              .find(
+                (t) =>
+                  t.sender !== peer.voiceSender &&
+                  t.direction !== "stopped" &&
+                  t.currentDirection !== "stopped" &&
+                  t.receiver.track?.kind === "audio" &&
+                  t.sender.track === null &&
+                  (t.direction === "inactive" || t.direction === "sendonly")
+              ) ?? null;
         }
-        const screenAudioTransceiver = peer.pc.addTransceiver(audioTrack, {
-          direction: "sendonly",
-          streams: [stream],
-        });
-        peer.screenAudioSender = screenAudioTransceiver.sender;
+
+        if (reusableTx) {
+          // INVARIANT: Reuse existing screenAudioTransceiver via replaceTrack on screen share
+          // restart/source switch instead of creating duplicate m=audio transceivers (Audit 1.8).
+          await reusableTx.sender.replaceTrack(audioTrack);
+          if (typeof reusableTx.sender.setStreams === "function") {
+            try {
+              reusableTx.sender.setStreams(stream);
+            } catch {
+              // ignore
+            }
+          }
+          if (reusableTx.direction !== "sendonly") {
+            reusableTx.direction = "sendonly";
+          }
+          peer.screenAudioTransceiver = reusableTx;
+          peer.screenAudioSender = reusableTx.sender;
+        } else {
+          const screenAudioTransceiver = peer.pc.addTransceiver(audioTrack, {
+            direction: "sendonly",
+            streams: [stream],
+          });
+          peer.screenAudioTransceiver = screenAudioTransceiver;
+          peer.screenAudioSender = screenAudioTransceiver.sender;
+        }
         try {
           await applyScreenAudioSenderParameters(peer.screenAudioSender);
         } catch (err) {
@@ -3745,7 +3853,7 @@ export class WebRtcMeshManager {
       }
       try {
         const fallbackDc = peer.pc.createDataChannel("sparta-native-video", {
-          ordered: true,
+          ...NATIVE_VIDEO_DC_INIT,
           negotiated: true,
           id: 7,
         });
@@ -3794,6 +3902,7 @@ export class WebRtcMeshManager {
     }
     peer.voiceSender = null;
     peer.screenAudioSender = null;
+    peer.screenAudioTransceiver = null;
     if (peer.nativeVideoChannel) {
       peer.nativeVideoChannel.onmessage = null;
       peer.nativeVideoChannel.onopen = null;

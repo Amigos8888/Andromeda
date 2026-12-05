@@ -276,6 +276,7 @@ fn update_call_runtime_state(
         if !in_call {
             performance::update_webview2_frontend_metrics(None);
         }
+        performance::notify_perf_badge_state_changed();
     }
 }
 
@@ -292,7 +293,10 @@ fn set_perf_badge_enabled(state: State<'_, Arc<AppRuntimeState>>, enabled: bool)
 
 #[tauri::command]
 fn set_screen_share_priority(state: State<'_, Arc<AppRuntimeState>>, streaming: bool) -> bool {
-    state.streaming.store(streaming, Ordering::Release);
+    let prev = state.streaming.swap(streaming, Ordering::AcqRel);
+    if prev != streaming {
+        performance::notify_perf_badge_state_changed();
+    }
     let in_call = state.in_call.load(Ordering::Acquire);
     performance::apply_runtime_priority(in_call, streaming)
 }
@@ -333,8 +337,14 @@ fn focus_main_window(app: AppHandle) {
 }
 
 #[tauri::command]
-fn configure_game_overlay(app: AppHandle, config: OverlayWindowConfig) -> Result<(), String> {
-    overlay::configure_overlay(&app, &config)
+async fn configure_game_overlay(
+    app: AppHandle,
+    config: OverlayWindowConfig,
+) -> Result<(), String> {
+    // INVARIANT: Offload blocking Win32/Webview window management to spawn_blocking (Audit 1.1).
+    tauri::async_runtime::spawn_blocking(move || overlay::configure_overlay(&app, &config))
+        .await
+        .map_err(|err| format!("Ошибка фоновой настройки оверлея: {err}"))?
 }
 
 #[tauri::command]
@@ -343,7 +353,12 @@ async fn set_game_overlay_visible(
     visible: bool,
     config: Option<OverlayWindowConfig>,
 ) -> Result<(), String> {
-    overlay::set_overlay_visible(&app, visible, config)
+    // INVARIANT: Offload WebviewWindowBuilder::build() and Win32 calls to spawn_blocking (Audit 1.1).
+    tauri::async_runtime::spawn_blocking(move || {
+        overlay::set_overlay_visible(&app, visible, config)
+    })
+    .await
+    .map_err(|err| format!("Ошибка фонового управления окном оверлея: {err}"))?
 }
 
 #[tauri::command]
@@ -353,12 +368,17 @@ fn emit_game_overlay_state(app: AppHandle, payload: serde_json::Value) {
 
 #[tauri::command]
 async fn close_game_overlay(app: AppHandle) {
-    overlay::close_overlay_window(&app);
+    let _ = tauri::async_runtime::spawn_blocking(move || overlay::close_overlay_window(&app)).await;
 }
 
 #[tauri::command]
 async fn set_incoming_call_window_visible(app: AppHandle, visible: bool) -> Result<(), String> {
-    incoming_call::set_incoming_call_window_visible(&app, visible)
+    // INVARIANT: Offload blocking incoming-call window creation/show to spawn_blocking (Audit 1.1).
+    tauri::async_runtime::spawn_blocking(move || {
+        incoming_call::set_incoming_call_window_visible(&app, visible)
+    })
+    .await
+    .map_err(|err| format!("Ошибка фонового управления окном входящего звонка: {err}"))?
 }
 
 #[tauri::command]
@@ -483,8 +503,9 @@ fn append_black_box_log(
     tag: String,
     level: String,
     message: String,
+    repeat: Option<u32>,
 ) -> Result<(), String> {
-    diagnostics::append_black_box_log(&app, tag, level, message)
+    diagnostics::append_black_box_log(&app, tag, level, message, repeat)
 }
 
 #[tauri::command]
@@ -704,9 +725,7 @@ pub fn run() {
     let runtime_state = Arc::new(AppRuntimeState::new());
     let hook_state = Arc::clone(&runtime_state);
     let sys_events_state = Arc::clone(&runtime_state);
-    let mem_state = Arc::clone(&runtime_state);
-    let perf_state = Arc::clone(&runtime_state);
-    let badge_state = Arc::clone(&runtime_state);
+    let telemetry_state = Arc::clone(&runtime_state);
     let setup_state = Arc::clone(&runtime_state);
     let close_state = Arc::clone(&runtime_state);
     let was_minimized = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -732,11 +751,9 @@ pub fn run() {
             } else {
                 performance::request_disable_eco_qos();
             }
-            diagnostics::start_memory_telemetry_monitor(Arc::clone(&mem_state));
-            performance::start_system_load_monitor(Arc::clone(&perf_state));
-            performance::start_app_perf_badge_ticker(
+            performance::start_unified_telemetry_monitor(
                 app.handle().clone(),
-                Arc::clone(&badge_state),
+                Arc::clone(&telemetry_state),
             );
             if let Err(err) = tray::init_tray(app) {
                 let msg = format!("Tray init warning: {err}");

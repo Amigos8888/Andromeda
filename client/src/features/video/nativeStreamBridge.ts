@@ -53,8 +53,12 @@ export interface NativeStreamSessionResult {
 
 const RUST_HEADER_LEN = 32;
 const CHUNK_HEADER_LEN = 24;
-const MAX_VIDEO_CHUNK_PAYLOAD = 15_360; // 15 KB per ordered WebRTC DataChannel message
-const AVCH_ASSEMBLY_TIMEOUT_MS = 1_500;
+const MAX_VIDEO_CHUNK_PAYLOAD = 15_360; // 15 KB per unordered WebRTC DataChannel message
+const AVCH_ASSEMBLY_TIMEOUT_MS = 240; // Согласовано с maxPacketLifeTime=180 мс (Audit 3.5)
+const AVCH_KEYFRAME_ASSEMBLY_TIMEOUT_MS = 380; // Запас на многочанковый опорный IDR-кадр
+const MAX_PENDING_ASSEMBLIES = 12;
+const MAX_REORDER_BUFFER_FRAMES = 6;
+const REORDER_HOLD_TIMEOUT_MS = 120;
 const RX_TELEMETRY_INTERVAL_MS = 5_000;
 const DECODER_LOG_THROTTLE_MS = 5_000;
 const DECODER_FEED_HIGH_WATERMARK = 8;
@@ -63,7 +67,7 @@ const CRITICAL_DECODE_QUEUE_LIMIT = 24;
 const CRITICAL_DECODE_QUEUE_STALL_MS = 1_500;
 const RENDER_INACTIVITY_STOP_MS = 2_000;
 const LOCAL_PREVIEW_FRAME_INTERVAL_MS = 66;
-const IDR_REQUEST_THROTTLE_MS = 1_500;
+const IDR_REQUEST_THROTTLE_MS = 1_000;
 const CACHED_KEYFRAME_MAX_AGE_MS = 2_500;
 
 function encoderIdToName(id: number): string {
@@ -252,7 +256,13 @@ export class NativeH264CanvasDecoder {
   private configuredHeight = 0;
   private awaitingKeyframe = true;
   private disposed = false;
-  private pendingAssembly: PendingFrameAssembly | null = null;
+  // Неупорядоченная сборка чанков по frameId + короткий reorder-буфер для ordered:false DataChannel (Audit 3.5)
+  private pendingAssemblies = new Map<number, PendingFrameAssembly>();
+  private completedReorderedFrames = new Map<
+    number,
+    { frame: NativeEncodedFrame; completedAtMs: number }
+  >();
+  private reorderFlushTimer: number | null = null;
 
   // Очередь входящих закодированных кадров (защита от переполнения decodeQueueSize при TURN-пачках)
   private encodedQueue: NativeEncodedFrame[] = [];
@@ -331,6 +341,8 @@ export class NativeH264CanvasDecoder {
   private consecutiveDecodeErrors = 0;
   private decodeErrorWindowStart = 0;
   private decoderConfigGen = 0;
+  private decoderConfiguring = false;
+  private hwSupportCache = new Map<string, boolean>();
   // Оценка периода VSync (144/165/240 Гц мониторы) для плавного пейсинга без 2:3 джиттера (Audit 3.7)
   private lastRafTimestampMs = 0;
   private estimatedVsyncMs = 16.67;
@@ -391,6 +403,7 @@ export class NativeH264CanvasDecoder {
       this.targetCanvas = null;
       this.ctx2d = null;
       this.clearFrameQueueAndRaf();
+      this.clearUnorderedBuffers();
       this.encodedQueue.length = 0;
       this.encodedFrameLateByTs.clear();
       this.lastEnqueuedFrameId = -1;
@@ -407,6 +420,7 @@ export class NativeH264CanvasDecoder {
     this.targetCanvas = canvas;
     this.ctx2d = canvas.getContext("2d", { alpha: false });
     this.clearFrameQueueAndRaf();
+    this.clearUnorderedBuffers();
     this.encodedQueue.length = 0;
     this.encodedFrameLateByTs.clear();
     this.lastEnqueuedFrameId = -1;
@@ -449,6 +463,8 @@ export class NativeH264CanvasDecoder {
   }
 
   private closeDecoder(): void {
+    this.decoderConfigGen += 1;
+    this.decoderConfiguring = false;
     this.highQueueSince = null;
     if (this.decoder) {
       try {
@@ -793,19 +809,254 @@ export class NativeH264CanvasDecoder {
     return { ...this.lastStats };
   }
 
-  private checkAssemblyTimeout(now: number): void {
+  private clearReorderFlushTimer(): void {
+    if (this.reorderFlushTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(this.reorderFlushTimer);
+      this.reorderFlushTimer = null;
+    }
+  }
+
+  private clearUnorderedBuffers(): void {
+    this.clearReorderFlushTimer();
+    this.pendingAssemblies.clear();
+    this.completedReorderedFrames.clear();
+  }
+
+  private isStaleFrameId(frameId: number): boolean {
+    return (
+      this.lastEnqueuedFrameId >= 0 &&
+      frameId <= this.lastEnqueuedFrameId &&
+      this.lastEnqueuedFrameId - frameId < 1_000
+    );
+  }
+
+  private syncReorderFlushTimer(now: number): void {
+    if (this.disposed || typeof window === "undefined") {
+      this.clearReorderFlushTimer();
+      return;
+    }
     if (
-      this.pendingAssembly &&
-      this.pendingAssembly.receivedCount < this.pendingAssembly.chunkCount &&
-      now - this.pendingAssembly.startedAt >= AVCH_ASSEMBLY_TIMEOUT_MS
+      this.completedReorderedFrames.size === 0 &&
+      this.pendingAssemblies.size === 0
     ) {
-      this.rxIncompleteFramesInWindow += 1;
+      this.clearReorderFlushTimer();
+      return;
+    }
+
+    let earliestDeadlineMs = Infinity;
+    for (const entry of this.completedReorderedFrames.values()) {
+      const dl = entry.completedAtMs + REORDER_HOLD_TIMEOUT_MS;
+      if (dl < earliestDeadlineMs) earliestDeadlineMs = dl;
+    }
+    for (const asm of this.pendingAssemblies.values()) {
+      const timeoutMs = asm.isKeyframe
+        ? AVCH_KEYFRAME_ASSEMBLY_TIMEOUT_MS
+        : AVCH_ASSEMBLY_TIMEOUT_MS;
+      const dl = asm.startedAt + timeoutMs;
+      if (dl < earliestDeadlineMs) earliestDeadlineMs = dl;
+    }
+
+    if (!Number.isFinite(earliestDeadlineMs)) {
+      this.clearReorderFlushTimer();
+      return;
+    }
+
+    this.clearReorderFlushTimer();
+    const waitMs = Math.max(15, Math.ceil(earliestDeadlineMs - now));
+    this.reorderFlushTimer = window.setTimeout(() => {
+      this.reorderFlushTimer = null;
+      if (this.disposed) return;
+      this.checkAssemblyTimeout(performance.now());
+    }, waitMs);
+  }
+
+  private abandonMissingFrameGap(now: number): void {
+    // 1. Если в reorder-буфере уже есть готовый опорный IDR-кадр — мгновенно прыгаем на него без PLI
+    let newestKfId = -1;
+    let newestKf: NativeEncodedFrame | null = null;
+    for (const [id, entry] of this.completedReorderedFrames.entries()) {
+      if (entry.frame.isKeyframe && id > newestKfId) {
+        newestKfId = id;
+        newestKf = entry.frame;
+      }
+    }
+
+    if (newestKf) {
+      for (const id of Array.from(this.pendingAssemblies.keys())) {
+        if (id < newestKfId && newestKfId - id < 1_000) {
+          this.pendingAssemblies.delete(id);
+          this.rxIncompleteFramesInWindow += 1;
+          this.lastStats.droppedFrames += 1;
+        }
+      }
+      for (const id of Array.from(this.completedReorderedFrames.keys())) {
+        if (id <= newestKfId && newestKfId - id < 1_000) {
+          this.completedReorderedFrames.delete(id);
+          if (id < newestKfId) {
+            this.rxDropLateInWindow += 1;
+            this.lastStats.droppedFrames += 1;
+          }
+        }
+      }
+      this.pushCompleteFrame(newestKf);
+      this.drainOrderedFrames(now);
+      this.syncReorderFlushTimer(now);
+      return;
+    }
+
+    // 2. Иначе сбрасываем неполные delta-сборки (сохраняя ещё собирающиеся IDR-кадры) и запрашиваем IDR
+    for (const [id, asm] of Array.from(this.pendingAssemblies.entries())) {
+      if (!asm.isKeyframe) {
+        this.pendingAssemblies.delete(id);
+        this.rxIncompleteFramesInWindow += 1;
+        this.lastStats.droppedFrames += 1;
+      }
+    }
+    if (this.completedReorderedFrames.size > 0) {
+      const orphaned = this.completedReorderedFrames.size;
+      this.completedReorderedFrames.clear();
+      this.rxDropLateInWindow += orphaned;
+      this.lastStats.droppedFrames += orphaned;
+    }
+    this.awaitingKeyframe = true;
+    this.rxKeyframeWaitsInWindow += 1;
+    this.requestKeyframeThrottled();
+    this.syncReorderFlushTimer(now);
+  }
+
+  private drainOrderedFrames(now: number): void {
+    while (
+      !this.disposed &&
+      !this.awaitingKeyframe &&
+      this.lastEnqueuedFrameId >= 0
+    ) {
+      const nextId = this.lastEnqueuedFrameId + 1;
+      const nextEntry = this.completedReorderedFrames.get(nextId);
+      if (!nextEntry) break;
+      this.completedReorderedFrames.delete(nextId);
+      this.pushCompleteFrame(nextEntry.frame);
+    }
+
+    if (this.completedReorderedFrames.size > 0) {
+      let oldestCompletedAt = Infinity;
+      for (const entry of this.completedReorderedFrames.values()) {
+        if (entry.completedAtMs < oldestCompletedAt) {
+          oldestCompletedAt = entry.completedAtMs;
+        }
+      }
+      if (now - oldestCompletedAt >= REORDER_HOLD_TIMEOUT_MS) {
+        this.abandonMissingFrameGap(now);
+      }
+    }
+  }
+
+  private handleAssembledFrame(frame: NativeEncodedFrame, now: number): void {
+    // Локальный предпросмотр или скрытый плеер (нет <canvas>): не тратим память на reorder-буфер
+    if (this.isLocalPreview || !this.targetCanvas) {
+      this.pushCompleteFrame(frame);
+      return;
+    }
+
+    if (frame.isKeyframe) {
+      if (this.isStaleFrameId(frame.frameId)) {
+        this.rxDropLateInWindow += 1;
+        return;
+      }
+      // Опорный кадр — чистая точка синхронизации: сбрасываем устаревшие сборки и буферы старше него
+      for (const id of Array.from(this.pendingAssemblies.keys())) {
+        if (id < frame.frameId && frame.frameId - id < 1_000) {
+          this.pendingAssemblies.delete(id);
+          if (!this.awaitingKeyframe) {
+            this.rxIncompleteFramesInWindow += 1;
+            this.lastStats.droppedFrames += 1;
+          }
+        }
+      }
+      for (const id of Array.from(this.completedReorderedFrames.keys())) {
+        if (id <= frame.frameId && frame.frameId - id < 1_000) {
+          this.completedReorderedFrames.delete(id);
+        }
+      }
+      this.pushCompleteFrame(frame);
+      this.drainOrderedFrames(now);
+      this.syncReorderFlushTimer(now);
+      return;
+    }
+
+    if (this.awaitingKeyframe) {
+      this.pushCompleteFrame(frame);
+      return;
+    }
+
+    if (this.isStaleFrameId(frame.frameId)) {
       this.rxDropLateInWindow += 1;
       this.lastStats.droppedFrames += 1;
-      this.pendingAssembly = null;
-      this.awaitingKeyframe = true;
-      this.requestKeyframeThrottled();
+      return;
     }
+
+    if (
+      this.lastEnqueuedFrameId < 0 ||
+      frame.frameId === this.lastEnqueuedFrameId + 1
+    ) {
+      this.pushCompleteFrame(frame);
+      this.drainOrderedFrames(now);
+      this.syncReorderFlushTimer(now);
+      return;
+    }
+
+    const gap = frame.frameId - this.lastEnqueuedFrameId;
+    if (gap > 1 && gap <= MAX_REORDER_BUFFER_FRAMES + 2) {
+      // Кадр пришёл раньше предыдущего из-за ordered:false — кратко буферизуем для сборки в строгом порядке
+      this.completedReorderedFrames.set(frame.frameId, {
+        frame,
+        completedAtMs: now,
+      });
+      if (this.completedReorderedFrames.size > MAX_REORDER_BUFFER_FRAMES) {
+        this.abandonMissingFrameGap(now);
+      } else {
+        this.syncReorderFlushTimer(now);
+      }
+      return;
+    }
+
+    // Большой разрыв номеров кадров — потеряно слишком много кадров, запрашиваем чистый IDR
+    this.abandonMissingFrameGap(now);
+  }
+
+  private checkAssemblyTimeout(now: number): void {
+    let missingFrameExpired = false;
+    for (const [id, asm] of Array.from(this.pendingAssemblies.entries())) {
+      const timeoutMs = asm.isKeyframe
+        ? AVCH_KEYFRAME_ASSEMBLY_TIMEOUT_MS
+        : AVCH_ASSEMBLY_TIMEOUT_MS;
+      if (
+        asm.receivedCount < asm.chunkCount &&
+        now - asm.startedAt >= timeoutMs
+      ) {
+        this.pendingAssemblies.delete(id);
+        this.rxIncompleteFramesInWindow += 1;
+        this.rxDropLateInWindow += 1;
+        this.lastStats.droppedFrames += 1;
+        if (!this.awaitingKeyframe && !this.isStaleFrameId(id)) {
+          missingFrameExpired = true;
+        }
+      }
+    }
+
+    let reorderExpired = false;
+    for (const entry of this.completedReorderedFrames.values()) {
+      if (now - entry.completedAtMs >= REORDER_HOLD_TIMEOUT_MS) {
+        reorderExpired = true;
+        break;
+      }
+    }
+
+    if (missingFrameExpired || reorderExpired) {
+      this.abandonMissingFrameGap(now);
+      return;
+    }
+
+    this.syncReorderFlushTimer(now);
   }
 
   private flushRxTelemetrySlice(): void {
@@ -952,56 +1203,70 @@ export class NativeH264CanvasDecoder {
     this.rxBytesInWindow += payload.byteLength;
     this.rxPacketsInWindow += 1;
 
-    if (chunkCount === 1) {
-      if (
-        this.pendingAssembly &&
-        this.pendingAssembly.frameId !== frameId &&
-        this.pendingAssembly.receivedCount < this.pendingAssembly.chunkCount
-      ) {
-        this.rxIncompleteFramesInWindow += 1;
-        this.lastStats.droppedFrames += 1;
-        this.pendingAssembly = null;
-        if (!isKeyframe) {
-          this.awaitingKeyframe = true;
-          this.requestKeyframeThrottled();
-        }
-      }
-      this.pushCompleteFrame({
-        isKeyframe,
-        encoderId,
-        encoderName: encoderIdToName(encoderId),
-        captureMethodId: 0,
-        captureMethod: "NATIVE_RUST",
-        frameId,
-        timestampMs,
-        width,
-        height,
-        actualFps,
-        bitrateKbps,
-        droppedFrames: 0,
-        // Делаем независимую копию payload, т.к. буфер DataChannel может переиспользоваться
-        payload: payload.slice(),
-      });
+    // В режиме ordered:false устаревшие чанки уже пройденных кадров безопасно отбрасываем сразу
+    if (
+      !this.isLocalPreview &&
+      this.targetCanvas &&
+      this.isStaleFrameId(frameId)
+    ) {
+      this.rxDropLateInWindow += 1;
       return;
     }
 
+    // При ожидании опорного IDR не тратим память на сборку неполных P-кадров (после первого кадра)
     if (
-      !this.pendingAssembly ||
-      this.pendingAssembly.frameId !== frameId ||
-      this.pendingAssembly.chunkCount !== chunkCount
+      !this.isLocalPreview &&
+      this.targetCanvas &&
+      this.awaitingKeyframe &&
+      !isKeyframe &&
+      this.firstFrameFired
     ) {
-      if (
-        this.pendingAssembly &&
-        this.pendingAssembly.receivedCount < this.pendingAssembly.chunkCount
-      ) {
-        this.rxIncompleteFramesInWindow += 1;
-        this.lastStats.droppedFrames += 1;
-        if (!isKeyframe) {
-          this.awaitingKeyframe = true;
-          this.requestKeyframeThrottled();
+      this.requestKeyframeThrottled();
+      return;
+    }
+
+    if (chunkCount === 1) {
+      this.pendingAssemblies.delete(frameId);
+      this.handleAssembledFrame(
+        {
+          isKeyframe,
+          encoderId,
+          encoderName: encoderIdToName(encoderId),
+          captureMethodId: 0,
+          captureMethod: "NATIVE_RUST",
+          frameId,
+          timestampMs,
+          width,
+          height,
+          actualFps,
+          bitrateKbps,
+          droppedFrames: 0,
+          // Делаем независимую копию payload, т.к. буфер DataChannel может переиспользоваться
+          payload: payload.slice(),
+        },
+        now
+      );
+      return;
+    }
+
+    let asm = this.pendingAssemblies.get(frameId);
+    if (!asm || asm.chunkCount !== chunkCount) {
+      if (this.pendingAssemblies.size >= MAX_PENDING_ASSEMBLIES) {
+        let oldestId: number | null = null;
+        let oldestStartedAt = Infinity;
+        for (const [id, entry] of this.pendingAssemblies.entries()) {
+          if (entry.startedAt < oldestStartedAt) {
+            oldestStartedAt = entry.startedAt;
+            oldestId = id;
+          }
+        }
+        if (oldestId !== null) {
+          this.pendingAssemblies.delete(oldestId);
+          this.rxIncompleteFramesInWindow += 1;
+          this.lastStats.droppedFrames += 1;
         }
       }
-      this.pendingAssembly = {
+      asm = {
         frameId,
         isKeyframe,
         encoderId,
@@ -1015,9 +1280,10 @@ export class NativeH264CanvasDecoder {
         startedAt: now,
         chunks: new Array<Uint8Array | null>(chunkCount).fill(null),
       };
+      this.pendingAssemblies.set(frameId, asm);
+      this.syncReorderFlushTimer(now);
     }
 
-    const asm = this.pendingAssembly;
     if (!asm.chunks[chunkIdx]) {
       asm.chunks[chunkIdx] = payload.slice();
       asm.receivedCount += 1;
@@ -1035,22 +1301,25 @@ export class NativeH264CanvasDecoder {
         merged.set(part, offset);
         offset += part.byteLength;
       }
-      this.pendingAssembly = null;
-      this.pushCompleteFrame({
-        isKeyframe: asm.isKeyframe,
-        encoderId: asm.encoderId,
-        encoderName: encoderIdToName(asm.encoderId),
-        captureMethodId: 0,
-        captureMethod: "NATIVE_RUST",
-        frameId: asm.frameId,
-        timestampMs: asm.timestampMs,
-        width: asm.width,
-        height: asm.height,
-        actualFps: asm.actualFps,
-        bitrateKbps: asm.bitrateKbps,
-        droppedFrames: 0,
-        payload: merged,
-      });
+      this.pendingAssemblies.delete(frameId);
+      this.handleAssembledFrame(
+        {
+          isKeyframe: asm.isKeyframe,
+          encoderId: asm.encoderId,
+          encoderName: encoderIdToName(asm.encoderId),
+          captureMethodId: 0,
+          captureMethod: "NATIVE_RUST",
+          frameId: asm.frameId,
+          timestampMs: asm.timestampMs,
+          width: asm.width,
+          height: asm.height,
+          actualFps: asm.actualFps,
+          bitrateKbps: asm.bitrateKbps,
+          droppedFrames: 0,
+          payload: merged,
+        },
+        now
+      );
     }
   }
 
@@ -1061,7 +1330,17 @@ export class NativeH264CanvasDecoder {
     this.lastSeenFrameId = frame.frameId;
     this.lastStats.active = true;
     this.lastStats.encoderName = frame.encoderName;
-    this.lastStats.hardwareMode = frame.encoderId === 0 ? "CPU" : "GPU";
+    // INVARIANT: Never overwrite hardwareMode back to "GPU" once WebCodecs SW fallback is active (Audit 3.6).
+    if (this.preferSoftware) {
+      this.lastStats.hardwareMode = "CPU";
+      this.lastStats.encoderFriendlyName = "WebCodecs H.264 (SW)";
+    } else {
+      this.lastStats.hardwareMode = frame.encoderId === 0 ? "CPU" : "GPU";
+      this.lastStats.encoderFriendlyName =
+        frame.encoderName && frame.encoderName !== "H264"
+          ? `WebCodecs H.264 (${frame.encoderName})`
+          : "WebCodecs H.264";
+    }
     this.lastStats.width = frame.width;
     this.lastStats.height = frame.height;
     if (frame.actualFps > 0 && this.lastStats.fps === 0) {
@@ -1223,7 +1502,7 @@ export class NativeH264CanvasDecoder {
   }
 
   private pumpDecoderQueue(): void {
-    if (this.disposed || !this.targetCanvas) return;
+    if (this.disposed || !this.targetCanvas || this.decoderConfiguring) return;
 
     const nowPerf = performance.now();
     if (this.decoder && this.decoder.state === "configured") {
@@ -1282,11 +1561,10 @@ export class NativeH264CanvasDecoder {
           continue;
         }
         const codecStr = extractAvcCodecStringFromAnnexB(frame.payload);
-        this.reconfigureDecoder(codecStr, frame.width, frame.height);
-        if (!this.decoder || this.decoder.state !== "configured") {
-          this.encodedQueue.shift();
-          return;
-        }
+        // Оставляем опорный кадр в голове encodedQueue: reconfigureDecoderAsync
+        // проверит await VideoDecoder.isConfigSupported(...) до configure() и вызовет pumpDecoderQueue().
+        void this.reconfigureDecoderAsync(codecStr, frame.width, frame.height);
+        return;
       }
 
       if (!this.decoder || this.decoder.state !== "configured") {
@@ -1325,7 +1603,10 @@ export class NativeH264CanvasDecoder {
     }
   }
 
-  private recordDecodeErrorAndMaybeFallback(reason: string): void {
+  private recordDecodeErrorAndMaybeFallback(
+    reason: string,
+    forceImmediateFallback = false
+  ): void {
     const now = Date.now();
     if (now - this.decodeErrorWindowStart > 4_000) {
       this.decodeErrorWindowStart = now;
@@ -1334,14 +1615,17 @@ export class NativeH264CanvasDecoder {
       this.consecutiveDecodeErrors += 1;
     }
 
-    if (!this.preferSoftware && this.consecutiveDecodeErrors >= 3) {
+    if (
+      !this.preferSoftware &&
+      (forceImmediateFallback || this.consecutiveDecodeErrors >= 3)
+    ) {
       this.preferSoftware = true;
       this.consecutiveDecodeErrors = 0;
       this.lastStats.hardwareMode = "CPU";
       this.lastStats.encoderFriendlyName = "WebCodecs H.264 (SW)";
       blackBox.logWebRtcNet(
         "WARN",
-        `WEBCODECS_FALLBACK_SW (${this.peerLabel}): switching VideoDecoder to prefer-software after 3 consecutive errors (last=${reason})`
+        `WEBCODECS_FALLBACK_SW (${this.peerLabel}): switching VideoDecoder to prefer-software (${forceImmediateFallback ? "unsupported hardware config" : "3 consecutive errors"}, last=${reason})`
       );
       this.closeDecoder();
       this.awaitingKeyframe = true;
@@ -1350,12 +1634,109 @@ export class NativeH264CanvasDecoder {
     }
   }
 
-  private reconfigureDecoder(codec: string, width: number, height: number): void {
+  private async reconfigureDecoderAsync(
+    codec: string,
+    width: number,
+    height: number
+  ): Promise<void> {
     this.clearFrameQueueAndRaf();
     this.closeDecoder();
     const cfgGen = ++this.decoderConfigGen;
+    this.decoderConfiguring = true;
 
     try {
+      const baseConfig: VideoDecoderConfig = {
+        codec,
+        codedWidth: width,
+        codedHeight: height,
+        colorSpace: {
+          primaries: "bt709",
+          transfer: "bt709",
+          matrix: "bt709",
+          fullRange: true,
+        },
+        optimizeForLatency: true,
+        // Annex-B формат (без description -> WebCodecs принимает start-codes 00 00 00 01)
+      };
+
+      // INVARIANT: Await VideoDecoder.isConfigSupported() BEFORE calling configure() so
+      // unsupported GPUs proactively select prefer-software without entering a decode error loop (Audit 3.6).
+      if (
+        !this.preferSoftware &&
+        typeof VideoDecoder.isConfigSupported === "function"
+      ) {
+        const hwCacheKey = `hw:${codec}:${width}x${height}`;
+        let hwSupported = this.hwSupportCache.get(hwCacheKey);
+        if (hwSupported === undefined) {
+          try {
+            const res = await VideoDecoder.isConfigSupported({
+              ...baseConfig,
+              hardwareAcceleration: "prefer-hardware",
+            });
+            hwSupported = Boolean(res?.supported);
+            this.hwSupportCache.set(hwCacheKey, hwSupported);
+          } catch {
+            hwSupported = false;
+          }
+        }
+        if (
+          this.disposed ||
+          !this.targetCanvas ||
+          cfgGen !== this.decoderConfigGen
+        ) {
+          return;
+        }
+        if (!hwSupported) {
+          this.preferSoftware = true;
+          this.consecutiveDecodeErrors = 0;
+          this.lastStats.hardwareMode = "CPU";
+          this.lastStats.encoderFriendlyName = "WebCodecs H.264 (SW)";
+          blackBox.logWebRtcNet(
+            "WARN",
+            `WEBCODECS_FALLBACK_SW (${this.peerLabel}): isConfigSupported(prefer-hardware)=false for ${codec} ${width}x${height}; switching to prefer-software`
+          );
+        }
+      }
+
+      let hwAccel: HardwareAcceleration = this.preferSoftware
+        ? "prefer-software"
+        : "prefer-hardware";
+
+      if (
+        this.preferSoftware &&
+        typeof VideoDecoder.isConfigSupported === "function"
+      ) {
+        const swCacheKey = `sw:${codec}:${width}x${height}`;
+        let swSupported = this.hwSupportCache.get(swCacheKey);
+        if (swSupported === undefined) {
+          try {
+            const res = await VideoDecoder.isConfigSupported({
+              ...baseConfig,
+              hardwareAcceleration: "prefer-software",
+            });
+            swSupported = Boolean(res?.supported);
+            this.hwSupportCache.set(swCacheKey, swSupported);
+          } catch {
+            swSupported = false;
+          }
+        }
+        if (
+          this.disposed ||
+          !this.targetCanvas ||
+          cfgGen !== this.decoderConfigGen
+        ) {
+          return;
+        }
+        if (!swSupported) {
+          hwAccel = "no-preference";
+        }
+      }
+
+      const decoderConfig: VideoDecoderConfig = {
+        ...baseConfig,
+        hardwareAcceleration: hwAccel,
+      };
+
       this.lastLocalPreviewDrawAt = 0;
       this.lastLocalPreviewFeedAt = 0;
       this.highQueueSince = null;
@@ -1427,69 +1808,36 @@ export class NativeH264CanvasDecoder {
         },
       });
 
-      const decoderConfig: VideoDecoderConfig = {
-        codec,
-        codedWidth: width,
-        codedHeight: height,
-        colorSpace: {
-          primaries: "bt709",
-          transfer: "bt709",
-          matrix: "bt709",
-          fullRange: true,
-        },
-        hardwareAcceleration: this.preferSoftware
-          ? "prefer-software"
-          : "prefer-hardware",
-        optimizeForLatency: true,
-        // Annex-B формат (без description -> WebCodecs принимает start-codes 00 00 00 01)
-      };
-
-      // Асинхронная проверка VideoDecoder.isConfigSupported для проактивного фолбэка HW -> SW (Audit 3.6)
-      if (
-        !this.preferSoftware &&
-        typeof VideoDecoder.isConfigSupported === "function"
-      ) {
-        void VideoDecoder.isConfigSupported(decoderConfig)
-          .then((res) => {
-            if (
-              this.disposed ||
-              cfgGen !== this.decoderConfigGen ||
-              this.preferSoftware
-            ) {
-              return;
-            }
-            if (!res.supported) {
-              this.preferSoftware = true;
-              this.lastStats.hardwareMode = "CPU";
-              this.lastStats.encoderFriendlyName = "WebCodecs H.264 (SW)";
-              blackBox.logWebRtcNet(
-                "WARN",
-                `WEBCODECS_FALLBACK_SW (${this.peerLabel}): isConfigSupported(prefer-hardware)=false for ${codec} ${width}x${height}; switching to prefer-software`
-              );
-              this.closeDecoder();
-              this.awaitingKeyframe = true;
-              this.requestKeyframeThrottled(true);
-            }
-          })
-          .catch(() => {
-            // Игнорируем ошибку проверки поддержки
-          });
-      }
-
       this.decoder.configure(decoderConfig);
       this.configuredWidth = width;
       this.configuredHeight = height;
       if (this.preferSoftware) {
         this.lastStats.hardwareMode = "CPU";
+        this.lastStats.encoderFriendlyName = "WebCodecs H.264 (SW)";
       }
+      this.decoderConfiguring = false;
+      this.pumpDecoderQueue();
     } catch (err) {
+      if (cfgGen !== this.decoderConfigGen) {
+        return;
+      }
       const reason = err instanceof Error ? err.message : String(err);
+      const isNotSupported =
+        err instanceof DOMException && err.name === "NotSupportedError";
       blackBox.logWebRtcNet(
         "ERROR",
         `Native video VideoDecoder configure failed (${this.peerLabel}): reason=${reason} codec=${codec} res=${width}x${height}`
       );
       this.decoder = null;
-      this.recordDecodeErrorAndMaybeFallback(reason);
+      this.decoderConfiguring = false;
+      this.awaitingKeyframe = true;
+      this.encodedQueue.length = 0;
+      this.recordDecodeErrorAndMaybeFallback(reason, isNotSupported);
+      this.requestKeyframeThrottled();
+    } finally {
+      if (cfgGen === this.decoderConfigGen) {
+        this.decoderConfiguring = false;
+      }
     }
   }
 
@@ -1504,7 +1852,7 @@ export class NativeH264CanvasDecoder {
       this.rxReportTicker.stop();
       this.rxReportTicker = null;
     }
-    this.pendingAssembly = null;
+    this.clearUnorderedBuffers();
     this.closeDecoder();
     for (const track of this.stream.getTracks()) {
       try {
@@ -1694,7 +2042,8 @@ export async function startNativeStreamSession(
           active: true,
           captureMethod: frame.captureMethod,
           encoderName: frame.encoderName,
-          encoderFriendlyName: startInfo?.encoderFriendlyName ?? frame.encoderName,
+          encoderFriendlyName:
+            startInfo?.encoderFriendlyName || frame.encoderName,
           hardwareMode: frame.encoderId === 0 ? "CPU" : "GPU",
           width: frame.width,
           height: frame.height,
