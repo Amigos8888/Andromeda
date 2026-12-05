@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo } from "react";
 import { CallStage } from "./components/CallStage";
 import { ControlDock } from "./components/ControlDock";
 import { DesktopInputContextMenu } from "./components/DesktopInputContextMenu";
@@ -49,10 +49,92 @@ const WhatsNewModal = lazy(() =>
   }))
 );
 
+/**
+ * Изолированный хост модального окна профиля друга (Audit 2.7):
+ * монтируется только при открытии карточки и убирает подписку на `friends` и
+ * `friendRuntimePresence` из корневого компонента `App`.
+ */
+const FriendProfileModalHost = memo(function FriendProfileModalHost({
+  friendId,
+}: {
+  friendId: string;
+}) {
+  const friends = useAppStore((s) => s.friends);
+  const friendRuntimePresence = useAppStore((s) => s.friendRuntimePresence);
+  const activeRoomId = useAppStore((s) => s.activeRoomId);
+  const connectionState = useAppStore((s) => s.connectionState);
+  const openFriendProfile = useAppStore((s) => s.openFriendProfile);
+  const openDmChat = useAppStore((s) => s.openDmChat);
+  const startCall = useAppStore((s) => s.startCall);
+  const joinRoom = useAppStore((s) => s.joinRoom);
+  const inviteToCall = useAppStore((s) => s.inviteToCall);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const inspectedFriend = useMemo(() => {
+    const norm = friendId.trim().toLowerCase();
+    return friends.find((f) => f.userId.trim().toLowerCase() === norm) ?? null;
+  }, [friendId, friends]);
+
+  const inspectedFriendPresence = useMemo(() => {
+    if (!inspectedFriend) return null;
+    return (
+      friendRuntimePresence[inspectedFriend.userId.trim().toLowerCase()] ?? null
+    );
+  }, [inspectedFriend, friendRuntimePresence]);
+
+  const inspectedFriendActiveRoom = useMemo(
+    () =>
+      inspectedFriend && !activeRoomId
+        ? getActiveRoomForFriend(
+            inspectedFriend,
+            friends,
+            activeRoomId,
+            friendRuntimePresence
+          )
+        : null,
+    [inspectedFriend, friends, activeRoomId, friendRuntimePresence]
+  );
+
+  const handleClose = useCallback(
+    () => openFriendProfile(null),
+    [openFriendProfile]
+  );
+  const handleCall = useCallback(
+    (userId: string) => {
+      if (activeRoomId) {
+        inviteToCall(userId);
+      } else {
+        startCall([userId]);
+      }
+    },
+    [activeRoomId, inviteToCall, startCall]
+  );
+  const handleCopiedToast = useCallback(
+    (msg: string) => pushToast(msg, "success"),
+    [pushToast]
+  );
+
+  if (!inspectedFriend) return null;
+
+  return (
+    <FriendProfileModal
+      friend={inspectedFriend}
+      presence={inspectedFriendPresence}
+      inActiveCall={Boolean(activeRoomId)}
+      friendActiveRoom={inspectedFriendActiveRoom}
+      connected={connectionState === "connected"}
+      onClose={handleClose}
+      onMessage={openDmChat}
+      onCall={handleCall}
+      onJoinRoom={joinRoom}
+      onCopied={handleCopiedToast}
+    />
+  );
+});
+
 export function App() {
   const profile = useAppStore((s) => s.profile);
   const configHydrating = useAppStore((s) => s.configHydrating);
-  const friends = useAppStore((s) => s.friends);
   const activeRoomId = useAppStore((s) => s.activeRoomId);
   const chatOpen = useAppStore((s) => s.chatOpen);
   const hasIncomingCall = useAppStore((s) => s.incomingCall !== null);
@@ -60,7 +142,6 @@ export function App() {
   const inviteModalOpen = useAppStore((s) => s.inviteModalOpen);
   const settingsOpen = useAppStore((s) => s.settingsOpen);
   const logoutConfirmOpen = useAppStore((s) => s.logoutConfirmOpen);
-  const connectionState = useAppStore((s) => s.connectionState);
   const profileModalFriendId = useAppStore((s) => s.profileModalFriendId);
   const toasts = useAppStore((s) => s.toasts);
   const appVersion = useAppStore((s) => s.appVersion);
@@ -78,45 +159,6 @@ export function App() {
   const installAvailableUpdate = useAppStore((s) => s.installAvailableUpdate);
   const initializeApp = useAppStore((s) => s.initializeApp);
   const dismissToast = useAppStore((s) => s.dismissToast);
-  const openFriendProfile = useAppStore((s) => s.openFriendProfile);
-  const openDmChat = useAppStore((s) => s.openDmChat);
-  const startCall = useAppStore((s) => s.startCall);
-  const joinRoom = useAppStore((s) => s.joinRoom);
-  const inviteToCall = useAppStore((s) => s.inviteToCall);
-  const pushToast = useAppStore((s) => s.pushToast);
-
-  const inspectedFriend = useMemo(() => {
-    if (!profileModalFriendId) return null;
-    const norm = profileModalFriendId.trim().toLowerCase();
-    return friends.find((f) => f.userId.trim().toLowerCase() === norm) ?? null;
-  }, [profileModalFriendId, friends]);
-
-  const inspectedFriendActiveRoom = useMemo(
-    () =>
-      inspectedFriend && !activeRoomId
-        ? getActiveRoomForFriend(inspectedFriend, friends, activeRoomId)
-        : null,
-    [inspectedFriend, friends, activeRoomId]
-  );
-
-  const handleCloseFriendProfile = useCallback(
-    () => openFriendProfile(null),
-    [openFriendProfile]
-  );
-  const handleFriendCall = useCallback(
-    (userId: string) => {
-      if (activeRoomId) {
-        inviteToCall(userId);
-      } else {
-        startCall([userId]);
-      }
-    },
-    [activeRoomId, inviteToCall, startCall]
-  );
-  const handleCopiedToast = useCallback(
-    (msg: string) => pushToast(msg, "success"),
-    [pushToast]
-  );
 
   useEffect(() => {
     initializeApp();
@@ -162,18 +204,8 @@ export function App() {
             {inviteModalOpen && <InviteModal />}
             {settingsOpen && <SettingsModal />}
             {logoutConfirmOpen && <LogoutConfirmModal />}
-            {inspectedFriend && (
-              <FriendProfileModal
-                friend={inspectedFriend}
-                inActiveCall={Boolean(activeRoomId)}
-                friendActiveRoom={inspectedFriendActiveRoom}
-                connected={connectionState === "connected"}
-                onClose={handleCloseFriendProfile}
-                onMessage={openDmChat}
-                onCall={handleFriendCall}
-                onJoinRoom={joinRoom}
-                onCopied={handleCopiedToast}
-              />
+            {profileModalFriendId && (
+              <FriendProfileModalHost friendId={profileModalFriendId} />
             )}
           </Suspense>
 

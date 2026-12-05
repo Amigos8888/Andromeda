@@ -494,20 +494,120 @@ mod win_perf {
         }
     }
 
-    pub fn collect_andromeda_webview2_tree() -> AndromedaWebView2Tree {
-        let procs = snapshot_all_processes();
-        collect_andromeda_webview2_tree_from_snapshot(&procs)
+    const WEBVIEW2_TREE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+    const SHARED_GPU_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(900);
+    const ACCESS_DENIED_NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+    struct SharedTelemetryState {
+        pdh_gpu: PdhGpuSampler,
+        last_gpu_sample: Option<(std::time::Instant, PdhGpuSample)>,
+        cached_wv_tree: Option<(std::time::Instant, AndromedaWebView2Tree)>,
     }
 
-    /// Отключает Windows EcoQoS (`EXECUTION_SPEED`) и троттлинг точности таймеров в фоне
-    /// (`IGNORE_TIMER_RESOLUTION`) для конкретного процесса.
-    fn set_power_throttling_for_handle(handle: HANDLE, disable_throttling: bool) -> bool {
-        let mask =
-            PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    static SHARED_TELEMETRY: std::sync::OnceLock<std::sync::Mutex<SharedTelemetryState>> =
+        std::sync::OnceLock::new();
+
+    fn shared_telemetry() -> &'static std::sync::Mutex<SharedTelemetryState> {
+        SHARED_TELEMETRY.get_or_init(|| {
+            std::sync::Mutex::new(SharedTelemetryState {
+                pdh_gpu: PdhGpuSampler::new(),
+                last_gpu_sample: None,
+                cached_wv_tree: None,
+            })
+        })
+    }
+
+    fn store_cached_webview2_tree(tree: &AndromedaWebView2Tree) {
+        if let Ok(mut guard) = shared_telemetry().lock() {
+            guard.cached_wv_tree = Some((std::time::Instant::now(), tree.clone()));
+        }
+    }
+
+    pub fn collect_andromeda_webview2_tree_cached(force_refresh: bool) -> AndromedaWebView2Tree {
+        if !force_refresh {
+            if let Ok(guard) = shared_telemetry().lock() {
+                if let Some((at, ref tree)) = guard.cached_wv_tree {
+                    if at.elapsed() < WEBVIEW2_TREE_CACHE_TTL {
+                        return tree.clone();
+                    }
+                }
+            }
+        }
+        let procs = snapshot_all_processes();
+        let tree = collect_andromeda_webview2_tree_from_snapshot(&procs);
+        store_cached_webview2_tree(&tree);
+        tree
+    }
+
+    pub fn collect_andromeda_webview2_tree() -> AndromedaWebView2Tree {
+        collect_andromeda_webview2_tree_cached(false)
+    }
+
+    fn sample_shared_gpu_full() -> PdhGpuSample {
+        let Ok(mut guard) = shared_telemetry().lock() else {
+            return PdhGpuSample::empty();
+        };
+        if let Some((at, ref cached)) = guard.last_gpu_sample {
+            if at.elapsed() < SHARED_GPU_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+        let sample = guard.pdh_gpu.sample();
+        guard.last_gpu_sample = Some((std::time::Instant::now(), sample.clone()));
+        sample
+    }
+
+    fn sample_shared_gpu_for_pids(target_pids: &[u32]) -> f64 {
+        if target_pids.is_empty() {
+            return 0.0;
+        }
+        let Ok(mut guard) = shared_telemetry().lock() else {
+            return 0.0;
+        };
+        if let Some((at, ref cached)) = guard.last_gpu_sample {
+            if at.elapsed() < SHARED_GPU_CACHE_TTL {
+                return cached.gpu_pct_for_pids(target_pids);
+            }
+        }
+        // Используем единый PdhGpuSampler, обновляя кэш сразу и для системного монитора, и для бейджа (Audit 2.4)
+        let sample = guard.pdh_gpu.sample();
+        let pct = sample.gpu_pct_for_pids(target_pids);
+        guard.last_gpu_sample = Some((std::time::Instant::now(), sample));
+        pct
+    }
+
+    fn close_shared_gpu_if_idle() {
+        if let Ok(mut guard) = shared_telemetry().lock() {
+            guard.pdh_gpu.close();
+            guard.last_gpu_sample = None;
+        }
+    }
+
+    /// Режим энергосбережения Windows EcoQoS (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`, Audit 2.5):
+    /// - `DisableEcoQos`: активный звонок/стрим или передний план — защита от троттлинга CPU и таймеров;
+    /// - `EnableTrayEcoQos`: простой в трее вне звонка — включаем EcoQoS (E-cores) для минимального расхода батареи/CPU.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PowerThrottleMode {
+        DisableEcoQos,
+        EnableTrayEcoQos,
+    }
+
+    fn set_power_throttling_for_handle(handle: HANDLE, mode: PowerThrottleMode) -> bool {
+        let (control_mask, state_mask) = match mode {
+            PowerThrottleMode::DisableEcoQos => (
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                    | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                0,
+            ),
+            PowerThrottleMode::EnableTrayEcoQos => (
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            ),
+        };
         let state = ProcessPowerThrottlingState {
             version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            control_mask: if disable_throttling { mask } else { 0 },
-            state_mask: 0,
+            control_mask,
+            state_mask,
         };
 
         let ok_full = unsafe {
@@ -518,7 +618,7 @@ mod win_perf {
                 size_of::<ProcessPowerThrottlingState>() as u32,
             ) != 0
         };
-        if ok_full || !disable_throttling {
+        if ok_full || mode == PowerThrottleMode::EnableTrayEcoQos {
             return ok_full;
         }
 
@@ -612,7 +712,7 @@ mod win_perf {
         (total_bytes, count)
     }
 
-    fn apply_to_webview_descendants(priority_class: u32, disable_throttling: bool) {
+    fn apply_to_webview_descendants(priority_class: u32, mode: PowerThrottleMode) {
         let pids = collect_all_andromeda_child_pids();
         for pid in pids {
             let handle = unsafe {
@@ -626,7 +726,7 @@ mod win_perf {
                 continue;
             }
             let _ = unsafe { SetPriorityClass(handle, priority_class) };
-            let _ = set_power_throttling_for_handle(handle, disable_throttling);
+            let _ = set_power_throttling_for_handle(handle, mode);
             unsafe {
                 let _ = CloseHandle(handle);
             }
@@ -642,7 +742,7 @@ mod win_perf {
         if self_prio == IDLE_PRIORITY_CLASS || self_prio == BELOW_NORMAL_PRIORITY_CLASS {
             let _ = unsafe { SetPriorityClass(self_handle, NORMAL_PRIORITY_CLASS) };
         }
-        if set_power_throttling_for_handle(self_handle, true) {
+        if set_power_throttling_for_handle(self_handle, PowerThrottleMode::DisableEcoQos) {
             touched += 1;
         }
 
@@ -662,13 +762,46 @@ mod win_perf {
             if prio == IDLE_PRIORITY_CLASS || prio == BELOW_NORMAL_PRIORITY_CLASS {
                 let _ = unsafe { SetPriorityClass(handle, NORMAL_PRIORITY_CLASS) };
             }
-            if set_power_throttling_for_handle(handle, true) {
+            if set_power_throttling_for_handle(handle, PowerThrottleMode::DisableEcoQos) {
                 touched += 1;
             }
             unsafe {
                 let _ = CloseHandle(handle);
             }
         }
+        touched
+    }
+
+    /// Включает Windows Efficiency Mode (EcoQoS) для `sparta.exe` и дочерних `msedgewebview2.exe`
+    /// в режиме простоя в трее вне звонка/стрима (Audit 2.5).
+    fn enable_tray_eco_qos_for_process_tree() -> usize {
+        let mut touched = 0usize;
+        let self_handle = unsafe { GetCurrentProcess() };
+        let _ = unsafe { SetPriorityClass(self_handle, NORMAL_PRIORITY_CLASS) };
+        if set_power_throttling_for_handle(self_handle, PowerThrottleMode::EnableTrayEcoQos) {
+            touched += 1;
+        }
+        let pids = collect_all_andromeda_child_pids();
+        for pid in pids {
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            if handle.is_null() {
+                continue;
+            }
+            let _ = unsafe { SetPriorityClass(handle, NORMAL_PRIORITY_CLASS) };
+            if set_power_throttling_for_handle(handle, PowerThrottleMode::EnableTrayEcoQos) {
+                touched += 1;
+            }
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+        set_high_res_timer(false);
         touched
     }
 
@@ -689,6 +822,7 @@ mod win_perf {
     enum PowerCommand {
         ApplyPriority { in_call: bool, streaming: bool },
         DisableEcoQos,
+        EnableTrayEcoQos,
         Shutdown,
     }
 
@@ -706,12 +840,10 @@ mod win_perf {
 
         let self_handle = unsafe { GetCurrentProcess() };
         let _ = unsafe { SetPriorityClass(self_handle, class) };
-        // Даже в режиме простоя в трее оставляем выключенным IGNORE_TIMER_RESOLUTION/EcoQoS,
-        // чтобы Windows 11 не усыпляла таймеры WebView2 и WebSocket-соединения Nostr.
-        let disable_throttling = true;
-        let _ = set_power_throttling_for_handle(self_handle, disable_throttling);
+        let mode = PowerThrottleMode::DisableEcoQos;
+        let _ = set_power_throttling_for_handle(self_handle, mode);
 
-        apply_to_webview_descendants(class, disable_throttling);
+        apply_to_webview_descendants(class, mode);
         set_high_res_timer(streaming);
 
         // INVARIANT: SetThreadExecutionState is per-thread on Windows and MUST run on this single long-lived thread (Audit 1.4).
@@ -740,19 +872,27 @@ mod win_perf {
 
                 const ECO_DEBOUNCE: Duration = Duration::from_millis(1_000);
                 let mut last_prio: Option<(bool, bool)> = None;
+                let mut last_tray_eco = false;
                 let mut last_scan_at: Option<Instant> = None;
 
                 while let Ok(first_cmd) = rx.recv() {
                     let mut pending_prio: Option<(bool, bool)> = None;
-                    let mut want_eco = false;
+                    let mut want_eco_disable = false;
+                    let mut want_tray_eco_enable = false;
                     let mut shutdown = false;
 
                     let mut consume = |cmd: PowerCommand| match cmd {
                         PowerCommand::ApplyPriority { in_call, streaming } => {
                             pending_prio = Some((in_call, streaming));
+                            want_tray_eco_enable = false;
                         }
                         PowerCommand::DisableEcoQos => {
-                            want_eco = true;
+                            want_eco_disable = true;
+                            want_tray_eco_enable = false;
+                        }
+                        PowerCommand::EnableTrayEcoQos => {
+                            want_tray_eco_enable = true;
+                            want_eco_disable = false;
                         }
                         PowerCommand::Shutdown => {
                             shutdown = true;
@@ -773,21 +913,32 @@ mod win_perf {
                     }
 
                     if let Some((in_call, streaming)) = pending_prio {
-                        let state_changed = last_prio != Some((in_call, streaming));
+                        let state_changed =
+                            last_prio != Some((in_call, streaming)) || last_tray_eco;
                         let debounced_ok = last_scan_at
                             .map(|t| t.elapsed() >= ECO_DEBOUNCE)
                             .unwrap_or(true);
                         if state_changed || debounced_ok {
                             execute_runtime_priority_on_worker(in_call, streaming);
                             last_prio = Some((in_call, streaming));
+                            last_tray_eco = false;
                             last_scan_at = Some(Instant::now());
                         }
-                    } else if want_eco {
-                        let debounced_ok = last_scan_at
-                            .map(|t| t.elapsed() >= ECO_DEBOUNCE)
-                            .unwrap_or(true);
+                    } else if want_tray_eco_enable {
+                        if !last_tray_eco {
+                            let _ = enable_tray_eco_qos_for_process_tree();
+                            last_tray_eco = true;
+                            last_prio = Some((false, false));
+                            last_scan_at = Some(Instant::now());
+                        }
+                    } else if want_eco_disable {
+                        let debounced_ok = last_tray_eco
+                            || last_scan_at
+                                .map(|t| t.elapsed() >= ECO_DEBOUNCE)
+                                .unwrap_or(true);
                         if debounced_ok {
                             let _ = disable_eco_qos_for_process_tree();
+                            last_tray_eco = false;
                             last_scan_at = Some(Instant::now());
                         }
                     }
@@ -811,6 +962,12 @@ mod win_perf {
         }
     }
 
+    pub fn request_enable_tray_eco_qos() {
+        if let Some(tx) = power_worker_sender() {
+            let _ = tx.send(PowerCommand::EnableTrayEcoQos);
+        }
+    }
+
     pub fn shutdown_power_worker() {
         set_high_res_timer(false);
         if let Some(tx) = POWER_WORKER_TX.get() {
@@ -830,6 +987,7 @@ mod win_perf {
         Some((pid, engine_key.to_string()))
     }
 
+    #[derive(Clone)]
     struct PdhGpuSample {
         sys_gpu_pct: f64,
         /// `pid -> (engine_key -> utilization_pct)`
@@ -876,6 +1034,7 @@ mod win_perf {
     }
 
     /// Без аллокаций извлекает `pid` из UTF-16 имени PDH-счётчика вида `pid_<num>_luid_...`.
+    #[cfg(test)]
     pub(super) fn parse_pdh_pid_prefix_utf16(slice: &[u16]) -> Option<u32> {
         if slice.len() < 6 {
             return None;
@@ -1022,34 +1181,36 @@ mod win_perf {
             }
 
             let u64_len = (buf_size as usize).div_ceil(size_of::<u64>()).max(4);
-            let mut raw_buf: Vec<u64> = vec![0u64; u64_len];
+            if self.raw_buf.len() < u64_len {
+                self.raw_buf.resize(u64_len, 0);
+            }
             let fetch = unsafe {
                 PdhGetFormattedCounterArrayW(
                     self.counter,
                     PDH_FMT_DOUBLE,
                     &mut buf_size,
                     &mut item_count,
-                    raw_buf.as_mut_ptr() as *mut std::ffi::c_void,
+                    self.raw_buf.as_mut_ptr() as *mut std::ffi::c_void,
                 )
             };
             if fetch != 0 || item_count == 0 {
                 return PdhGpuSample::empty();
             }
 
-            let buf_bytes = raw_buf.len() * size_of::<u64>();
+            let buf_bytes = self.raw_buf.len() * size_of::<u64>();
             let item_align = std::mem::align_of::<PdhFmtCounterValueItemW>();
             if (buf_size as usize) > buf_bytes
-                || !(raw_buf.as_ptr() as usize).is_multiple_of(item_align)
+                || !(self.raw_buf.as_ptr() as usize).is_multiple_of(item_align)
             {
                 return PdhGpuSample::empty();
             }
-            let buf_start = raw_buf.as_ptr() as usize;
+            let buf_start = self.raw_buf.as_ptr() as usize;
             let buf_end = buf_start.saturating_add(buf_bytes);
             let max_items = (buf_size as usize) / size_of::<PdhFmtCounterValueItemW>();
             let count = (item_count as usize).min(max_items);
             let items = unsafe {
                 std::slice::from_raw_parts(
-                    raw_buf.as_ptr() as *const PdhFmtCounterValueItemW,
+                    self.raw_buf.as_ptr() as *const PdhFmtCounterValueItemW,
                     count,
                 )
             };
@@ -1092,109 +1253,6 @@ mod win_perf {
                 sys_gpu_pct,
                 by_pid_engine,
             }
-        }
-
-        /// Сверхлёгкий срез GPU% строго для PID самой Andromeda (`sparta.exe` + `msedgewebview2.exe`):
-        /// пропускает 98%+ сторонних процессов без аллокаций строк и `HashMap`, учитывает все движки (3D, Video Encode/Decode, Copy).
-        fn sample_for_pids(&mut self, target_pids: &[u32]) -> f64 {
-            if target_pids.is_empty() || !self.ensure_open() {
-                return 0.0;
-            }
-
-            let status = unsafe { PdhCollectQueryData(self.query) };
-            if status != 0 {
-                self.close();
-                return 0.0;
-            }
-            if !self.primed {
-                self.primed = true;
-                return 0.0;
-            }
-
-            let mut buf_size: u32 = 0;
-            let mut item_count: u32 = 0;
-            let probe = unsafe {
-                PdhGetFormattedCounterArrayW(
-                    self.counter,
-                    PDH_FMT_DOUBLE,
-                    &mut buf_size,
-                    &mut item_count,
-                    std::ptr::null_mut(),
-                )
-            };
-            if probe != PDH_MORE_DATA || buf_size == 0 || buf_size > 16 * 1024 * 1024 {
-                return 0.0;
-            }
-
-            let u64_len = (buf_size as usize).div_ceil(size_of::<u64>()).max(4);
-            if self.raw_buf.len() < u64_len {
-                self.raw_buf.resize(u64_len, 0);
-            }
-            let fetch = unsafe {
-                PdhGetFormattedCounterArrayW(
-                    self.counter,
-                    PDH_FMT_DOUBLE,
-                    &mut buf_size,
-                    &mut item_count,
-                    self.raw_buf.as_mut_ptr() as *mut std::ffi::c_void,
-                )
-            };
-            if fetch != 0 || item_count == 0 {
-                return 0.0;
-            }
-
-            let buf_bytes = self.raw_buf.len() * size_of::<u64>();
-            let item_align = std::mem::align_of::<PdhFmtCounterValueItemW>();
-            if (buf_size as usize) > buf_bytes
-                || !(self.raw_buf.as_ptr() as usize).is_multiple_of(item_align)
-            {
-                return 0.0;
-            }
-            let buf_start = self.raw_buf.as_ptr() as usize;
-            let buf_end = buf_start.saturating_add(buf_bytes);
-            let max_items = (buf_size as usize) / size_of::<PdhFmtCounterValueItemW>();
-            let count = (item_count as usize).min(max_items);
-            let items = unsafe {
-                std::slice::from_raw_parts(
-                    self.raw_buf.as_ptr() as *const PdhFmtCounterValueItemW,
-                    count,
-                )
-            };
-
-            let mut engine_totals: HashMap<String, f64> = HashMap::new();
-            for item in items {
-                let c_status = item.fmt_value.c_status;
-                if c_status != PDH_CSTATUS_VALID_DATA && c_status != PDH_CSTATUS_NEW_DATA {
-                    continue;
-                }
-                let val = item.fmt_value.double_value;
-                if !val.is_finite() || val <= 0.0 || item.sz_name.is_null() {
-                    continue;
-                }
-
-                let Some(name_units) = read_bounded_pdh_utf16(item.sz_name, buf_start, buf_end)
-                else {
-                    continue;
-                };
-                let Some(pid) = parse_pdh_pid_prefix_utf16(&name_units) else {
-                    continue;
-                };
-                if !target_pids.contains(&pid) {
-                    continue;
-                }
-
-                let name = String::from_utf16_lossy(&name_units);
-                if let Some((_p, engine_key)) = parse_pdh_gpu_instance_name(&name) {
-                    let entry = engine_totals.entry(engine_key).or_insert(0.0);
-                    *entry = (*entry + val.clamp(0.0, 100.0)).min(100.0);
-                }
-            }
-
-            engine_totals
-                .values()
-                .copied()
-                .fold(0.0f64, f64::max)
-                .clamp(0.0, 100.0)
         }
     }
 
@@ -1318,7 +1376,6 @@ mod win_perf {
     pub struct SystemLoadTracker {
         prev_sys_times: Option<(u64, u64, u64)>,
         prev_proc_cpu: HashMap<u32, (u64, u64)>,
-        pdh_gpu: PdhGpuSampler,
     }
 
     impl SystemLoadTracker {
@@ -1336,10 +1393,11 @@ mod win_perf {
                     }
                 }
             }
+            // Прогреваем единый кэшируемый PDH GPU сэмплер (Audit 2.4)
+            let _ = sample_shared_gpu_full();
             Self {
                 prev_sys_times,
                 prev_proc_cpu,
-                pdh_gpu: PdhGpuSampler::new(),
             }
         }
 
@@ -1364,10 +1422,11 @@ mod win_perf {
             self.prev_sys_times = cur_sys_times;
 
             let (sys_ram_used_mb, sys_ram_total_mb, sys_ram_free_mb) = query_system_memory_mb();
-            let gpu_sample = self.pdh_gpu.sample();
+            let gpu_sample = sample_shared_gpu_full();
             let procs = snapshot_all_processes();
             let self_pid = unsafe { GetCurrentProcessId() };
             let wv_tree = collect_andromeda_webview2_tree_from_snapshot(&procs);
+            store_cached_webview2_tree(&wv_tree);
             let wv_pid_set: HashSet<u32> = wv_tree.all_pids.iter().copied().collect();
 
             let mut next_proc_cpu: HashMap<u32, (u64, u64)> = HashMap::with_capacity(procs.len());
@@ -1540,13 +1599,14 @@ mod win_perf {
 
     /// Лёгкий 1-секундный трекер потребления ресурсов строго самой Andromeda
     /// (`sparta.exe` + её дочерние процессы `msedgewebview2.exe`, без влияния игр и сторонних приложений).
+    /// Использует единый кэшируемый PDH GPU сэмплер и 60-секундный negative cache на ACCESS_DENIED PID (Audit 2.4).
     pub struct AppOnlyPerfTracker {
         self_pid: u32,
         cached_pids: Vec<u32>,
         last_tree_refresh: Option<std::time::Instant>,
+        denied_pids: HashMap<u32, std::time::Instant>,
         prev_sys_times: Option<(u64, u64, u64)>,
         prev_proc_cpu: HashMap<u32, (u64, u64)>,
-        pdh_gpu: PdhGpuSampler,
     }
 
     impl AppOnlyPerfTracker {
@@ -1555,28 +1615,32 @@ mod win_perf {
                 self_pid: unsafe { GetCurrentProcessId() },
                 cached_pids: Vec::with_capacity(12),
                 last_tree_refresh: None,
+                denied_pids: HashMap::new(),
                 prev_sys_times: None,
                 prev_proc_cpu: HashMap::with_capacity(12),
-                pdh_gpu: PdhGpuSampler::new(),
             }
         }
 
         pub fn pause(&mut self) {
-            self.pdh_gpu.close();
             self.prev_sys_times = None;
             self.prev_proc_cpu.clear();
+            self.denied_pids.clear();
             self.last_tree_refresh = None;
+            close_shared_gpu_if_idle();
         }
 
         fn ensure_app_pids(&mut self) {
             let need_refresh = self
                 .last_tree_refresh
-                .map(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+                .map(|t| t.elapsed() >= WEBVIEW2_TREE_CACHE_TTL)
                 .unwrap_or(true);
             if !need_refresh && !self.cached_pids.is_empty() {
                 return;
             }
-            let wv_tree = collect_andromeda_webview2_tree();
+            let now = std::time::Instant::now();
+            self.denied_pids
+                .retain(|_, &mut ts| now.duration_since(ts) < ACCESS_DENIED_NEGATIVE_TTL);
+            let wv_tree = collect_andromeda_webview2_tree_cached(false);
             self.cached_pids.clear();
             self.cached_pids.push(self.self_pid);
             for pid in wv_tree.all_pids {
@@ -1584,7 +1648,7 @@ mod win_perf {
                     self.cached_pids.push(pid);
                 }
             }
-            self.last_tree_refresh = Some(std::time::Instant::now());
+            self.last_tree_refresh = Some(now);
         }
 
         pub fn prime(&mut self) {
@@ -1599,7 +1663,7 @@ mod win_perf {
                     }
                 }
             }
-            let _ = self.pdh_gpu.sample_for_pids(&self.cached_pids);
+            let _ = sample_shared_gpu_for_pids(&self.cached_pids);
         }
 
         pub fn sample(&mut self) -> super::AppPerfStatsPayload {
@@ -1618,12 +1682,20 @@ mod win_perf {
             let mut total_ram_mb = 0.0f64;
             let mut next_proc_cpu: HashMap<u32, (u64, u64)> =
                 HashMap::with_capacity(self.cached_pids.len());
-            let mut missing_any = false;
+            let now = std::time::Instant::now();
 
             for &pid in &self.cached_pids {
+                if pid != self.self_pid {
+                    if let Some(&denied_at) = self.denied_pids.get(&pid) {
+                        if now.duration_since(denied_at) < ACCESS_DENIED_NEGATIVE_TTL {
+                            continue;
+                        }
+                    }
+                }
                 let Some(raw) = query_raw_proc_stats(pid, false) else {
                     if pid != self.self_pid {
-                        missing_any = true;
+                        // Не сбрасываем last_tree_refresh на каждом тике — кэшируем недоступный PID на 60 с (Audit 2.4)
+                        self.denied_pids.insert(pid, now);
                     }
                     continue;
                 };
@@ -1634,19 +1706,16 @@ mod win_perf {
                         if let Some(&(prev_create, prev_cpu)) = self.prev_proc_cpu.get(&pid) {
                             if prev_create == raw.creation_100ns {
                                 let delta = raw.cpu_100ns.saturating_sub(prev_cpu);
-                                total_cpu_pct +=
-                                    ((delta as f64 / sys_total_delta as f64) * 100.0).clamp(0.0, 100.0);
+                                total_cpu_pct += ((delta as f64 / sys_total_delta as f64) * 100.0)
+                                    .clamp(0.0, 100.0);
                             }
                         }
                     }
                 }
             }
             self.prev_proc_cpu = next_proc_cpu;
-            if missing_any {
-                self.last_tree_refresh = None;
-            }
 
-            let gpu_pct = self.pdh_gpu.sample_for_pids(&self.cached_pids);
+            let gpu_pct = sample_shared_gpu_for_pids(&self.cached_pids);
 
             super::AppPerfStatsPayload {
                 cpu_pct: total_cpu_pct.clamp(0.0, 100.0).round() as u32,
@@ -1975,19 +2044,23 @@ pub fn start_system_load_monitor(state: std::sync::Arc<crate::state::AppRuntimeS
                 let in_call = state.is_in_call();
                 let streaming = state.is_streaming();
                 let active = in_call || streaming;
+                let window_visible = state.is_main_window_visible();
                 let perf_interval = if active {
                     ACTIVE_PERF_INTERVAL
-                } else {
+                } else if window_visible {
                     IDLE_PERF_INTERVAL
+                } else {
+                    // В трее вне звонка снижаем фоновые снимки до 1 раз в 120 с (Audit 2.4)
+                    Duration::from_secs(120)
                 };
 
                 let until_perf = perf_interval.saturating_sub(last_perf_at.elapsed());
                 let until_eco = if active {
                     ACTIVE_ECO_QOS_INTERVAL.saturating_sub(last_eco_qos_at.elapsed())
                 } else {
-                    Duration::from_secs(2)
+                    until_perf
                 };
-                let wait_dur = until_perf.min(until_eco).min(Duration::from_secs(2));
+                let wait_dur = until_perf.min(until_eco);
 
                 let immediate_reason: Option<String> = match trigger_pair.0.lock() {
                     Ok(mut guard) => {
@@ -2177,33 +2250,43 @@ pub fn start_app_perf_badge_ticker(
             use std::time::{Duration, Instant};
 
             const TICK_INTERVAL: Duration = Duration::from_millis(1000);
-            const PAUSED_POLL_INTERVAL: Duration = Duration::from_secs(2);
             const RESUME_PRIME_WAIT: Duration = Duration::from_millis(350);
 
             let mut tracker = win_perf::AppOnlyPerfTracker::new();
             let mut active = false;
             let mut last_seq = 0u64;
 
-            let wait_for = |dur: Duration, seen_seq: &mut u64| {
+            let wait_for = |dur: Option<Duration>, seen_seq: &mut u64| {
                 match wake_pair.0.lock() {
                     Ok(guard) => {
                         if *guard != *seen_seq {
                             *seen_seq = *guard;
                             return;
                         }
-                        if !dur.is_zero() {
-                            match wake_pair.1.wait_timeout(guard, dur) {
-                                Ok((woken, _)) => {
+                        match dur {
+                            Some(timeout) if !timeout.is_zero() => {
+                                match wake_pair.1.wait_timeout(guard, timeout) {
+                                    Ok((woken, _)) => {
+                                        *seen_seq = *woken;
+                                    }
+                                    Err(poisoned) => {
+                                        *seen_seq = *poisoned.into_inner().0;
+                                    }
+                                }
+                            }
+                            None => match wake_pair.1.wait(guard) {
+                                Ok(woken) => {
                                     *seen_seq = *woken;
                                 }
                                 Err(poisoned) => {
-                                    *seen_seq = *poisoned.into_inner().0;
+                                    *seen_seq = *poisoned.into_inner();
                                 }
-                            }
+                            },
+                            _ => {}
                         }
                     }
                     Err(_) => {
-                        std::thread::sleep(dur);
+                        std::thread::sleep(dur.unwrap_or(Duration::from_secs(5)));
                     }
                 }
             };
@@ -2238,14 +2321,15 @@ pub fn start_app_perf_badge_ticker(
                         tracker.pause();
                         active = false;
                     }
-                    wait_for(PAUSED_POLL_INTERVAL, &mut last_seq);
+                    // Спим на Condvar без периодических пробуждений до показа окна / включения бейджа (Audit 2.4)
+                    wait_for(None, &mut last_seq);
                     continue;
                 }
 
                 if !active {
                     tracker.prime();
                     active = true;
-                    wait_for(RESUME_PRIME_WAIT, &mut last_seq);
+                    wait_for(Some(RESUME_PRIME_WAIT), &mut last_seq);
                     if !state.is_perf_badge_enabled() || !state.is_main_window_visible() {
                         continue;
                     }
@@ -2256,7 +2340,7 @@ pub fn start_app_perf_badge_ticker(
                 let _ = app.emit_to("main", "app-perf-stats", payload);
 
                 let remaining = TICK_INTERVAL.saturating_sub(tick_start.elapsed());
-                wait_for(remaining, &mut last_seq);
+                wait_for(Some(remaining), &mut last_seq);
             }
         });
 }
@@ -2303,9 +2387,19 @@ pub fn request_disable_eco_qos() {
 pub fn request_disable_eco_qos() {}
 
 #[cfg(windows)]
+pub fn request_enable_tray_eco_qos() {
+    win_perf::request_enable_tray_eco_qos();
+}
+
+#[cfg(not(windows))]
+pub fn request_enable_tray_eco_qos() {}
+
+#[cfg(windows)]
 pub fn shutdown_power_worker() {
     win_perf::shutdown_power_worker();
     notify_perf_badge_state_changed();
+    let pair = perf_trigger_pair();
+    pair.1.notify_all();
 }
 
 #[cfg(not(windows))]

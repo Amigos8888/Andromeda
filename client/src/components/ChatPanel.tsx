@@ -616,6 +616,11 @@ export function ChatPanel() {
   const participants = useAppStore((s) => s.participants);
   const chatOpen = useAppStore((s) => s.chatOpen);
   const activeChatChannel = useAppStore((s) => s.activeChatChannel);
+  const targetFriendRuntimeStatus = useAppStore((s) => {
+    if (s.activeChatChannel === "call") return null;
+    const key = s.activeChatChannel.trim().toLowerCase();
+    return s.friendRuntimePresence[key]?.status ?? null;
+  });
   const messages = useAppStore(
     (s) => s.messagesByChannel[s.activeChatChannel] ?? EMPTY_MESSAGES
   );
@@ -948,7 +953,8 @@ export function ChatPanel() {
                             ? isNostrConnected
                               ? "Чат готов (Nostr E2E)"
                               : "P2P-канал не установлен"
-                            : targetFriend.status === "offline"
+                            : (targetFriendRuntimeStatus ??
+                                targetFriend.status) === "offline"
                               ? "Друг не в сети"
                               : isNostrConnected
                                 ? "Чат готов · прогрев P2P..."

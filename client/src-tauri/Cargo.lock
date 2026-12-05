@@ -3417,6 +3417,7 @@ dependencies = [
 name = "sparta"
 version = "4.1.0"
 dependencies = [
+ "png",
  "reqwest",
  "rustls",
  "serde",

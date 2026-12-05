@@ -5,6 +5,7 @@ import { UserAvatar } from "./UserAvatar";
 export function InviteModal() {
   const open = useAppStore((s) => s.inviteModalOpen);
   const friends = useAppStore((s) => s.friends);
+  const friendRuntimePresence = useAppStore((s) => s.friendRuntimePresence);
   const participants = useAppStore((s) => s.participants);
   const pendingCallTargets = useAppStore((s) => s.pendingCallTargets);
 
@@ -14,9 +15,11 @@ export function InviteModal() {
   if (!open) return null;
 
   const participantIds = new Set(participants.map((p) => p.userId));
-  const candidates = friends.filter(
-    (f) => f.status !== "offline" && !participantIds.has(f.userId)
-  );
+  const candidates = friends.filter((f) => {
+    const status =
+      friendRuntimePresence[f.userId.trim().toLowerCase()]?.status ?? f.status;
+    return status !== "offline" && !participantIds.has(f.userId);
+  });
 
   return (
     <div className="safe-area-top safe-area-bottom fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">

@@ -1,7 +1,9 @@
+import rnnoiseWasmUrl from "@shiguredo/rnnoise-wasm/rnnoise.wasm?url";
 import rnnoiseWorkletUrl from "./rnnoiseWorklet.ts?worker&url";
 
 const PROCESSOR_NAME = "andromeda-rnnoise-processor";
 const loadedContexts = new WeakMap<AudioContext, Promise<boolean>>();
+let sharedWasmModulePromise: Promise<WebAssembly.Module> | null = null;
 
 export interface RnnoiseSuppressorHandle {
   readonly node: AudioWorkletNode;
@@ -16,6 +18,49 @@ export function isRnnoiseWorkletSupported(ctx: AudioContext): boolean {
     Boolean(ctx.audioWorklet) &&
     typeof ctx.audioWorklet.addModule === "function"
   );
+}
+
+/**
+ * Загружает и компилирует бинарный `.wasm` RNNoise один раз за сессию приложения
+ * (без 4.8 МБ base64 внутри JS-ворклета), после чего передаёт готовый `WebAssembly.Module`
+ * в `AudioWorkletNode` через `processorOptions`.
+ */
+async function ensureRnnoiseWasmModule(
+  onDiagnosticError?: (message: string) => void
+): Promise<WebAssembly.Module | null> {
+  if (typeof WebAssembly === "undefined" || typeof fetch !== "function") {
+    return null;
+  }
+
+  if (!sharedWasmModulePromise) {
+    sharedWasmModulePromise = (async () => {
+      const response = await fetch(rnnoiseWasmUrl);
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} loading RNNoise WASM asset`);
+      }
+      if (typeof WebAssembly.compileStreaming === "function") {
+        try {
+          return await WebAssembly.compileStreaming(response.clone());
+        } catch {
+          // Фолбэк для кастомных протоколов Tauri без MIME application/wasm
+        }
+      }
+      const bytes = await response.arrayBuffer();
+      return WebAssembly.compile(bytes);
+    })().catch((err) => {
+      sharedWasmModulePromise = null;
+      throw err;
+    });
+  }
+
+  try {
+    return await sharedWasmModulePromise;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[RNNoise] Failed to load/compile RNNoise WASM binary:", msg);
+    onDiagnosticError?.(msg);
+    return null;
+  }
 }
 
 async function ensureWorkletModuleLoaded(ctx: AudioContext): Promise<boolean> {
@@ -41,7 +86,7 @@ async function ensureWorkletModuleLoaded(ctx: AudioContext): Promise<boolean> {
 
 /**
  * Создаёт локальный узел нейросетевого шумоподавления RNNoise AI (AudioWorkletNode, 480 сэмплов @ 48 kHz).
- * При отсутствии поддержки AudioWorklet/WASM безопасно возвращает null (без фолбэка на браузерный WebRTC NS).
+ * При отсутствии поддержки AudioWorklet/WASM безопасно возвращает null.
  */
 export async function createRnnoiseSuppressor(
   ctx: AudioContext,
@@ -50,8 +95,11 @@ export async function createRnnoiseSuppressor(
   jitterBufferMs = 0,
   onUnderrun?: (count: number) => void
 ): Promise<RnnoiseSuppressorHandle | null> {
-  const loaded = await ensureWorkletModuleLoaded(ctx);
-  if (!loaded || ctx.state === "closed") {
+  const [loaded, wasmModule] = await Promise.all([
+    ensureWorkletModuleLoaded(ctx),
+    ensureRnnoiseWasmModule(onDiagnosticError),
+  ]);
+  if (!loaded || !wasmModule || ctx.state === "closed") {
     return null;
   }
 
@@ -66,6 +114,7 @@ export async function createRnnoiseSuppressor(
       processorOptions: {
         enabled: initialEnabled,
         jitterBufferMs,
+        wasmModule,
       },
     });
 

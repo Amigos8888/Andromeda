@@ -23,6 +23,8 @@ export interface NativeEncodedFrame {
   captureMethod: string;
   frameId: number;
   timestampMs: number;
+  /** Опциональная метка времени захвата (epoch ms) для синхронизации A/V (Audit 3.5). */
+  captureTsMs?: number;
   width: number;
   height: number;
   actualFps: number;
@@ -131,6 +133,7 @@ export function parseRustVideoPacket(raw: ArrayBuffer): NativeEncodedFrame | nul
     captureMethod: captureMethodIdToName(captureMethodId),
     frameId,
     timestampMs,
+    captureTsMs: Date.now(),
     width,
     height,
     actualFps: Math.round((actualFpsX10 / 10) * 10) / 10,
@@ -323,6 +326,14 @@ export class NativeH264CanvasDecoder {
   private lastQueueOverflowWarnAt = 0;
   private lastDecodeErrorLogAt = 0;
   private highQueueSince: number | null = null;
+  // Автофолбэк VideoDecoder HW -> SW после 3 ошибок подряд (Audit 3.6)
+  private preferSoftware = false;
+  private consecutiveDecodeErrors = 0;
+  private decodeErrorWindowStart = 0;
+  private decoderConfigGen = 0;
+  // Оценка периода VSync (144/165/240 Гц мониторы) для плавного пейсинга без 2:3 джиттера (Audit 3.7)
+  private lastRafTimestampMs = 0;
+  private estimatedVsyncMs = 16.67;
 
   constructor(
     initialWidth = 1280,
@@ -522,7 +533,7 @@ export class NativeH264CanvasDecoder {
     }
     if (this.ctx2d) {
       this.ctx2d.imageSmoothingEnabled = true;
-      this.ctx2d.imageSmoothingQuality = "low";
+      this.ctx2d.imageSmoothingQuality = "medium";
     }
     return { width: targetW, height: targetH };
   }
@@ -616,6 +627,14 @@ export class NativeH264CanvasDecoder {
       Number.isFinite(rafTimestampMs) && rafTimestampMs > 0
         ? rafTimestampMs
         : performance.now();
+
+    if (this.lastRafTimestampMs > 0) {
+      const dt = nowMs - this.lastRafTimestampMs;
+      if (dt >= 2.5 && dt <= 25) {
+        this.estimatedVsyncMs = this.estimatedVsyncMs * 0.85 + dt * 0.15;
+      }
+    }
+    this.lastRafTimestampMs = nowMs;
 
     if (this.isLocalPreview) {
       if (this.frameQueue.length > 0) {
@@ -715,7 +734,13 @@ export class NativeH264CanvasDecoder {
     }
 
     const dueMs = this.baseRenderMs + sourceDeltaFromBase;
-    if (nowMs + 4 >= dueMs) {
+    // Половина периода VSync (например, ~3.4 мс на 144 Гц, ~2.1 мс на 240 Гц) для ровного попадания в ближайший VSync (Audit 3.7)
+    const vsyncHalfToleranceMs = clamp(
+      this.estimatedVsyncMs * 0.5,
+      1.8,
+      Math.min(6, frameIntervalMs * 0.45)
+    );
+    if (nowMs + vsyncHalfToleranceMs >= dueMs) {
       let chosen = this.frameQueue.shift()!;
       // Если очередь сильно отстала от реального времени, пропускаем максимум 1 устаревший кадр за VSync
       if (this.frameQueue.length >= 2) {
@@ -1293,15 +1318,42 @@ export class NativeH264CanvasDecoder {
         this.awaitingKeyframe = true;
         this.encodedQueue.length = 0;
         this.logDecoderDecodeError(reason, queueSize);
+        this.recordDecodeErrorAndMaybeFallback(reason);
         this.requestKeyframeThrottled();
         break;
       }
     }
   }
 
+  private recordDecodeErrorAndMaybeFallback(reason: string): void {
+    const now = Date.now();
+    if (now - this.decodeErrorWindowStart > 4_000) {
+      this.decodeErrorWindowStart = now;
+      this.consecutiveDecodeErrors = 1;
+    } else {
+      this.consecutiveDecodeErrors += 1;
+    }
+
+    if (!this.preferSoftware && this.consecutiveDecodeErrors >= 3) {
+      this.preferSoftware = true;
+      this.consecutiveDecodeErrors = 0;
+      this.lastStats.hardwareMode = "CPU";
+      this.lastStats.encoderFriendlyName = "WebCodecs H.264 (SW)";
+      blackBox.logWebRtcNet(
+        "WARN",
+        `WEBCODECS_FALLBACK_SW (${this.peerLabel}): switching VideoDecoder to prefer-software after 3 consecutive errors (last=${reason})`
+      );
+      this.closeDecoder();
+      this.awaitingKeyframe = true;
+      this.encodedQueue.length = 0;
+      this.requestKeyframeThrottled(true);
+    }
+  }
+
   private reconfigureDecoder(codec: string, width: number, height: number): void {
     this.clearFrameQueueAndRaf();
     this.closeDecoder();
+    const cfgGen = ++this.decoderConfigGen;
 
     try {
       this.lastLocalPreviewDrawAt = 0;
@@ -1313,6 +1365,7 @@ export class NativeH264CanvasDecoder {
             videoFrame.close();
             return;
           }
+          this.consecutiveDecodeErrors = 0;
           const pendingQueue = this.decoder?.decodeQueueSize ?? 0;
           if (pendingQueue <= CRITICAL_DECODE_QUEUE_LIMIT) {
             this.highQueueSince = null;
@@ -1367,13 +1420,14 @@ export class NativeH264CanvasDecoder {
           this.encodedQueue.length = 0;
           blackBox.logWebRtcNet(
             "ERROR",
-            `Native video VideoDecoder error (${this.peerLabel}): reason=${reason} decodeQueueSize=${queueSize}`
+            `Native video VideoDecoder error (${this.peerLabel}): reason=${reason} decodeQueueSize=${queueSize} hwAccel=${this.preferSoftware ? "prefer-software" : "prefer-hardware"}`
           );
+          this.recordDecodeErrorAndMaybeFallback(reason);
           this.requestKeyframeThrottled();
         },
       });
 
-      this.decoder.configure({
+      const decoderConfig: VideoDecoderConfig = {
         codec,
         codedWidth: width,
         codedHeight: height,
@@ -1383,12 +1437,51 @@ export class NativeH264CanvasDecoder {
           matrix: "bt709",
           fullRange: true,
         },
-        hardwareAcceleration: "prefer-hardware",
+        hardwareAcceleration: this.preferSoftware
+          ? "prefer-software"
+          : "prefer-hardware",
         optimizeForLatency: true,
         // Annex-B формат (без description -> WebCodecs принимает start-codes 00 00 00 01)
-      });
+      };
+
+      // Асинхронная проверка VideoDecoder.isConfigSupported для проактивного фолбэка HW -> SW (Audit 3.6)
+      if (
+        !this.preferSoftware &&
+        typeof VideoDecoder.isConfigSupported === "function"
+      ) {
+        void VideoDecoder.isConfigSupported(decoderConfig)
+          .then((res) => {
+            if (
+              this.disposed ||
+              cfgGen !== this.decoderConfigGen ||
+              this.preferSoftware
+            ) {
+              return;
+            }
+            if (!res.supported) {
+              this.preferSoftware = true;
+              this.lastStats.hardwareMode = "CPU";
+              this.lastStats.encoderFriendlyName = "WebCodecs H.264 (SW)";
+              blackBox.logWebRtcNet(
+                "WARN",
+                `WEBCODECS_FALLBACK_SW (${this.peerLabel}): isConfigSupported(prefer-hardware)=false for ${codec} ${width}x${height}; switching to prefer-software`
+              );
+              this.closeDecoder();
+              this.awaitingKeyframe = true;
+              this.requestKeyframeThrottled(true);
+            }
+          })
+          .catch(() => {
+            // Игнорируем ошибку проверки поддержки
+          });
+      }
+
+      this.decoder.configure(decoderConfig);
       this.configuredWidth = width;
       this.configuredHeight = height;
+      if (this.preferSoftware) {
+        this.lastStats.hardwareMode = "CPU";
+      }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       blackBox.logWebRtcNet(
@@ -1396,6 +1489,7 @@ export class NativeH264CanvasDecoder {
         `Native video VideoDecoder configure failed (${this.peerLabel}): reason=${reason} codec=${codec} res=${width}x${height}`
       );
       this.decoder = null;
+      this.recordDecodeErrorAndMaybeFallback(reason);
     }
   }
 
@@ -1677,11 +1771,21 @@ export function stopNativeStreamSession(): void {
 
 export function updateActiveNativeStreamLive(
   bitrateMbps?: number,
-  fps?: number
+  fps?: number,
+  width?: number,
+  height?: number
 ): void {
   const bitrateKbps =
     typeof bitrateMbps === "number"
       ? Math.max(800, Math.min(20_000, Math.round(bitrateMbps * 1_000)))
+      : undefined;
+  const safeW =
+    typeof width === "number" && width >= 640
+      ? Math.min(3840, Math.round(width) & ~1)
+      : undefined;
+  const safeH =
+    typeof height === "number" && height >= 360
+      ? Math.min(2160, Math.round(height) & ~1)
       : undefined;
   if (!isTauriRuntime() && typeof window !== "undefined") {
     window.__ANDROMEDA_NATIVE_STREAM_TEST_HARNESS__?.updateConfig?.(
@@ -1694,9 +1798,12 @@ export function updateActiveNativeStreamLive(
     if (typeof bitrateMbps === "number") {
       activeLocalStats = { ...activeLocalStats, bitrateMbps };
     }
+    if (safeW && safeH) {
+      activeLocalStats = { ...activeLocalStats, width: safeW, height: safeH };
+    }
     return;
   }
-  void updateNativeStreamConfig(bitrateKbps, fps);
+  void updateNativeStreamConfig(bitrateKbps, fps, safeW, safeH);
 }
 
 export function sendNativeStreamNetworkFeedback(

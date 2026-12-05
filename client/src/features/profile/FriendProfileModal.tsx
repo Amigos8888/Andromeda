@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, Copy, Gamepad2, MessageSquare, Phone, X } from "lucide-react";
 import { UserAvatar } from "../../components/UserAvatar";
 import { writeClipboardText } from "../../services/clipboardService";
-import type { FriendEntry } from "../../types/app";
+import type { FriendEntry, FriendRuntimePresence } from "../../types/app";
 import { formatLastSeen } from "../../utils/identity";
 import type { ActiveRoomSummary } from "../rooms/persistentRooms";
 import { CreatorBadge } from "./CreatorBadge";
@@ -10,6 +10,7 @@ import { getSaoRoleBadge } from "./saoBadges";
 
 interface FriendProfileModalProps {
   friend: FriendEntry | null;
+  presence?: FriendRuntimePresence | null;
   inActiveCall: boolean;
   friendActiveRoom: ActiveRoomSummary | null;
   connected: boolean;
@@ -20,12 +21,15 @@ interface FriendProfileModalProps {
   onCopied?: (message: string) => void;
 }
 
-function resolveStatusBadge(friend: FriendEntry): {
+function resolveStatusBadge(
+  status: FriendEntry["status"],
+  lastSeenAt: number | null
+): {
   dotClass: string;
   textClass: string;
   label: string;
 } {
-  switch (friend.status) {
+  switch (status) {
     case "online":
       return {
         dotClass: "bg-[#10b981]",
@@ -48,13 +52,14 @@ function resolveStatusBadge(friend: FriendEntry): {
       return {
         dotClass: "bg-zinc-600",
         textClass: "text-zinc-400",
-        label: formatLastSeen(friend.lastSeenAt),
+        label: formatLastSeen(lastSeenAt),
       };
   }
 }
 
 export function FriendProfileModal({
   friend,
+  presence,
   inActiveCall,
   friendActiveRoom,
   connected,
@@ -81,8 +86,14 @@ export function FriendProfileModal({
 
   if (!friend) return null;
 
-  const statusInfo = resolveStatusBadge(friend);
-  const showGame = friend.status !== "offline" && Boolean(friend.currentGame);
+  const effectiveStatus = presence ? presence.status : friend.status;
+  const effectiveLastSeenAt = presence ? presence.lastSeenAt : friend.lastSeenAt;
+  const effectiveCurrentGame = presence
+    ? (presence.currentGame ?? null)
+    : (friend.currentGame ?? null);
+  const statusInfo = resolveStatusBadge(effectiveStatus, effectiveLastSeenAt);
+  const showGame =
+    effectiveStatus !== "offline" && Boolean(effectiveCurrentGame);
   const hasSaoBadge = Boolean(getSaoRoleBadge(friend.nostrPubkey));
 
   const handleCopyId = async () => {
@@ -175,10 +186,12 @@ export function FriendProfileModal({
                 <span className={statusInfo.textClass}>{statusInfo.label}</span>
               </div>
 
-              {showGame && friend.currentGame && (
+              {showGame && effectiveCurrentGame && (
                 <div className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-[#10b981]/30 bg-[#10b981]/10 px-2.5 py-1 text-xs font-medium text-emerald-200">
                   <Gamepad2 className="h-3.5 w-3.5 shrink-0 text-[#10b981]" />
-                  <span className="truncate">Играет в {friend.currentGame}</span>
+                  <span className="truncate">
+                    Играет в {effectiveCurrentGame}
+                  </span>
                 </div>
               )}
             </div>

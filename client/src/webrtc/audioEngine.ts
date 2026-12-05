@@ -2,6 +2,7 @@ import { blackBox } from "../features/diagnostics/blackBox";
 import {
   getSystemLoopbackAudioLevel,
   registerLoopbackMicHealthProvider,
+  syncSystemAudioContextAfterDeviceChange,
 } from "../features/video/systemAudioBridge";
 import {
   createRnnoiseSuppressor,
@@ -12,6 +13,7 @@ import {
   startBackgroundInterval,
   type BackgroundTicker,
 } from "../utils/backgroundTimer";
+import { soundFX } from "../utils/sounds";
 
 interface SinkableAudioContext extends AudioContext {
   setSinkId?: (sinkId: string) => Promise<void>;
@@ -51,6 +53,10 @@ type SpeakingListener = (speakingMap: Record<string, boolean>) => void;
 type MicLevelListener = (levelDb: number) => void;
 type MicRecoveryHandler = (reason: string) => void;
 type InputDeviceResolvedListener = (meta: AudioDeviceDescriptor) => void;
+type OutputDeviceFallbackListener = (info: {
+  previousDeviceId: string;
+  previousLabel: string;
+}) => void;
 
 const DEFAULT_DEVICE_PREFIX_RE =
   /^(?:по\s+умолчанию|default|связь|communications)\s*[-–—:]\s*/i;
@@ -318,6 +324,10 @@ export function computeLoopbackLeakCorrelation(
 export class AudioEngine {
   private ctx: SinkableAudioContext | null = null;
   private masterOutputGain: GainNode | null = null;
+  private outputLimiter: DynamicsCompressorNode | null = null;
+  private boostOutputDest: MediaStreamAudioDestinationNode | null = null;
+  private boostOutputAudioEl: HTMLAudioElement | null = null;
+  private boostOutputPlaybackBlocked = false;
 
   // Анти-сон осциллятор во время активного звонка (Windows / WebView2 не усыпляют звук в играх)
   private keepaliveOsc: OscillatorNode | null = null;
@@ -331,6 +341,7 @@ export class AudioEngine {
   private pendingMicRecoveryReason: string | null = null;
   private micMuteRecoveryTimer: number | null = null;
   private deviceChangeBound = false;
+  private deviceChangeOutputTimer: number | null = null;
 
   // Локальная цепочка микрофона
   private rawMicStream: MediaStream | null = null;
@@ -343,6 +354,7 @@ export class AudioEngine {
   private compressor: DynamicsCompressorNode | null = null;
   private mutePttGain: GainNode | null = null;
   private micDestination: MediaStreamAudioDestinationNode | null = null;
+  private studioDspConnected: boolean | null = null;
   private localVadBuffer: Float32Array<ArrayBuffer> = new Float32Array(256);
   private micStartGen = 0;
 
@@ -364,11 +376,12 @@ export class AudioEngine {
   private localLastVoiceAt = 0;
   private gateOpen = true;
   private gateHoldUntil = 0;
-  private vadTimer: number | null = null;
+  private vadTicker: BackgroundTicker | null = null;
 
   private speakingListeners = new Set<SpeakingListener>();
   private micLevelListeners = new Set<MicLevelListener>();
   private inputDeviceResolvedListeners = new Set<InputDeviceResolvedListener>();
+  private outputDeviceFallbackListeners = new Set<OutputDeviceFallbackListener>();
   private lastEmittedSpeakingSignature = "";
   private lastMicLevelEmittedAt = 0;
   private lastEmittedMicLevelDb = -100;
@@ -474,26 +487,124 @@ export class AudioEngine {
     };
   }
 
+  private ensureDeviceChangeListener(): void {
+    if (
+      !this.deviceChangeBound &&
+      typeof navigator !== "undefined" &&
+      navigator.mediaDevices
+    ) {
+      navigator.mediaDevices.addEventListener(
+        "devicechange",
+        this.handleDeviceChange
+      );
+      this.deviceChangeBound = true;
+    }
+  }
+
+  private removeDeviceChangeListener(): void {
+    if (this.deviceChangeOutputTimer !== null) {
+      window.clearTimeout(this.deviceChangeOutputTimer);
+      this.deviceChangeOutputTimer = null;
+    }
+    if (
+      this.deviceChangeBound &&
+      typeof navigator !== "undefined" &&
+      navigator.mediaDevices
+    ) {
+      navigator.mediaDevices.removeEventListener(
+        "devicechange",
+        this.handleDeviceChange
+      );
+      this.deviceChangeBound = false;
+    }
+  }
+
   private readonly handleDeviceChange = () => {
-    if (!this.callWatchdogActive) return;
     const rawTrack = this.rawMicStream?.getAudioTracks()[0];
     blackBox.logVoice(
       "WARN",
-      `Windows audio devicechange detected (micTrack=${rawTrack ? `${rawTrack.label || "unnamed"}:${rawTrack.readyState}${rawTrack.muted ? ":muted" : ""}` : "none"}, output=${this.settings?.outputDeviceId || "default"})`
+      `Windows audio devicechange detected (inCall=${this.callWatchdogActive}, micTrack=${rawTrack ? `${rawTrack.label || "unnamed"}:${rawTrack.readyState}${rawTrack.muted ? ":muted" : ""}` : "none"}, output=${this.settings?.outputDeviceId || "default"})`
     );
-    if (!rawTrack || rawTrack.readyState !== "live" || rawTrack.muted) {
-      // Новое событие переключения устройств Windows (например, подключение гарнитуры обратно)
-      // начинает свежий цикл backoff 400 -> 1000 -> 2000 мс, если прошлый цикл уже завершился.
-      if (
-        this.micRecoveryScheduleTimer === null &&
-        Date.now() - this.lastMicRecoveryAt >= MIC_RECOVERY_COOLDOWN_MS
-      ) {
-        this.micRecoveryAttempt = 0;
+
+    if (this.callWatchdogActive) {
+      if (!rawTrack || rawTrack.readyState !== "live" || rawTrack.muted) {
+        // Новое событие переключения устройств Windows (например, подключение гарнитуры обратно)
+        // начинает свежий цикл backoff 400 -> 1000 -> 2000 мс, если прошлый цикл уже завершился.
+        if (
+          this.micRecoveryScheduleTimer === null &&
+          Date.now() - this.lastMicRecoveryAt >= MIC_RECOVERY_COOLDOWN_MS
+        ) {
+          this.micRecoveryAttempt = 0;
+        }
+        this.requestMicRecovery("devicechange_mic_lost");
       }
-      this.requestMicRecovery("devicechange_mic_lost");
     }
-    void this.resumeContextIfNeeded();
+
+    // Коалесцируем серию событий devicechange от Windows (USB/Bluetooth гарнитура шлёт 2-4 события подряд)
+    // и перепривязываем setSinkId на всех активных выводах + systemAudioBridge + soundFX (Audit 4.3).
+    if (this.deviceChangeOutputTimer !== null) {
+      window.clearTimeout(this.deviceChangeOutputTimer);
+    }
+    this.deviceChangeOutputTimer = window.setTimeout(() => {
+      this.deviceChangeOutputTimer = null;
+      void this.refreshOutputDevicesAfterDeviceChange();
+    }, 150);
   };
+
+  private async refreshOutputDevicesAfterDeviceChange(): Promise<void> {
+    const savedId = this.settings?.outputDeviceId ?? "default";
+    const savedMeta = this.settings?.outputDeviceMeta ?? null;
+    let targetDeviceId = savedId;
+    let fellBackToSystem = false;
+
+    if (
+      savedId &&
+      savedId !== "default" &&
+      typeof navigator !== "undefined" &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.enumerateDevices === "function"
+    ) {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const outputs = devices.filter((d) => d.kind === "audiooutput");
+        if (outputs.some((d) => d.deviceId.length > 0)) {
+          const match = resolveAudioDeviceMatch(savedId, savedMeta, outputs);
+          if (match.device) {
+            targetDeviceId = match.device.deviceId;
+          } else {
+            targetDeviceId = "default";
+            fellBackToSystem = true;
+          }
+        }
+      } catch (err) {
+        console.warn(
+          "[AudioEngine] enumerateDevices failed on devicechange:",
+          err
+        );
+      }
+    }
+
+    await this.applyOutputDeviceToAllSinks(targetDeviceId, true);
+    await this.resumeContextIfNeeded();
+
+    if (fellBackToSystem) {
+      blackBox.logVoice(
+        "WARN",
+        `Output device unplugged ("${savedMeta?.label || savedId}") — switched to system default`
+      );
+      if (this.settings) {
+        this.settings = {
+          ...this.settings,
+          outputDeviceId: "default",
+          outputDeviceMeta: null,
+        };
+      }
+      this.emitOutputDeviceFallback({
+        previousDeviceId: savedId,
+        previousLabel: savedMeta?.label ?? "",
+      });
+    }
+  }
 
   private readonly handleFocusResume = () => {
     if (
@@ -536,6 +647,10 @@ export class AudioEngine {
     }
     const needsUnlock =
       this.ctx?.state !== "running" ||
+      Boolean(
+        this.boostOutputAudioEl &&
+          (this.boostOutputPlaybackBlocked || this.boostOutputAudioEl.paused)
+      ) ||
       Array.from(this.remoteVoices.values()).some(
         (c) => c.playbackBlocked || c.audioEl.paused
       ) ||
@@ -673,6 +788,24 @@ export class AudioEngine {
     }
   }
 
+  public onOutputDeviceFallback(
+    listener: OutputDeviceFallbackListener
+  ): () => void {
+    this.outputDeviceFallbackListeners.add(listener);
+    return () => {
+      this.outputDeviceFallbackListeners.delete(listener);
+    };
+  }
+
+  private emitOutputDeviceFallback(info: {
+    previousDeviceId: string;
+    previousLabel: string;
+  }): void {
+    for (const listener of this.outputDeviceFallbackListeners) {
+      listener(info);
+    }
+  }
+
   public getDiagnosticState(): {
     audioContextState: string;
     micTrackState: string;
@@ -693,6 +826,7 @@ export class AudioEngine {
     outputDeviceId?: string
   ): Promise<AudioContext> {
     this.installAutoplayUnlockHooks();
+    this.ensureDeviceChangeListener();
 
     if (!this.ctx || this.ctx.state === "closed") {
       const ctx = new AudioContext({
@@ -701,10 +835,63 @@ export class AudioEngine {
 
       const master = ctx.createGain();
       master.gain.value = this.deafened ? 0 : 1;
-      master.connect(ctx.destination);
+
+      // Защитный brickwall-лимитер перед выходом: исключает жёсткий клиппинг
+      // при суммировании усиленных (>100%) голосов и звука стрима (Audit 4.2).
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -1.5;
+      limiter.knee.value = 3;
+      limiter.ratio.value = 20;
+      limiter.attack.value = 0.002;
+      limiter.release.value = 0.06;
+      master.connect(limiter);
+
+      // INVARIANT: Route WebAudio boost (>100%) through DynamicsCompressorNode + MediaStreamAudioDestinationNode
+      // into a hidden <audio> element instead of ctx.destination so Chromium WebRTC AEC sees the playout
+      // reference signal and eliminates echo/clipping when friend or stream volume exceeds 100% (Audit 4.2).
+      let boostDest: MediaStreamAudioDestinationNode | null = null;
+      let boostEl: HTMLAudioElement | null = null;
+      try {
+        boostDest = ctx.createMediaStreamDestination();
+        limiter.connect(boostDest);
+
+        boostEl = document.createElement("audio");
+        boostEl.autoplay = true;
+        boostEl.setAttribute("autoplay", "");
+        boostEl.setAttribute("playsinline", "");
+        boostEl.dataset.andromedaBoostBus = "true";
+        boostEl.muted = this.deafened;
+        boostEl.srcObject = boostDest.stream;
+        this.ensureAudioMountRoot()?.appendChild(boostEl);
+      } catch (err) {
+        console.warn(
+          "[AudioEngine] Boost MediaStreamAudioDestination fallback to ctx.destination:",
+          err
+        );
+        boostDest = null;
+        boostEl = null;
+        limiter.connect(ctx.destination);
+      }
 
       this.ctx = ctx;
       this.masterOutputGain = master;
+      this.outputLimiter = limiter;
+      this.boostOutputDest = boostDest;
+      this.boostOutputAudioEl = boostEl;
+      this.boostOutputPlaybackBlocked = false;
+
+      if (boostEl) {
+        const sinkTarget = outputDeviceId ?? this.settings?.outputDeviceId;
+        await this.applyElementSink(boostEl, sinkTarget);
+        boostEl
+          .play()
+          .then(() => {
+            this.boostOutputPlaybackBlocked = false;
+          })
+          .catch(() => {
+            this.boostOutputPlaybackBlocked = true;
+          });
+      }
     }
 
     if (this.ctx.state !== "running") {
@@ -730,18 +917,7 @@ export class AudioEngine {
     this.micRecoveryHandler = onMicRecovery;
     this.callWatchdogActive = true;
     this.installAutoplayUnlockHooks();
-
-    if (
-      !this.deviceChangeBound &&
-      typeof navigator !== "undefined" &&
-      navigator.mediaDevices
-    ) {
-      navigator.mediaDevices.addEventListener(
-        "devicechange",
-        this.handleDeviceChange
-      );
-      this.deviceChangeBound = true;
-    }
+    this.ensureDeviceChangeListener();
 
     void this.ensureContext(this.settings?.outputDeviceId).then((ctx) => {
       if (!this.callWatchdogActive || ctx.state === "closed") return;
@@ -783,18 +959,6 @@ export class AudioEngine {
     }
 
     this.stopSilentKeepalive();
-
-    if (
-      this.deviceChangeBound &&
-      typeof navigator !== "undefined" &&
-      navigator.mediaDevices
-    ) {
-      navigator.mediaDevices.removeEventListener(
-        "devicechange",
-        this.handleDeviceChange
-      );
-      this.deviceChangeBound = false;
-    }
   }
 
   private startSilentKeepalive(ctx: AudioContext): void {
@@ -843,6 +1007,20 @@ export class AudioEngine {
   }
 
   private ensureAllRemoteElementsPlaying(): void {
+    if (
+      this.boostOutputAudioEl &&
+      this.boostOutputAudioEl.srcObject &&
+      (this.boostOutputAudioEl.paused || this.boostOutputPlaybackBlocked)
+    ) {
+      this.boostOutputAudioEl
+        .play()
+        .then(() => {
+          this.boostOutputPlaybackBlocked = false;
+        })
+        .catch(() => {
+          this.boostOutputPlaybackBlocked = true;
+        });
+    }
     for (const chain of this.remoteVoices.values()) {
       if (chain.audioEl.srcObject && (chain.audioEl.paused || chain.playbackBlocked)) {
         chain.audioEl
@@ -1234,6 +1412,19 @@ export class AudioEngine {
       throw new Error("AudioContext closed or superseded while initializing microphone");
     }
 
+    // INVARIANT: Disable Chromium built-in WebRTC noiseSuppression whenever RNNoise AudioWorklet is active
+    // to prevent double noise suppression (metallic voice distortion & swallowed consonants, Audit 4.1).
+    if (
+      rnnoiseHandle &&
+      effectiveNoiseSuppression &&
+      rawTrack &&
+      typeof rawTrack.applyConstraints === "function"
+    ) {
+      await rawTrack.applyConstraints({ noiseSuppression: false }).catch(() => {
+        // Игнорируем ограничения конкретного аудиодрайвера
+      });
+    }
+
     // 3. Анализатор уровня для плавного Noise Gate и индикатора речи
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 256;
@@ -1257,25 +1448,7 @@ export class AudioEngine {
     // 6. Мягкий mute / PTT гейт без щелчков
     const muteGain = ctx.createGain();
     const destination = ctx.createMediaStreamDestination();
-
-    // Единый тракт: source -> High-Pass 80 Hz -> [RNNoise AI] -> Analyser + Noise Gate -> Compressor -> Mute/PTT -> Destination
-    source.connect(highPass);
-    if (rnnoiseHandle) {
-      highPass.connect(rnnoiseHandle.node);
-      rnnoiseHandle.node.connect(analyser);
-      rnnoiseHandle.node.connect(gateGain);
-    } else {
-      highPass.connect(analyser);
-      highPass.connect(gateGain);
-    }
-    gateGain.connect(compressor);
-    compressor.connect(muteGain);
     muteGain.connect(destination);
-
-    blackBox.logVoice(
-      "INFO",
-      `Microphone started: mic="${rawTrack?.label || settings.inputDeviceId || "default"}" | output="${settings.outputDeviceId || "default"}" | rnnoise=${Boolean(rnnoiseHandle) && settings.noiseSuppression ? "active" : settings.noiseSuppression ? "fallback_bypass" : "off"} | aec=${settings.echoCancellation} | agc=${settings.autoGainControl}`
-    );
 
     this.rawMicStream = rawStream;
     this.processedMicStream = destination.stream;
@@ -1287,7 +1460,15 @@ export class AudioEngine {
     this.compressor = compressor;
     this.mutePttGain = muteGain;
     this.micDestination = destination;
+    this.studioDspConnected = null;
     this.gateOpen = !settings.noiseGateEnabled;
+
+    this.applyStudioDspRouting(Boolean(settings.noiseGateEnabled));
+
+    blackBox.logVoice(
+      "INFO",
+      `Microphone started: mic="${rawTrack?.label || settings.inputDeviceId || "default"}" | output="${settings.outputDeviceId || "default"}" | rnnoise=${Boolean(rnnoiseHandle) && settings.noiseSuppression ? "active" : settings.noiseSuppression ? "fallback_browser_ns" : "off"} | browserNs=${rnnoiseHandle ? "off" : String(effectiveNoiseSuppression)} | studioDsp=${settings.noiseGateEnabled ? "on" : "bypass"} | aec=${settings.echoCancellation} | agc=${settings.autoGainControl}`
+    );
 
     if (this.callWatchdogActive) {
       this.startSilentKeepalive(ctx);
@@ -1297,6 +1478,74 @@ export class AudioEngine {
     this.startVadLoop();
 
     return destination.stream;
+  }
+
+  /**
+   * Полное подключение или честный аппаратный байпас «Студийного DSP»
+   * (High-Pass 80 Hz + Noise Gate + Compressor) без разрыва активного звонка (Audit 4.1).
+   */
+  private applyStudioDspRouting(dspEnabled: boolean): void {
+    if (
+      !this.micSource ||
+      !this.highPassFilter ||
+      !this.localAnalyser ||
+      !this.noiseGateGain ||
+      !this.compressor ||
+      !this.mutePttGain
+    ) {
+      return;
+    }
+    if (this.studioDspConnected === dspEnabled) {
+      return;
+    }
+    this.studioDspConnected = dspEnabled;
+
+    const safeDisconnect = (node: AudioNode | null | undefined) => {
+      if (!node) return;
+      try {
+        node.disconnect();
+      } catch {
+        // Уже отключено
+      }
+    };
+
+    const rnnoiseNode = this.rnnoiseHandle?.node ?? null;
+    safeDisconnect(this.micSource);
+    safeDisconnect(this.highPassFilter);
+    safeDisconnect(rnnoiseNode);
+    safeDisconnect(this.noiseGateGain);
+    safeDisconnect(this.compressor);
+
+    if (dspEnabled) {
+      // Полный тракт Студийного DSP: source -> High-Pass 80 Hz -> [RNNoise AI] -> Analyser + Noise Gate -> Compressor -> Mute/PTT
+      this.micSource.connect(this.highPassFilter);
+      if (rnnoiseNode) {
+        this.highPassFilter.connect(rnnoiseNode);
+        rnnoiseNode.connect(this.localAnalyser);
+        rnnoiseNode.connect(this.noiseGateGain);
+      } else {
+        this.highPassFilter.connect(this.localAnalyser);
+        this.highPassFilter.connect(this.noiseGateGain);
+      }
+      this.noiseGateGain.connect(this.compressor);
+      this.compressor.connect(this.mutePttGain);
+    } else {
+      // Полный байпас Студийного DSP (без High-Pass 80 Hz, Noise Gate и Compressor):
+      // source -> [RNNoise AI] -> Analyser + Mute/PTT
+      this.gateOpen = true;
+      if (this.ctx) {
+        this.noiseGateGain.gain.cancelScheduledValues(this.ctx.currentTime);
+        this.noiseGateGain.gain.setValueAtTime(1, this.ctx.currentTime);
+      }
+      if (rnnoiseNode) {
+        this.micSource.connect(rnnoiseNode);
+        rnnoiseNode.connect(this.localAnalyser);
+        rnnoiseNode.connect(this.mutePttGain);
+      } else {
+        this.micSource.connect(this.localAnalyser);
+        this.micSource.connect(this.mutePttGain);
+      }
+    }
   }
 
   public getProcessedMicStream(): MediaStream | null {
@@ -1371,6 +1620,7 @@ export class AudioEngine {
     this.compressor = null;
     this.mutePttGain = null;
     this.micDestination = null;
+    this.studioDspConnected = null;
     this.localSpeaking = false;
     this.lastEmittedMicLevelDb = -100;
     this.resetLeakDetector();
@@ -1387,17 +1637,38 @@ export class AudioEngine {
   }
 
   public updateSettings(settings: AudioSettings): void {
+    const prevOutputDeviceId = this.settings?.outputDeviceId;
+    const prevNoiseSuppression = this.settings?.noiseSuppression;
     this.settings = settings;
+    this.ensureDeviceChangeListener();
+
     // Переключение RNNoise AI на лету без разрыва звонка и перезапуска трека
     this.rnnoiseHandle?.setEnabled(settings.noiseSuppression);
 
-    if (this.noiseGateGain && !settings.noiseGateEnabled && this.ctx) {
-      this.gateOpen = true;
-      this.noiseGateGain.gain.cancelScheduledValues(this.ctx.currentTime);
-      this.noiseGateGain.gain.setTargetAtTime(1, this.ctx.currentTime, 0.015);
+    // При активном RNNoise держим встроенный браузерный NS выключенным;
+    // без RNNoise синхронизируем браузерный NS с настройкой пользователя.
+    if (prevNoiseSuppression !== settings.noiseSuppression) {
+      const rawTrack = this.rawMicStream?.getAudioTracks()[0];
+      if (rawTrack && typeof rawTrack.applyConstraints === "function") {
+        const browserNs = this.rnnoiseHandle
+          ? false
+          : settings.noiseSuppression;
+        void rawTrack.applyConstraints({ noiseSuppression: browserNs }).catch(() => {
+          // Игнорируем ограничения аудиодрайвера
+        });
+      }
     }
+
+    this.applyStudioDspRouting(Boolean(settings.noiseGateEnabled));
     this.applyTransmissionGate();
-    void this.setOutputDevice(settings.outputDeviceId);
+
+    // Audit 4.5: вызываем setOutputDevice только при реальном изменении outputDeviceId
+    if (
+      prevOutputDeviceId !== undefined &&
+      prevOutputDeviceId !== settings.outputDeviceId
+    ) {
+      void this.setOutputDevice(settings.outputDeviceId);
+    }
   }
 
   public setMuted(muted: boolean): void {
@@ -1413,6 +1684,9 @@ export class AudioEngine {
         this.ctx.currentTime,
         0.015
       );
+    }
+    if (this.boostOutputAudioEl) {
+      this.boostOutputAudioEl.muted = deafened;
     }
     for (const chain of this.remoteVoices.values()) {
       this.applyRemoteVoiceRouting(chain);
@@ -1886,9 +2160,43 @@ export class AudioEngine {
     void this.resumeContextIfNeeded();
   }
 
+  private async applyOutputDeviceToAllSinks(
+    resolvedId: string,
+    includeExternalSinks: boolean
+  ): Promise<void> {
+    const target = !resolvedId || resolvedId === "default" ? "" : resolvedId;
+    if (this.ctx && typeof this.ctx.setSinkId === "function") {
+      try {
+        await this.ctx.setSinkId(target);
+      } catch (err) {
+        console.warn("[AudioEngine] AudioContext.setSinkId unsupported:", err);
+      }
+    }
+    if (this.boostOutputAudioEl) {
+      await this.applyElementSink(this.boostOutputAudioEl, resolvedId);
+    }
+    for (const chain of this.remoteVoices.values()) {
+      await this.applyElementSink(chain.audioEl, resolvedId);
+    }
+    for (const chain of this.remoteStreamAudios.values()) {
+      await this.applyElementSink(chain.audioEl, resolvedId);
+    }
+    if (includeExternalSinks) {
+      soundFX.setOutputDevice(resolvedId || "default");
+      await syncSystemAudioContextAfterDeviceChange(target);
+    }
+  }
+
   public async setOutputDevice(deviceId: string): Promise<void> {
+    const hasActiveInternalSinks =
+      Boolean(this.ctx) ||
+      Boolean(this.boostOutputAudioEl) ||
+      this.remoteVoices.size > 0 ||
+      this.remoteStreamAudios.size > 0;
+
     let resolvedId = deviceId;
     if (
+      hasActiveInternalSinks &&
       resolvedId &&
       resolvedId !== "default" &&
       typeof navigator !== "undefined" &&
@@ -1910,20 +2218,10 @@ export class AudioEngine {
         // Игнорируем сбой enumerateDevices
       }
     }
+
+    await this.applyOutputDeviceToAllSinks(resolvedId, false);
     const target = !resolvedId || resolvedId === "default" ? "" : resolvedId;
-    if (this.ctx && typeof this.ctx.setSinkId === "function") {
-      try {
-        await this.ctx.setSinkId(target);
-      } catch (err) {
-        console.warn("[AudioEngine] AudioContext.setSinkId unsupported:", err);
-      }
-    }
-    for (const chain of this.remoteVoices.values()) {
-      await this.applyElementSink(chain.audioEl, resolvedId);
-    }
-    for (const chain of this.remoteStreamAudios.values()) {
-      await this.applyElementSink(chain.audioEl, resolvedId);
-    }
+    await syncSystemAudioContextAfterDeviceChange(target);
   }
 
   public detachAllRemotes(): void {
@@ -1968,6 +2266,32 @@ export class AudioEngine {
       }
       this.masterOutputGain = null;
     }
+    if (this.outputLimiter) {
+      try {
+        this.outputLimiter.disconnect();
+      } catch {
+        // ignore
+      }
+      this.outputLimiter = null;
+    }
+    if (this.boostOutputDest) {
+      try {
+        for (const track of this.boostOutputDest.stream.getTracks()) {
+          track.stop();
+        }
+        this.boostOutputDest.disconnect();
+      } catch {
+        // ignore
+      }
+      this.boostOutputDest = null;
+    }
+    if (this.boostOutputAudioEl) {
+      this.boostOutputAudioEl.pause();
+      this.boostOutputAudioEl.srcObject = null;
+      this.boostOutputAudioEl.remove();
+      this.boostOutputAudioEl = null;
+      this.boostOutputPlaybackBlocked = false;
+    }
     const ctx = this.ctx;
     this.ctx = null;
     if (ctx && ctx.state !== "closed") {
@@ -1982,6 +2306,7 @@ export class AudioEngine {
   public async dispose(): Promise<void> {
     this.uninstallAutoplayUnlockHooks();
     this.stopCallAudioWatchdog();
+    this.removeDeviceChangeListener();
     this.stopMicrophone();
     this.detachAllRemotes();
     this.stopVadLoop();
@@ -2003,14 +2328,17 @@ export class AudioEngine {
   }
 
   private startVadLoop(): void {
-    if (this.vadTimer !== null) return;
-    this.vadTimer = window.setInterval(() => this.tickVad(), VAD_INTERVAL_MS);
+    if (this.vadTicker !== null) return;
+    this.vadTicker = startBackgroundInterval(
+      () => this.tickVad(),
+      VAD_INTERVAL_MS
+    );
   }
 
   private stopVadLoop(): void {
-    if (this.vadTimer !== null) {
-      window.clearInterval(this.vadTimer);
-      this.vadTimer = null;
+    if (this.vadTicker !== null) {
+      this.vadTicker.stop();
+      this.vadTicker = null;
     }
   }
 

@@ -60,6 +60,7 @@ export type DataChannelControlPacket =
       kind: "stream_meta";
       screenStreamId: string | null;
       hasAudio: boolean;
+      captureTsMs?: number;
     };
 
 export interface DataChannelEvents {
@@ -74,7 +75,8 @@ export interface DataChannelEvents {
   onStreamMeta: (
     peerId: string,
     screenStreamId: string | null,
-    hasAudio: boolean
+    hasAudio: boolean,
+    captureTsMs?: number
   ) => void;
 }
 
@@ -215,17 +217,22 @@ export class P2PDataChannelSession {
 
   public sendStreamMeta(
     screenStreamId: string | null,
-    hasAudio: boolean
+    hasAudio: boolean,
+    captureTsMs?: number
   ): boolean {
     return this.sendControl({
       kind: "stream_meta",
       screenStreamId,
       hasAudio,
+      ...(typeof captureTsMs === "number" && Number.isFinite(captureTsMs)
+        ? { captureTsMs }
+        : {}),
     });
   }
 
   /**
-   * Отправляет файл или скриншот по чанкам 16 КБ с контролем обратного давления (backpressure).
+   * Отправляет файл или скриншот по чанкам 16 КБ с контролем обратного давления (backpressure)
+   * и поточным чтением через `file.slice()`, без полной загрузки 256 МБ файла в RAM (Audit 2.8).
    */
   public async sendFile(params: {
     messageId: string;
@@ -267,22 +274,38 @@ export class P2PDataChannelSession {
       throw new Error("Не удалось отправить метаданные файла");
     }
 
-    const buffer = await params.file.arrayBuffer();
-    const bytes = new Uint8Array(buffer);
+    // Читаем файл окнами по 1 МБ (64 чанка * 16 КБ) через file.slice(), чтобы не раздувать heap на 256 МБ файлах
+    const READ_WINDOW_CHUNKS = 64;
+    const READ_WINDOW_BYTES = READ_WINDOW_CHUNKS * FILE_CHUNK_SIZE;
     let lastReported = 0;
 
-    for (let idx = 0; idx < totalChunks; idx += 1) {
-      await waitForBufferDrain(this.channel);
-      const start = idx * FILE_CHUNK_SIZE;
-      const end = Math.min(bytes.byteLength, start + FILE_CHUNK_SIZE);
-      const slice = bytes.subarray(start, end);
-      const frame = buildChunkFrame(params.fileId, idx, slice);
-      this.channel.send(frame);
+    for (let windowChunkStart = 0; windowChunkStart < totalChunks; windowChunkStart += READ_WINDOW_CHUNKS) {
+      const byteStart = windowChunkStart * FILE_CHUNK_SIZE;
+      const byteEnd = Math.min(params.file.size, byteStart + READ_WINDOW_BYTES);
+      const windowBuf = await params.file.slice(byteStart, byteEnd).arrayBuffer();
+      const windowBytes = new Uint8Array(windowBuf);
+      const chunksInWindow = Math.min(
+        READ_WINDOW_CHUNKS,
+        totalChunks - windowChunkStart
+      );
 
-      const percent = Math.round(((idx + 1) / totalChunks) * 100);
-      if (percent === 100 || percent - lastReported >= 5) {
-        lastReported = percent;
-        params.onProgress?.(percent);
+      for (let localIdx = 0; localIdx < chunksInWindow; localIdx += 1) {
+        await waitForBufferDrain(this.channel);
+        const idx = windowChunkStart + localIdx;
+        const sliceStart = localIdx * FILE_CHUNK_SIZE;
+        const sliceEnd = Math.min(
+          windowBytes.byteLength,
+          sliceStart + FILE_CHUNK_SIZE
+        );
+        const slice = windowBytes.subarray(sliceStart, sliceEnd);
+        const frame = buildChunkFrame(params.fileId, idx, slice);
+        this.channel.send(frame);
+
+        const percent = Math.round(((idx + 1) / totalChunks) * 100);
+        if (percent === 100 || percent - lastReported >= 5) {
+          lastReported = percent;
+          params.onProgress?.(percent);
+        }
       }
     }
 

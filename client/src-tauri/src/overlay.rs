@@ -226,9 +226,9 @@ fn apply_win32_overlay_styles(overlay: &WebviewWindow, force_frame_changed: bool
     use windows_sys::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{
-            GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            GetWindow, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
+            GW_HWNDPREV, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         },
     };
 
@@ -245,11 +245,28 @@ fn apply_win32_overlay_styles(overlay: &WebviewWindow, force_frame_changed: bool
                 if style_changed {
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
                 }
-                let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-                if style_changed || force_frame_changed {
-                    flags |= SWP_FRAMECHANGED;
+
+                // В keepalive-цикле не дёргаем DWM через SetWindowPos/SWP_FRAMECHANGED,
+                // если стили не менялись и оверлей уже находится на вершине Z-порядка (Audit 2.9).
+                let need_z_reassert = if style_changed || force_frame_changed {
+                    true
+                } else {
+                    let is_topmost = (current_ex & (WS_EX_TOPMOST as isize)) != 0;
+                    if !is_topmost {
+                        true
+                    } else {
+                        let prev = GetWindow(hwnd, GW_HWNDPREV);
+                        !prev.is_null()
+                    }
+                };
+
+                if need_z_reassert {
+                    let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                    if style_changed || force_frame_changed {
+                        flags |= SWP_FRAMECHANGED;
+                    }
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
                 }
-                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
             }
         }
     }
@@ -326,9 +343,10 @@ fn start_overlay_topmost_keepalive(app: &AppHandle) {
                     break;
                 };
                 if overlay.is_visible().unwrap_or(false) {
-                    let _ = overlay.set_always_on_top(true);
                     #[cfg(windows)]
                     apply_win32_overlay_styles(&overlay, false);
+                    #[cfg(not(windows))]
+                    let _ = overlay.set_always_on_top(true);
                 }
             }
             OVERLAY_KEEPALIVE_THREAD_RUNNING.store(false, Ordering::Release);

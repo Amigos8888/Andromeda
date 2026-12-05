@@ -13,7 +13,10 @@ import {
   updateActiveNativeStreamLive,
   type NativeEncodedFrame,
 } from "../features/video/nativeStreamBridge";
-import { stopNativeSystemAudioTrack } from "../features/video/systemAudioBridge";
+import {
+  startNativeSystemAudioTrack,
+  stopNativeSystemAudioTrack,
+} from "../features/video/systemAudioBridge";
 import { nostrSignaling } from "../services/nostrSignaling";
 import {
   DEFAULT_NETWORK_SETTINGS,
@@ -45,6 +48,7 @@ import {
   computeDeltaCounter,
   computeDeltaPacketLossPct,
   getDynamicStreamBitrates,
+  getSourceDimensionsFromConfig,
   resolveLockedTargetDimensions,
   type CapturedScreenResult,
   type PeerCandidateType,
@@ -845,7 +849,10 @@ export class WebRtcMeshManager {
     this.localScreenStream = stream;
     this.localScreenConfig = { ...config };
     this.preferredStreamConfig = { ...config };
-    this.lockedScreenDimensions = resolveLockedTargetDimensions(config.resolution);
+    this.lockedScreenDimensions = resolveLockedTargetDimensions(
+      config.resolution,
+      getSourceDimensionsFromConfig(config)
+    );
 
     const videoTrack = stream.getVideoTracks()[0];
     if (videoTrack) {
@@ -1115,15 +1122,100 @@ export class WebRtcMeshManager {
   }
 
   /**
-   * Обновляет параметры активного нативного Rust-стрима на лету (битрейт и FPS).
+   * Обновляет параметры активного нативного Rust-стрима на лету:
+   * битрейт, FPS, разрешение (пересоздание MFT с IDR) и динамическое включение/выключение WASAPI звука (Audit 3.4).
    */
   public async updateActiveScreenShareConfig(
     config: StreamQualityConfig
   ): Promise<void> {
+    const prevConfig = this.localScreenConfig;
     this.localScreenConfig = { ...config };
     this.preferredStreamConfig = { ...config };
     if (!this.localScreenStream) return;
-    updateActiveNativeStreamLive(config.bitrateMbps, config.fps);
+
+    const dims = resolveLockedTargetDimensions(
+      config.resolution,
+      getSourceDimensionsFromConfig(config)
+    );
+    this.lockedScreenDimensions = dims;
+    updateActiveNativeStreamLive(
+      config.bitrateMbps,
+      config.fps,
+      dims.width,
+      dims.height
+    );
+
+    const prevIncludeAudio = prevConfig?.includeAudio ?? false;
+    const nextIncludeAudio = Boolean(config.includeAudio);
+    if (prevIncludeAudio === nextIncludeAudio) {
+      return;
+    }
+
+    const stream = this.localScreenStream;
+    if (nextIncludeAudio) {
+      const targetPid =
+        config.sourceKind === "window" ? (config.targetPid ?? null) : null;
+      const nativeAudio = await startNativeSystemAudioTrack(targetPid);
+      if (!nativeAudio || this.localScreenStream !== stream) {
+        if (nativeAudio) {
+          stopNativeSystemAudioTrack();
+        }
+        return;
+      }
+      for (const oldTrack of stream.getAudioTracks()) {
+        stream.removeTrack(oldTrack);
+        try {
+          oldTrack.stop();
+        } catch {
+          // ignore
+        }
+      }
+      stream.addTrack(nativeAudio.track);
+      for (const peer of this.callPeers.values()) {
+        if (peer.pc.signalingState === "closed") continue;
+        await this.attachLocalScreenToPeer(peer, stream, config, true);
+      }
+    } else {
+      stopNativeSystemAudioTrack();
+      for (const oldTrack of stream.getAudioTracks()) {
+        stream.removeTrack(oldTrack);
+        try {
+          oldTrack.stop();
+        } catch {
+          // ignore
+        }
+      }
+      for (const peer of this.callPeers.values()) {
+        if (peer.pc.signalingState === "closed") continue;
+        let removedAny = false;
+        peer.suppressNegotiation = true;
+        try {
+          if (
+            peer.screenAudioSender &&
+            peer.screenAudioSender !== peer.voiceSender
+          ) {
+            try {
+              await peer.screenAudioSender.replaceTrack(null);
+            } catch {
+              // ignore
+            }
+            try {
+              peer.pc.removeTrack(peer.screenAudioSender);
+              removedAny = true;
+            } catch {
+              // ignore
+            }
+            peer.screenAudioSender = null;
+          }
+        } finally {
+          peer.suppressNegotiation = false;
+        }
+        peer.dataSession?.sendStreamMeta(stream.id, false, Date.now());
+        if (removedAny) {
+          await this.enqueueSignaling(peer, () => this.negotiateOffer(peer));
+        }
+      }
+    }
   }
 
   private findDmPeersForUser(peerId: string): ManagedPeer[] {
@@ -2453,7 +2545,7 @@ export class WebRtcMeshManager {
 
     const audioTrack = stream.getAudioTracks()[0];
 
-    peer.dataSession?.sendStreamMeta(stream.id, Boolean(audioTrack));
+    peer.dataSession?.sendStreamMeta(stream.id, Boolean(audioTrack), Date.now());
     peer.awaitingNativeKeyframe = true;
 
     // Видеопоток передаётся напрямую из нативного Rust-энкодера (H.264) по выделенному

@@ -12,6 +12,7 @@ export function TitleBar() {
     const win = getCurrentWindow();
     let active = true;
     let unlisten: (() => void) | null = null;
+    let resizeDebounceTimer: number | null = null;
 
     const syncMaximized = async () => {
       try {
@@ -25,7 +26,14 @@ export function TitleBar() {
     void syncMaximized();
     void win
       .onResized(() => {
-        void syncMaximized();
+        // Audit 2.7: дебаунсим onResized (100 мс), чтобы перетаскивание края окна не спамило IPC isMaximized()
+        if (resizeDebounceTimer !== null) {
+          window.clearTimeout(resizeDebounceTimer);
+        }
+        resizeDebounceTimer = window.setTimeout(() => {
+          resizeDebounceTimer = null;
+          void syncMaximized();
+        }, 100);
       })
       .then((fn) => {
         if (active) {
@@ -40,6 +48,10 @@ export function TitleBar() {
 
     return () => {
       active = false;
+      if (resizeDebounceTimer !== null) {
+        window.clearTimeout(resizeDebounceTimer);
+        resizeDebounceTimer = null;
+      }
       unlisten?.();
     };
   }, []);

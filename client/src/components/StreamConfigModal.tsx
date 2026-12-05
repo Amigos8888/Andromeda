@@ -81,30 +81,53 @@ export function StreamConfigModal() {
       setDetectedEncoders(encoders);
 
       // Если источник ещё не выбран — автоматически выбираем основной монитор
+      // и сохраняем реальные (width, height) источника вместо window.screen.width (Audit 3.2)
       setConfig((prev) => {
         if (prev.sourceKind === "window" && prev.hwnd) {
-          const stillExists = res.windows.some((w) => w.hwnd === prev.hwnd);
-          if (stillExists) return prev;
+          const matchedWin = res.windows.find((w) => w.hwnd === prev.hwnd);
+          if (matchedWin) {
+            return sanitizeStreamConfig(
+              {
+                ...prev,
+                sourceWidth: matchedWin.width,
+                sourceHeight: matchedWin.height,
+              },
+              { width: matchedWin.width, height: matchedWin.height }
+            );
+          }
         }
         const primary =
           res.monitors.find((m) => m.isPrimary) ?? res.monitors[0];
         if (!primary) return prev;
-        if (
-          prev.sourceKind === "monitor" &&
-          prev.hmonitor &&
-          res.monitors.some((m) => m.hmonitor === prev.hmonitor)
-        ) {
-          return prev;
+        if (prev.sourceKind === "monitor" && prev.hmonitor) {
+          const matchedMon = res.monitors.find(
+            (m) => m.hmonitor === prev.hmonitor
+          );
+          if (matchedMon) {
+            return sanitizeStreamConfig(
+              {
+                ...prev,
+                sourceWidth: matchedMon.width,
+                sourceHeight: matchedMon.height,
+              },
+              { width: matchedMon.width, height: matchedMon.height }
+            );
+          }
         }
-        return {
-          ...prev,
-          sourceKind: "monitor",
-          sourceId: primary.id,
-          sourceName: primary.name,
-          hmonitor: primary.hmonitor,
-          hwnd: null,
-          targetPid: null,
-        };
+        return sanitizeStreamConfig(
+          {
+            ...prev,
+            sourceKind: "monitor",
+            sourceId: primary.id,
+            sourceName: primary.name,
+            hmonitor: primary.hmonitor,
+            hwnd: null,
+            targetPid: null,
+            sourceWidth: primary.width,
+            sourceHeight: primary.height,
+          },
+          { width: primary.width, height: primary.height }
+        );
       });
     } finally {
       setLoadingSources(false);
@@ -125,11 +148,35 @@ export function StreamConfigModal() {
 
   if (!open) return null;
 
-  const resolutionOptions = getResolutionOptions(screenSize, config.fps);
+  // Реальные размеры выбранного монитора/окна из list_capture_sources (Audit 3.2)
+  const effectiveSourceSize = (() => {
+    if (config.sourceKind === "window" && config.hwnd) {
+      const win = sources.windows.find((w) => w.hwnd === config.hwnd);
+      if (win && win.width >= 320 && win.height >= 240) {
+        return { width: win.width, height: win.height };
+      }
+    } else if (config.hmonitor) {
+      const mon = sources.monitors.find((m) => m.hmonitor === config.hmonitor);
+      if (mon && mon.width >= 320 && mon.height >= 240) {
+        return { width: mon.width, height: mon.height };
+      }
+    }
+    if (
+      typeof config.sourceWidth === "number" &&
+      config.sourceWidth >= 320 &&
+      typeof config.sourceHeight === "number" &&
+      config.sourceHeight >= 240
+    ) {
+      return { width: config.sourceWidth, height: config.sourceHeight };
+    }
+    return screenSize;
+  })();
+
+  const resolutionOptions = getResolutionOptions(effectiveSourceSize, config.fps);
   const dynamicBitrates = getDynamicStreamBitrates(
     config.resolution,
     config.fps,
-    screenSize
+    effectiveSourceSize
   );
   const minBitrateMbps =
     Math.round((dynamicBitrates.minBitrate / 1_000_000) * 10) / 10;
@@ -201,15 +248,22 @@ export function StreamConfigModal() {
                     key={m.id}
                     type="button"
                     onClick={() =>
-                      setConfig({
-                        ...config,
-                        sourceKind: "monitor",
-                        sourceId: m.id,
-                        sourceName: m.name,
-                        hmonitor: m.hmonitor,
-                        hwnd: null,
-                        targetPid: null,
-                      })
+                      setConfig(
+                        sanitizeStreamConfig(
+                          {
+                            ...config,
+                            sourceKind: "monitor",
+                            sourceId: m.id,
+                            sourceName: m.name,
+                            hmonitor: m.hmonitor,
+                            hwnd: null,
+                            targetPid: null,
+                            sourceWidth: m.width,
+                            sourceHeight: m.height,
+                          },
+                          { width: m.width, height: m.height }
+                        )
+                      )
                     }
                     className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
                       selected
@@ -237,15 +291,22 @@ export function StreamConfigModal() {
                     key={w.hwnd}
                     type="button"
                     onClick={() =>
-                      setConfig({
-                        ...config,
-                        sourceKind: "window",
-                        sourceId: String(w.hwnd),
-                        sourceName: w.title,
-                        hwnd: w.hwnd,
-                        hmonitor: null,
-                        targetPid: w.pid,
-                      })
+                      setConfig(
+                        sanitizeStreamConfig(
+                          {
+                            ...config,
+                            sourceKind: "window",
+                            sourceId: String(w.hwnd),
+                            sourceName: w.title,
+                            hwnd: w.hwnd,
+                            hmonitor: null,
+                            targetPid: w.pid,
+                            sourceWidth: w.width,
+                            sourceHeight: w.height,
+                          },
+                          { width: w.width, height: w.height }
+                        )
+                      )
                     }
                     className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
                       selected

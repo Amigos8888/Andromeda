@@ -1,5 +1,3 @@
-import { Rnnoise, type DenoiseState } from "@shiguredo/rnnoise-wasm";
-
 declare class AudioWorkletProcessor {
   readonly port: MessagePort;
   constructor(options?: AudioWorkletNodeOptions);
@@ -25,32 +23,109 @@ const PCM16_SCALE = 32768;
 const INV_PCM16_SCALE = 1 / 32768;
 const RING_CAPACITY = 16384; // ~340 мс при 48 кГц — кольцевой буфер без аллокаций
 const RING_MASK = RING_CAPACITY - 1;
+const WASM_PAGE_BYTES = 65536;
 
 interface WorkletControlMessage {
   type?: "set-enabled" | "dispose";
   enabled?: boolean;
 }
 
-let sharedRnnoisePromise: Promise<Rnnoise> | null = null;
+interface RnnoiseWasmExports {
+  memory: WebAssembly.Memory;
+  emscripten_stack_init?: () => void;
+  __wasm_call_ctors?: () => void;
+  rnnoise_get_frame_size: () => number;
+  rnnoise_create: (modelPtr: number) => number;
+  rnnoise_destroy: (statePtr: number) => void;
+  rnnoise_process_frame: (
+    statePtr: number,
+    outPtr: number,
+    inPtr: number
+  ) => number;
+  malloc: (bytes: number) => number;
+  free: (ptr: number) => void;
+}
 
-function loadRnnoiseInWorklet(): Promise<Rnnoise> {
-  if (!sharedRnnoisePromise) {
-    // @shiguredo/rnnoise-wasm checks for `window` or `WorkerGlobalScope`.
-    // In AudioWorkletGlobalScope neither is defined, so expose WorkerGlobalScope safely.
-    const g = globalThis as Record<string, unknown>;
-    if (typeof g.WorkerGlobalScope === "undefined") {
-      g.WorkerGlobalScope = globalThis.constructor;
-    }
-    sharedRnnoisePromise = Rnnoise.load().catch((err) => {
-      sharedRnnoisePromise = null;
-      throw err;
-    });
+interface RnnoiseWasmHandle {
+  readonly exports: RnnoiseWasmExports;
+  readonly statePtr: number;
+  readonly framePtr: number;
+  readonly frameSize: number;
+}
+
+/**
+ * Инстанцирует предварительно скомпилированный на главном потоке `WebAssembly.Module` RNNoise
+ * напрямую без Emscripten JS-обёртки и 4.8 МБ base64 внутри AudioWorklet.
+ */
+async function instantiateRnnoiseWasm(
+  wasmModule: WebAssembly.Module
+): Promise<RnnoiseWasmHandle> {
+  let memoryRef: WebAssembly.Memory | null = null;
+  const imports: WebAssembly.Imports = {
+    env: {
+      __assert_fail: (
+        _condition: number,
+        _filename: number,
+        line: number,
+        _func: number
+      ) => {
+        throw new Error(`RNNoise WASM assertion failed at line ${line}`);
+      },
+      emscripten_resize_heap: (requestedSize: number): number => {
+        if (!memoryRef) return 0;
+        const currentBytes = memoryRef.buffer.byteLength;
+        const neededPages = Math.ceil(
+          (requestedSize - currentBytes) / WASM_PAGE_BYTES
+        );
+        if (neededPages <= 0) return 1;
+        try {
+          memoryRef.grow(neededPages);
+          return 1;
+        } catch {
+          return 0;
+        }
+      },
+    },
+    wasi_snapshot_preview1: {
+      fd_write: () => 0,
+    },
+  };
+
+  const instance = await WebAssembly.instantiate(wasmModule, imports);
+  const exports = instance.exports as unknown as RnnoiseWasmExports;
+  memoryRef = exports.memory;
+
+  exports.emscripten_stack_init?.();
+  exports.__wasm_call_ctors?.();
+
+  const frameSize = exports.rnnoise_get_frame_size();
+  if (frameSize !== RNNOISE_FRAME_SIZE) {
+    throw new Error(`Unexpected RNNoise frame size: ${frameSize}`);
   }
-  return sharedRnnoisePromise;
+
+  const statePtr = exports.rnnoise_create(0);
+  if (!statePtr) {
+    throw new Error("rnnoise_create(0) returned null pointer");
+  }
+
+  const framePtr = exports.malloc(frameSize * Float32Array.BYTES_PER_ELEMENT);
+  if (!framePtr) {
+    exports.rnnoise_destroy(statePtr);
+    throw new Error("RNNoise WASM malloc failed");
+  }
+
+  return {
+    exports,
+    statePtr,
+    framePtr,
+    frameSize,
+  };
 }
 
 class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
-  private denoiseState: DenoiseState | null = null;
+  private wasm: RnnoiseWasmHandle | null = null;
+  private wasmMemBuffer: ArrayBuffer | null = null;
+  private wasmFrameView: Float32Array | null = null;
   private enabled = true;
   private disposed = false;
 
@@ -85,7 +160,11 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
     super(options);
 
     const opts = options?.processorOptions as
-      | { enabled?: boolean; jitterBufferMs?: number }
+      | {
+          enabled?: boolean;
+          jitterBufferMs?: number;
+          wasmModule?: WebAssembly.Module;
+        }
       | undefined;
     this.enabled = opts?.enabled !== false;
 
@@ -98,7 +177,8 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
     this.downStep = RNNOISE_TARGET_RATE / rate;
 
     const requestedMs =
-      typeof opts?.jitterBufferMs === "number" && Number.isFinite(opts.jitterBufferMs)
+      typeof opts?.jitterBufferMs === "number" &&
+      Number.isFinite(opts.jitterBufferMs)
         ? Math.max(0, Math.min(140, opts.jitterBufferMs))
         : 0;
     this.targetJitterSamples =
@@ -124,11 +204,29 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
       }
     };
 
-    void loadRnnoiseInWorklet()
-      .then((rnnoise) => {
-        if (this.disposed) return;
-        this.denoiseState = rnnoise.createDenoiseState();
-        this.port.postMessage({ type: "ready", frameSize: rnnoise.frameSize });
+    const wasmModule = opts?.wasmModule;
+    if (!(wasmModule instanceof WebAssembly.Module)) {
+      this.port.postMessage({
+        type: "error",
+        message: "Missing compiled RNNoise WebAssembly.Module in processorOptions",
+      });
+      return;
+    }
+
+    void instantiateRnnoiseWasm(wasmModule)
+      .then((handle) => {
+        if (this.disposed) {
+          try {
+            handle.exports.rnnoise_destroy(handle.statePtr);
+            handle.exports.free(handle.framePtr);
+          } catch {
+            // Ignore cleanup after disposal
+          }
+          return;
+        }
+        this.wasm = handle;
+        this.refreshWasmFrameView(handle);
+        this.port.postMessage({ type: "ready", frameSize: handle.frameSize });
       })
       .catch((err) => {
         if (this.disposed) return;
@@ -137,6 +235,19 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
           message: err instanceof Error ? err.message : String(err),
         });
       });
+  }
+
+  private refreshWasmFrameView(handle: RnnoiseWasmHandle): Float32Array {
+    const buf = handle.exports.memory.buffer;
+    if (this.wasmMemBuffer !== buf || !this.wasmFrameView) {
+      this.wasmMemBuffer = buf;
+      this.wasmFrameView = new Float32Array(
+        buf,
+        handle.framePtr,
+        RNNOISE_FRAME_SIZE
+      );
+    }
+    return this.wasmFrameView;
   }
 
   private resetBuffers(): void {
@@ -155,13 +266,17 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
   private dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    if (this.denoiseState) {
+    const handle = this.wasm;
+    this.wasm = null;
+    this.wasmMemBuffer = null;
+    this.wasmFrameView = null;
+    if (handle) {
       try {
-        this.denoiseState.destroy();
+        handle.exports.rnnoise_destroy(handle.statePtr);
+        handle.exports.free(handle.framePtr);
       } catch {
         // Ignore double-destroy
       }
-      this.denoiseState = null;
     }
     this.resetBuffers();
   }
@@ -177,14 +292,21 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
   }
 
   private processFullFrame48k(): void {
-    const state = this.denoiseState;
-    if (!state) return;
+    const handle = this.wasm;
+    if (!handle) return;
 
-    state.processFrame(this.frame48k);
+    const inView = this.refreshWasmFrameView(handle);
+    inView.set(this.frame48k);
+    handle.exports.rnnoise_process_frame(
+      handle.statePtr,
+      handle.framePtr,
+      handle.framePtr
+    );
+    const outView = this.refreshWasmFrameView(handle);
 
     if (!this.needsResample) {
       for (let i = 0; i < RNNOISE_FRAME_SIZE; i += 1) {
-        const s = (this.frame48k[i] ?? 0) * INV_PCM16_SCALE;
+        const s = (outView[i] ?? 0) * INV_PCM16_SCALE;
         this.pushOutputSample(s);
       }
     } else {
@@ -192,7 +314,7 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
       let phase = this.downPhase;
       let prev = this.prevDenoisedSample;
       for (let i = 0; i < RNNOISE_FRAME_SIZE; i += 1) {
-        const cur = (this.frame48k[i] ?? 0) * INV_PCM16_SCALE;
+        const cur = (outView[i] ?? 0) * INV_PCM16_SCALE;
         while (phase < 1.0) {
           this.pushOutputSample(prev + (cur - prev) * phase);
           phase += step;
@@ -286,7 +408,7 @@ class RnnoiseWorkletProcessor extends AudioWorkletProcessor {
     const len = inputChannel.length;
 
     // Bypass cleanly when disabled or while WASM finishes initializing
-    if (!this.enabled || !this.denoiseState) {
+    if (!this.enabled || !this.wasm) {
       if (this.targetJitterSamples > 0) {
         for (let i = 0; i < len; i += 1) {
           this.pushOutputSample(inputChannel[i] ?? 0);

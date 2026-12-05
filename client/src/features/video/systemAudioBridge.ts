@@ -1,6 +1,6 @@
 import {
   isTauriRuntime,
-  onSystemAudioPcm,
+  onSystemAudioError,
   startSystemAudioLoopback,
   stopSystemAudioLoopback,
   type SystemAudioStartInfo,
@@ -12,6 +12,7 @@ import {
 import { blackBox } from "../diagnostics/blackBox";
 
 const LOOPBACK_HEALTH_LOG_INTERVAL_MS = 15_000;
+const PCM_PACKET_HEADER_LEN = 16;
 
 export interface SystemLoopbackLevelSnapshot {
   active: boolean;
@@ -51,48 +52,80 @@ function ampToDb(amp: number): number {
   return 20 * Math.log10(amp);
 }
 
+// INVARIANT: System audio AudioWorklet receives raw binary Int16 PCM ArrayBuffers (Transferable)
+// via binary tauri::ipc::Channel and maintains a 48 ms low-latency ring buffer with smooth
+// fractional drift compensation (Audit 2.3 & 3.5).
 const WORKLET_PROCESSOR_CODE = `
 class WasapiLoopbackProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    // Кольцевой стерео-буфер 16384 сэмпла (~340 мс @ 48 kHz) — гасит IPC джиттер без щелчков
-    this.cap = 16384;
+    // Низколатентный кольцевой стерео-буфер: целевая подушка 48 мс (2304 сэмпла @ 48 кГц),
+    // максимум 8192 сэмпла (~170 мс) с мягкой компенсацией дрейфа +-0.2% и кроссфейдом (Audit 3.5).
+    this.cap = 8192;
     this.mask = this.cap - 1;
+    this.targetFill = 2304; // 48 ms @ 48 kHz
+    this.hardMaxFill = 4608; // 96 ms hard ceiling -> smooth trim back to 48 ms
     this.left = new Float32Array(this.cap);
     this.right = new Float32Array(this.cap);
-    this.readIdx = 0;
+    this.readPos = 0.0;
     this.writeIdx = 0;
     this.count = 0;
     this.quantumIdx = 0;
     this.lastAudibleQuantum = -1000;
     this.pendingUnderrunQuantum = -1;
     this.underrunCount = 0;
-    this.quantaSinceReport = 0;
+    this.quantaSinceStatsReport = 0;
+    this.quantaSinceLevelReport = 0;
+    this.levelSumSq = 0;
+    this.levelSamples = 0;
+    this.levelPeak = 0;
+    this.lastOutL = 0;
+    this.lastOutR = 0;
 
     this.port.onmessage = (event) => {
       const data = event.data;
-      if (!data || !data.l || !data.r) return;
-      const l = data.l;
-      const r = data.r;
-      const len = Math.min(l.length, r.length);
+      if (!data || !data.pcm) return;
+      const view = new DataView(data.pcm);
+      const frames = Math.floor(data.pcm.byteLength / 4);
+      if (frames <= 0) return;
+
       if (this.pendingUnderrunQuantum >= 0) {
         if (this.quantumIdx - this.pendingUnderrunQuantum <= 200) {
           this.underrunCount += 1;
         }
         this.pendingUnderrunQuantum = -1;
       }
-      // При переполнении подрезаем старые сэмплы, чтобы удерживать низкую задержку (< 120 мс)
-      if (this.count + len > this.cap - 256) {
-        const drop = Math.min(this.count, this.count + len - 4096);
-        this.readIdx = (this.readIdx + drop) & this.mask;
-        this.count -= drop;
+
+      // При накоплении > 96 мс мягко сокращаем буфер обратно до целевых 48 мс с 48-сэмпловым кроссфейдом
+      if (this.count + frames > this.hardMaxFill) {
+        const drop = Math.min(this.count, this.count + frames - this.targetFill);
+        if (drop > 0) {
+          const oldIdx = Math.floor(this.readPos) & this.mask;
+          const prevL = this.left[oldIdx];
+          const prevR = this.right[oldIdx];
+          this.readPos = (this.readPos + drop) % this.cap;
+          this.count = Math.max(0, this.count - drop);
+          const fadeLen = Math.min(48, this.count);
+          const startIdx = Math.floor(this.readPos) & this.mask;
+          for (let f = 0; f < fadeLen; f += 1) {
+            const idx = (startIdx + f) & this.mask;
+            const alpha = (f + 1) / (fadeLen + 1);
+            this.left[idx] = prevL * (1 - alpha) + this.left[idx] * alpha;
+            this.right[idx] = prevR * (1 - alpha) + this.right[idx] * alpha;
+          }
+        }
       }
-      for (let i = 0; i < len; i += 1) {
-        this.left[this.writeIdx] = l[i];
-        this.right[this.writeIdx] = r[i];
+
+      const maxWritable = this.cap - 4 - this.count;
+      const toWrite = Math.min(frames, Math.max(0, maxWritable));
+      for (let i = 0; i < toWrite; i += 1) {
+        const sL = view.getInt16(i * 4, true) / 32768;
+        const sR = view.getInt16(i * 4 + 2, true) / 32768;
+        this.left[this.writeIdx] = sL;
+        this.right[this.writeIdx] = sR;
         this.writeIdx = (this.writeIdx + 1) & this.mask;
       }
-      this.count += len;
+      this.count += toWrite;
     };
   }
 
@@ -107,21 +140,50 @@ class WasapiLoopbackProcessor extends AudioWorkletProcessor {
     let quantumPeak = 0;
     let starved = false;
 
+    // Плавная компенсация дрейфа тактовых генераторов WASAPI <-> AudioContext (+-0.2%)
+    const err = this.count - this.targetFill;
+    let step = 1.0;
+    if (this.count >= 256) {
+      const adj = Math.max(-0.002, Math.min(0.002, err * 0.0000015));
+      step = 1.0 + adj;
+    }
+
     for (let i = 0; i < frames; i += 1) {
-      if (this.count > 0) {
-        const sL = this.left[this.readIdx];
-        const sR = this.right[this.readIdx];
+      if (this.count >= 2) {
+        const idx0 = Math.floor(this.readPos) & this.mask;
+        const idx1 = (idx0 + 1) & this.mask;
+        const frac = this.readPos - Math.floor(this.readPos);
+        const sL = this.left[idx0] * (1 - frac) + this.left[idx1] * frac;
+        const sR = this.right[idx0] * (1 - frac) + this.right[idx1] * frac;
         outL[i] = sL;
         outR[i] = sR;
+        this.lastOutL = sL;
+        this.lastOutR = sR;
         const absL = sL < 0 ? -sL : sL;
         const absR = sR < 0 ? -sR : sR;
         if (absL > quantumPeak) quantumPeak = absL;
         if (absR > quantumPeak) quantumPeak = absR;
-        this.readIdx = (this.readIdx + 1) & this.mask;
-        this.count -= 1;
+        this.levelSumSq += sL * sL + sR * sR;
+        this.levelSamples += 2;
+        if (absL > this.levelPeak) this.levelPeak = absL;
+        if (absR > this.levelPeak) this.levelPeak = absR;
+
+        const prevFloor = Math.floor(this.readPos);
+        this.readPos += step;
+        const nextFloor = Math.floor(this.readPos);
+        const consumed = nextFloor - prevFloor;
+        if (consumed > 0) {
+          this.count = Math.max(0, this.count - consumed);
+        }
+        if (this.readPos >= this.cap) {
+          this.readPos -= this.cap;
+        }
       } else {
-        outL[i] = 0;
-        outR[i] = 0;
+        // Мягкое затухание в ноль на недозаполнении (без щелчка)
+        this.lastOutL *= 0.85;
+        this.lastOutR *= 0.85;
+        outL[i] = this.lastOutL;
+        outR[i] = this.lastOutR;
         starved = true;
       }
     }
@@ -137,9 +199,26 @@ class WasapiLoopbackProcessor extends AudioWorkletProcessor {
       this.pendingUnderrunQuantum = this.quantumIdx;
     }
 
-    this.quantaSinceReport += 1;
-    if (this.quantaSinceReport >= 375) {
-      this.quantaSinceReport = 0;
+    this.quantaSinceLevelReport += 1;
+    if (this.quantaSinceLevelReport >= 36) {
+      this.quantaSinceLevelReport = 0;
+      const rms =
+        this.levelSamples > 0
+          ? Math.sqrt(this.levelSumSq / this.levelSamples)
+          : 0;
+      this.port.postMessage({
+        type: "level",
+        rms,
+        peak: this.levelPeak,
+      });
+      this.levelSumSq = 0;
+      this.levelSamples = 0;
+      this.levelPeak = 0;
+    }
+
+    this.quantaSinceStatsReport += 1;
+    if (this.quantaSinceStatsReport >= 375) {
+      this.quantaSinceStatsReport = 0;
       if (this.underrunCount > 0) {
         this.port.postMessage({ type: "stats", underruns: this.underrunCount });
         this.underrunCount = 0;
@@ -154,7 +233,7 @@ registerProcessor("andromeda-wasapi-loopback", WasapiLoopbackProcessor);
 interface ActiveNativeAudioPipeline {
   ctx: AudioContext;
   worklet: AudioWorkletNode | null;
-  unlisten: () => void;
+  unlistenError: () => void;
   workletBlobUrl: string | null;
   track: MediaStreamTrack;
   healthTicker: BackgroundTicker | null;
@@ -166,41 +245,31 @@ interface ActiveNativeAudioPipeline {
 let activePipeline: ActiveNativeAudioPipeline | null = null;
 let audioPipelineGen = 0;
 
-function decodeBase64StereoPcm16(b64: string): {
-  l: Float32Array;
-  r: Float32Array;
-  rms: number;
-  peak: number;
-} | null {
+/**
+ * Обновляет устройство вывода и/или пробуждает AudioContext системного звука
+ * при переключении аудиоустройств в Windows (Audit 4.3 & 4.6).
+ */
+export async function syncSystemAudioContextAfterDeviceChange(
+  deviceId?: string
+): Promise<void> {
+  const cur = activePipeline;
+  if (!cur) return;
   try {
-    const bin = window.atob(b64);
-    const byteLen = bin.length;
-    if (byteLen < 4) return null;
-    const bytes = new Uint8Array(byteLen);
-    for (let i = 0; i < byteLen; i += 1) {
-      bytes[i] = bin.charCodeAt(i);
+    const ctxWithSink = cur.ctx as AudioContext & {
+      setSinkId?: (id: string) => Promise<void>;
+    };
+    if (typeof deviceId === "string" && typeof ctxWithSink.setSinkId === "function") {
+      await ctxWithSink.setSinkId(deviceId);
     }
-    const view = new DataView(bytes.buffer);
-    const frames = Math.floor(byteLen / 4);
-    const l = new Float32Array(frames);
-    const r = new Float32Array(frames);
-    let sumSq = 0;
-    let peak = 0;
-    for (let i = 0; i < frames; i += 1) {
-      const sL = view.getInt16(i * 4, true) / 32768;
-      const sR = view.getInt16(i * 4 + 2, true) / 32768;
-      l[i] = sL;
-      r[i] = sR;
-      sumSq += sL * sL + sR * sR;
-      const absL = sL < 0 ? -sL : sL;
-      const absR = sR < 0 ? -sR : sR;
-      if (absL > peak) peak = absL;
-      if (absR > peak) peak = absR;
-    }
-    const rms = Math.sqrt(sumSq / Math.max(1, frames * 2));
-    return { l, r, rms, peak };
   } catch {
-    return null;
+    // Игнорируем — виртуальный MediaStreamDestination не зависит от физического sink
+  }
+  try {
+    if (cur.ctx.state === "suspended") {
+      await cur.ctx.resume();
+    }
+  } catch {
+    // Игнорируем
   }
 }
 
@@ -228,7 +297,7 @@ export function stopNativeSystemAudioTrack(): void {
       cur.worklet.port.onmessage = null;
     }
     try {
-      cur.unlisten();
+      cur.unlistenError();
     } catch {
       // Игнорируем
     }
@@ -259,9 +328,8 @@ export function stopNativeSystemAudioTrack(): void {
 }
 
 /**
- * Нативный захват игрового/системного звука Windows через Rust WASAPI Process Loopback.
- * При передаче `targetPid` захватывает только дерево процессов выбранного окна игры,
- * иначе — системный звук со строгим исключением процесса самой Andromeda (защита от эха).
+ * Нативный захват игрового/системного звука Windows через Rust WASAPI Process Loopback
+ * с бинарным IPC-каналом `tauri::ipc::Channel` и zero-copy Transferable ArrayBuffer.
  */
 export async function startNativeSystemAudioTrack(
   targetPid?: number | null
@@ -276,7 +344,7 @@ export async function startNativeSystemAudioTrack(
 
   let ctx: AudioContext | null = null;
   let workletBlobUrl: string | null = null;
-  let unlisten: (() => void) | null = null;
+  let unlistenError: (() => void) | null = null;
 
   const isStale = () => startGen !== audioPipelineGen;
 
@@ -316,49 +384,71 @@ export async function startNativeSystemAudioTrack(
     }
 
     worklet.port.onmessage = (
-      event: MessageEvent<{ type?: string; underruns?: number }>
+      event: MessageEvent<{
+        type?: string;
+        underruns?: number;
+        rms?: number;
+        peak?: number;
+      }>
     ) => {
+      const cur = activePipeline;
+      if (!cur || cur.worklet !== worklet) return;
       if (
-        activePipeline &&
-        activePipeline.worklet === worklet &&
         event.data?.type === "stats" &&
         typeof event.data.underruns === "number" &&
         event.data.underruns > 0
       ) {
-        activePipeline.workletUnderrunsInWindow += event.data.underruns;
+        cur.workletUnderrunsInWindow += event.data.underruns;
+      } else if (event.data?.type === "level") {
+        const rms = typeof event.data.rms === "number" ? event.data.rms : 0;
+        const peak = typeof event.data.peak === "number" ? event.data.peak : 0;
+        const rmsDb = ampToDb(rms);
+        const peakDb = ampToDb(peak);
+        latestLoopbackLevel = {
+          active: true,
+          rms,
+          rmsDb,
+          peakDb,
+          updatedAtMs: performance.now(),
+        };
+        if (peakDb > cur.loopbackPeakDbInWindow) {
+          cur.loopbackPeakDbInWindow = peakDb;
+        }
       }
     };
 
-    unlisten = await onSystemAudioPcm((payload) => {
-      const cur = activePipeline;
-      if (!cur || cur.worklet !== worklet) return;
-      if (
-        typeof payload.captureUnderruns === "number" &&
-        payload.captureUnderruns > 0
-      ) {
-        cur.captureDiscontinuitiesInWindow += payload.captureUnderruns;
-      }
-      const decoded = decodeBase64StereoPcm16(payload.pcmB64);
-      if (!decoded) return;
-      const rmsDb = ampToDb(decoded.rms);
-      const peakDb = ampToDb(decoded.peak);
-      latestLoopbackLevel = {
-        active: true,
-        rms: decoded.rms,
-        rmsDb,
-        peakDb,
-        updatedAtMs: performance.now(),
-      };
-      if (peakDb > cur.loopbackPeakDbInWindow) {
-        cur.loopbackPeakDbInWindow = peakDb;
-      }
-      worklet.port.postMessage(
-        { l: decoded.l, r: decoded.r },
-        [decoded.l.buffer, decoded.r.buffer]
+    unlistenError = await onSystemAudioError(({ reason }) => {
+      blackBox.logRustAudio(
+        "ERROR",
+        `WASAPI loopback reported fatal error: ${reason}`
       );
     });
 
-    const info = await startSystemAudioLoopback(targetPid);
+    const onBinaryPcm = (raw: ArrayBuffer) => {
+      const cur = activePipeline;
+      if (!cur || cur.worklet !== worklet || raw.byteLength <= PCM_PACKET_HEADER_LEN) {
+        return;
+      }
+      const view = new DataView(raw);
+      // Magic "ANDA" (0x41 0x4E 0x44 0x41)
+      if (
+        view.getUint8(0) !== 0x41 ||
+        view.getUint8(1) !== 0x4e ||
+        view.getUint8(2) !== 0x44 ||
+        view.getUint8(3) !== 0x41
+      ) {
+        return;
+      }
+      const captureUnderruns = view.getUint16(14, true);
+      if (captureUnderruns > 0) {
+        cur.captureDiscontinuitiesInWindow += captureUnderruns;
+      }
+      const pcmBuf = raw.slice(PCM_PACKET_HEADER_LEN);
+      if (pcmBuf.byteLength < 4) return;
+      worklet.port.postMessage({ pcm: pcmBuf }, [pcmBuf]);
+    };
+
+    const info = await startSystemAudioLoopback(targetPid, onBinaryPcm);
     if (isStale()) {
       void stopSystemAudioLoopback();
       throw new Error("WASAPI loopback startup cancelled");
@@ -370,7 +460,7 @@ export async function startNativeSystemAudioTrack(
     const pipeline: ActiveNativeAudioPipeline = {
       ctx,
       worklet,
-      unlisten,
+      unlistenError,
       workletBlobUrl,
       track,
       healthTicker: null,
@@ -381,6 +471,10 @@ export async function startNativeSystemAudioTrack(
 
     pipeline.healthTicker = startBackgroundInterval(() => {
       if (activePipeline !== pipeline) return;
+      // Watchdog: если WebView2 перевёл AudioContext в suspended — мягко возвращаем его в running (Audit 4.6)
+      if (pipeline.ctx.state === "suspended") {
+        void pipeline.ctx.resume().catch(() => {});
+      }
       const captureDisc = pipeline.captureDiscontinuitiesInWindow;
       const audioUnderruns = pipeline.workletUnderrunsInWindow + captureDisc;
       const loopbackPeakDb = pipeline.loopbackPeakDbInWindow;
@@ -422,9 +516,9 @@ export async function startNativeSystemAudioTrack(
     return { track, info };
   } catch (err) {
     console.warn("[SystemAudio] Native WASAPI fallback unavailable:", err);
-    if (unlisten) {
+    if (unlistenError) {
       try {
-        unlisten();
+        unlistenError();
       } catch {
         // Игнорируем
       }

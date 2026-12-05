@@ -75,10 +75,15 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
 
   const ctxRef = useRef<SinkableTestAudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const highPassRef = useRef<BiquadFilterNode | null>(null);
   const rnnoiseRef = useRef<RnnoiseSuppressorHandle | null>(null);
+  const compressorRef = useRef<DynamicsCompressorNode | null>(null);
+  const processedDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const monitorGainRef = useRef<GainNode | null>(null);
   const gateGainRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
+  const dspConnectedRef = useRef<boolean | null>(null);
   const meterTimerRef = useRef<number | null>(null);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -123,6 +128,80 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
     }
   }, []);
 
+  const applyMicTestDspRouting = useCallback((dspEnabled: boolean) => {
+    const source = sourceRef.current;
+    const highPass = highPassRef.current;
+    const analyser = analyserRef.current;
+    const gateGain = gateGainRef.current;
+    const compressor = compressorRef.current;
+    const processedDest = processedDestRef.current;
+    const monitorGain = monitorGainRef.current;
+    if (
+      !source ||
+      !highPass ||
+      !analyser ||
+      !gateGain ||
+      !compressor ||
+      !processedDest ||
+      !monitorGain
+    ) {
+      return;
+    }
+    if (dspConnectedRef.current === dspEnabled) {
+      return;
+    }
+    dspConnectedRef.current = dspEnabled;
+
+    const safeDisconnect = (node: AudioNode | null | undefined) => {
+      if (!node) return;
+      try {
+        node.disconnect();
+      } catch {
+        // Уже отключено
+      }
+    };
+
+    const rnnoiseNode = rnnoiseRef.current?.node ?? null;
+    safeDisconnect(source);
+    safeDisconnect(highPass);
+    safeDisconnect(rnnoiseNode);
+    safeDisconnect(gateGain);
+    safeDisconnect(compressor);
+
+    if (dspEnabled) {
+      // Полный тракт Студийного DSP: source -> High-Pass 80 Hz -> [RNNoise] -> Analyser + Gate -> Compressor -> Dest/Monitor
+      source.connect(highPass);
+      if (rnnoiseNode) {
+        highPass.connect(rnnoiseNode);
+        rnnoiseNode.connect(analyser);
+        rnnoiseNode.connect(gateGain);
+      } else {
+        highPass.connect(analyser);
+        highPass.connect(gateGain);
+      }
+      gateGain.connect(compressor);
+      compressor.connect(processedDest);
+      compressor.connect(monitorGain);
+    } else {
+      // Полный байпас Студийного DSP (без High-Pass 80 Hz, Noise Gate и Compressor)
+      const ctx = ctxRef.current;
+      if (ctx) {
+        gateGain.gain.cancelScheduledValues(ctx.currentTime);
+        gateGain.gain.setValueAtTime(1, ctx.currentTime);
+      }
+      if (rnnoiseNode) {
+        source.connect(rnnoiseNode);
+        rnnoiseNode.connect(analyser);
+        rnnoiseNode.connect(processedDest);
+        rnnoiseNode.connect(monitorGain);
+      } else {
+        source.connect(analyser);
+        source.connect(processedDest);
+        source.connect(monitorGain);
+      }
+    }
+  }, []);
+
   const teardownGraph = useCallback(() => {
     if (meterTimerRef.current !== null) {
       window.clearInterval(meterTimerRef.current);
@@ -139,9 +218,14 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       streamRef.current = null;
     }
 
+    sourceRef.current = null;
+    highPassRef.current = null;
+    compressorRef.current = null;
+    processedDestRef.current = null;
     monitorGainRef.current = null;
     gateGainRef.current = null;
     analyserRef.current = null;
+    dspConnectedRef.current = null;
 
     const ctx = ctxRef.current;
     ctxRef.current = null;
@@ -227,13 +311,21 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
     [onNotify, stopPlayback]
   );
 
-  // Обновляем RNNoise AI, Noise Gate и аудиовыход на лету
+  // Обновляем RNNoise AI, байпас Студийного DSP и аудиовыход на лету
   useEffect(() => {
     rnnoiseRef.current?.setEnabled(audioSettings.noiseSuppression);
-    const ctx = ctxRef.current;
-    if (gateGainRef.current && !audioSettings.noiseGateEnabled && ctx) {
-      gateGainRef.current.gain.setTargetAtTime(1, ctx.currentTime, 0.015);
+    const rawTrack = streamRef.current?.getAudioTracks()[0];
+    if (rawTrack && typeof rawTrack.applyConstraints === "function") {
+      // При активном RNNoise отключаем встроенный браузерный NS (избегаем двойного шумоподавления)
+      const browserNs = rnnoiseRef.current
+        ? false
+        : audioSettings.noiseSuppression;
+      void rawTrack.applyConstraints({ noiseSuppression: browserNs }).catch(() => {
+        // Игнорируем ограничения драйвера
+      });
     }
+    applyMicTestDspRouting(audioSettings.noiseGateEnabled);
+    const ctx = ctxRef.current;
     if (ctx && typeof ctx.setSinkId === "function") {
       const target =
         !audioSettings.outputDeviceId ||
@@ -245,6 +337,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       });
     }
   }, [
+    applyMicTestDspRouting,
     audioSettings.noiseSuppression,
     audioSettings.noiseGateEnabled,
     audioSettings.outputDeviceId,
@@ -352,6 +445,20 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       0
     );
 
+    // Если RNNoise AudioWorklet успешно загружен — отключаем встроенный браузерный NS,
+    // чтобы избежать двойного шумоподавления и металлических артефактов (Audit 4.1).
+    const rawTrack = stream.getAudioTracks()[0];
+    if (
+      rnnoise &&
+      effectiveNs &&
+      rawTrack &&
+      typeof rawTrack.applyConstraints === "function"
+    ) {
+      await rawTrack.applyConstraints({ noiseSuppression: false }).catch(() => {
+        // Игнорируем ограничения драйвера
+      });
+    }
+
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.4;
@@ -373,27 +480,21 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
 
     const monitorGain = ctx.createGain();
     monitorGain.gain.value = hearSelfRef.current ? 1 : 0;
-
-    source.connect(highPass);
-    if (rnnoise) {
-      highPass.connect(rnnoise.node);
-      rnnoise.node.connect(analyser);
-      rnnoise.node.connect(gateGain);
-    } else {
-      highPass.connect(analyser);
-      highPass.connect(gateGain);
-    }
-    gateGain.connect(compressor);
-    compressor.connect(processedDest);
-    compressor.connect(monitorGain);
     monitorGain.connect(ctx.destination);
 
     ctxRef.current = ctx;
     streamRef.current = stream;
+    sourceRef.current = source;
+    highPassRef.current = highPass;
     rnnoiseRef.current = rnnoise;
+    compressorRef.current = compressor;
+    processedDestRef.current = processedDest;
     monitorGainRef.current = monitorGain;
     gateGainRef.current = gateGain;
     analyserRef.current = analyser;
+    dspConnectedRef.current = null;
+
+    applyMicTestDspRouting(s.noiseGateEnabled);
 
     setRnnoiseReady(Boolean(rnnoise));
 
@@ -459,7 +560,7 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
     tick();
     meterTimerRef.current = window.setInterval(tick, 60);
     return processedDest.stream;
-  }, []);
+  }, [applyMicTestDspRouting]);
 
   const startSevenSecRecording = async () => {
     if (recordingRef.current) {

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, type ChangeEvent } from "react";
+import { lazy, memo, Suspense, useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   Bell,
   Check,
@@ -80,6 +80,54 @@ const MicTestCard = lazy(() =>
   }))
 );
 
+/**
+ * Изолированный индикатор уровня микрофона (Audit 2.7):
+ * обновляет `transform: scaleX(...)` напрямую через DOM-ref без React `setState`,
+ * чтобы весь `SettingsModal` не перерисовывался 16 раз в секунду.
+ */
+const MicLevelMeter = memo(function MicLevelMeter() {
+  const barRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    let lastEmitAt = 0;
+    let lastPercent = -1;
+
+    const applyPercent = (pct: number) => {
+      if (barRef.current) {
+        barRef.current.style.transform = `scaleX(${pct / 100})`;
+      }
+    };
+
+    applyPercent(0);
+    const unsubLevel = audioEngine.onMicLevel((db) => {
+      const now = performance.now();
+      if (now - lastEmitAt < 60) return;
+      const pct = Math.max(
+        0,
+        Math.min(100, Math.round(((db + 75) / 65) * 100))
+      );
+      if (pct === lastPercent) return;
+      lastEmitAt = now;
+      lastPercent = pct;
+      applyPercent(pct);
+    });
+
+    return () => {
+      unsubLevel();
+    };
+  }, []);
+
+  return (
+    <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
+      <div
+        ref={barRef}
+        className="h-full w-full origin-left bg-[#10b981] transition-transform duration-75 will-change-transform"
+        style={{ transform: "scaleX(0)" }}
+      />
+    </div>
+  );
+});
+
 const OVERLAY_CORNERS: Array<{
   id: OverlayCorner;
   label: string;
@@ -133,7 +181,6 @@ export function SettingsModal() {
   const [tab, setTab] = useState<SettingsTabId>("profile");
   const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
   const [outputs, setOutputs] = useState<MediaDeviceInfo[]>([]);
-  const [micLevelDb, setMicLevelDb] = useState(-100);
 
   // Локальные поля вкладки Сеть и релеи
   const [relaysText, setRelaysText] = useState(
@@ -281,27 +328,6 @@ export function SettingsModal() {
     void loadAudioDevices();
     void refreshMemory();
   }, [open, profile?.userId]);
-
-  useEffect(() => {
-    if (!open || tab !== "audio") {
-      setMicLevelDb(-100);
-      return;
-    }
-    let lastEmitAt = 0;
-    let lastRounded = -100;
-    const unsubLevel = audioEngine.onMicLevel((db) => {
-      const now = performance.now();
-      if (now - lastEmitAt < 60) return;
-      const rounded = Math.round(db);
-      if (rounded === lastRounded) return;
-      lastEmitAt = now;
-      lastRounded = rounded;
-      setMicLevelDb(rounded);
-    });
-    return () => {
-      unsubLevel();
-    };
-  }, [open, tab]);
 
   if (!open) return null;
 
@@ -453,11 +479,6 @@ export function SettingsModal() {
       pushToast("Не удалось выполнить оптимизацию ОЗУ", "error");
     }
   };
-
-  const micPercent = Math.max(
-    0,
-    Math.min(100, Math.round(((micLevelDb + 75) / 65) * 100))
-  );
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-2 sm:p-4">
@@ -1121,12 +1142,7 @@ export function SettingsModal() {
                           {audioSettings.noiseGateThresholdDb} dB
                         </span>
                       </div>
-                      <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
-                        <div
-                          className="h-full w-full origin-left bg-[#10b981] transition-transform duration-75 will-change-transform"
-                          style={{ transform: `scaleX(${micPercent / 100})` }}
-                        />
-                      </div>
+                      <MicLevelMeter />
                       <input
                         type="range"
                         min={-75}

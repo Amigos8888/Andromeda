@@ -10,6 +10,8 @@ interface SinkableAudioContext extends AudioContext {
  * напрямую к системному микшеру Windows и выбранному устройству вывода без искусственного занижения.
  */
 class SoundSynthesizer {
+  private static readonly IDLE_SUSPEND_DELAY_MS = 10_000;
+
   private ctx: SinkableAudioContext | null = null;
   private masterGain: GainNode | null = null;
   private outputDeviceId = "default";
@@ -17,9 +19,39 @@ class SoundSynthesizer {
   private ringtoneMasterGain: GainNode | null = null;
   private dialtoneTimer: number | null = null;
   private dialtoneMasterGain: GainNode | null = null;
+  private idleSuspendTimer: number | null = null;
   private deafened = false;
   private uiVolume = 100; // 0..100 (%)
   private uiMuted = false;
+
+  private cancelIdleSuspend(): void {
+    if (this.idleSuspendTimer !== null) {
+      window.clearTimeout(this.idleSuspendTimer);
+      this.idleSuspendTimer = null;
+    }
+  }
+
+  private scheduleIdleSuspend(extraDelayMs = 0): void {
+    this.cancelIdleSuspend();
+    if (this.ringtoneTimer !== null || this.dialtoneTimer !== null) {
+      return;
+    }
+    if (!this.ctx || this.ctx.state === "closed") {
+      return;
+    }
+    const delayMs = SoundSynthesizer.IDLE_SUSPEND_DELAY_MS + Math.max(0, extraDelayMs);
+    this.idleSuspendTimer = window.setTimeout(() => {
+      this.idleSuspendTimer = null;
+      if (this.ringtoneTimer !== null || this.dialtoneTimer !== null) {
+        return;
+      }
+      if (this.ctx && this.ctx.state === "running") {
+        void this.ctx.suspend().catch(() => {
+          // Игнорируем сбой suspend при закрытии контекста
+        });
+      }
+    }, delayMs);
+  }
 
   public setInCall(_inCall: boolean): void {
     // Зарезервировано для состояния звонка на Windows Desktop
@@ -100,6 +132,7 @@ class SoundSynthesizer {
         }
       }
 
+      this.cancelIdleSuspend();
       if (this.ctx.state === "suspended") {
         void this.ctx.resume().catch((err) => {
           if (!(err instanceof DOMException && err.name === "NotAllowedError")) {
@@ -158,6 +191,9 @@ class SoundSynthesizer {
     };
     osc.start(now);
     osc.stop(now + durationSec + 0.02);
+    this.scheduleIdleSuspend(
+      Math.ceil(((options?.delaySec ?? 0) + durationSec) * 1000)
+    );
     return ctx.state === "running";
   }
 
@@ -273,6 +309,7 @@ class SoundSynthesizer {
       }
       this.ringtoneMasterGain = null;
     }
+    this.scheduleIdleSuspend();
   }
 
   public startDialtone(): void {
@@ -313,6 +350,7 @@ class SoundSynthesizer {
       }
       this.dialtoneMasterGain = null;
     }
+    this.scheduleIdleSuspend();
   }
 }
 

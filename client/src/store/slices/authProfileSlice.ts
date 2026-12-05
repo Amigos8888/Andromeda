@@ -43,6 +43,7 @@ import {
   DEFAULT_STREAM_CONFIG,
   type AudioSettings,
   type FriendEntry,
+  type FriendRuntimePresence,
   type NetworkSettings,
   type OverlaySettings,
   type StreamQualityConfig,
@@ -99,8 +100,10 @@ import {
   startUpdateCheckTimers,
   syncGameOverlayNow,
 } from "./settingsUiSlice";
+import { flushPendingVolumeStorage } from "./voiceAudioSlice";
 import {
   flushPersistentAppConfigNow,
+  getFriendPresence,
   getLegacyMigrationSummary,
   hasLegacyLocalProfileSecret,
   hasLegacyLocalTurnCredential,
@@ -108,6 +111,7 @@ import {
   initialSelfStatus,
   initialShowGameActivity,
   isPlainObject,
+  normKey,
   purgeLegacyPlaintextSecretsFromLocalStorage,
   resolvePublishedPresence,
   sameId,
@@ -447,6 +451,9 @@ async function hydratePersistentAppConfigOnStart(
 
     // Друзья: объединяем список из localStorage и app_data_dir() без дубликатов
     const mergedFriends: FriendEntry[] = [...current.friends];
+    const mergedRuntimePresence: Record<string, FriendRuntimePresence> = {
+      ...current.friendRuntimePresence,
+    };
     if (Array.isArray(diskCfg.friends)) {
       for (const raw of diskCfg.friends) {
         if (!isPlainObject(raw)) continue;
@@ -457,6 +464,15 @@ async function hydratePersistentAppConfigOnStart(
           uid,
           typeof raw.lastSeenAt === "number" ? raw.lastSeenAt : null
         );
+        const uidKey = normKey(uid);
+        if (!mergedRuntimePresence[uidKey]) {
+          mergedRuntimePresence[uidKey] = {
+            status: startupPresence.status,
+            lastSeenAt: startupPresence.lastSeenAt,
+            roomId: null,
+            currentGame: null,
+          };
+        }
         mergedFriends.push({
           userId: uid,
           nickname:
@@ -470,7 +486,7 @@ async function hydratePersistentAppConfigOnStart(
           about: typeof raw.about === "string" ? raw.about : undefined,
           nostrPubkey:
             typeof raw.nostrPubkey === "string" ? raw.nostrPubkey : undefined,
-          status: startupPresence.status,
+          status: "offline",
           roomId: null,
           currentGame: null,
           known: Boolean(raw.known),
@@ -521,6 +537,7 @@ async function hydratePersistentAppConfigOnStart(
       configHydrating: false,
       profile: restoredProfile,
       friends: mergedFriends,
+      friendRuntimePresence: mergedRuntimePresence,
       friendEdges: mergedFriendEdges,
       incomingFriendRequests: derivedRequests.incoming,
       outgoingFriendRequests: derivedRequests.outgoing,
@@ -683,6 +700,26 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       set({ audioSettings: next });
     });
 
+    // Автофолбэк на системное устройство вывода при отключении выбранной гарнитуры (Audit 4.3)
+    audioEngine.onOutputDeviceFallback(({ previousLabel }) => {
+      const current = get().audioSettings;
+      if (current.outputDeviceId !== "default" || current.outputDeviceMeta) {
+        const next = {
+          ...current,
+          outputDeviceId: "default",
+          outputDeviceMeta: null,
+        };
+        writeStorage(STORAGE_KEYS.audio, next);
+        set({ audioSettings: next });
+      }
+      get().pushToast(
+        previousLabel
+          ? `Устройство вывода «${previousLabel}» отключено — переключено на системное`
+          : "Устройство вывода отключено — переключено на системное",
+        "info"
+      );
+    });
+
     let hasConnectedRelaysOnce = false;
     nostrSignaling.onHealthChange((state, relays) => {
       const prevState = get().connectionState;
@@ -698,8 +735,9 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
             nostrSignaling.requestFriendRelationsSyncNow();
           }
           hasConnectedRelaysOnce = true;
+          const runtimeMap = get().friendRuntimePresence;
           for (const f of get().friends) {
-            if (f.status !== "offline") {
+            if (getFriendPresence(runtimeMap, f).status !== "offline") {
               scheduleDmPrewarm(f.userId, f.nickname, get);
             }
           }
@@ -771,6 +809,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       }
       nostrSignaling.announceOfflineGracefully();
       meshManager.destroy();
+      flushPendingVolumeStorage();
       void flushPersistentAppConfigNow(get());
     };
     window.addEventListener("beforeunload", onBeforeUnload);
@@ -808,10 +847,12 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     }
 
     const onWindowBlur = () => {
+      blackBox.setWindowObscured(true);
       set({ mainWindowObscured: true, mainWindowFocused: false });
     };
     const onWindowFocus = () => {
       if (!document.hidden) {
+        blackBox.setWindowObscured(false);
         set({
           mainWindowObscured: false,
           mainWindowFocused: true,
@@ -822,11 +863,14 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     };
     const onVisibilityChange = () => {
       if (document.hidden) {
+        blackBox.setWindowObscured(true);
         set({ mainWindowObscured: true, mainWindowFocused: false });
         flushPresenceLastSeenCache();
+        flushPendingVolumeStorage();
         schedulePersistHistory(get, true);
         void flushPersistentAppConfigNow(get());
       } else {
+        blackBox.setWindowObscured(false);
         markPresenceResumeGrace(15_000);
         nostrSignaling.reconnectDisconnectedRelaysImmediately();
       }
@@ -844,6 +888,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
 
     void isMainWindowForeground()
       .then((isFg) => {
+        blackBox.setWindowObscured(!isFg);
         set({
           mainWindowObscured: !isFg,
           mainWindowFocused: isFg,
@@ -855,6 +900,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       });
 
     void onMainWindowVisibility(({ obscured, focused, minimized, inTray }) => {
+      blackBox.setWindowObscured(obscured);
       set((prev) => ({
         mainWindowObscured: obscured,
         mainWindowFocused: focused ?? !obscured,
@@ -878,9 +924,11 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       get().stopScreenShare();
       if (reason && reason !== "stopped_by_user") {
         get().pushToast(
-          reason === "target_closed"
+          reason === "window_closed" || reason === "target_closed"
             ? "Стрим завершён — захваченное окно было закрыто"
-            : "Стрим завершён — потеряно устройство захвата",
+            : reason === "device_removed"
+              ? "Стрим завершён — видеодрайвер перезагрузился (GPU TDR)"
+              : "Стрим завершён — потеряно устройство захвата",
           "info"
         );
       }
@@ -893,6 +941,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
         set({ pttHeld: false });
         audioEngine.setPttActive(false);
         flushPresenceLastSeenCache();
+        flushPendingVolumeStorage();
         schedulePersistHistory(get, true);
         void flushPersistentAppConfigNow(get());
       } else if (kind === "unlock" || kind === "resume") {
@@ -1077,6 +1126,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       profile,
       configHydrating: false,
       friends: [],
+      friendRuntimePresence: {},
       friendEdges: {},
       incomingFriendRequests: [],
       outgoingFriendRequests: [],
@@ -1147,6 +1197,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     set({
       profile: null,
       friends: [],
+      friendRuntimePresence: {},
       friendEdges: {},
       incomingFriendRequests: [],
       outgoingFriendRequests: [],

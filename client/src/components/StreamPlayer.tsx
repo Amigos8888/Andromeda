@@ -19,6 +19,7 @@ export const StreamPlayer = memo(function StreamPlayer() {
   const remoteScreens = useAppStore((s) => s.remoteScreens);
   const focusedStreamPeerId = useAppStore((s) => s.focusedStreamPeerId);
   const streamViewerVisible = useAppStore((s) => s.streamViewerVisible);
+  const mainWindowObscured = useAppStore((s) => s.mainWindowObscured);
   const streamConfig = useAppStore((s) => s.streamConfig);
   const streamVolume = useAppStore((s) => s.streamVolume);
 
@@ -91,11 +92,14 @@ export const StreamPlayer = memo(function StreamPlayer() {
   }, []);
 
   // Прямая привязка к нативному WebCodecs <canvas> без промежуточного <video> и captureStream().
-  // При скрытии окна, сворачивании (docHidden) или переключении — декодер и rAF полностью останавливаются.
+  // При скрытии окна, перекрытии игрой (mainWindowObscured) или сворачивании в трей —
+  // декодер и rAF полностью останавливаются, если не открыт PiP (Audit 2.5).
+  const isObscuredOrHidden = docHidden || mainWindowObscured;
   useEffect(() => {
     if (!nativeDecoder) return;
     const canvasEl = canvasRef.current;
-    const shouldRender = Boolean(canvasEl) && streamViewerVisible && (!docHidden || isPip);
+    const shouldRender =
+      Boolean(canvasEl) && streamViewerVisible && (!isObscuredOrHidden || isPip);
 
     if (shouldRender && canvasEl) {
       nativeDecoder.attachCanvas(canvasEl);
@@ -106,7 +110,7 @@ export const StreamPlayer = memo(function StreamPlayer() {
     return () => {
       nativeDecoder.attachCanvas(null, true);
     };
-  }, [nativeDecoder, streamViewerVisible, docHidden, isPip]);
+  }, [nativeDecoder, streamViewerVisible, isObscuredOrHidden, isPip]);
 
   // Запасной режим <video> только для браузерного/тестового предпросмотра без нативного декодера
   useEffect(() => {
@@ -114,7 +118,7 @@ export const StreamPlayer = memo(function StreamPlayer() {
     const videoEl = fallbackVideoRef.current;
     if (!videoEl || !activeStream) return;
 
-    if (!streamViewerVisible || (docHidden && !isPip)) {
+    if (!streamViewerVisible || (isObscuredOrHidden && !isPip)) {
       videoEl.pause();
       videoEl.srcObject = null;
       return;
@@ -153,7 +157,7 @@ export const StreamPlayer = memo(function StreamPlayer() {
       videoEl.pause();
       videoEl.srcObject = null;
     };
-  }, [isNativeCanvasMode, activeStream, streamViewerVisible, docHidden, isPip]);
+  }, [isNativeCanvasMode, activeStream, streamViewerVisible, isObscuredOrHidden, isPip]);
 
   useEffect(() => {
     return () => {
@@ -165,8 +169,8 @@ export const StreamPlayer = memo(function StreamPlayer() {
   }, [activeKey]);
 
   useEffect(() => {
-    if (!activeKey) {
-      setTelemetry(null);
+    if (!activeKey || !streamViewerVisible || (isObscuredOrHidden && !isPip)) {
+      if (!activeKey) setTelemetry(null);
       return;
     }
 
@@ -184,7 +188,7 @@ export const StreamPlayer = memo(function StreamPlayer() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeKey]);
+  }, [activeKey, streamViewerVisible, isObscuredOrHidden, isPip]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -415,10 +419,6 @@ export const StreamPlayer = memo(function StreamPlayer() {
                 step={1}
                 value={streamVolume}
                 aria-label="Громкость звука трансляции"
-                onInput={(e) => {
-                  void audioEngine.resumeContextIfNeeded();
-                  setStreamVolume(Number((e.target as HTMLInputElement).value));
-                }}
                 onChange={(e) => {
                   void audioEngine.resumeContextIfNeeded();
                   setStreamVolume(Number(e.target.value));

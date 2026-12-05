@@ -75,6 +75,15 @@ pub fn restore_main_window(app: &AppHandle) {
             state
                 .main_window_visible
                 .store(true, std::sync::atomic::Ordering::Release);
+            let in_call = state.is_in_call();
+            let streaming = state.is_streaming();
+            if in_call || streaming {
+                crate::performance::apply_runtime_priority(in_call, streaming);
+            } else {
+                crate::performance::request_disable_eco_qos();
+            }
+        } else {
+            crate::performance::request_disable_eco_qos();
         }
         crate::performance::notify_perf_badge_state_changed();
     }

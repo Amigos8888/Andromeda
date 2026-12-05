@@ -421,7 +421,23 @@ export function VideoScreenSettingsTab({
     }
   };
 
-  const resolutionOptions = getResolutionOptions(screenSize, streamConfig.fps);
+  const effectiveMonitorSize = (() => {
+    if (sources.monitors.length > 0) {
+      // На мультимониторных системах берём максимальное разрешение подключённых мониторов,
+      // чтобы 2K/4K не блокировалось, если окно Sparta открыто на 1080p-мониторе (Audit 3.2).
+      const best = sources.monitors.reduce((acc, m) =>
+        m.width * m.height > acc.width * acc.height ? m : acc
+      );
+      if (best.width >= 320 && best.height >= 240) {
+        return { width: best.width, height: best.height };
+      }
+    }
+    return screenSize;
+  })();
+  const resolutionOptions = getResolutionOptions(
+    effectiveMonitorSize,
+    streamConfig.fps
+  );
   const resolutionById = new Map(resolutionOptions.map((r) => [r.id, r]));
   const standardResolutionOptions = STANDARD_RESOLUTION_ORDER.map((id) =>
     resolutionById.get(id)

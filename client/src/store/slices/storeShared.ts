@@ -22,6 +22,7 @@ import {
   DEFAULT_STREAM_CONFIG,
   type AudioSettings,
   type FriendEntry,
+  type FriendRuntimePresence,
   type NetworkSettings,
   type OverlayCorner,
   type OverlaySettings,
@@ -405,6 +406,44 @@ export function sameId(a: string, b: string): boolean {
   return normKey(a) === normKey(b);
 }
 
+export const DEFAULT_OFFLINE_PRESENCE: FriendRuntimePresence = {
+  status: "offline",
+  lastSeenAt: null,
+  currentGame: null,
+  roomId: null,
+  roomParticipantCount: undefined,
+  roomParticipantIds: undefined,
+};
+
+/**
+ * Возвращает актуальное эфемерное присутствие друга из `friendRuntimePresence`
+ * (с обратным фолбэком на поля `FriendEntry` для совместимости и тестов).
+ */
+export function getFriendPresence(
+  presenceMap: Record<string, FriendRuntimePresence> | undefined,
+  friend: Pick<
+    FriendEntry,
+    | "userId"
+    | "status"
+    | "lastSeenAt"
+    | "currentGame"
+    | "roomId"
+    | "roomParticipantCount"
+    | "roomParticipantIds"
+  >
+): FriendRuntimePresence {
+  const runtime = presenceMap?.[normKey(friend.userId)];
+  if (runtime) return runtime;
+  return {
+    status: friend.status,
+    lastSeenAt: friend.lastSeenAt,
+    currentGame: friend.currentGame ?? null,
+    roomId: friend.roomId ?? null,
+    roomParticipantCount: friend.roomParticipantCount,
+    roomParticipantIds: friend.roomParticipantIds,
+  };
+}
+
 export function resolvePublishedPresence(
   selfStatus: UserSelfStatus,
   activeRoomId: string | null
@@ -750,17 +789,21 @@ export function buildPersistedConfigSnapshot(
     profile: state.profile
       ? (state.profile as unknown as Record<string, unknown>)
       : null,
-    friends: state.friends.map((f) => ({
-      userId: f.userId,
-      nickname: f.nickname,
-      avatarColor: f.avatarColor,
-      avatarUrl: f.avatarUrl,
-      about: f.about,
-      nostrPubkey: f.nostrPubkey,
-      known: f.known,
-      lastSeenAt: f.lastSeenAt,
-      volume: f.volume,
-    })),
+    friends: state.friends.map((f) => {
+      const key = normKey(f.userId);
+      const runtime = state.friendRuntimePresence[key];
+      return {
+        userId: f.userId,
+        nickname: f.nickname,
+        avatarColor: f.avatarColor,
+        avatarUrl: f.avatarUrl,
+        about: f.about,
+        nostrPubkey: f.nostrPubkey,
+        known: f.known,
+        lastSeenAt: runtime?.lastSeenAt ?? f.lastSeenAt,
+        volume: state.peerVolumes[key] ?? f.volume,
+      };
+    }),
     friendEdges: state.friendEdges as unknown as Record<string, unknown>,
     pendingFriendActions: state.pendingFriendActions as unknown as Array<
       Record<string, unknown>
@@ -846,6 +889,24 @@ export function schedulePersistAppConfig(
     return;
   }
 
+  // Audit 2.6: дебаунсим запись громкости (peerVolumes / streamVolume) на 600 мс,
+  // чтобы плавное перетаскивание ползунка не спамило запись config.json на диск.
+  const onlyVolumeChanged =
+    !immediate &&
+    Boolean(prev) &&
+    prev !== null &&
+    prev.profile === state.profile &&
+    prev.friends === state.friends &&
+    prev.friendEdges === state.friendEdges &&
+    prev.pendingFriendActions === state.pendingFriendActions &&
+    prev.audioSettings === state.audioSettings &&
+    prev.networkSettings === state.networkSettings &&
+    prev.streamConfig === state.streamConfig &&
+    prev.selfStatus === state.selfStatus &&
+    prev.overlaySettings === state.overlaySettings &&
+    prev.showGameActivity === state.showGameActivity &&
+    prev.showPerfBadge === state.showPerfBadge;
+
   lastPersistedConfigRefs = {
     profile: state.profile,
     friends: state.friends,
@@ -877,6 +938,6 @@ export function schedulePersistAppConfig(
   if (immediate) {
     flush();
   } else {
-    configPersistTimer = window.setTimeout(flush, 300);
+    configPersistTimer = window.setTimeout(flush, onlyVolumeChanged ? 600 : 300);
   }
 }

@@ -1,5 +1,5 @@
 import { isTauriRuntime } from "../../services/tauriBridge";
-import type { FriendEntry } from "../../types/app";
+import type { FriendEntry, FriendRuntimePresence } from "../../types/app";
 import { MAX_ROOM_PARTICIPANTS } from "../../types/signaling";
 import { blackBox } from "../diagnostics/blackBox";
 
@@ -102,7 +102,8 @@ function normUserId(userId: string): string {
  */
 export function deriveActiveRoomsFromFriends(
   friends: FriendEntry[],
-  currentActiveRoomId: string | null
+  currentActiveRoomId: string | null,
+  presenceMap?: Record<string, FriendRuntimePresence>
 ): ActiveRoomSummary[] {
   const grouped = new Map<
     string,
@@ -114,8 +115,10 @@ export function deriveActiveRoomsFromFriends(
   >();
 
   for (const friend of friends) {
-    if (friend.status === "offline") continue;
-    const roomId = friend.roomId?.trim();
+    const runtime = presenceMap?.[normUserId(friend.userId)];
+    const status = runtime ? runtime.status : friend.status;
+    if (status === "offline") continue;
+    const roomId = (runtime ? runtime.roomId : friend.roomId)?.trim();
     if (!roomId) continue;
     if (currentActiveRoomId && roomId === currentActiveRoomId) continue;
 
@@ -132,8 +135,11 @@ export function deriveActiveRoomsFromFriends(
     bucket.friends.push(friend);
     bucket.participantIds.set(normUserId(friend.userId), friend.userId);
 
-    if (Array.isArray(friend.roomParticipantIds)) {
-      for (const rawId of friend.roomParticipantIds) {
+    const participantIds = runtime
+      ? runtime.roomParticipantIds
+      : friend.roomParticipantIds;
+    if (Array.isArray(participantIds)) {
+      for (const rawId of participantIds) {
         if (typeof rawId !== "string") continue;
         const clean = rawId.trim();
         if (!clean) continue;
@@ -144,12 +150,15 @@ export function deriveActiveRoomsFromFriends(
       }
     }
 
+    const reportedCount = runtime
+      ? runtime.roomParticipantCount
+      : friend.roomParticipantCount;
     if (
-      typeof friend.roomParticipantCount === "number" &&
-      Number.isFinite(friend.roomParticipantCount) &&
-      friend.roomParticipantCount > bucket.reportedCount
+      typeof reportedCount === "number" &&
+      Number.isFinite(reportedCount) &&
+      reportedCount > bucket.reportedCount
     ) {
-      bucket.reportedCount = Math.floor(friend.roomParticipantCount);
+      bucket.reportedCount = Math.floor(reportedCount);
     }
   }
 
@@ -185,12 +194,20 @@ export function deriveActiveRoomsFromFriends(
 export function getActiveRoomForFriend(
   friend: FriendEntry,
   allFriends: FriendEntry[],
-  currentActiveRoomId: string | null
+  currentActiveRoomId: string | null,
+  presenceMap?: Record<string, FriendRuntimePresence>
 ): ActiveRoomSummary | null {
-  if (friend.status === "offline" || !friend.roomId) return null;
-  if (currentActiveRoomId && friend.roomId === currentActiveRoomId) return null;
-  const rooms = deriveActiveRoomsFromFriends(allFriends, currentActiveRoomId);
-  return rooms.find((r) => r.roomId === friend.roomId) ?? null;
+  const runtime = presenceMap?.[normUserId(friend.userId)];
+  const status = runtime ? runtime.status : friend.status;
+  const roomId = runtime ? runtime.roomId : friend.roomId;
+  if (status === "offline" || !roomId) return null;
+  if (currentActiveRoomId && roomId === currentActiveRoomId) return null;
+  const rooms = deriveActiveRoomsFromFriends(
+    allFriends,
+    currentActiveRoomId,
+    presenceMap
+  );
+  return rooms.find((r) => r.roomId === roomId) ?? null;
 }
 
 /**

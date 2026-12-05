@@ -21,7 +21,10 @@ import {
   formatSoloCountdown,
 } from "../features/rooms/persistentRooms";
 import { writeClipboardText } from "../services/clipboardService";
+import { getFriendPresence } from "../store/slices/storeShared";
 import { useAppStore } from "../store/useAppStore";
+import type { FriendEntry } from "../types/app";
+import type { RoomParticipant } from "../types/signaling";
 import { formatCallDuration, getInitials } from "../utils/identity";
 import { audioEngine } from "../webrtc/audioEngine";
 import { UserAvatar } from "./UserAvatar";
@@ -30,11 +33,281 @@ const StreamPlayer = lazy(() =>
   import("./StreamPlayer").then((m) => ({ default: m.StreamPlayer }))
 );
 
+/**
+ * Изолированный 1-секундный таймер длительности звонка и обратного отсчёта одиночества (Audit 2.7):
+ * снимает ежесекундный ререндер со всей сцены звонка и карточек участников.
+ */
+const CallDurationClock = memo(function CallDurationClock({
+  callStartedAt,
+  soloTimerEndsAt,
+  participantsCount,
+}: {
+  callStartedAt: number | null;
+  soloTimerEndsAt: number | null;
+  participantsCount: number;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [callStartedAt, soloTimerEndsAt]);
+
+  const soloCountdown = formatSoloCountdown(soloTimerEndsAt, now);
+
+  return (
+    <>
+      <span className="font-mono text-xs text-zinc-400">
+        {formatCallDuration(callStartedAt, now)}
+      </span>
+      <span className="text-xs text-zinc-500">
+        • {participantsCount} / 6 участников
+      </span>
+      {soloCountdown !== null && (
+        <span
+          data-testid="solo-timeout-badge"
+          className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] text-amber-300"
+          title="Если никто не подключится, комната закроется автоматически"
+        >
+          Автовыход через {soloCountdown}
+        </span>
+      )}
+    </>
+  );
+});
+
+interface ParticipantTileProps {
+  participant: RoomParticipant;
+  normId: string;
+  isSelf: boolean;
+  isMuted: boolean;
+  isDeafened: boolean;
+  isStreaming: boolean;
+  canWatchStream: boolean;
+  isWatchingThisStream: boolean;
+  streamTargetKey: string;
+  showStreamStage: boolean;
+  avatarUrl: string | undefined;
+  nostrPubkey: string | undefined;
+  fallbackVolume: number;
+  onSetFriendVolume: (userId: string, volume: number) => void;
+  onOpenStreamViewer: (peerKey: string) => void;
+  onHideStreamViewer: () => void;
+}
+
+/**
+ * Мемоизированная карточка участника звонка с точечной подпиской на speaking/peerMeta/peerVolume (Audit 2.7):
+ * активность голоса, пинг или громкость одного участника перерисовывает только его плитку.
+ */
+const ParticipantTile = memo(function ParticipantTile({
+  participant: p,
+  normId,
+  isSelf,
+  isMuted,
+  isDeafened,
+  isStreaming,
+  canWatchStream,
+  isWatchingThisStream,
+  streamTargetKey,
+  showStreamStage,
+  avatarUrl,
+  nostrPubkey,
+  fallbackVolume,
+  onSetFriendVolume,
+  onOpenStreamViewer,
+  onHideStreamViewer,
+}: ParticipantTileProps) {
+  const isSpeaking = useAppStore((s) =>
+    isSelf
+      ? Boolean(s.speakingPeers["__self__"])
+      : Boolean(s.speakingPeers[normId] ?? s.speakingPeers[p.userId])
+  );
+  const meta = useAppStore((s) =>
+    isSelf ? undefined : (s.peerMeta[normId] ?? s.peerMeta[p.userId])
+  );
+  const peerVolume = useAppStore((s) =>
+    isSelf ? 100 : (s.peerVolumes[normId] ?? fallbackVolume)
+  );
+
+  return (
+    <div
+      className={`relative flex flex-col items-center justify-between rounded-2xl border border-white/[0.06] bg-[#14171c] ${
+        showStreamStage ? "w-56 shrink-0 px-3 py-3" : "min-h-[220px] px-5 py-6"
+      }`}
+    >
+      <div
+        aria-hidden="true"
+        className={`speaking-layer pointer-events-none absolute inset-0 rounded-2xl border-2 border-[#10b981]/70 transition-opacity duration-150 ${
+          isSpeaking ? "opacity-100" : "opacity-0"
+        }`}
+      />
+      <div className="flex w-full items-center justify-between gap-2 text-[11px]">
+        <div className="flex items-center gap-1.5">
+          {isStreaming && (
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              В эфире
+            </span>
+          )}
+        </div>
+
+        {!isSelf && meta && (
+          <span
+            className={`font-mono text-[10px] ${
+              meta.state === "connected"
+                ? "text-zinc-500"
+                : meta.state === "reconnecting"
+                  ? "text-amber-400"
+                  : "text-red-400"
+            }`}
+          >
+            {meta.state === "connected"
+              ? `${meta.transportType === "turn" ? "TURN" : "P2P"}${
+                  meta.rttMs > 0 ? ` · ${meta.rttMs}ms` : ""
+                }`
+              : meta.state === "reconnecting"
+                ? "Реконнект..."
+                : "Нет связи"}
+          </span>
+        )}
+      </div>
+
+      <div className="my-2 flex flex-col items-center">
+        <div
+          className={`speaking-layer relative rounded-full transition-transform duration-150 ${
+            isSpeaking ? "scale-[1.04]" : "scale-100"
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className={`speaking-layer pointer-events-none absolute -inset-[3px] rounded-full border-[2.5px] border-[#10b981] transition-opacity duration-150 ${
+              isSpeaking ? "opacity-100" : "opacity-0"
+            }`}
+          />
+          <UserAvatar
+            nickname={p.nickname}
+            avatarColor={p.avatarColor}
+            avatarUrl={avatarUrl}
+            className={
+              showStreamStage ? "h-11 w-11 text-sm" : "h-20 w-20 text-xl"
+            }
+          />
+        </div>
+
+        <div className="mt-2.5 flex max-w-full flex-col items-center gap-1">
+          <div className="flex max-w-full items-center justify-center gap-1.5">
+            <span className="max-w-[160px] truncate text-sm font-medium text-zinc-100">
+              {p.nickname}
+              {isSelf ? " (Вы)" : ""}
+            </span>
+            {isMuted && <MicOff className="h-3.5 w-3.5 shrink-0 text-red-400" />}
+            {isDeafened && (
+              <HeadphoneOff className="h-3.5 w-3.5 shrink-0 text-red-400" />
+            )}
+          </div>
+          <CreatorBadge pubkey={nostrPubkey} compact />
+        </div>
+
+        {canWatchStream && (
+          <button
+            type="button"
+            onClick={() => {
+              if (isWatchingThisStream) {
+                onHideStreamViewer();
+              } else {
+                onOpenStreamViewer(streamTargetKey);
+              }
+            }}
+            className={`relative z-20 mt-2 inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+              isWatchingThisStream
+                ? "border border-white/10 bg-white/[0.06] text-zinc-200 hover:bg-white/[0.12]"
+                : "bg-[#10b981] text-[#06150f] hover:bg-emerald-400"
+            }`}
+          >
+            {isWatchingThisStream ? (
+              <>
+                <EyeOff className="h-3 w-3" />
+                Скрыть стрим
+              </>
+            ) : (
+              <>
+                <Monitor className="h-3 w-3" />
+                Смотреть стрим
+              </>
+            )}
+          </button>
+        )}
+      </div>
+
+      {!isSelf ? (
+        <div
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            void audioEngine.resumeContextIfNeeded();
+          }}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            void audioEngine.resumeContextIfNeeded();
+          }}
+          className="pointer-events-auto relative z-30 mt-2 flex w-full items-center gap-2 rounded-lg border border-white/[0.05] bg-[#0d0f12]/95 px-2.5 py-1.5"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              void audioEngine.resumeContextIfNeeded();
+              onSetFriendVolume(p.userId, peerVolume > 0 ? 0 : 100);
+            }}
+            title="Заглушить / вернуть громкость"
+            className="shrink-0 text-zinc-400 transition hover:text-zinc-100"
+          >
+            {peerVolume === 0 ? (
+              <VolumeX className="h-3.5 w-3.5 text-red-400" />
+            ) : (
+              <Volume2 className="h-3.5 w-3.5" />
+            )}
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={200}
+            step={1}
+            value={peerVolume}
+            aria-label={`Громкость ${p.nickname}`}
+            onChange={(e) => {
+              void audioEngine.resumeContextIfNeeded();
+              onSetFriendVolume(p.userId, Number(e.target.value));
+            }}
+            className="sparta-range pointer-events-auto relative z-30 min-w-0 flex-1 cursor-pointer"
+          />
+          <span className="w-9 shrink-0 text-right font-mono text-[10px] text-zinc-300">
+            {peerVolume}%
+          </span>
+        </div>
+      ) : (
+        <div className="mt-2 h-7 text-[11px] text-zinc-500">
+          {isSpeaking ? "Говорите..." : "На связи"}
+        </div>
+      )}
+    </div>
+  );
+});
+
 export const CallStage = memo(function CallStage() {
   const profile = useAppStore((s) => s.profile);
   const friends = useAppStore((s) => s.friends);
+  const idleFriendRuntimePresence = useAppStore((s) =>
+    s.activeRoomId ? null : s.friendRuntimePresence
+  );
   const connectionState = useAppStore((s) => s.connectionState);
-  const relays = useAppStore((s) => s.relays);
+  const connectedRelays = useAppStore((s) => {
+    let count = 0;
+    for (const r of s.relays) {
+      if (r.status === "connected") count += 1;
+    }
+    return count;
+  });
+  const totalRelays = useAppStore((s) => s.relays.length);
 
   const activeRoomId = useAppStore((s) => s.activeRoomId);
   const callStartedAt = useAppStore((s) => s.callStartedAt);
@@ -43,9 +316,6 @@ export const CallStage = memo(function CallStage() {
   const pendingCallTargets = useAppStore((s) => s.pendingCallTargets);
   const muted = useAppStore((s) => s.muted);
   const deafened = useAppStore((s) => s.deafened);
-  const speakingPeers = useAppStore((s) => s.speakingPeers);
-  const peerMeta = useAppStore((s) => s.peerMeta);
-  const peerVolumes = useAppStore((s) => s.peerVolumes);
 
   const localScreenStream = useAppStore((s) => s.localScreenStream);
   const remoteScreens = useAppStore((s) => s.remoteScreens);
@@ -53,7 +323,7 @@ export const CallStage = memo(function CallStage() {
   const streamViewerVisible = useAppStore((s) => s.streamViewerVisible);
   const chatOpen = useAppStore((s) => s.chatOpen);
   const activeChatChannel = useAppStore((s) => s.activeChatChannel);
-  const unreadByChannel = useAppStore((s) => s.unreadByChannel);
+  const callUnread = useAppStore((s) => s.unreadByChannel["call"] ?? 0);
 
   const setFriendVolume = useAppStore((s) => s.setFriendVolume);
   const openStreamViewer = useAppStore((s) => s.openStreamViewer);
@@ -66,25 +336,28 @@ export const CallStage = memo(function CallStage() {
   const joinRoom = useAppStore((s) => s.joinRoom);
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const [now, setNow] = useState(Date.now());
   const [copiedId, setCopiedId] = useState(false);
-
-  useEffect(() => {
-    if (!activeRoomId) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [activeRoomId]);
 
   const hasAnyStream =
     Boolean(localScreenStream) || Object.keys(remoteScreens).length > 0;
-  const callUnread = unreadByChannel["call"] ?? 0;
+
+  const friendsById = useMemo(() => {
+    const map = new Map<string, FriendEntry>();
+    for (const f of friends) {
+      map.set(f.userId.trim().toLowerCase(), f);
+    }
+    return map;
+  }, [friends]);
 
   const { activeRooms, idleOnlineFriends } = useMemo(() => {
     if (activeRoomId) {
       return { activeRooms: [], idleOnlineFriends: [] };
     }
-    const online = friends.filter((f) => f.status !== "offline");
-    const rooms = deriveActiveRoomsFromFriends(friends, null);
+    const presenceMap = idleFriendRuntimePresence ?? undefined;
+    const online = friends.filter(
+      (f) => getFriendPresence(presenceMap, f).status !== "offline"
+    );
+    const rooms = deriveActiveRoomsFromFriends(friends, null, presenceMap);
     const inRooms = new Set(
       rooms.flatMap((r) => r.friends.map((f) => f.userId.toLowerCase()))
     );
@@ -94,11 +367,11 @@ export const CallStage = memo(function CallStage() {
         (f) => !inRooms.has(f.userId.toLowerCase())
       ),
     };
-  }, [activeRoomId, friends]);
+  }, [activeRoomId, friends, idleFriendRuntimePresence]);
 
-  const connectedRelays = useMemo(
-    () => relays.filter((r) => r.status === "connected").length,
-    [relays]
+  const handleHideStreamViewer = useCallback(
+    () => setStreamViewerVisible(false),
+    [setStreamViewerVisible]
   );
 
   const handleCopy = useCallback(async () => {
@@ -257,7 +530,7 @@ export const CallStage = memo(function CallStage() {
               />
               <span>
                 {connectionState === "connected"
-                  ? `Подключено к P2P-сети (${connectedRelays}/${relays.length} релеев Nostr)`
+                  ? `Подключено к P2P-сети (${connectedRelays}/${totalRelays} релеев Nostr)`
                   : "Автоподключение к релеям Nostr..."}
               </span>
             </div>
@@ -269,7 +542,6 @@ export const CallStage = memo(function CallStage() {
 
   const showStreamStage = hasAnyStream && streamViewerVisible;
   const activeStreamList = Object.values(remoteScreens);
-  const soloCountdown = formatSoloCountdown(soloTimerEndsAt, now);
 
   const gridColsClass = showStreamStage
     ? "flex gap-2.5 overflow-x-auto pb-1"
@@ -285,21 +557,11 @@ export const CallStage = memo(function CallStage() {
             <span className="h-1.5 w-1.5 rounded-full bg-[#10b981]" />
             В звонке
           </span>
-          <span className="font-mono text-xs text-zinc-400">
-            {formatCallDuration(callStartedAt, now)}
-          </span>
-          <span className="text-xs text-zinc-500">
-            • {participants.length} / 6 участников
-          </span>
-          {soloCountdown !== null && (
-            <span
-              data-testid="solo-timeout-badge"
-              className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] text-amber-300"
-              title="Если никто не подключится, комната закроется автоматически"
-            >
-              Автовыход через {soloCountdown}
-            </span>
-          )}
+          <CallDurationClock
+            callStartedAt={callStartedAt}
+            soloTimerEndsAt={soloTimerEndsAt}
+            participantsCount={participants.length}
+          />
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
@@ -399,9 +661,6 @@ export const CallStage = memo(function CallStage() {
             const isSelf =
               profile !== null &&
               normId === profile.userId.trim().toLowerCase();
-            const isSpeaking = isSelf
-              ? Boolean(speakingPeers["__self__"])
-              : Boolean(speakingPeers[normId] ?? speakingPeers[p.userId]);
             const isMuted = isSelf ? muted : p.muted;
             const isDeafened = isSelf ? deafened : p.deafened;
             const remoteScreen = !isSelf
@@ -420,206 +679,42 @@ export const CallStage = memo(function CallStage() {
                 (!focusedStreamPeerId &&
                   activeStreamList[0]?.peerId === streamTargetKey));
 
-            const meta = peerMeta[normId] ?? peerMeta[p.userId];
-            const friendRecord = friends.find(
-              (f) => f.userId.trim().toLowerCase() === normId
-            );
-            const peerVolume =
-              peerVolumes[normId] ?? friendRecord?.volume ?? 100;
+            const friendRecord = friendsById.get(normId);
 
             return (
-              <div
+              <ParticipantTile
                 key={p.userId}
-                className={`relative flex flex-col items-center justify-between rounded-2xl border border-white/[0.06] bg-[#14171c] ${
-                  showStreamStage
-                    ? "w-56 shrink-0 px-3 py-3"
-                    : "min-h-[220px] px-5 py-6"
-                }`}
-              >
-                <div
-                  aria-hidden="true"
-                  className={`speaking-layer pointer-events-none absolute inset-0 rounded-2xl border-2 border-[#10b981]/70 transition-opacity duration-150 ${
-                    isSpeaking ? "opacity-100" : "opacity-0"
-                  }`}
-                />
-                <div className="flex w-full items-center justify-between gap-2 text-[11px]">
-                  <div className="flex items-center gap-1.5">
-                    {isStreaming && (
-                      <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
-                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                        В эфире
-                      </span>
-                    )}
-                  </div>
-
-                  {!isSelf && meta && (
-                    <span
-                      className={`font-mono text-[10px] ${
-                        meta.state === "connected"
-                          ? "text-zinc-500"
-                          : meta.state === "reconnecting"
-                            ? "text-amber-400"
-                            : "text-red-400"
-                      }`}
-                    >
-                      {meta.state === "connected"
-                        ? `${meta.transportType === "turn" ? "TURN" : "P2P"}${
-                            meta.rttMs > 0 ? ` · ${meta.rttMs}ms` : ""
-                          }`
-                        : meta.state === "reconnecting"
-                          ? "Реконнект..."
-                          : "Нет связи"}
-                    </span>
-                  )}
-                </div>
-
-                <div className="my-2 flex flex-col items-center">
-                  <div
-                    className={`speaking-layer relative rounded-full transition-transform duration-150 ${
-                      isSpeaking ? "scale-[1.04]" : "scale-100"
-                    }`}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={`speaking-layer pointer-events-none absolute -inset-[3px] rounded-full border-[2.5px] border-[#10b981] transition-opacity duration-150 ${
-                        isSpeaking ? "opacity-100" : "opacity-0"
-                      }`}
-                    />
-                    <UserAvatar
-                      nickname={p.nickname}
-                      avatarColor={p.avatarColor}
-                      avatarUrl={
-                        isSelf
-                          ? profile?.avatarUrl
-                          : (p.avatarUrl ?? friendRecord?.avatarUrl)
-                      }
-                      className={
-                        showStreamStage
-                          ? "h-11 w-11 text-sm"
-                          : "h-20 w-20 text-xl"
-                      }
-                    />
-                  </div>
-
-                  <div className="mt-2.5 flex max-w-full flex-col items-center gap-1">
-                    <div className="flex max-w-full items-center justify-center gap-1.5">
-                      <span className="max-w-[160px] truncate text-sm font-medium text-zinc-100">
-                        {p.nickname}
-                        {isSelf ? " (Вы)" : ""}
-                      </span>
-                      {isMuted && (
-                        <MicOff className="h-3.5 w-3.5 shrink-0 text-red-400" />
-                      )}
-                      {isDeafened && (
-                        <HeadphoneOff className="h-3.5 w-3.5 shrink-0 text-red-400" />
-                      )}
-                    </div>
-                    <CreatorBadge
-                      pubkey={
-                        isSelf
-                          ? profile?.nostrPubkey
-                          : (p.nostrPubkey ?? friendRecord?.nostrPubkey)
-                      }
-                      compact
-                    />
-                  </div>
-
-                  {canWatchStream && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (isWatchingThisStream) {
-                          setStreamViewerVisible(false);
-                        } else {
-                          openStreamViewer(streamTargetKey);
-                        }
-                      }}
-                      className={`relative z-20 mt-2 inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                        isWatchingThisStream
-                          ? "border border-white/10 bg-white/[0.06] text-zinc-200 hover:bg-white/[0.12]"
-                          : "bg-[#10b981] text-[#06150f] hover:bg-emerald-400"
-                      }`}
-                    >
-                      {isWatchingThisStream ? (
-                        <>
-                          <EyeOff className="h-3 w-3" />
-                          Скрыть стрим
-                        </>
-                      ) : (
-                        <>
-                          <Monitor className="h-3 w-3" />
-                          Смотреть стрим
-                        </>
-                      )}
-                    </button>
-                  )}
-                </div>
-
-                {!isSelf ? (
-                  <div
-                    onMouseDown={(e) => {
-                      e.stopPropagation();
-                      void audioEngine.resumeContextIfNeeded();
-                    }}
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      void audioEngine.resumeContextIfNeeded();
-                    }}
-                    className="pointer-events-auto relative z-30 mt-2 flex w-full items-center gap-2 rounded-lg border border-white/[0.05] bg-[#0d0f12]/95 px-2.5 py-1.5"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void audioEngine.resumeContextIfNeeded();
-                        setFriendVolume(p.userId, peerVolume > 0 ? 0 : 100);
-                      }}
-                      title="Заглушить / вернуть громкость"
-                      className="shrink-0 text-zinc-400 transition hover:text-zinc-100"
-                    >
-                      {peerVolume === 0 ? (
-                        <VolumeX className="h-3.5 w-3.5 text-red-400" />
-                      ) : (
-                        <Volume2 className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-                    <input
-                      type="range"
-                      min={0}
-                      max={200}
-                      step={1}
-                      value={peerVolume}
-                      aria-label={`Громкость ${p.nickname}`}
-                      onInput={(e) => {
-                        void audioEngine.resumeContextIfNeeded();
-                        setFriendVolume(
-                          p.userId,
-                          Number((e.target as HTMLInputElement).value)
-                        );
-                      }}
-                      onChange={(e) => {
-                        void audioEngine.resumeContextIfNeeded();
-                        setFriendVolume(p.userId, Number(e.target.value));
-                      }}
-                      className="sparta-range pointer-events-auto relative z-30 min-w-0 flex-1 cursor-pointer"
-                    />
-                    <span className="w-9 shrink-0 text-right font-mono text-[10px] text-zinc-300">
-                      {peerVolume}%
-                    </span>
-                  </div>
-                ) : (
-                  <div className="mt-2 h-7 text-[11px] text-zinc-500">
-                    {isSpeaking ? "Говорите..." : "На связи"}
-                  </div>
-                )}
-              </div>
+                participant={p}
+                normId={normId}
+                isSelf={isSelf}
+                isMuted={isMuted}
+                isDeafened={isDeafened}
+                isStreaming={isStreaming}
+                canWatchStream={canWatchStream}
+                isWatchingThisStream={isWatchingThisStream}
+                streamTargetKey={streamTargetKey}
+                showStreamStage={showStreamStage}
+                avatarUrl={
+                  isSelf
+                    ? profile?.avatarUrl
+                    : (p.avatarUrl ?? friendRecord?.avatarUrl)
+                }
+                nostrPubkey={
+                  isSelf
+                    ? profile?.nostrPubkey
+                    : (p.nostrPubkey ?? friendRecord?.nostrPubkey)
+                }
+                fallbackVolume={friendRecord?.volume ?? 100}
+                onSetFriendVolume={setFriendVolume}
+                onOpenStreamViewer={openStreamViewer}
+                onHideStreamViewer={handleHideStreamViewer}
+              />
             );
           })}
 
           {pendingCallTargets.map((targetId) => {
             const name =
-              friends.find(
-                (f) => f.userId.toLowerCase() === targetId.toLowerCase()
-              )?.nickname ??
+              friendsById.get(targetId.trim().toLowerCase())?.nickname ??
               targetId.split("#")[0] ??
               targetId;
             return (

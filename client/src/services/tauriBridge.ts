@@ -492,14 +492,6 @@ export async function onNotificationOpenChat(
   );
 }
 
-export interface SystemAudioPcmEvent {
-  pcmB64: string;
-  frames: number;
-  sampleRate: number;
-  channels: number;
-  captureUnderruns?: number;
-}
-
 export interface SystemAudioStartInfo {
   sampleRate: number;
   channels: number;
@@ -513,13 +505,33 @@ export interface SystemAudioStartInfo {
   echoRisk?: string;
 }
 
+export interface SystemAudioErrorEvent {
+  reason: string;
+}
+
 export async function startSystemAudioLoopback(
-  targetPid?: number | null
+  targetPid?: number | null,
+  onBinaryPcm?: (raw: ArrayBuffer) => void
 ): Promise<SystemAudioStartInfo | null> {
   if (!isTauriRuntime()) return null;
   try {
+    const channel = new Channel<ArrayBuffer | number[]>();
+    channel.onmessage = (payload) => {
+      if (!onBinaryPcm) return;
+      if (payload instanceof ArrayBuffer) {
+        onBinaryPcm(payload);
+      } else if (ArrayBuffer.isView(payload)) {
+        const view = payload as ArrayBufferView;
+        const copy = new Uint8Array(view.byteLength);
+        copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+        onBinaryPcm(copy.buffer);
+      } else if (Array.isArray(payload)) {
+        onBinaryPcm(new Uint8Array(payload).buffer);
+      }
+    };
     return await invoke<SystemAudioStartInfo>("start_system_audio_loopback", {
       targetPid: targetPid ?? null,
+      onPcm: channel,
     });
   } catch (err) {
     console.warn("[SystemAudio] WASAPI loopback start failed:", err);
@@ -537,11 +549,11 @@ export async function stopSystemAudioLoopback(): Promise<boolean> {
   }
 }
 
-export async function onSystemAudioPcm(
-  handler: (payload: SystemAudioPcmEvent) => void
+export async function onSystemAudioError(
+  handler: (payload: SystemAudioErrorEvent) => void
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
-  return listen<SystemAudioPcmEvent>("system-audio-pcm", (event) =>
+  return listen<SystemAudioErrorEvent>("system-audio-error", (event) =>
     handler(event.payload)
   );
 }
@@ -948,13 +960,17 @@ export async function stopNativeScreenStream(): Promise<boolean> {
 
 export async function updateNativeStreamConfig(
   bitrateKbps?: number,
-  fps?: number
+  fps?: number,
+  width?: number,
+  height?: number
 ): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   try {
     return await invoke<boolean>("update_native_stream_config", {
       bitrateKbps: bitrateKbps ?? null,
       fps: fps ?? null,
+      width: width ?? null,
+      height: height ?? null,
     });
   } catch {
     return false;

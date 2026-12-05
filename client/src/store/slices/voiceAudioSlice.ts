@@ -12,7 +12,6 @@ import {
   normKey,
   readStorageArray,
   readStorageObject,
-  sameId,
   STORAGE_KEYS,
   writeStorage,
 } from "./storeShared";
@@ -50,6 +49,60 @@ function buildInitialPeerVolumes(): Record<string, number> {
 
 const initialPeerVolumes = buildInitialPeerVolumes();
 let mutedBeforeDeafen = false;
+const VOLUME_STORAGE_DEBOUNCE_MS = 600;
+let peerVolumesStorageTimer: number | null = null;
+let pendingPeerVolumesSnapshot: Record<string, number> | null = null;
+let streamVolumeStorageTimer: number | null = null;
+let pendingStreamVolumeSnapshot: number | null = null;
+
+function schedulePersistPeerVolumesStorage(
+  volumes: Record<string, number>
+): void {
+  pendingPeerVolumesSnapshot = volumes;
+  if (peerVolumesStorageTimer !== null) {
+    window.clearTimeout(peerVolumesStorageTimer);
+  }
+  peerVolumesStorageTimer = window.setTimeout(() => {
+    peerVolumesStorageTimer = null;
+    if (pendingPeerVolumesSnapshot !== null) {
+      writeStorage(STORAGE_KEYS.peerVolumes, pendingPeerVolumesSnapshot);
+      pendingPeerVolumesSnapshot = null;
+    }
+  }, VOLUME_STORAGE_DEBOUNCE_MS);
+}
+
+function schedulePersistStreamVolumeStorage(volume: number): void {
+  pendingStreamVolumeSnapshot = volume;
+  if (streamVolumeStorageTimer !== null) {
+    window.clearTimeout(streamVolumeStorageTimer);
+  }
+  streamVolumeStorageTimer = window.setTimeout(() => {
+    streamVolumeStorageTimer = null;
+    if (pendingStreamVolumeSnapshot !== null) {
+      writeStorage(STORAGE_KEYS.streamVolume, pendingStreamVolumeSnapshot);
+      pendingStreamVolumeSnapshot = null;
+    }
+  }, VOLUME_STORAGE_DEBOUNCE_MS);
+}
+
+export function flushPendingVolumeStorage(): void {
+  if (peerVolumesStorageTimer !== null) {
+    window.clearTimeout(peerVolumesStorageTimer);
+    peerVolumesStorageTimer = null;
+  }
+  if (pendingPeerVolumesSnapshot !== null) {
+    writeStorage(STORAGE_KEYS.peerVolumes, pendingPeerVolumesSnapshot);
+    pendingPeerVolumesSnapshot = null;
+  }
+  if (streamVolumeStorageTimer !== null) {
+    window.clearTimeout(streamVolumeStorageTimer);
+    streamVolumeStorageTimer = null;
+  }
+  if (pendingStreamVolumeSnapshot !== null) {
+    writeStorage(STORAGE_KEYS.streamVolume, pendingStreamVolumeSnapshot);
+    pendingStreamVolumeSnapshot = null;
+  }
+}
 
 export const createVoiceAudioSlice: AppSliceCreator<VoiceAudioSlice> = (
   set,
@@ -69,22 +122,15 @@ export const createVoiceAudioSlice: AppSliceCreator<VoiceAudioSlice> = (
     const clamped = Math.max(0, Math.min(200, Math.round(volume)));
     audioEngine.setPeerVolume(userId, clamped);
 
+    const prevVolumes = get().peerVolumes;
+    if (prevVolumes[key] === clamped) return;
+
     const nextPeerVolumes = {
-      ...get().peerVolumes,
+      ...prevVolumes,
       [key]: clamped,
     };
-    writeStorage(STORAGE_KEYS.peerVolumes, nextPeerVolumes);
-
-    const hasFriend = get().friends.some((f) => sameId(f.userId, userId));
-    if (hasFriend) {
-      const nextFriends = get().friends.map((f) =>
-        sameId(f.userId, userId) ? { ...f, volume: clamped } : f
-      );
-      writeStorage(STORAGE_KEYS.friends, nextFriends);
-      set({ peerVolumes: nextPeerVolumes, friends: nextFriends });
-    } else {
-      set({ peerVolumes: nextPeerVolumes });
-    }
+    schedulePersistPeerVolumesStorage(nextPeerVolumes);
+    set({ peerVolumes: nextPeerVolumes });
   },
 
   updateAudioSettings: async (patch, restartMic = false) => {
@@ -138,7 +184,8 @@ export const createVoiceAudioSlice: AppSliceCreator<VoiceAudioSlice> = (
   setStreamVolume: (volume) => {
     const clamped = Math.max(0, Math.min(200, Math.round(volume)));
     audioEngine.setStreamVolume(clamped);
-    writeStorage(STORAGE_KEYS.streamVolume, clamped);
+    if (get().streamVolume === clamped) return;
+    schedulePersistStreamVolumeStorage(clamped);
     set({ streamVolume: clamped });
   },
 

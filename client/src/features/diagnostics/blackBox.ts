@@ -332,12 +332,22 @@ class UniversalBlackBoxV2 {
 
   private appStateProvider: (() => DiagnosticAppState) | null = null;
   private callTelemetryActive = false;
+  private windowObscured = false;
   private uiPerfTicker: BackgroundTicker | null = null;
   private uiPerfWarmupTimer: number | null = null;
+  private uiPerfBurstTimer: number | null = null;
   private uiPerfRafId: number | null = null;
   private uiPerfRafFrames = 0;
   private uiPerfWindowStartMs = 0;
+  private uiPerfLastSampledFps = 0;
   private uiPerfVisibilityBound = false;
+
+  public setWindowObscured(obscured: boolean): void {
+    this.windowObscured = obscured;
+    if (obscured) {
+      this.stopUiPerfRaf();
+    }
+  }
 
   private syncLocalVersionIsolation(targetVersion: string): void {
     const clean = targetVersion.trim();
@@ -707,10 +717,15 @@ class UniversalBlackBoxV2 {
     }
   }
 
+  private isForegroundForUiPerf(): boolean {
+    if (this.windowObscured) return false;
+    if (typeof document !== "undefined" && document.hidden) return false;
+    return true;
+  }
+
   private readonly onUiPerfRaf = (): void => {
     this.uiPerfRafId = null;
-    if (!this.callTelemetryActive) return;
-    if (typeof document !== "undefined" && document.hidden) return;
+    if (!this.callTelemetryActive || !this.isForegroundForUiPerf()) return;
     this.uiPerfRafFrames += 1;
     if (
       typeof window !== "undefined" &&
@@ -720,18 +735,50 @@ class UniversalBlackBoxV2 {
     }
   };
 
-  private startUiPerfRafIfVisible(): void {
-    if (!this.callTelemetryActive || this.uiPerfRafId !== null) return;
-    if (typeof document !== "undefined" && document.hidden) return;
+  /**
+   * Запускает короткое 1-секундное окно замера UI FPS раз в 10 секунд строго на переднем плане
+   * вместо непрерывного 144–240 Гц requestAnimationFrame (Audit 2.5).
+   */
+  private runOneSecondUiFpsBurst(onComplete?: () => void): void {
+    this.stopUiPerfRaf();
+    if (!this.callTelemetryActive || !this.isForegroundForUiPerf()) {
+      this.uiPerfLastSampledFps = 0;
+      onComplete?.();
+      return;
+    }
+    this.uiPerfRafFrames = 0;
+    this.uiPerfWindowStartMs =
+      typeof performance !== "undefined" ? performance.now() : Date.now();
     if (
       typeof window !== "undefined" &&
       typeof window.requestAnimationFrame === "function"
     ) {
       this.uiPerfRafId = window.requestAnimationFrame(this.onUiPerfRaf);
+      this.uiPerfBurstTimer = window.setTimeout(() => {
+        this.uiPerfBurstTimer = null;
+        const now =
+          typeof performance !== "undefined" ? performance.now() : Date.now();
+        const elapsedSec = Math.max(
+          0.25,
+          (now - this.uiPerfWindowStartMs) / 1_000
+        );
+        this.uiPerfLastSampledFps = this.isForegroundForUiPerf()
+          ? Math.round((this.uiPerfRafFrames / elapsedSec) * 10) / 10
+          : 0;
+        this.stopUiPerfRaf();
+        onComplete?.();
+      }, 1_000);
+    } else {
+      this.uiPerfLastSampledFps = 0;
+      onComplete?.();
     }
   }
 
   private stopUiPerfRaf(): void {
+    if (this.uiPerfBurstTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(this.uiPerfBurstTimer);
+      this.uiPerfBurstTimer = null;
+    }
     if (this.uiPerfRafId !== null && typeof window !== "undefined") {
       window.cancelAnimationFrame(this.uiPerfRafId);
       this.uiPerfRafId = null;
@@ -740,18 +787,14 @@ class UniversalBlackBoxV2 {
 
   private readonly handleUiPerfVisibilityChange = (): void => {
     if (!this.callTelemetryActive) return;
-    if (typeof document !== "undefined" && document.hidden) {
+    if (!this.isForegroundForUiPerf()) {
       this.stopUiPerfRaf();
-    } else {
-      this.startUiPerfRafIfVisible();
     }
   };
 
   private sampleWebView2Metrics(
     resetWindow: boolean
   ): WebView2FrontendPerfMetrics {
-    const now =
-      typeof performance !== "undefined" ? performance.now() : Date.now();
     const domNodes =
       typeof document !== "undefined"
         ? document.getElementsByTagName("*").length
@@ -770,12 +813,10 @@ class UniversalBlackBoxV2 {
       }
     }
 
-    const elapsedSec = Math.max(0.25, (now - this.uiPerfWindowStartMs) / 1_000);
-    const uiFps = Math.round((this.uiPerfRafFrames / elapsedSec) * 10) / 10;
+    const uiFps = this.isForegroundForUiPerf() ? this.uiPerfLastSampledFps : 0;
 
     if (resetWindow) {
       this.uiPerfRafFrames = 0;
-      this.uiPerfWindowStartMs = now;
     }
 
     return { domNodes, jsHeapMb, uiFps };
@@ -809,6 +850,7 @@ class UniversalBlackBoxV2 {
     if (this.callTelemetryActive) return;
     this.callTelemetryActive = true;
     this.uiPerfRafFrames = 0;
+    this.uiPerfLastSampledFps = 0;
     this.uiPerfWindowStartMs =
       typeof performance !== "undefined" ? performance.now() : Date.now();
 
@@ -820,17 +862,15 @@ class UniversalBlackBoxV2 {
       this.uiPerfVisibilityBound = true;
     }
 
-    this.startUiPerfRafIfVisible();
-
     if (typeof window !== "undefined") {
       this.uiPerfWarmupTimer = window.setTimeout(() => {
         this.uiPerfWarmupTimer = null;
-        this.flushWebView2Metrics(false);
+        this.runOneSecondUiFpsBurst(() => this.flushWebView2Metrics(false));
       }, WEBVIEW2_PERF_WARMUP_MS);
     }
 
     this.uiPerfTicker = startBackgroundInterval(() => {
-      this.flushWebView2Metrics(true);
+      this.runOneSecondUiFpsBurst(() => this.flushWebView2Metrics(true));
     }, WEBVIEW2_PERF_INTERVAL_MS);
   }
 

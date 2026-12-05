@@ -2234,7 +2234,11 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
     }
 
     const latest = get();
-    const activeRooms = deriveActiveRoomsFromFriends(latest.friends, null);
+    const activeRooms = deriveActiveRoomsFromFriends(
+      latest.friends,
+      null,
+      latest.friendRuntimePresence
+    );
     const roomSummary = activeRooms.find((r) => r.roomId === cleanRoomId);
     if (roomSummary?.isFull) {
       latest.pushToast(
@@ -2247,9 +2251,12 @@ export const createCallWebRtcSlice: AppSliceCreator<CallWebRtcSlice> = (
     const now = Date.now();
     const peerMap = new Map<string, RoomParticipant>();
 
-    const friendsInRoom = latest.friends.filter(
-      (f) => f.status !== "offline" && f.roomId === cleanRoomId
-    );
+    const friendsInRoom = latest.friends.filter((f) => {
+      const p = latest.friendRuntimePresence[normKey(f.userId)];
+      const status = p ? p.status : f.status;
+      const rId = p ? p.roomId : f.roomId;
+      return status !== "offline" && rId === cleanRoomId;
+    });
     for (const friend of friendsInRoom) {
       if (sameId(friend.userId, profile.userId)) continue;
       peerMap.set(normKey(friend.userId), {

@@ -264,14 +264,41 @@ export function getResolutionLabel(resolution: StreamResolution): string {
   }
 }
 
+export function getSourceDimensionsFromConfig(
+  config?: { sourceWidth?: number | null; sourceHeight?: number | null } | null,
+  fallback: PhysicalScreenSize = getPhysicalScreenResolution()
+): PhysicalScreenSize {
+  if (
+    typeof config?.sourceWidth === "number" &&
+    Number.isFinite(config.sourceWidth) &&
+    config.sourceWidth >= 320 &&
+    typeof config?.sourceHeight === "number" &&
+    Number.isFinite(config.sourceHeight) &&
+    config.sourceHeight >= 240
+  ) {
+    return {
+      width: Math.round(config.sourceWidth),
+      height: Math.round(config.sourceHeight),
+    };
+  }
+  return fallback;
+}
+
 export function sanitizeStreamConfig(
   raw: Partial<Omit<StreamQualityConfig, "resolution" | "fps" | "encoder">> & {
     resolution?: string;
     fps?: number;
     encoder?: string;
-  }
+  },
+  overrideSourceSize?: PhysicalScreenSize | null
 ): StreamQualityConfig {
-  const screenSize = getPhysicalScreenResolution();
+  // Используем реальные размеры выбранного монитора/окна вместо window.screen.width (Audit 3.2)
+  const screenSize =
+    overrideSourceSize &&
+    overrideSourceSize.width >= 320 &&
+    overrideSourceSize.height >= 240
+      ? overrideSourceSize
+      : getSourceDimensionsFromConfig(raw, getPhysicalScreenResolution());
 
   let res: StreamResolution = DEFAULT_STREAM_CONFIG.resolution;
   const rawRes: string | undefined = raw.resolution;
@@ -336,27 +363,37 @@ export function sanitizeStreamConfig(
     hwnd: typeof raw.hwnd === "number" ? raw.hwnd : null,
     hmonitor: typeof raw.hmonitor === "number" ? raw.hmonitor : null,
     targetPid: typeof raw.targetPid === "number" ? raw.targetPid : null,
+    sourceWidth:
+      typeof raw.sourceWidth === "number" && raw.sourceWidth >= 320
+        ? Math.round(raw.sourceWidth)
+        : null,
+    sourceHeight:
+      typeof raw.sourceHeight === "number" && raw.sourceHeight >= 240
+        ? Math.round(raw.sourceHeight)
+        : null,
   };
 }
 
-function getTargetHeight(resolution: StreamResolution): number | null {
+function getTargetBounds(
+  resolution: StreamResolution
+): { maxWidth: number; maxHeight: number } | null {
   switch (resolution) {
     case "native":
       return null;
     case "720p":
-      return 720;
+      return { maxWidth: 1280, maxHeight: 720 };
     case "1080p":
-      return 1080;
+      return { maxWidth: 1920, maxHeight: 1080 };
     case "2k":
-      return 1440;
+      return { maxWidth: 2560, maxHeight: 1440 };
     case "4k":
-      return 2160;
+      return { maxWidth: 3840, maxHeight: 2160 };
   }
 }
 
 export function resolveLockedTargetDimensions(
   resolution: StreamResolution,
-  sourceSize?: { width?: number; height?: number }
+  sourceSize?: { width?: number | null; height?: number | null } | null
 ): { width: number; height: number } {
   const screen = getPhysicalScreenResolution();
   const baseWidth =
@@ -368,20 +405,29 @@ export function resolveLockedTargetDimensions(
       ? Math.round(sourceSize.height)
       : screen.height;
 
-  const targetHeight = getTargetHeight(resolution);
-  if (targetHeight === null) {
+  const bounds = getTargetBounds(resolution);
+  if (bounds === null) {
+    // Нативное разрешение: сохраняем реальный aspect ratio выбранного монитора (вкл. 21:9 и 4K), чётные стороны
+    const cappedScale = Math.min(1, 3840 / baseWidth, 2160 / baseHeight);
+    const outW = Math.round(baseWidth * cappedScale);
+    const outH = Math.round(baseHeight * cappedScale);
     return {
-      width: Math.max(640, baseWidth - (baseWidth % 2)),
-      height: Math.max(360, baseHeight - (baseHeight % 2)),
+      width: Math.max(640, outW - (outW % 2)),
+      height: Math.max(360, outH - (outH % 2)),
     };
   }
 
-  const aspect = baseHeight > 0 ? baseWidth / baseHeight : 16 / 9;
-  const rawWidth = Math.round(targetHeight * aspect);
-  const evenWidth = Math.max(640, rawWidth - (rawWidth % 2));
+  // Fit-inside масштабирование с сохранением точного aspect ratio (включая 21:9 / 3440x1440 -> 2560x1072, Audit 3.2)
+  const scale = Math.min(
+    1,
+    bounds.maxWidth / Math.max(1, baseWidth),
+    bounds.maxHeight / Math.max(1, baseHeight)
+  );
+  const rawW = Math.round(baseWidth * scale);
+  const rawH = Math.round(baseHeight * scale);
   return {
-    width: evenWidth,
-    height: targetHeight,
+    width: Math.max(640, rawW - (rawW % 2)),
+    height: Math.max(360, rawH - (rawH % 2)),
   };
 }
 
@@ -395,8 +441,12 @@ export async function captureNativeScreenStream(
   onEncodedFrame: (frame: NativeEncodedFrame) => void,
   networkContext?: { isRelay?: boolean; viewerCount?: number }
 ): Promise<CapturedScreenResult> {
-  const safeConfig = sanitizeStreamConfig(config);
-  const targetDimensions = resolveLockedTargetDimensions(safeConfig.resolution);
+  const sourceSize = getSourceDimensionsFromConfig(config);
+  const safeConfig = sanitizeStreamConfig(config, sourceSize);
+  const targetDimensions = resolveLockedTargetDimensions(
+    safeConfig.resolution,
+    sourceSize
+  );
 
   stopNativeSystemAudioTrack();
   stopNativeStreamSession();

@@ -151,9 +151,15 @@ export function scheduleDmPrewarm(
     if (next) {
       const curState = get();
       const friend = curState.friends.find((f) => sameId(f.userId, next.userId));
+      const friendPresence = friend
+        ? curState.friendRuntimePresence[normKey(friend.userId)]
+        : undefined;
+      const friendStatus = friendPresence
+        ? friendPresence.status
+        : friend?.status;
       if (
         friend &&
-        friend.status !== "offline" &&
+        friendStatus !== "offline" &&
         !meshManager.isDmConnected(friend.userId)
       ) {
         dmPrewarmAttemptedAt.set(normKey(friend.userId), Date.now());

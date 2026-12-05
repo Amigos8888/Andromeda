@@ -18,7 +18,7 @@ import {
 } from "../../features/friends/friendProtocol";
 import { nostrSignaling } from "../../services/nostrSignaling";
 import { showSystemNotification } from "../../services/tauriBridge";
-import type { FriendEntry } from "../../types/app";
+import type { FriendEntry, FriendRuntimePresence } from "../../types/app";
 import type {
   IncomingProfileMetadata,
   IncomingSelfContactsBackup,
@@ -32,6 +32,7 @@ import { soundFX } from "../../utils/sounds";
 import { meshManager } from "../../webrtc/meshManager";
 import { scheduleDmPrewarm } from "./chatHistorySlice";
 import {
+  getFriendPresence,
   initialNetwork,
   isPlainObject,
   normKey,
@@ -237,6 +238,7 @@ const rawInitialFriends = readStorageArray<unknown>(
   STORAGE_KEYS.friends,
   readStorageArray<unknown>(STORAGE_KEYS.legacyFriends, [])
 );
+const initialFriendRuntimePresence: Record<string, FriendRuntimePresence> = {};
 const initialFriends: FriendEntry[] = rawInitialFriends
   .filter(
     (item): item is Partial<FriendEntry> & { userId: string } =>
@@ -250,6 +252,12 @@ const initialFriends: FriendEntry[] = rawInitialFriends
       uid,
       typeof f.lastSeenAt === "number" ? f.lastSeenAt : null
     );
+    initialFriendRuntimePresence[normKey(uid)] = {
+      status: startupPresence.status,
+      lastSeenAt: startupPresence.lastSeenAt,
+      roomId: null,
+      currentGame: null,
+    };
     return {
       userId: uid,
       nickname:
@@ -265,7 +273,7 @@ const initialFriends: FriendEntry[] = rawInitialFriends
       nostrPubkey:
         typeof f.nostrPubkey === "string" ? f.nostrPubkey : undefined,
       known: Boolean(f.known),
-      status: startupPresence.status,
+      status: "offline",
       lastSeenAt: startupPresence.lastSeenAt,
       roomId: null,
       currentGame: null,
@@ -503,21 +511,33 @@ function dispatchLocalFriendAction(params: {
 
   persistFriendState(nextFriends, nextEdgesMap, nextPending);
 
-  set((prev) => ({
-    friends: nextFriends,
-    friendEdges: nextEdgesMap,
-    incomingFriendRequests: derived.incoming,
-    outgoingFriendRequests: derived.outgoing,
-    pendingFriendActions: nextPending,
-    ...(clearChatForUserId && sameId(prev.activeChatChannel, clearChatForUserId)
-      ? { activeChatChannel: "call" }
-      : {}),
-    ...(clearChatForUserId &&
-    prev.profileModalFriendId &&
-    sameId(prev.profileModalFriendId, clearChatForUserId)
-      ? { profileModalFriendId: null }
-      : {}),
-  }));
+  set((prev) => {
+    let nextRuntimePresence = prev.friendRuntimePresence;
+    if (clearChatForUserId) {
+      const k = normKey(clearChatForUserId);
+      if (k in nextRuntimePresence) {
+        nextRuntimePresence = { ...nextRuntimePresence };
+        delete nextRuntimePresence[k];
+      }
+    }
+    return {
+      friends: nextFriends,
+      friendRuntimePresence: nextRuntimePresence,
+      friendEdges: nextEdgesMap,
+      incomingFriendRequests: derived.incoming,
+      outgoingFriendRequests: derived.outgoing,
+      pendingFriendActions: nextPending,
+      ...(clearChatForUserId &&
+      sameId(prev.activeChatChannel, clearChatForUserId)
+        ? { activeChatChannel: "call" }
+        : {}),
+      ...(clearChatForUserId &&
+      prev.profileModalFriendId &&
+      sameId(prev.profileModalFriendId, clearChatForUserId)
+        ? { profileModalFriendId: null }
+        : {}),
+    };
+  });
 
   if (friendsChanged) {
     nostrSignaling.syncFriends(nextFriends, action === "accept");
@@ -634,21 +654,33 @@ export function handleIncomingFriendRelationEdge(
 
   persistFriendState(nextFriends, nextEdgesMap, nextPending);
 
-  set((prev) => ({
-    friends: nextFriends,
-    friendEdges: nextEdgesMap,
-    incomingFriendRequests: derived.incoming,
-    outgoingFriendRequests: derived.outgoing,
-    pendingFriendActions: nextPending,
-    ...(clearChatForUserId && sameId(prev.activeChatChannel, clearChatForUserId)
-      ? { activeChatChannel: "call" }
-      : {}),
-    ...(clearChatForUserId &&
-    prev.profileModalFriendId &&
-    sameId(prev.profileModalFriendId, clearChatForUserId)
-      ? { profileModalFriendId: null }
-      : {}),
-  }));
+  set((prev) => {
+    let nextRuntimePresence = prev.friendRuntimePresence;
+    if (clearChatForUserId) {
+      const k = normKey(clearChatForUserId);
+      if (k in nextRuntimePresence) {
+        nextRuntimePresence = { ...nextRuntimePresence };
+        delete nextRuntimePresence[k];
+      }
+    }
+    return {
+      friends: nextFriends,
+      friendRuntimePresence: nextRuntimePresence,
+      friendEdges: nextEdgesMap,
+      incomingFriendRequests: derived.incoming,
+      outgoingFriendRequests: derived.outgoing,
+      pendingFriendActions: nextPending,
+      ...(clearChatForUserId &&
+      sameId(prev.activeChatChannel, clearChatForUserId)
+        ? { activeChatChannel: "call" }
+        : {}),
+      ...(clearChatForUserId &&
+      prev.profileModalFriendId &&
+      sameId(prev.profileModalFriendId, clearChatForUserId)
+        ? { profileModalFriendId: null }
+        : {}),
+    };
+  });
 
   if (friendsChanged) {
     nostrSignaling.syncFriends(nextFriends, probeNewFriend);
@@ -843,10 +875,12 @@ export function runPresenceStalenessSweep(get: StoreGet, set: StoreSet): void {
   }
 
   let changed = false;
+  let nextPresence: Record<string, FriendRuntimePresence> | null = null;
 
-  const updated = st.friends.map((f) => {
-    if (f.status === "offline") return f;
+  for (const f of st.friends) {
     const key = normKey(f.userId);
+    const cur = getFriendPresence(st.friendRuntimePresence, f);
+    if (cur.status === "offline") continue;
 
     // Собеседник в нашем текущем активном звонке считается онлайн только при живом WebRTC-канале,
     // чтобы при обрыве сети или падении процесса его статус не зависал навсегда.
@@ -856,34 +890,37 @@ export function runPresenceStalenessSweep(get: StoreGet, set: StoreSet): void {
       meshManager.isCallPeerConnected(key)
     ) {
       friendLastHeartbeatAt.set(key, now);
-      return f;
+      continue;
     }
 
     // Если открыт живой прямой P2P DataChannel с другом — друг точно в сети
     if (meshManager.isDmConnected(key)) {
       friendLastHeartbeatAt.set(key, now);
       updatePresenceLastSeenCache(key, now);
-      return f;
+      continue;
     }
 
-    const lastBeat = friendLastHeartbeatAt.get(key) ?? f.lastSeenAt;
+    const lastBeat = friendLastHeartbeatAt.get(key) ?? cur.lastSeenAt;
     if (lastBeat === null || now - lastBeat > PRESENCE_STALE_MS) {
       changed = true;
       friendLastHeartbeatAt.delete(key);
-      return {
-        ...f,
-        status: "offline" as const,
+      if (!nextPresence) {
+        nextPresence = { ...st.friendRuntimePresence };
+      }
+      nextPresence[key] = {
+        status: "offline",
+        lastSeenAt: cur.lastSeenAt,
         roomId: null,
         roomParticipantCount: undefined,
         roomParticipantIds: undefined,
         currentGame: null,
       };
     }
-    return f;
-  });
+  }
 
-  if (changed) {
-    set({ friends: updated });
+  if (changed && nextPresence) {
+    // Audit 2.6: обновляем только эфемерную карту присутствия — config.json на диск не пишется
+    set({ friendRuntimePresence: nextPresence });
   }
 }
 
@@ -909,13 +946,14 @@ export function touchFriendHeartbeat(
     updatePresenceLastSeenCache(existingKey, now);
   }
 
+  const curPresence = getFriendPresence(st.friendRuntimePresence, existing);
   const shouldPromote =
-    Boolean(options?.promoteIfOffline) && existing.status === "offline";
+    Boolean(options?.promoteIfOffline) && curPresence.status === "offline";
   const nextStatus = shouldPromote
     ? options?.roomId
       ? ("in_call" as const)
       : ("online" as const)
-    : existing.status;
+    : curPresence.status;
 
   if (shouldPromote) {
     const withinStartupGrace =
@@ -923,50 +961,52 @@ export function touchFriendHeartbeat(
     if (
       !withinStartupGrace &&
       existing.known &&
-      existing.lastSeenAt !== null &&
-      now - existing.lastSeenAt < PRESENCE_STALE_MS * 2
+      curPresence.lastSeenAt !== null &&
+      now - curPresence.lastSeenAt < PRESENCE_STALE_MS * 2
     ) {
       blackBox.logPresenceMismatch("live_traffic_while_marked_offline", {
         friendId: key,
-        silentMs: now - existing.lastSeenAt,
+        silentMs: now - curPresence.lastSeenAt,
         dmConnected: meshManager.isDmConnected(key),
       });
     }
     scheduleDmPrewarm(existing.userId, existing.nickname, get);
   }
 
-  const nextRoomId = options?.roomId !== undefined ? options.roomId : existing.roomId;
-  const roomIdChanged = nextRoomId !== existing.roomId;
+  const nextRoomId =
+    options?.roomId !== undefined ? options.roomId : curPresence.roomId;
+  const roomIdChanged = nextRoomId !== curPresence.roomId;
 
   if (
     !shouldPromote &&
     !roomIdChanged &&
-    existing.lastSeenAt !== null &&
-    now - existing.lastSeenAt < 5_000
+    curPresence.lastSeenAt !== null &&
+    now - curPresence.lastSeenAt < 5_000
   ) {
     return;
   }
 
+  const resolvedStatus =
+    options?.roomId === null && curPresence.status === "in_call"
+      ? ("online" as const)
+      : options?.roomId
+        ? ("in_call" as const)
+        : nextStatus;
+
   set((prev) => ({
-    friends: prev.friends.map((f) =>
-      normKey(f.userId) === key
-        ? {
-            ...f,
-            status:
-              options?.roomId === null && f.status === "in_call"
-                ? ("online" as const)
-                : options?.roomId
-                  ? ("in_call" as const)
-                  : nextStatus,
-            roomId: nextRoomId,
-            roomParticipantCount:
-              nextRoomId === null ? undefined : f.roomParticipantCount,
-            roomParticipantIds:
-              nextRoomId === null ? undefined : f.roomParticipantIds,
-            lastSeenAt: now,
-          }
-        : f
-    ),
+    friendRuntimePresence: {
+      ...prev.friendRuntimePresence,
+      [existingKey]: {
+        status: resolvedStatus,
+        roomId: nextRoomId,
+        roomParticipantCount:
+          nextRoomId === null ? undefined : curPresence.roomParticipantCount,
+        roomParticipantIds:
+          nextRoomId === null ? undefined : curPresence.roomParticipantIds,
+        currentGame: curPresence.currentGame ?? null,
+        lastSeenAt: now,
+      },
+    },
   }));
 }
 
@@ -988,7 +1028,8 @@ export function upsertFriendLivePresence(
   get: StoreGet,
   set: StoreSet
 ): void {
-  const existing = get().friends.find((f) => sameId(f.userId, peer.userId));
+  const st = get();
+  const existing = st.friends.find((f) => sameId(f.userId, peer.userId));
   if (!existing) return;
 
   // INVARIANT: Key Pinning (TOFU) — never overwrite a pinned friend's nostrPubkey or accept presence from a mismatched pubkey (Audit 10.4).
@@ -1017,82 +1058,157 @@ export function upsertFriendLivePresence(
     updatePresenceLastSeenCache(peer.userId, now);
   }
 
-  const wasOffline = existing.status === "offline";
+  const curPresence = getFriendPresence(st.friendRuntimePresence, existing);
+  const wasOffline = curPresence.status === "offline";
   const nowOnline = peer.status === "online";
 
   if (wasOffline && nowOnline) {
-    if (get().selfStatus !== "dnd") {
+    if (st.selfStatus !== "dnd") {
       soundFX.playFriendOnline();
     }
-    get().pushToast(`${peer.nickname} в сети`, "info");
+    st.pushToast(`${peer.nickname} в сети`, "info");
   }
 
   if (peer.status !== "offline") {
     scheduleDmPrewarm(peer.userId, peer.nickname, get);
   }
 
-  const nextFriends = get().friends.map((f) =>
-    sameId(f.userId, peer.userId)
-      ? {
-          ...f,
-          userId: peer.userId, // Канонический регистр ID друга
-          nickname: peer.nickname,
-          avatarColor: peer.avatarColor,
-          avatarUrl: peer.avatarCleared
-            ? undefined
-            : (peer.avatarUrl ?? f.avatarUrl),
-          about: peer.about !== undefined ? peer.about : f.about,
-          currentGame:
-            peer.status === "offline"
-              ? null
-              : peer.currentGame !== undefined
-                ? peer.currentGame
-                : f.currentGame,
-          nostrPubkey:
-            existing.nostrPubkey && isValidHexPubkey(existing.nostrPubkey)
-              ? existing.nostrPubkey
-              : (peer.nostrPubkey ?? f.nostrPubkey),
-          status: peer.status,
-          roomId: peer.status === "offline" ? null : peer.roomId,
-          roomParticipantCount:
-            peer.status === "offline" || !peer.roomId
-              ? undefined
-              : typeof peer.roomParticipantCount === "number" &&
-                  Number.isFinite(peer.roomParticipantCount)
-                ? Math.max(1, Math.min(6, Math.floor(peer.roomParticipantCount)))
-                : f.roomId === peer.roomId
-                  ? (f.roomParticipantCount ?? 1)
-                  : 1,
-          roomParticipantIds:
-            peer.status === "offline" || !peer.roomId
-              ? undefined
-              : Array.isArray(peer.roomParticipantIds) &&
-                  peer.roomParticipantIds.length > 0
-                ? peer.roomParticipantIds.slice(0, 6)
-                : f.roomId === peer.roomId
-                  ? f.roomParticipantIds
-                  : [peer.userId],
-          known: true,
-          lastSeenAt: peer.status === "offline" ? f.lastSeenAt : Date.now(),
-        }
-      : f
-  );
+  const nextRoomId = peer.status === "offline" ? null : peer.roomId;
+  const nextCurrentGame =
+    peer.status === "offline"
+      ? null
+      : peer.currentGame !== undefined
+        ? peer.currentGame
+        : (curPresence.currentGame ?? null);
+  const nextRoomCount =
+    peer.status === "offline" || !peer.roomId
+      ? undefined
+      : typeof peer.roomParticipantCount === "number" &&
+          Number.isFinite(peer.roomParticipantCount)
+        ? Math.max(1, Math.min(6, Math.floor(peer.roomParticipantCount)))
+        : curPresence.roomId === peer.roomId
+          ? (curPresence.roomParticipantCount ?? 1)
+          : 1;
+  const nextRoomIds =
+    peer.status === "offline" || !peer.roomId
+      ? undefined
+      : Array.isArray(peer.roomParticipantIds) &&
+          peer.roomParticipantIds.length > 0
+        ? peer.roomParticipantIds.slice(0, 6)
+        : curPresence.roomId === peer.roomId
+          ? curPresence.roomParticipantIds
+          : [peer.userId];
+  const nextLastSeenAt =
+    peer.status === "offline" ? curPresence.lastSeenAt : now;
 
-  writeStorage(STORAGE_KEYS.friends, nextFriends);
-  set((prev) => ({
-    friends: nextFriends,
-    participants: prev.participants.map((p) =>
-      sameId(p.userId, peer.userId)
+  const sameRoomIds =
+    curPresence.roomParticipantIds === nextRoomIds ||
+    (Array.isArray(curPresence.roomParticipantIds) &&
+      Array.isArray(nextRoomIds) &&
+      curPresence.roomParticipantIds.length === nextRoomIds.length &&
+      curPresence.roomParticipantIds.every((id, idx) => id === nextRoomIds[idx]));
+
+  const presenceVisualChanged =
+    curPresence.status !== peer.status ||
+    curPresence.roomId !== nextRoomId ||
+    (curPresence.currentGame ?? null) !== (nextCurrentGame ?? null) ||
+    curPresence.roomParticipantCount !== nextRoomCount ||
+    !sameRoomIds;
+  const shouldUpdatePresence =
+    presenceVisualChanged ||
+    !st.friendRuntimePresence[peerKey] ||
+    (nextLastSeenAt !== null &&
+      (curPresence.lastSeenAt === null ||
+        nextLastSeenAt - curPresence.lastSeenAt >= 5_000));
+
+  const nextAvatarUrl = peer.avatarCleared
+    ? undefined
+    : (peer.avatarUrl ?? existing.avatarUrl);
+  const nextAbout = peer.about !== undefined ? peer.about : existing.about;
+  const nextPubkey =
+    existing.nostrPubkey && isValidHexPubkey(existing.nostrPubkey)
+      ? existing.nostrPubkey
+      : (peer.nostrPubkey ?? existing.nostrPubkey);
+
+  // Audit 2.6: меняем массив `friends` (и пишем в localStorage/config.json) ТОЛЬКО при изменении
+  // постоянных полей профиля, а не при каждом heartbeat/presence-событии.
+  const profileChanged =
+    existing.userId !== peer.userId ||
+    existing.nickname !== peer.nickname ||
+    existing.avatarColor !== peer.avatarColor ||
+    existing.avatarUrl !== nextAvatarUrl ||
+    existing.about !== nextAbout ||
+    existing.nostrPubkey !== nextPubkey ||
+    !existing.known;
+
+  let nextFriends: FriendEntry[] | null = null;
+  if (profileChanged) {
+    nextFriends = st.friends.map((f) =>
+      sameId(f.userId, peer.userId)
         ? {
-            ...p,
+            ...f,
+            userId: peer.userId, // Канонический регистр ID друга
             nickname: peer.nickname,
             avatarColor: peer.avatarColor,
-            avatarUrl: peer.avatarCleared
-              ? undefined
-              : (peer.avatarUrl ?? p.avatarUrl),
+            avatarUrl: nextAvatarUrl,
+            about: nextAbout,
+            nostrPubkey: nextPubkey,
+            known: true,
           }
-        : p
-    ),
+        : f
+    );
+    writeStorage(STORAGE_KEYS.friends, nextFriends);
+  }
+
+  const participantNeedsUpdate = st.participants.some((p) => {
+    if (!sameId(p.userId, peer.userId)) return false;
+    const pAvatar = peer.avatarCleared
+      ? undefined
+      : (peer.avatarUrl ?? p.avatarUrl);
+    return (
+      p.nickname !== peer.nickname ||
+      p.avatarColor !== peer.avatarColor ||
+      p.avatarUrl !== pAvatar
+    );
+  });
+
+  if (!shouldUpdatePresence && !profileChanged && !participantNeedsUpdate) {
+    return;
+  }
+
+  set((prev) => ({
+    ...(nextFriends ? { friends: nextFriends } : {}),
+    ...(shouldUpdatePresence
+      ? {
+          friendRuntimePresence: {
+            ...prev.friendRuntimePresence,
+            [peerKey]: {
+              status: peer.status,
+              currentGame: nextCurrentGame,
+              roomId: nextRoomId,
+              roomParticipantCount: nextRoomCount,
+              roomParticipantIds: nextRoomIds,
+              lastSeenAt: nextLastSeenAt,
+            },
+          },
+        }
+      : {}),
+    ...(participantNeedsUpdate
+      ? {
+          participants: prev.participants.map((p) =>
+            sameId(p.userId, peer.userId)
+              ? {
+                  ...p,
+                  nickname: peer.nickname,
+                  avatarColor: peer.avatarColor,
+                  avatarUrl: peer.avatarCleared
+                    ? undefined
+                    : (peer.avatarUrl ?? p.avatarUrl),
+                }
+              : p
+          ),
+        }
+      : {}),
   }));
 }
 
@@ -1254,6 +1370,7 @@ export const createFriendsPresenceSlice: AppSliceCreator<
   FriendsPresenceSlice
 > = (set, get) => ({
   friends: initialFriends,
+  friendRuntimePresence: initialFriendRuntimePresence,
   friendEdges: initialFriendEdges,
   incomingFriendRequests: initialDerivedRequests.incoming,
   outgoingFriendRequests: initialDerivedRequests.outgoing,
@@ -1657,16 +1774,26 @@ export const createFriendsPresenceSlice: AppSliceCreator<
     meshManager.closeDmPeersForUser(existing.userId);
     const nextFriends = st.friends.filter((f) => !sameId(f.userId, targetId));
     writeStorage(STORAGE_KEYS.friends, nextFriends);
-    set((prev) => ({
-      friends: nextFriends,
-      activeChatChannel: sameId(prev.activeChatChannel, targetId)
-        ? "call"
-        : prev.activeChatChannel,
-      profileModalFriendId:
-        prev.profileModalFriendId && sameId(prev.profileModalFriendId, targetId)
-          ? null
-          : prev.profileModalFriendId,
-    }));
+    set((prev) => {
+      const k = normKey(existing.userId);
+      let nextPresence = prev.friendRuntimePresence;
+      if (k in nextPresence) {
+        nextPresence = { ...nextPresence };
+        delete nextPresence[k];
+      }
+      return {
+        friends: nextFriends,
+        friendRuntimePresence: nextPresence,
+        activeChatChannel: sameId(prev.activeChatChannel, targetId)
+          ? "call"
+          : prev.activeChatChannel,
+        profileModalFriendId:
+          prev.profileModalFriendId &&
+          sameId(prev.profileModalFriendId, targetId)
+            ? null
+            : prev.profileModalFriendId,
+      };
+    });
     nostrSignaling.syncFriends(nextFriends, false);
     nostrSignaling.publishContactsList(nextFriends);
   },

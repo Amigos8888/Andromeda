@@ -13,6 +13,15 @@ export interface UserProfile {
   createdAt: number;
 }
 
+export interface FriendRuntimePresence {
+  status: PresenceStatus;
+  lastSeenAt: number | null;
+  currentGame?: string | null;
+  roomId: string | null;
+  roomParticipantCount?: number;
+  roomParticipantIds?: string[];
+}
+
 export interface FriendEntry {
   userId: string;
   nickname: string;
@@ -87,6 +96,8 @@ export interface StreamQualityConfig {
   hwnd?: number | null;
   hmonitor?: number | null;
   targetPid?: number | null;
+  sourceWidth?: number | null;
+  sourceHeight?: number | null;
 }
 
 export interface StreamTelemetry {

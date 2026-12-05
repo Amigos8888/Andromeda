@@ -126,6 +126,7 @@ mod win_detector {
     use std::ffi::c_void;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::{
         Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, TRUE},
         Graphics::Gdi::{
@@ -705,9 +706,44 @@ mod win_detector {
         None
     }
 
+    struct GameActivityDiskCache {
+        pe_names: HashMap<String, Option<String>>,
+        steam_vdf: Option<(PathBuf, Option<std::time::SystemTime>, Vec<PathBuf>)>,
+        steam_manifests: HashMap<PathBuf, (Option<std::time::SystemTime>, Option<String>)>,
+    }
+
+    static DISK_CACHE: OnceLock<Mutex<GameActivityDiskCache>> = OnceLock::new();
+
+    fn disk_cache() -> &'static Mutex<GameActivityDiskCache> {
+        DISK_CACHE.get_or_init(|| {
+            Mutex::new(GameActivityDiskCache {
+                pe_names: HashMap::new(),
+                steam_vdf: None,
+                steam_manifests: HashMap::new(),
+            })
+        })
+    }
+
+    fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
+        fs::metadata(path).ok().and_then(|m| m.modified().ok())
+    }
+
     fn query_exe_metadata_name(exe_path: &str) -> Option<String> {
-        query_exe_version_string(exe_path, "ProductName")
-            .or_else(|| query_exe_version_string(exe_path, "FileDescription"))
+        let key = exe_path.to_ascii_lowercase();
+        if let Ok(cache) = disk_cache().lock() {
+            if let Some(cached) = cache.pe_names.get(&key) {
+                return cached.clone();
+            }
+        }
+        let resolved = query_exe_version_string(exe_path, "ProductName")
+            .or_else(|| query_exe_version_string(exe_path, "FileDescription"));
+        if let Ok(mut cache) = disk_cache().lock() {
+            if cache.pe_names.len() >= 256 {
+                cache.pe_names.clear();
+            }
+            cache.pe_names.insert(key, resolved.clone());
+        }
+        resolved
     }
 
     fn clean_exe_stem(exe_lower: &str) -> Option<String> {
@@ -782,7 +818,69 @@ mod win_detector {
         out
     }
 
-    /// Уровень 1: Интеграция со Steam (`HKCU\Software\Valve\Steam\RunningAppID` + `libraryfolders.vdf` + `appmanifest_<id>.acf`).
+    fn read_cached_steam_library_roots(steam_root: &Path) -> Vec<PathBuf> {
+        let vdf_path = steam_root.join("steamapps").join("libraryfolders.vdf");
+        let mtime = file_mtime(&vdf_path);
+
+        if let Ok(cache) = disk_cache().lock() {
+            if let Some((ref cached_path, cached_mtime, ref cached_roots)) = cache.steam_vdf {
+                if cached_path == &vdf_path && cached_mtime == mtime {
+                    return cached_roots.clone();
+                }
+            }
+        }
+
+        let mut library_roots: Vec<PathBuf> = vec![steam_root.to_path_buf()];
+        if let Ok(vdf_text) = fs::read_to_string(&vdf_path) {
+            for lib_str in extract_vdf_values(&vdf_text, "path") {
+                let normalized = PathBuf::from(lib_str.replace("\\\\", "\\").replace('/', "\\"));
+                if !library_roots.iter().any(|existing| existing == &normalized) {
+                    library_roots.push(normalized);
+                }
+            }
+        }
+
+        if let Ok(mut cache) = disk_cache().lock() {
+            cache.steam_vdf = Some((vdf_path, mtime, library_roots.clone()));
+        }
+        library_roots
+    }
+
+    fn read_cached_steam_manifest_name(manifest_path: &Path) -> Option<String> {
+        let mtime = file_mtime(manifest_path)?;
+        if let Ok(cache) = disk_cache().lock() {
+            if let Some((cached_mtime, ref cached_name)) = cache.steam_manifests.get(manifest_path) {
+                if *cached_mtime == Some(mtime) {
+                    return cached_name.clone();
+                }
+            }
+        }
+
+        let resolved = fs::read_to_string(manifest_path).ok().and_then(|acf| {
+            let game_name = extract_vdf_values(&acf, "name").into_iter().next()?;
+            if let Some(clean) = clean_game_title(&game_name) {
+                return Some(clean);
+            }
+            let trimmed = game_name.trim();
+            if !trimmed.is_empty() && !is_generic_name(trimmed) {
+                Some(trimmed.chars().take(64).collect())
+            } else {
+                None
+            }
+        });
+
+        if let Ok(mut cache) = disk_cache().lock() {
+            if cache.steam_manifests.len() >= 128 {
+                cache.steam_manifests.clear();
+            }
+            cache
+                .steam_manifests
+                .insert(manifest_path.to_path_buf(), (Some(mtime), resolved.clone()));
+        }
+        resolved
+    }
+
+    /// Уровень 1: Интеграция со Steam (`HKCU\Software\Valve\Steam\RunningAppID` + кэшированные `libraryfolders.vdf` и `appmanifest_<id>.acf`).
     fn detect_steam_running_game(foreground_title: Option<&str>) -> Option<String> {
         let app_id = read_hkcu_dword("Software\\Valve\\Steam", "RunningAppID")?;
         if app_id == 0 || STEAM_NON_GAME_APP_IDS.contains(&app_id) {
@@ -793,31 +891,12 @@ mod win_detector {
             .map(|p| PathBuf::from(p.replace('/', "\\")))
             .unwrap_or_else(|| PathBuf::from("C:\\Program Files (x86)\\Steam"));
 
-        let mut library_roots: Vec<PathBuf> = vec![steam_root.clone()];
-
-        let vdf_path = steam_root.join("steamapps").join("libraryfolders.vdf");
-        if let Ok(vdf_text) = fs::read_to_string(&vdf_path) {
-            for lib_str in extract_vdf_values(&vdf_text, "path") {
-                let normalized = PathBuf::from(lib_str.replace("\\\\", "\\").replace('/', "\\"));
-                if !library_roots.iter().any(|existing| existing == &normalized) {
-                    library_roots.push(normalized);
-                }
-            }
-        }
-
+        let library_roots = read_cached_steam_library_roots(&steam_root);
         let manifest_name = format!("appmanifest_{app_id}.acf");
         for root in &library_roots {
             let manifest_path = root.join("steamapps").join(&manifest_name);
-            if let Ok(acf) = fs::read_to_string(&manifest_path) {
-                if let Some(game_name) = extract_vdf_values(&acf, "name").into_iter().next() {
-                    if let Some(clean) = clean_game_title(&game_name) {
-                        return Some(clean);
-                    }
-                    let trimmed = game_name.trim();
-                    if !trimmed.is_empty() && !is_generic_name(trimmed) {
-                        return Some(trimmed.chars().take(64).collect());
-                    }
-                }
+            if let Some(name) = read_cached_steam_manifest_name(&manifest_path) {
+                return Some(name);
             }
         }
 

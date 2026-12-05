@@ -4,6 +4,7 @@ import type { StreamQualityConfig } from "../../types/app";
 import { meshManager } from "../../webrtc/meshManager";
 import {
   getResolutionLabel,
+  getSourceDimensionsFromConfig,
   getTargetBitrateMbps,
   sanitizeStreamConfig,
 } from "../../webrtc/screenCapture";
@@ -31,13 +32,19 @@ export const createScreenStreamSlice: AppSliceCreator<ScreenStreamSlice> = (
 
   setStreamConfig: (patch) => {
     const prev = get().streamConfig;
-    const merged = sanitizeStreamConfig({ ...prev, ...patch });
+    const rawMerged = { ...prev, ...patch };
+    const sourceSize = getSourceDimensionsFromConfig(rawMerged);
+    const merged = sanitizeStreamConfig(rawMerged, sourceSize);
     const next: StreamQualityConfig =
       (patch.fps !== undefined || patch.resolution !== undefined) &&
       patch.bitrateMbps === undefined
         ? {
             ...merged,
-            bitrateMbps: getTargetBitrateMbps(merged.resolution, merged.fps),
+            bitrateMbps: getTargetBitrateMbps(
+              merged.resolution,
+              merged.fps,
+              sourceSize
+            ),
           }
         : merged;
     writeStorage(STORAGE_KEYS.stream, next);
@@ -47,13 +54,19 @@ export const createScreenStreamSlice: AppSliceCreator<ScreenStreamSlice> = (
 
   updateLiveStreamConfig: async (patch) => {
     const prev = get().streamConfig;
-    const merged = sanitizeStreamConfig({ ...prev, ...patch });
+    const rawMerged = { ...prev, ...patch };
+    const sourceSize = getSourceDimensionsFromConfig(rawMerged);
+    const merged = sanitizeStreamConfig(rawMerged, sourceSize);
     const next: StreamQualityConfig =
       (patch.fps !== undefined || patch.resolution !== undefined) &&
       patch.bitrateMbps === undefined
         ? {
             ...merged,
-            bitrateMbps: getTargetBitrateMbps(merged.resolution, merged.fps),
+            bitrateMbps: getTargetBitrateMbps(
+              merged.resolution,
+              merged.fps,
+              sourceSize
+            ),
           }
         : merged;
     writeStorage(STORAGE_KEYS.stream, next);

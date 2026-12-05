@@ -51,8 +51,11 @@ mod win_clipboard {
     const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
     const CF_DIBV5: u32 = 17;
+    const BI_RGB: u32 = 0;
     const BI_BITFIELDS: u32 = 3;
-    const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+    // Повышенный лимит 64 МБ для 4K/5K/Ultrawide скриншотов CF_DIB до сжатия в PNG (Audit 2.8)
+    const MAX_CLIPBOARD_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_CLIPBOARD_PNG_DIMENSION: usize = 16_384;
     const MAX_CLIPBOARD_TEXT_UTF16_UNITS: usize = 512 * 1024;
     const MAX_CLIPBOARD_WRITE_UTF16_UNITS: usize = 2 * 1024 * 1024;
     const SENSITIVE_CLIPBOARD_TTL_SECS: u64 = 45;
@@ -232,8 +235,216 @@ mod win_clipboard {
         Some(u32::from_le_bytes(arr))
     }
 
-    /// Оборачивает Windows `CF_DIB` / `CF_DIBV5` в стандартный 14-байтный `BITMAPFILEHEADER` (`image/bmp`),
-    /// который затем конвертируется в компактный lossless PNG на стороне WebView.
+    fn read_i32_le(buf: &[u8], offset: usize) -> Option<i32> {
+        let slice = buf.get(offset..offset + 4)?;
+        let arr: [u8; 4] = slice.try_into().ok()?;
+        Some(i32::from_le_bytes(arr))
+    }
+
+    #[inline(always)]
+    fn extract_masked_channel(word: u32, mask: u32) -> u8 {
+        if mask == 0 {
+            return 0;
+        }
+        let shift = mask.trailing_zeros();
+        let max_val = mask >> shift;
+        if max_val == 0 {
+            return 0;
+        }
+        let raw = (word & mask) >> shift;
+        if max_val == 255 {
+            raw as u8
+        } else {
+            ((raw as u64 * 255 + (max_val as u64 / 2)) / (max_val as u64)) as u8
+        }
+    }
+
+    /// Конвертирует Windows `CF_DIB` / `CF_DIBV5` (24/32 bpp, BI_RGB / BI_BITFIELDS) напрямую в PNG
+    /// на стороне Rust, устраняя 160 МБ пик сырого BMP+Base64 при копировании 4K-скриншотов (Audit 2.8).
+    pub(super) fn encode_dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
+        if dib.len() < 40 {
+            return None;
+        }
+        let header_size = read_u32_le(dib, 0)? as usize;
+        if header_size < 40 || header_size > dib.len() {
+            return None;
+        }
+        let raw_w = read_i32_le(dib, 4)?;
+        let raw_h = read_i32_le(dib, 8)?;
+        if raw_w <= 0 || raw_h == 0 {
+            return None;
+        }
+        let width = raw_w as usize;
+        let top_down = raw_h < 0;
+        let height = raw_h.unsigned_abs() as usize;
+        if width > MAX_CLIPBOARD_PNG_DIMENSION || height > MAX_CLIPBOARD_PNG_DIMENSION {
+            return None;
+        }
+
+        let bit_count = read_u16_le(dib, 14)?;
+        let compression = read_u32_le(dib, 16)?;
+        let clr_used = read_u32_le(dib, 32)? as usize;
+
+        if !matches!(bit_count, 24 | 32) {
+            return None;
+        }
+        if compression != BI_RGB && !(bit_count == 32 && compression == BI_BITFIELDS) {
+            return None;
+        }
+
+        let (r_mask, g_mask, b_mask, a_mask, mask_extra_bytes) =
+            if bit_count == 32 && compression == BI_BITFIELDS {
+                let (mask_off, extra) = if header_size == 40 {
+                    (40usize, 12usize)
+                } else if header_size >= 52 {
+                    (40usize, 0usize)
+                } else {
+                    return None;
+                };
+                let rm = read_u32_le(dib, mask_off)?;
+                let gm = read_u32_le(dib, mask_off + 4)?;
+                let bm = read_u32_le(dib, mask_off + 8)?;
+                let am = if header_size >= 56 {
+                    read_u32_le(dib, 52).unwrap_or(0)
+                } else {
+                    0
+                };
+                (rm, gm, bm, am, extra)
+            } else {
+                (0x00FF_0000u32, 0x0000_FF00u32, 0x0000_00FFu32, 0xFF00_0000u32, 0usize)
+            };
+
+        let pixel_offset = header_size
+            .checked_add(mask_extra_bytes)?
+            .checked_add(clr_used.saturating_mul(4))?;
+        let row_bytes = width.checked_mul((bit_count / 8) as usize)?;
+        let row_stride = (row_bytes + 3) & !3;
+        let total_pixel_bytes = row_stride.checked_mul(height)?;
+        if pixel_offset.checked_add(total_pixel_bytes)? > dib.len() {
+            return None;
+        }
+        let pixels = &dib[pixel_offset..pixel_offset + total_pixel_bytes];
+
+        let standard_bgra32 = bit_count == 32
+            && r_mask == 0x00FF_0000
+            && g_mask == 0x0000_FF00
+            && b_mask == 0x0000_00FF;
+
+        // В Windows CF_DIB скриншотах альфа-канал часто заполнен 0x00 (непрозрачный экран);
+        // кодируем как RGBA только при наличии смешанной альфы, иначе — компактный RGB.
+        let use_alpha = if bit_count == 32 && a_mask != 0 {
+            let mut saw_zero = false;
+            let mut saw_nonzero = false;
+            let mut saw_partial = false;
+            let step = (width * height / 4096).max(1);
+            let mut idx = 0usize;
+            while idx < width * height {
+                let py = idx / width;
+                let px = idx % width;
+                let off = py * row_stride + px * 4;
+                let a = if standard_bgra32 {
+                    pixels[off + 3]
+                } else {
+                    let word = u32::from_le_bytes([
+                        pixels[off],
+                        pixels[off + 1],
+                        pixels[off + 2],
+                        pixels[off + 3],
+                    ]);
+                    extract_masked_channel(word, a_mask)
+                };
+                if a == 0 {
+                    saw_zero = true;
+                } else if a == 255 {
+                    saw_nonzero = true;
+                } else {
+                    saw_partial = true;
+                    break;
+                }
+                if saw_zero && saw_nonzero {
+                    break;
+                }
+                idx += step;
+            }
+            saw_partial || (saw_zero && saw_nonzero)
+        } else {
+            false
+        };
+
+        let out_bpp = if use_alpha { 4usize } else { 3usize };
+        let mut raw_img = vec![0u8; width.checked_mul(height)?.checked_mul(out_bpp)?];
+
+        for dst_y in 0..height {
+            let src_y = if top_down { dst_y } else { height - 1 - dst_y };
+            let src_row = &pixels[src_y * row_stride..src_y * row_stride + row_bytes];
+            let dst_row = &mut raw_img[dst_y * width * out_bpp..(dst_y + 1) * width * out_bpp];
+
+            if bit_count == 24 {
+                for x in 0..width {
+                    let s = x * 3;
+                    let d = x * 3;
+                    dst_row[d] = src_row[s + 2];
+                    dst_row[d + 1] = src_row[s + 1];
+                    dst_row[d + 2] = src_row[s];
+                }
+            } else if standard_bgra32 {
+                if use_alpha {
+                    for x in 0..width {
+                        let s = x * 4;
+                        let d = x * 4;
+                        dst_row[d] = src_row[s + 2];
+                        dst_row[d + 1] = src_row[s + 1];
+                        dst_row[d + 2] = src_row[s];
+                        dst_row[d + 3] = src_row[s + 3];
+                    }
+                } else {
+                    for x in 0..width {
+                        let s = x * 4;
+                        let d = x * 3;
+                        dst_row[d] = src_row[s + 2];
+                        dst_row[d + 1] = src_row[s + 1];
+                        dst_row[d + 2] = src_row[s];
+                    }
+                }
+            } else {
+                for x in 0..width {
+                    let s = x * 4;
+                    let word = u32::from_le_bytes([
+                        src_row[s],
+                        src_row[s + 1],
+                        src_row[s + 2],
+                        src_row[s + 3],
+                    ]);
+                    let d = x * out_bpp;
+                    dst_row[d] = extract_masked_channel(word, r_mask);
+                    dst_row[d + 1] = extract_masked_channel(word, g_mask);
+                    dst_row[d + 2] = extract_masked_channel(word, b_mask);
+                    if use_alpha {
+                        dst_row[d + 3] = extract_masked_channel(word, a_mask);
+                    }
+                }
+            }
+        }
+
+        let mut png_out = Vec::with_capacity((raw_img.len() / 6).max(4096));
+        {
+            let mut encoder = png::Encoder::new(&mut png_out, width as u32, height as u32);
+            encoder.set_color(if use_alpha {
+                png::ColorType::Rgba
+            } else {
+                png::ColorType::Rgb
+            });
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            encoder.set_filter(png::Filter::Sub);
+            let mut writer = encoder.write_header().ok()?;
+            writer.write_image_data(&raw_img).ok()?;
+        }
+        Some(png_out)
+    }
+
+    /// Оборачивает Windows `CF_DIB` / `CF_DIBV5` в стандартный 14-байтный `BITMAPFILEHEADER` (`image/bmp`)
+    /// как резервный путь для экзотических палитровых DIB.
     fn wrap_dib_as_bmp(dib: &[u8]) -> Option<Vec<u8>> {
         if dib.len() < 40 {
             return None;
@@ -420,10 +631,20 @@ mod win_clipboard {
         }
 
         // 2. Скриншоты Windows (Win+Shift+S, PrintScreen, Ножницы -> CF_DIB / CF_DIBV5)
-        for dib_fmt in [CF_DIB, CF_DIBV5] {
+        // Кодируем напрямую в PNG на стороне Rust, избегая 160 МБ пика BMP+Base64 (Audit 2.8).
+        for dib_fmt in [CF_DIBV5, CF_DIB] {
             if unsafe { IsClipboardFormatAvailable(dib_fmt) != 0 } {
                 match read_clipboard_bytes(dib_fmt, MAX_CLIPBOARD_IMAGE_BYTES) {
                     Ok(dib_bytes) => {
+                        if let Some(png_bytes) = encode_dib_to_png(&dib_bytes) {
+                            return Ok(DesktopClipboardContent {
+                                kind: "image".to_string(),
+                                text: text_opt,
+                                image_base64: Some(base64_encode(&png_bytes)),
+                                mime_type: Some("image/png".to_string()),
+                                file_name: Some("screenshot.png".to_string()),
+                            });
+                        }
                         if let Some(bmp_bytes) = wrap_dib_as_bmp(&dib_bytes) {
                             return Ok(DesktopClipboardContent {
                                 kind: "image".to_string(),
@@ -593,5 +814,37 @@ pub fn write_desktop_clipboard_text(
     {
         let _ = (text, sensitive, owner_hwnd);
         Err("Native desktop clipboard write is only supported on Windows".to_string())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win_clipboard::encode_dib_to_png;
+
+    #[test]
+    fn encodes_32bpp_and_24bpp_dib_to_valid_png() {
+        // 2x2 32bpp bottom-up BITMAPINFOHEADER
+        let mut dib32 = vec![0u8; 40 + 2 * 2 * 4];
+        dib32[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib32[4..8].copy_from_slice(&2i32.to_le_bytes());
+        dib32[8..12].copy_from_slice(&2i32.to_le_bytes());
+        dib32[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib32[14..16].copy_from_slice(&32u16.to_le_bytes());
+        // Pixel BGRA = (10, 20, 30, 0)
+        for px in dib32[40..].as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[10, 20, 30, 0]);
+        }
+        let png32 = encode_dib_to_png(&dib32);
+        assert!(png32.as_ref().is_some_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")));
+
+        // 2x2 24bpp top-down BITMAPINFOHEADER (row stride = 8 bytes)
+        let mut dib24 = vec![0u8; 40 + 8 * 2];
+        dib24[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib24[4..8].copy_from_slice(&2i32.to_le_bytes());
+        dib24[8..12].copy_from_slice(&(-2i32).to_le_bytes());
+        dib24[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib24[14..16].copy_from_slice(&24u16.to_le_bytes());
+        let png24 = encode_dib_to_png(&dib24);
+        assert!(png24.as_ref().is_some_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")));
     }
 }

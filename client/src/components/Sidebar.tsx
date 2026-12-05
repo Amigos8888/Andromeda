@@ -30,6 +30,7 @@ import {
 } from "../features/profile/presenceStatus";
 import { deriveActiveRoomsFromFriends } from "../features/rooms/persistentRooms";
 import { writeClipboardText } from "../services/clipboardService";
+import { getFriendPresence } from "../store/slices/storeShared";
 import { useAppStore } from "../store/useAppStore";
 import type { UserSelfStatus } from "../types/app";
 import { UserAvatar } from "./UserAvatar";
@@ -39,9 +40,17 @@ export const Sidebar = memo(function Sidebar() {
   const appVersion = useAppStore((s) => s.appVersion);
   const selfStatus = useAppStore((s) => s.selfStatus);
   const friends = useAppStore((s) => s.friends);
+  const friendRuntimePresence = useAppStore((s) => s.friendRuntimePresence);
   const incomingFriendRequests = useAppStore((s) => s.incomingFriendRequests);
   const connectionState = useAppStore((s) => s.connectionState);
-  const relays = useAppStore((s) => s.relays);
+  const connectedRelays = useAppStore((s) => {
+    let count = 0;
+    for (const r of s.relays) {
+      if (r.status === "connected") count += 1;
+    }
+    return count;
+  });
+  const totalRelays = useAppStore((s) => s.relays.length);
   const activeRoomId = useAppStore((s) => s.activeRoomId);
   const participants = useAppStore((s) => s.participants);
   const unreadByChannel = useAppStore((s) => s.unreadByChannel);
@@ -92,18 +101,16 @@ export const Sidebar = memo(function Sidebar() {
     };
   }, [statusMenuOpen]);
 
-  const connectedRelays = useMemo(
-    () => relays.filter((r) => r.status === "connected").length,
-    [relays]
-  );
   const sortedFriends = useMemo(
     () =>
       [...friends].sort((a, b) => {
-        const diff = statusRank(a.status) - statusRank(b.status);
+        const statusA = getFriendPresence(friendRuntimePresence, a).status;
+        const statusB = getFriendPresence(friendRuntimePresence, b).status;
+        const diff = statusRank(statusA) - statusRank(statusB);
         if (diff !== 0) return diff;
         return a.nickname.localeCompare(b.nickname, "ru");
       }),
-    [friends]
+    [friends, friendRuntimePresence]
   );
   const activeRoomsById = useMemo(() => {
     if (activeRoomId) return new Map();
@@ -111,11 +118,15 @@ export const Sidebar = memo(function Sidebar() {
       string,
       ReturnType<typeof deriveActiveRoomsFromFriends>[number]
     >();
-    for (const room of deriveActiveRoomsFromFriends(friends, null)) {
+    for (const room of deriveActiveRoomsFromFriends(
+      friends,
+      null,
+      friendRuntimePresence
+    )) {
       map.set(room.roomId, room);
     }
     return map;
-  }, [friends, activeRoomId]);
+  }, [friends, friendRuntimePresence, activeRoomId]);
 
   const handleCopySelfId = useCallback(async () => {
     if (!profile) return;
@@ -155,8 +166,11 @@ export const Sidebar = memo(function Sidebar() {
     SELF_STATUS_OPTIONS.find((opt) => opt.id === selfStatus)?.label ?? "В сети";
 
   const onlineCount = useMemo(
-    () => friends.filter((f) => f.status !== "offline").length,
-    [friends]
+    () =>
+      friends.filter(
+        (f) => getFriendPresence(friendRuntimePresence, f).status !== "offline"
+      ).length,
+    [friends, friendRuntimePresence]
   );
 
   return (
@@ -184,7 +198,7 @@ export const Sidebar = memo(function Sidebar() {
             <>
               <Wifi className="h-3 w-3 text-[#10b981]" />
               <span className="font-mono text-zinc-300">
-                {connectedRelays}/{relays.length}
+                {connectedRelays}/{totalRelays}
               </span>
             </>
           ) : connectionState === "connecting" ? (
@@ -206,7 +220,7 @@ export const Sidebar = memo(function Sidebar() {
           >
             <div className="text-xs font-bold text-white">Сеть Andromeda</div>
             <div className="mt-0.5 text-[11px] text-slate-400">
-              Подключено {connectedRelays} из {relays.length} серверов сигналинга
+              Подключено {connectedRelays} из {totalRelays} серверов сигналинга
             </div>
           </div>
         </div>
@@ -275,15 +289,16 @@ export const Sidebar = memo(function Sidebar() {
           </div>
         ) : (
           sortedFriends.map((friend) => {
-            const isOnline = friend.status !== "offline";
+            const presence = getFriendPresence(friendRuntimePresence, friend);
+            const isOnline = presence.status !== "offline";
             const inSameCall =
               Boolean(activeRoomId) &&
               participants.some(
                 (p) => p.userId.toLowerCase() === friend.userId.toLowerCase()
               );
             const activeFriendRoom =
-              !activeRoomId && isOnline && friend.roomId
-                ? activeRoomsById.get(friend.roomId) ?? null
+              !activeRoomId && isOnline && presence.roomId
+                ? activeRoomsById.get(presence.roomId) ?? null
                 : null;
             const unread = unreadByChannel[friend.userId] ?? 0;
             const isDmActive = chatOpen && activeChatChannel === friend.userId;
@@ -309,7 +324,7 @@ export const Sidebar = memo(function Sidebar() {
                   />
                   <span
                     className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[#14171c] ${statusDotClass(
-                      friend.status
+                      presence.status
                     )}`}
                   />
                 </button>
@@ -340,16 +355,16 @@ export const Sidebar = memo(function Sidebar() {
                       В комнате · {activeFriendRoom.participantCount}/
                       {activeFriendRoom.maxParticipants}
                     </div>
-                  ) : isOnline && friend.currentGame ? (
+                  ) : isOnline && presence.currentGame ? (
                     <div className="flex items-center gap-1 truncate text-[11px] text-emerald-400/90">
                       <Gamepad2 className="h-3 w-3 shrink-0" />
                       <span className="truncate">
-                        Играет в {friend.currentGame}
+                        Играет в {presence.currentGame}
                       </span>
                     </div>
                   ) : (
                     <div className="truncate text-[11px] text-zinc-500">
-                      {statusLabel(friend.status)}
+                      {statusLabel(presence.status)}
                     </div>
                   )}
                 </button>

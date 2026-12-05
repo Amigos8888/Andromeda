@@ -13,6 +13,7 @@ import type {
   AudioSettings,
   ChatMessage,
   FriendEntry,
+  FriendRuntimePresence,
   IncomingCallState,
   NetworkSettings,
   OverlaySettings,
@@ -84,6 +85,7 @@ export interface SendFriendRequestResult {
 
 export interface FriendsPresenceSlice {
   friends: FriendEntry[];
+  friendRuntimePresence: Record<string, FriendRuntimePresence>;
   friendEdges: Record<string, PeerRelationEdges>;
   incomingFriendRequests: FriendRequestEntry[];
   outgoingFriendRequests: FriendRequestEntry[];

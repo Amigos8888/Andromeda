@@ -143,7 +143,11 @@ fn update_call_runtime_state(
 
     if prev_in_call != in_call {
         let streaming = state.streaming.load(Ordering::Acquire);
-        performance::apply_runtime_priority(in_call, streaming);
+        if !in_call && !streaming && !state.is_main_window_visible() {
+            performance::request_enable_tray_eco_qos();
+        } else {
+            performance::apply_runtime_priority(in_call, streaming);
+        }
         if !in_call {
             performance::update_webview2_frontend_metrics(None);
             performance::trim_working_set();
@@ -391,9 +395,10 @@ async fn export_black_box_zip(
 async fn start_system_audio_loopback(
     app: AppHandle,
     target_pid: Option<u32>,
+    on_pcm: Channel<InvokeResponseBody>,
 ) -> Result<SystemAudioStartInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        system_audio::start_system_audio_loopback(app, target_pid)
+        system_audio::start_system_audio_loopback(app, target_pid, on_pcm)
     })
     .await
     .map_err(|err| format!("Ошибка фонового запуска WASAPI loopback: {err}"))?
@@ -425,8 +430,13 @@ fn stop_native_screen_stream() -> bool {
 }
 
 #[tauri::command]
-fn update_native_stream_config(bitrate_kbps: Option<u32>, fps: Option<u32>) -> bool {
-    native_stream::update_native_stream_config(bitrate_kbps, fps)
+fn update_native_stream_config(
+    bitrate_kbps: Option<u32>,
+    fps: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> bool {
+    native_stream::update_native_stream_config(bitrate_kbps, fps, width, height)
 }
 
 #[tauri::command]
@@ -649,7 +659,8 @@ pub fn run() {
                     if is_streaming || is_in_call {
                         performance::apply_runtime_priority(is_in_call, is_streaming);
                     } else {
-                        performance::request_disable_eco_qos();
+                        // В трее вне звонка/стрима включаем Windows EcoQoS (Audit 2.5)
+                        performance::request_enable_tray_eco_qos();
                     }
                 }
                 WindowEvent::Focused(focused) => {
@@ -676,6 +687,8 @@ pub fn run() {
                         performance::apply_runtime_priority(true, true);
                     } else if is_in_call || is_streaming {
                         performance::apply_runtime_priority(is_in_call, is_streaming);
+                    } else if !visible {
+                        performance::request_enable_tray_eco_qos();
                     } else {
                         performance::request_disable_eco_qos();
                     }
@@ -708,6 +721,8 @@ pub fn run() {
                             performance::apply_runtime_priority(true, true);
                         } else if is_in_call || is_streaming {
                             performance::apply_runtime_priority(is_in_call, is_streaming);
+                        } else if !visible || minimized {
+                            performance::request_enable_tray_eco_qos();
                         } else {
                             performance::request_disable_eco_qos();
                         }
