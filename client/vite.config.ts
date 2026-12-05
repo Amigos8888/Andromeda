@@ -81,7 +81,7 @@ function rnnoiseWasmAssetPlugin(): Plugin {
 export default defineConfig({
   plugins: [react(), rnnoiseWasmAssetPlugin()],
   define: {
-    __APP_VERSION__: JSON.stringify(pkg.version ?? "4.1.0"),
+    __APP_VERSION__: JSON.stringify(pkg.version ?? "5.0.0"),
   },
   clearScreen: false,
   worker: {

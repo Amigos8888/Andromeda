@@ -18,7 +18,7 @@ export const GITHUB_RELEASES_API_BASE =
   "https://api.github.com/repos/Amigos8888/Andromeda/releases";
 
 export const FALLBACK_APP_VERSION =
-  typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "4.1.0";
+  typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "5.0.0";
 
 // Заголовки только для нативного Rust plugin-updater (в браузерном fetch User-Agent запрещён спецификацией Fetch, Audit 11.1)
 export const NATIVE_UPDATER_REQUEST_HEADERS: Record<string, string> = {

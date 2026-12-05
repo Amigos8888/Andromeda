@@ -9,8 +9,8 @@
 | Параметр | Текущее значение |
 | --- | --- |
 | **Проект / Репозиторий** | **Andromeda** (`Amigos8888/Andromeda`, корень `d:\sparta\`) — бессерверный P2P-мессенджер (голос, нативный Rust-стрим игр 60 FPS, чат/файлы) |
-| **Актуальная версия** | **`4.1.0`**, `identifier`: **`app.sparta.messenger`** |
-| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v4.1.0-setup.exe`) |
+| **Актуальная версия** | **`5.0.0`**, `identifier`: **`app.sparta.messenger`** |
+| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v5.0.0-setup.exe`) |
 | **Каркас и Rust-ядро** | Tauri v2 **`2.13.0`** (`tauri`, `@tauri-apps/api ^2.13.0`, `@tauri-apps/cli ^2.13.0`) · Rust **`1.100.1`** (`edition = 2021`, `serde`, `serde_json`, `reqwest 0.13` + `tauri-plugin-updater` на системном Windows Schannel **`native-tls`** без `rustls`/`ring`, NSIS **`lzma`**) |
 | **Нативные Windows API** | Единый стек **`windows 0.62`** + `windows-core 0.62` (WGC, D3D11, DXGI, Media Foundation H.264 MFT, WASAPI Process Loopback, WinRT `ToastNotificationManager`, Win32 UI/Shell/Clipboard/Hooks/Registry/DPAPI — без прямой зависимости `windows-sys`) |
 | **Плагины Tauri** | `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1` (`native-tls`), `tauri-plugin-process 2.4.0` |
@@ -113,7 +113,7 @@ d:\sparta\
 | Компонент | Зона экрана и инварианты |
 | --- | --- |
 | `TitleBar.tsx` | Верхняя полоса ПК (`data-tauri-drag-region`): логотип `Λ Andromeda` + кнопки `_`, `□`, `×` (в трей); без кнопок OTA |
-| `Sidebar.tsx` | Левая панель (`240px`, `React.memo` + `useMemo`): шапка (`v4.1.0`, неинтерактивный бейдж релеев `N/6`), умный поиск `FriendSearchBox` + 2 вкладки (`Друзья` / `Заявки` с входящими и исходящими заявками), список друзей (подтверждение удаления, кнопка «Подключиться»), `AppPerfBadge` (`CPU X% • GPU Y% • Z МБ`, 1 Гц) + **единственная шестерёнка** настроек |
+| `Sidebar.tsx` | Левая панель (`240px`, `React.memo` + `useMemo`): шапка (`v5.0.0`, неинтерактивный бейдж релеев `N/6`), умный поиск `FriendSearchBox` + 2 вкладки (`Друзья` / `Заявки` с входящими и исходящими заявками), список друзей (подтверждение удаления, кнопка «Подключиться»), `AppPerfBadge` (`CPU X% • GPU Y% • Z МБ`, 1 Гц) + **единственная шестерёнка** настроек |
 | `CallStage.tsx` | Центр: вне звонка — **неприкосновенный** заголовок `«Andromeda готова к звонкам»`, ID, активные комнаты и быстрые звонки; в звонке — 3-полосный `ConnectionQualityBadge`, неблокирующие статус-баннеры (UIPI / микрофон / стрим / релеи), сетка до 6 карточек (`speaking-ring`, `P2P/TURN · RTT`, громкость `0–200%`) и таймер 3-мин автовыхода |
 | `ControlDock.tsx` | Нижний док: **отсутствует в DOM** при `activeRoomId === null`; порядок кнопок фиксирован: Микрофон (`PTT` + быстрый выбор микрофона) · Наушники (+ быстрый выбор выхода) · «Стрим экрана» · «Выйти» (без шестерёнки!) |
 | `ChatPanel.tsx` + `DesktopInputContextMenu.tsx` | Правая панель (`320px`, сворачиваемая): многострочный авто-`<textarea>` (`Enter`/`Shift+Enter`), разделители дат, лайтбокс с `Escape`/Скачать/Копировать, единое глобальное portal-меню (вкл. вставку изображений `CF_DIB` через событие `andromeda:image-paste`), оконный рендер |
@@ -240,7 +240,7 @@ d:\sparta\
 
 | Тег слоя | Источники | Фиксируемые события и инварианты |
 | --- | --- | --- |
-| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `ErrorBoundary.tsx`, `clipboardService.ts`, `overlay.rs`, `incoming_call.rs`, `tray.rs`, `game_activity.rs`, `lib.rs` | Мгновенный стартовый снимок (версия `4.1.0`, Windows, `Runtime`, CPU, RAM, драйверы GPU, `HAGS`, мониторы с Гц/DPI; WASAPI лениво при экспорте), `Memory: app/webview2/total`, `UI_LAG` (`longtask >= 250мс`, 1/5с), `ErrorBoundary`, `window.onerror`/`unhandledrejection`, паники Rust, системные предупреждения, IPC и буфер обмена |
+| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `ErrorBoundary.tsx`, `clipboardService.ts`, `overlay.rs`, `incoming_call.rs`, `tray.rs`, `game_activity.rs`, `lib.rs` | Мгновенный стартовый снимок (версия `5.0.0`, Windows, `Runtime`, CPU, RAM, драйверы GPU, `HAGS`, мониторы с Гц/DPI; WASAPI лениво при экспорте), `Memory: app/webview2/total`, `UI_LAG` (`longtask >= 250мс`, 1/5с), `ErrorBoundary`, `window.onerror`/`unhandledrejection`, паники Rust, системные предупреждения, IPC и буфер обмена |
 | **`[UPDATER]`** | `updater_watch.rs`, `updaterService.ts`, `settingsUiSlice.ts` | Старт/результат проверки обновлений, HTTP-статусы (`403`/`429`), скачивание, установка; backoff `25с→1м→5м` без спама `WARN` при офлайне |
 | **`[VOICE]`** | `audioEngine.ts`, `voiceAudioSlice.ts`, `callWebRtcSlice.ts`, `meshManager.ts`, `blackBox.ts` | Звонки, микрофон/вывод, RNNoise AI, `devicechange` + backoff-восстановление (`400→1000→2000мс`) с fallback на default, `MIC_CAPTURE_ERROR`/`REMOTE_VAD_ATTACH_ERROR`/`settings_toggle_ptt_capture`, `MIC_AUTO_RECOVERY` (`WARN`), 15с статистика голоса |
 | **`[NOSTR]`** | `nostrSignaling.ts` | Подключение к 6 уникальным релеям со ступенчатым стартом (`100 мс`) и `latencyMs`, обрывы сокетов с `CloseEvent.code`/`reason`, таймауты и переподключения |
@@ -254,10 +254,10 @@ d:\sparta\
 
 | Файл | Критические настройки |
 | --- | --- |
-| `tauri.conf.json` | Версия `4.1.0`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
-| `capabilities/default.json` | `platforms: ["windows"]`, `windows: ["main","game-overlay","incoming-call"]`, права `core:window:*`, `core:tray:default`, `updater:default`, `process:default` |
+| `tauri.conf.json` | Версия `5.0.0`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "lzma"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
+| `capabilities/default.json` | `platforms: ["windows"]`, `windows: ["main"]`, права `core:window:*`, `core:tray:default`, `updater:default`, `process:default` (вторичные окна `game-overlay` и `incoming-call` в отдельном `capabilities/secondary.json` только с `core:event:default`) |
 | `Cargo.toml` (`[profile.release]`) | `panic = "abort"`, `codegen-units = 1`, `lto = "fat"`, `opt-level = 3`, `strip = true`, `crate-type = ["rlib"]` |
-| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v4.1.0-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
+| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v5.0.0-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
 
 ---
 

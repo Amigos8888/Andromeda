@@ -2454,7 +2454,7 @@ mod tests {
     #[test]
     fn hardware_snapshot_and_mpsc_report_work_non_blocking() {
         let hw = get_hardware_profile_light();
-        assert_eq!(hw.app_version, "4.1.0");
+        assert_eq!(hw.app_version, env!("CARGO_PKG_VERSION"));
         assert!(hw.hags_status == "Enabled" || hw.hags_status == "Disabled");
 
         record("APP", "INFO", "stage3-mpsc-smoke-event");
