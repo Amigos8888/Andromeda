@@ -1,11 +1,10 @@
-import { sha256 } from "@noble/hashes/sha2.js";
 import * as nip44 from "nostr-tools/nip44";
 import {
   finalizeEvent,
   verifyEvent,
   type Event as NostrEvent,
 } from "nostr-tools/pure";
-import { bytesToHex, hexToBytes, utf8Encoder } from "nostr-tools/utils";
+import { hexToBytes } from "nostr-tools/utils";
 import { blackBox } from "../features/diagnostics/blackBox";
 import {
   buildCallsignTag,
@@ -30,6 +29,25 @@ import {
   type HistorySyncPayload,
   type IncomingHistorySyncEvent,
 } from "../features/nostr/historySync";
+import {
+  APP_UPDATE_SUB_ID,
+  APP_UPDATE_TAG,
+  bootstrapEncryptionKey,
+  CONTACTS_EVENT_KIND,
+  CONTACTS_SET_D_TAG,
+  CONTACTS_SET_EVENT_KIND,
+  EVENT_MAX_AGE_SEC,
+  INBOX_SUB_ID,
+  inboxTagHash,
+  LOOKUP_SUB_PREFIX,
+  normalizeId,
+  PING_SUB_ID,
+  PROFILE_EVENT_KIND,
+  SPARTA_EVENT_KIND,
+  STATUS_SUB_ID,
+  statusEncryptionKey,
+  statusTagHash,
+} from "../features/nostr/nostrProtocol";
 import {
   DEFAULT_NOSTR_RELAYS,
   type RelayHealth,
@@ -61,22 +79,11 @@ import {
 } from "../utils/backgroundTimer";
 import { sanitizeHandleBase } from "../utils/identity";
 
-const SPARTA_EVENT_KIND = 24242; // NIP-01 Ephemeral Event (не хранится в БД релеев, мгновенный fan-out)
-const PROFILE_EVENT_KIND = 0; // NIP-01 Replaceable Metadata Event (picture / name)
-const CONTACTS_EVENT_KIND = 3; // NIP-02 Contact List (резервная копия списка друзей)
-const CONTACTS_SET_EVENT_KIND = 30000; // NIP-51 Follow Set (доп. резервная копия списка друзей)
-const CONTACTS_SET_D_TAG = "andromeda-friends";
-const INBOX_SUB_ID = "sparta-inbox";
-const STATUS_SUB_ID = "sparta-status";
 const PROFILE_SUB_ID = "sparta-profiles";
 const SELF_RESTORE_SUB_ID = "sparta-self-restore";
 const HISTORY_SYNC_SUB_ID = "sparta-history-sync";
 const FRIEND_RELATIONS_SUB_ID = "sparta-friend-relations";
-const LOOKUP_SUB_PREFIX = "sparta-lookup-";
-const APP_UPDATE_SUB_ID = "sparta-app-update";
-const APP_UPDATE_TAG = "andromeda-app-update";
 const APP_UPDATE_EVENT_NAME = "app:update_available";
-const PING_SUB_ID = "sparta-ping";
 
 const PRESENCE_BEACON_INTERVAL_MS = 18_000;
 const RELAY_KEEPALIVE_INTERVAL_MS = 20_000;
@@ -92,7 +99,6 @@ const PROBE_FRIENDS_CHUNK_SIZE = 2;
 const HISTORY_INITIAL_LOOKBACK_SEC = 30 * 24 * 60 * 60;
 const ICE_BATCH_DELAY_MS = 140;
 const ICE_BATCH_MAX_SIZE = 12;
-const EVENT_MAX_AGE_SEC = 120;
 const SEEN_IDS_LIMIT = 1_200;
 const MAX_INLINE_AVATAR_LEN = 45_000; // Безопасный лимит для NIP-44 (< 65 KB plaintext)
 const MAX_KIND0_AVATAR_LEN = 360_000; // Лимит для kind: 0 (вмещает GIF data-URL до 250 КБ)
@@ -163,10 +169,6 @@ interface IceBatchBucket {
   timer: number | null;
 }
 
-function normalizeId(userId: string): string {
-  return userId.trim().toLowerCase();
-}
-
 function normalizeRelayUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -199,30 +201,6 @@ function deduplicateRelayUrls(relays: string[]): string[] {
     unique.push(normalized);
   }
   return unique;
-}
-
-function sha256Bytes(text: string): Uint8Array {
-  return sha256(utf8Encoder.encode(text));
-}
-
-function sha256Hex(text: string): string {
-  return bytesToHex(sha256Bytes(text));
-}
-
-function inboxTagHash(userId: string): string {
-  return sha256Hex(`sparta:v2:inbox:${normalizeId(userId)}`);
-}
-
-function statusTagHash(userId: string): string {
-  return sha256Hex(`sparta:v2:status:${normalizeId(userId)}`);
-}
-
-function bootstrapEncryptionKey(userId: string): Uint8Array {
-  return sha256Bytes(`sparta:v2:bootstrap-key:${normalizeId(userId)}`);
-}
-
-function statusEncryptionKey(userId: string): Uint8Array {
-  return sha256Bytes(`sparta:v2:status-key:${normalizeId(userId)}`);
 }
 
 /**
@@ -373,14 +351,6 @@ export class NostrSignalingTransport {
         ? Math.floor(sinceSec)
         : 0;
     this.historySyncSinceSec = clean;
-  }
-
-  public getSelfInboxHash(): string {
-    return this.selfInboxHash;
-  }
-
-  public computeInboxTagHash(userId: string): string {
-    return inboxTagHash(userId);
   }
 
   private getCachedConversationKey(peerPubkey: string): Uint8Array | null {
@@ -1469,15 +1439,6 @@ export class NostrSignalingTransport {
     } catch (err) {
       console.warn("[Nostr] Failed to publish history sync record:", err);
       return null;
-    }
-  }
-
-  public requestHistorySyncNow(): void {
-    if (!this.running) return;
-    for (const managed of this.relays.values()) {
-      if (managed.ws && managed.ws.readyState === WebSocket.OPEN) {
-        this.subscribeSelfHistorySync(managed.ws);
-      }
     }
   }
 

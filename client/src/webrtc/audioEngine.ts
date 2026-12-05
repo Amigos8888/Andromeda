@@ -526,41 +526,54 @@ export class AudioEngine {
     return root;
   }
 
+  private readonly handleUserGesture = (): void => {
+    if (
+      !this.callWatchdogActive &&
+      this.remoteVoices.size === 0 &&
+      this.remoteStreamAudios.size === 0
+    ) {
+      return;
+    }
+    const needsUnlock =
+      this.ctx?.state !== "running" ||
+      Array.from(this.remoteVoices.values()).some(
+        (c) => c.playbackBlocked || c.audioEl.paused
+      ) ||
+      Array.from(this.remoteStreamAudios.values()).some(
+        (c) => c.playbackBlocked || c.audioEl.paused
+      );
+    if (needsUnlock) {
+      void this.resumeContextIfNeeded();
+    }
+  };
+
   private installAutoplayUnlockHooks(): void {
     if (this.unlockHooksInstalled || typeof window === "undefined") return;
     this.unlockHooksInstalled = true;
 
-    const handleUserGesture = () => {
-      if (
-        !this.callWatchdogActive &&
-        this.remoteVoices.size === 0 &&
-        this.remoteStreamAudios.size === 0
-      ) {
-        return;
-      }
-      const needsUnlock =
-        this.ctx?.state !== "running" ||
-        Array.from(this.remoteVoices.values()).some(
-          (c) => c.playbackBlocked || c.audioEl.paused
-        ) ||
-        Array.from(this.remoteStreamAudios.values()).some(
-          (c) => c.playbackBlocked || c.audioEl.paused
-        );
-      if (needsUnlock) {
-        void this.resumeContextIfNeeded();
-      }
-    };
-
-    window.addEventListener("pointerdown", handleUserGesture, {
+    window.addEventListener("pointerdown", this.handleUserGesture, {
       capture: true,
       passive: true,
     });
-    window.addEventListener("keydown", handleUserGesture, {
+    window.addEventListener("keydown", this.handleUserGesture, {
       capture: true,
       passive: true,
     });
     window.addEventListener("focus", this.handleFocusResume);
     document.addEventListener("visibilitychange", this.handleFocusResume);
+  }
+
+  private uninstallAutoplayUnlockHooks(): void {
+    if (!this.unlockHooksInstalled || typeof window === "undefined") return;
+    this.unlockHooksInstalled = false;
+    window.removeEventListener("pointerdown", this.handleUserGesture, {
+      capture: true,
+    });
+    window.removeEventListener("keydown", this.handleUserGesture, {
+      capture: true,
+    });
+    window.removeEventListener("focus", this.handleFocusResume);
+    document.removeEventListener("visibilitychange", this.handleFocusResume);
   }
 
   private async applyElementSink(
@@ -1967,6 +1980,7 @@ export class AudioEngine {
   }
 
   public async dispose(): Promise<void> {
+    this.uninstallAutoplayUnlockHooks();
     this.stopCallAudioWatchdog();
     this.stopMicrophone();
     this.detachAllRemotes();

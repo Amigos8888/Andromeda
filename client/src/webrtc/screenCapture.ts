@@ -14,7 +14,6 @@ import {
   type StreamFps,
   type StreamQualityConfig,
   type StreamResolution,
-  type StreamTelemetry,
 } from "../types/app";
 
 export interface CapturedScreenResult {
@@ -36,11 +35,6 @@ export interface DynamicStreamBitrates {
 interface ChromiumRtpEncodingParameters extends RTCRtpEncodingParameters {
   networkPriority?: "very-low" | "low" | "medium" | "high";
   minBitrate?: number;
-}
-
-export interface StatsSnapshot {
-  bytes: number;
-  timestamp: number;
 }
 
 export interface PhysicalScreenSize {
@@ -782,34 +776,5 @@ export async function collectPeerLinkMetrics(
     rawPacketsReceived: packetsReceived,
     rawConcealmentEvents: concealmentEvents,
     remoteFractionLostPct: Math.round(remoteFractionLostPct * 10) / 10,
-  };
-}
-
-export async function collectStreamTelemetry(
-  pc: RTCPeerConnection,
-  _direction: "inbound" | "outbound",
-  previous: StatsSnapshot | null
-): Promise<{
-  telemetry: StreamTelemetry;
-  qualityLimitationReason: string;
-  candidateType: PeerCandidateType;
-  nextSnapshot: StatsSnapshot | null;
-}> {
-  const link = await collectPeerLinkMetrics(pc);
-  return {
-    telemetry: {
-      width: 0,
-      height: 0,
-      fps: 0,
-      bitrateMbps: 0,
-      codec: "H264",
-      implementation: "NativeRust",
-      hardwareMode: "GPU",
-      rttMs: link.rttMs,
-      transportType: link.transportType,
-    },
-    qualityLimitationReason: "none",
-    candidateType: link.candidateType,
-    nextSnapshot: previous,
   };
 }

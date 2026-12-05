@@ -3,7 +3,7 @@
 > **ОБЯЗАТЕЛЬНЫЙ ДОКУМЕНТ ДЛЯ КАЖДОЙ СЕССИИ РАЗРАБОТКИ.**
 > Перед планированием или написанием нового кода изучите этот паспорт, чтобы не дублировать работающие возможности и не нарушить технические инварианты.
 > Перед каждым релизом обновляйте этот документ в соответствии с реальным состоянием кодовой базы.
-> **Актуальная версия:** `v3.0.0` (**100% Windows Desktop x64**, репозиторий `Amigos8888/Andromeda`, локальный путь `d:\sparta\`).
+> **Актуальная версия:** `v4.0.0` (**100% Windows Desktop x64**, репозиторий `Amigos8888/Andromeda`, локальный путь `d:\sparta\`).
 
 ---
 
@@ -15,7 +15,7 @@
 | Десктопный каркас | **Tauri v2** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) | `2.13.0` | Нативная оболочка Windows (WebView2), IPC-команды, бинарные каналы `Channel`, сборка NSIS |
 | Бэкенд / Нативное ядро | **Rust** (`edition = "2021"`, `rustc` / `cargo`) | `1.100.1` | Нативный стриминг (WGC/DXGI + Media Foundation H.264 + WASAPI Process Loopback), «Чёрный ящик v2», хранилище `AppData`, игровой оверлей, Win32 PTT, системный трей, детектор игр, приоритет/ОЗУ |
 | Фронтенд UI | **React** (`react`, `react-dom`) | `18.3.1` | Десктопный интерфейс Windows (`>= 960×620`) |
-| Язык и сборщик | **TypeScript** / **Vite** (`@vitejs/plugin-react`) | `5.9.3` / `6.4.6` (`4.7.0`) | Строгая типизация (`strict`, `noUnusedLocals`), сборка бандла и `AudioWorklet` |
+| Язык и сборщик | **TypeScript** / **Vite** (`@vitejs/plugin-react`) | `5.9.3` / `6.4.6` (`4.7.0`) | Строгая типизация (`strict`, `noUnusedLocals`), code-splitting (`React.lazy` + `Suspense` + `manualChunks`), `esbuild` минификация без sourcemaps, сборка `AudioWorklet` |
 | Стилизация | **Tailwind CSS** / **PostCSS** / **Autoprefixer** | `3.4.19` / `8.5.34` / `10.4.20` | Тёмная минималистичная тема, десктопная геометрия |
 | Состояние | **Zustand** | `5.1.0` | Модульный реактивный стор: единая точка входа `client/src/store/useAppStore.ts` + 7 логических слайсов в `client/src/store/slices/` |
 
@@ -30,7 +30,7 @@
 - **Windows API (нативный стриминг и звук):**
   - `windows 0.62` + `windows-core 0.62` — WinRT `Windows.Graphics.Capture`, `Direct3D11`, `DXGI Desktop Duplication`, `MediaFoundation` (аппаратные MFT H.264 NVENC/AMF/QSV + Software fallback, `ICodecAPI`), `WASAPI Process Loopback` (`ActivateAudioInterfaceAsync`, `AUDIOCLIENT_ACTIVATION_PARAMS`), `PropertiesSystem`.
   - `windows-sys 0.59.0` — Win32 UI, `Dwm`, `Gdi`, `Clipboard`, `ProcessStatus`, `Threading`, `Shell`, `WindowsAndMessaging`.
-- **Release-профиль:** `panic = "abort"`, `codegen-units = 1`, `lto = "thin"`, `opt-level = 3`, `strip = false`.
+- **Release-профиль:** `panic = "abort"`, `codegen-units = 1`, `lto = "fat"`, `opt-level = 3`, `strip = true`, `crate-type = ["rlib"]`.
 - **Безопасность Rust:** строгий запрет `.unwrap()` / `.expect()` во всём `client/src-tauri/src/` (`cargo clippy --all-targets -- -W clippy::unwrap_used -W clippy::expect_used -D warnings`).
 
 ---
@@ -117,7 +117,7 @@
 - **Единый хронологический формат и 9 слоёв:** `[APP]`, `[UPDATER]`, `[VOICE]`, `[NOSTR]`, `[FRIENDS]`, `[RUST-CAPTURE]`, `[RUST-AUDIO]`, `[WEBRTC-NET]`, **`[PERF]`**, включая сквозные датчики нативного стриминга (`convert_ms`/`encode_ms`/`overload_skips`), `excluded_webview2_pids` + `echo_risk`, шаги ABR, дельту `packet_loss`, 5с срезы `Native video rx` + `[NATIVE-RENDER]`, `CloseEvent.code`/`reason` в `[NOSTR]` и системный монитор нагрузки `SystemLoadTracker` (Win32 API + PDH `\GPU Engine(*)\Utilization Percentage`: `sys_cpu_pct`, `sys_gpu_pct`, `sys_ram`, процессы Andromeda + `msedgewebview2.exe` с выделенным GPU-подпроцессом, `eco_qos`, Топ-5 приложений, авто-алерты `EFFICIENCY_MODE_ACTIVE` / `ANDROMEDA_WEBVIEW2_HIGH_LOAD` / `SYSTEM_RESOURCE_BOTTLENECK`, прикрепление снапшота к каждой записи `ERROR` и немедленный замер при `ERROR`/`reset_request_idr`).
 - **Закрытие слепых зон, фризы UI и ОЗУ:** `ErrorBoundary` отправляет пойманные ошибки React и `componentStack` в `[APP]`; окна `#/overlay` и `#/incoming-call` инициализируют глобальные перехватчики `blackBox.start()` без дубля стартового снимка; `PerformanceObserver(longtask >= 250 мс, 1/5с)` фиксирует фризы главного потока (`UI_LAG`); `performance.rs` + `diagnostics.rs` логируют суммарный Working Set `sparta.exe` + `msedgewebview2.exe` и обеспечивают постоянную анти-EcoQoS защиту (при старте, при смене фокуса/сворачивании и каждые 15с во время звонка/стрима); ранний `crash.log` синхронизирован на `%APPDATA%\app.sparta.messenger\crash.log`.
 - **Оптимизация хранения и отсутствие спама:** 15-минутный кольцевой буфер (до 4000 записей), 5-секундная дедупликация `(xN)`, прунинг диска на старте сессии и раз в каждые 50 записей, строгая изоляция и очистка при смене версии (`ensure_version_sync_locked` + `last_logged_version.txt`), экспоненциальный backoff апдейтера `25с → 1м → 5м` при офлайне без спама `WARN` и отсутствие дублей старта стрима/WASAPI.
-- **Расширенный System Snapshot (мгновенно на старте без 900 мс задержки):** версия Andromeda (`3.0.0`), Windows, `Runtime: WebView2 | Tauri | Arch`, CPU/RAM, версии видеодрайверов GPU из реестра без пробуждения dGPU, статус `HAGS` (`HwSchMode`), подключённые мониторы (`WxH@Hz (DPI%)`); опрос активных WASAPI аудиоустройств выполняется строго лениво при экспорте отчёта.
+- **Расширенный System Snapshot (мгновенно на старте без 900 мс задержки):** версия Andromeda (`4.0.0`), Windows, `Runtime: WebView2 | Tauri | Arch`, CPU/RAM, версии видеодрайверов GPU из реестра без пробуждения dGPU, статус `HAGS` (`HwSchMode`), подключённые мониторы (`WxH@Hz (DPI%)`); опрос активных WASAPI аудиоустройств выполняется строго лениво при экспорте отчёта.
 - **Единая автоочистка секретов и экспорт:** синхронизированный скраббер Rust + Frontend вырезает `nsec1...`, `Bearer`-токены, `token`, `privateKey`, `sharedSecret`, `conversationKey`, `bootstrapKey`, `turnCredential`, `password` и тексты переписок. В настройках («Система и диагностика») доступна единственная кнопка:
   - **«Выгрузить архив (.zip)»** (полный пакет с `blackbox-report.txt`, сессионным `.jsonl` и `crash.log` на Рабочий стол + открытие в Проводнике).
 
@@ -125,4 +125,4 @@
 - Безлимитная проверка релизов (`User-Agent: Andromeda-Updater`, прямой редирект `/releases/latest` → `latest.json` → резервный GitHub API с логированием HTTP-кодов и лимитов 403/429 в `[UPDATER]`, backoff фонового вотчера `25с → 1м → 5м` при офлайне) с ранней инициализацией `rustls` (`ring`).
 - Безопасная одноразовая миграция и очистка несовместимых данных от v1.x в `localStorage` (`sparta:migration:v201`) и `config.json` (`schemaVersion: 4`, резервная копия `config.json.v1.bak`, карантин повреждённого файла) с полным сохранением валидного профиля и списка друзей.
 - Двухшаговая установка NSIS (`download` → корректный выход из звонка и флашинг `config.json` → `install` → `relaunch`), мгновенный пуш `app:update_available` через Nostr.
-- Релизный пайплайн `.github/workflows/release.yml` собирает и публикует строго **2 ассета Windows Desktop**: `Andromeda-v3.0.0-setup.exe` + `latest.json` (`windows-x86_64`).
+- Релизный пайплайн `.github/workflows/release.yml` собирает и публикует строго **2 ассета Windows Desktop**: `Andromeda-v4.0.0-setup.exe` + `latest.json` (`windows-x86_64`).

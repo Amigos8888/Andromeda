@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -27,13 +27,13 @@ import {
   statusLabel,
   statusRank,
 } from "../features/profile/presenceStatus";
-import { getActiveRoomForFriend } from "../features/rooms/persistentRooms";
+import { deriveActiveRoomsFromFriends } from "../features/rooms/persistentRooms";
 import { writeClipboardText } from "../services/clipboardService";
 import { useAppStore } from "../store/useAppStore";
 import type { UserSelfStatus } from "../types/app";
 import { UserAvatar } from "./UserAvatar";
 
-export function Sidebar() {
+export const Sidebar = memo(function Sidebar() {
   const profile = useAppStore((s) => s.profile);
   const appVersion = useAppStore((s) => s.appVersion);
   const selfStatus = useAppStore((s) => s.selfStatus);
@@ -91,14 +91,32 @@ export function Sidebar() {
     };
   }, [statusMenuOpen]);
 
-  const connectedRelays = relays.filter((r) => r.status === "connected").length;
-  const sortedFriends = [...friends].sort((a, b) => {
-    const diff = statusRank(a.status) - statusRank(b.status);
-    if (diff !== 0) return diff;
-    return a.nickname.localeCompare(b.nickname, "ru");
-  });
+  const connectedRelays = useMemo(
+    () => relays.filter((r) => r.status === "connected").length,
+    [relays]
+  );
+  const sortedFriends = useMemo(
+    () =>
+      [...friends].sort((a, b) => {
+        const diff = statusRank(a.status) - statusRank(b.status);
+        if (diff !== 0) return diff;
+        return a.nickname.localeCompare(b.nickname, "ru");
+      }),
+    [friends]
+  );
+  const activeRoomsById = useMemo(() => {
+    if (activeRoomId) return new Map();
+    const map = new Map<
+      string,
+      ReturnType<typeof deriveActiveRoomsFromFriends>[number]
+    >();
+    for (const room of deriveActiveRoomsFromFriends(friends, null)) {
+      map.set(room.roomId, room);
+    }
+    return map;
+  }, [friends, activeRoomId]);
 
-  const handleCopySelfId = async () => {
+  const handleCopySelfId = useCallback(async () => {
     if (!profile) return;
     const res = await writeClipboardText(
       profile.userId,
@@ -111,12 +129,15 @@ export function Sidebar() {
     } else {
       pushToast("Не удалось скопировать ID", "error");
     }
-  };
+  }, [profile, pushToast]);
 
-  const handleSelectStatus = (next: UserSelfStatus) => {
-    setSelfStatus(next);
-    setStatusMenuOpen(false);
-  };
+  const handleSelectStatus = useCallback(
+    (next: UserSelfStatus) => {
+      setSelfStatus(next);
+      setStatusMenuOpen(false);
+    },
+    [setSelfStatus]
+  );
 
   const selfDotClass =
     selfStatus === "invisible"
@@ -132,7 +153,10 @@ export function Sidebar() {
   const selfStatusTitle =
     SELF_STATUS_OPTIONS.find((opt) => opt.id === selfStatus)?.label ?? "В сети";
 
-  const onlineCount = friends.filter((f) => f.status !== "offline").length;
+  const onlineCount = useMemo(
+    () => friends.filter((f) => f.status !== "offline").length,
+    [friends]
+  );
 
   return (
     <aside className="flex h-full w-[240px] shrink-0 flex-col border-r border-white/[0.06] bg-[#14171c]">
@@ -256,9 +280,10 @@ export function Sidebar() {
               participants.some(
                 (p) => p.userId.toLowerCase() === friend.userId.toLowerCase()
               );
-            const activeFriendRoom = !activeRoomId
-              ? getActiveRoomForFriend(friend, friends, activeRoomId)
-              : null;
+            const activeFriendRoom =
+              !activeRoomId && isOnline && friend.roomId
+                ? activeRoomsById.get(friend.roomId) ?? null
+                : null;
             const unread = unreadByChannel[friend.userId] ?? 0;
             const isDmActive = chatOpen && activeChatChannel === friend.userId;
 
@@ -528,4 +553,4 @@ export function Sidebar() {
       )}
     </aside>
   );
-}
+});

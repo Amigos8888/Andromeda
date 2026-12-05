@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   HeadphoneOff,
   Headphones,
@@ -9,7 +10,7 @@ import {
 } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
 
-export function ControlDock() {
+export const ControlDock = memo(function ControlDock() {
   const activeRoomId = useAppStore((s) => s.activeRoomId);
   const muted = useAppStore((s) => s.muted);
   const deafened = useAppStore((s) => s.deafened);
@@ -131,4 +132,4 @@ export function ControlDock() {
       </div>
     </footer>
   );
-}
+});

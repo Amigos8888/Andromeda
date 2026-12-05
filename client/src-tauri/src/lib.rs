@@ -289,13 +289,6 @@ async fn resolve_latest_github_release() -> Result<ResolvedLatestRelease, String
 }
 
 #[tauri::command]
-async fn append_diagnostic_event(app: AppHandle, entry: serde_json::Value) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || diagnostics::append_diagnostic_event(&app, entry))
-        .await
-        .map_err(|err| format!("Ошибка фоновой записи диагностического события: {err}"))?
-}
-
-#[tauri::command]
 async fn append_black_box_log(
     app: AppHandle,
     tag: String,
@@ -638,7 +631,6 @@ pub fn run() {
             get_build_runtime_info,
             check_update_nocache,
             resolve_latest_github_release,
-            append_diagnostic_event,
             append_black_box_log,
             get_black_box_report,
             export_black_box_txt,

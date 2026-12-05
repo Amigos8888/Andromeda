@@ -9,6 +9,7 @@ import {
   reportWebView2PerfMetrics,
   type WebView2FrontendPerfMetrics,
 } from "../../services/tauriBridge";
+import { detectWebGlRenderer } from "../../utils/webglGpu";
 import type { HardwareProfileInfo } from "../../types/app";
 import {
   startBackgroundInterval,
@@ -283,27 +284,6 @@ function inferTagFromCategory(category: string): BlackBoxTag {
   return "APP";
 }
 
-function detectWebGlRenderer(): string {
-  if (typeof document === "undefined") return "N/A";
-  try {
-    const canvas = document.createElement("canvas");
-    const gl =
-      canvas.getContext("webgl2") ??
-      canvas.getContext("webgl") ??
-      (canvas.getContext("experimental-webgl") as WebGLRenderingContext | null);
-    if (!gl) return "unavailable";
-    const debugInfo = gl.getExtension("WEBGL_debug_renderer_info");
-    const renderer = debugInfo
-      ? String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) ?? "unknown")
-      : String(gl.getParameter(gl.RENDERER) ?? "unknown");
-    const loseExt = gl.getExtension("WEBGL_lose_context");
-    loseExt?.loseContext();
-    return renderer;
-  } catch {
-    return "unknown";
-  }
-}
-
 async function enumerateBrowserAudioDevices(): Promise<{
   inputs: string[];
   outputs: string[];
@@ -331,7 +311,7 @@ async function enumerateBrowserAudioDevices(): Promise<{
 
 class UniversalBlackBoxV2 {
   private started = false;
-  private appVersion = "3.0.0";
+  private appVersion = "4.0.0";
   private ringBuffer: RingEntry[] = [];
   private cleanupHooks: Array<() => void> = [];
   private startupSnapshotLogged = false;
@@ -557,7 +537,7 @@ class UniversalBlackBoxV2 {
       return;
     }
 
-    this.webglRenderer = detectWebGlRenderer();
+    this.webglRenderer = detectWebGlRenderer() ?? "unavailable";
     this.browserAudioSummary = await enumerateBrowserAudioDevices();
 
     const osLabel =

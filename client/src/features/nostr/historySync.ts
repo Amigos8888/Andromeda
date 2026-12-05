@@ -12,8 +12,11 @@ import type { ChatMessage, FriendEntry } from "../../types/app";
  * под одним аккаунтом (pubkey / nsec). Полезная нагрузка строго шифруется NIP-44
  * на собственную пару ключей (self-encryption): публичные релеи видят только шифротекст.
  */
-export const HISTORY_SYNC_EVENT_KIND = 4444;
-export const HISTORY_SYNC_TAG = "andromeda-history-v1";
+import {
+  HISTORY_SYNC_EVENT_KIND,
+  HISTORY_SYNC_TAG,
+} from "./nostrProtocol";
+export { HISTORY_SYNC_EVENT_KIND, HISTORY_SYNC_TAG };
 export const MAX_PERSISTED_MESSAGES_PER_CHANNEL = 300;
 export const MAX_PERSISTED_CALL_LOGS = 200;
 export const MAX_SYNCED_EVENT_IDS = 1_500;

@@ -15,6 +15,7 @@ import {
   type VideoEncoderInfo,
 } from "../../services/tauriBridge";
 import { useAppStore } from "../../store/useAppStore";
+import { detectWebGlRenderer } from "../../utils/webglGpu";
 import type {
   CaptureSourcesResponse,
   HardwareProfileInfo,
@@ -235,29 +236,6 @@ function saveCameraId(deviceId: string): void {
     localStorage.setItem(CAMERA_STORAGE_KEY, deviceId);
   } catch (err) {
     blackBox.logUiActionError("video_settings_save_camera_id", err);
-  }
-}
-
-function detectWebGlRenderer(): string | null {
-  try {
-    const canvas = document.createElement("canvas");
-    const gl =
-      canvas.getContext("webgl2") ??
-      canvas.getContext("webgl") ??
-      canvas.getContext("experimental-webgl");
-    if (!gl) return null;
-    const ext = (gl as WebGLRenderingContext).getExtension(
-      "WEBGL_debug_renderer_info"
-    );
-    if (!ext) return null;
-    const renderer = (gl as WebGLRenderingContext).getParameter(
-      ext.UNMASKED_RENDERER_WEBGL
-    );
-    return typeof renderer === "string" && renderer.trim()
-      ? renderer.trim()
-      : null;
-  } catch {
-    return null;
   }
 }
 

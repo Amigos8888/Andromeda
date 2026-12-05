@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Check,
   Copy,
@@ -24,10 +24,13 @@ import { writeClipboardText } from "../services/clipboardService";
 import { useAppStore } from "../store/useAppStore";
 import { formatCallDuration, getInitials } from "../utils/identity";
 import { audioEngine } from "../webrtc/audioEngine";
-import { StreamPlayer } from "./StreamPlayer";
 import { UserAvatar } from "./UserAvatar";
 
-export function CallStage() {
+const StreamPlayer = lazy(() =>
+  import("./StreamPlayer").then((m) => ({ default: m.StreamPlayer }))
+);
+
+export const CallStage = memo(function CallStage() {
   const profile = useAppStore((s) => s.profile);
   const friends = useAppStore((s) => s.friends);
   const connectionState = useAppStore((s) => s.connectionState);
@@ -76,33 +79,45 @@ export function CallStage() {
     Boolean(localScreenStream) || Object.keys(remoteScreens).length > 0;
   const callUnread = unreadByChannel["call"] ?? 0;
 
+  const { activeRooms, idleOnlineFriends } = useMemo(() => {
+    if (activeRoomId) {
+      return { activeRooms: [], idleOnlineFriends: [] };
+    }
+    const online = friends.filter((f) => f.status !== "offline");
+    const rooms = deriveActiveRoomsFromFriends(friends, null);
+    const inRooms = new Set(
+      rooms.flatMap((r) => r.friends.map((f) => f.userId.toLowerCase()))
+    );
+    return {
+      activeRooms: rooms,
+      idleOnlineFriends: online.filter(
+        (f) => !inRooms.has(f.userId.toLowerCase())
+      ),
+    };
+  }, [activeRoomId, friends]);
+
+  const connectedRelays = useMemo(
+    () => relays.filter((r) => r.status === "connected").length,
+    [relays]
+  );
+
+  const handleCopy = useCallback(async () => {
+    if (!profile) return;
+    const res = await writeClipboardText(
+      profile.userId,
+      "call_stage_copy_user_id"
+    );
+    if (res.ok) {
+      setCopiedId(true);
+      pushToast(`ID ${profile.userId} скопирован`, "success");
+      window.setTimeout(() => setCopiedId(false), 1_600);
+    } else {
+      pushToast("Не удалось скопировать ID", "error");
+    }
+  }, [profile, pushToast]);
+
   // Главный экран вне звонка — работает сразу «из коробки»
   if (!activeRoomId) {
-    const onlineFriends = friends.filter((f) => f.status !== "offline");
-    const activeRooms = deriveActiveRoomsFromFriends(friends, null);
-    const friendsInRooms = new Set(
-      activeRooms.flatMap((r) => r.friends.map((f) => f.userId.toLowerCase()))
-    );
-    const idleOnlineFriends = onlineFriends.filter(
-      (f) => !friendsInRooms.has(f.userId.toLowerCase())
-    );
-    const connectedRelays = relays.filter((r) => r.status === "connected").length;
-
-    const handleCopy = async () => {
-      if (!profile) return;
-      const res = await writeClipboardText(
-        profile.userId,
-        "call_stage_copy_user_id"
-      );
-      if (res.ok) {
-        setCopiedId(true);
-        pushToast(`ID ${profile.userId} скопирован`, "success");
-        window.setTimeout(() => setCopiedId(false), 1_600);
-      } else {
-        pushToast("Не удалось скопировать ID", "error");
-      }
-    };
-
     return (
       <div className="flex flex-1 flex-col items-center justify-center px-8">
         <div className="w-full max-w-md rounded-2xl border border-white/[0.06] bg-[#14171c] p-7 text-center">
@@ -347,7 +362,11 @@ export function CallStage() {
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
-        {showStreamStage && <StreamPlayer />}
+        {showStreamStage && (
+          <Suspense fallback={null}>
+            <StreamPlayer />
+          </Suspense>
+        )}
 
         {hasAnyStream && !streamViewerVisible && (
           <div className="mx-auto flex w-full max-w-3xl shrink-0 items-center justify-between gap-3 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-2.5">
@@ -634,4 +653,4 @@ export function CallStage() {
       </div>
     </div>
   );
-}
+});

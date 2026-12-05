@@ -1288,30 +1288,6 @@ fn append_line_to_dir(
     Ok(())
 }
 
-pub fn append_diagnostic_event(app: &AppHandle, entry: serde_json::Value) -> Result<(), String> {
-    let raw_line =
-        serde_json::to_string(&entry).map_err(|e| format!("Failed to serialize log entry: {e}"))?;
-    let safe_line = scrub_sensitive_secrets(&raw_line);
-    let file_name = session_file_name();
-    let should_prune = next_write_should_prune();
-
-    let _guard = write_mutex()
-        .lock()
-        .map_err(|_| "Diagnostics write lock poisoned".to_string())?;
-
-    let primary_dir = resolve_primary_diagnostics_dir(app)?;
-    ensure_version_sync_locked(app, &primary_dir);
-    append_line_to_dir(&primary_dir, file_name, &safe_line, should_prune)?;
-
-    if let Some(dev_dir) = resolve_dev_mirror_dir() {
-        if dev_dir != primary_dir {
-            let _ = append_line_to_dir(&dev_dir, file_name, &safe_line, should_prune);
-        }
-    }
-
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Минимальный стандартный ZIP-архиватор (PKZIP Store + CRC-32, без внешних крейтов)
 // ---------------------------------------------------------------------------
@@ -1617,7 +1593,7 @@ mod tests {
     #[test]
     fn hardware_snapshot_and_report_include_runtime_hags_monitors_and_gpu_drivers() {
         let hw = get_hardware_profile_light();
-        assert_eq!(hw.app_version, "3.0.0");
+        assert_eq!(hw.app_version, "4.0.0");
         assert!(hw.hags_status == "Enabled" || hw.hags_status == "Disabled");
         let report = get_black_box_report();
         assert!(report.contains("Runtime: WebView2="));

@@ -1280,7 +1280,7 @@ mod win_stream {
             }
 
             let input_sample = self.build_input_sample(nv12, sample_time_100ns)?;
-            let mut outputs: Vec<(Vec<u8>, bool)> = Vec::new();
+            let mut outputs: Vec<(Vec<u8>, bool)> = Vec::with_capacity(1);
 
             if self.is_async {
                 let Some(ev_gen) = self.event_gen.clone() else {
@@ -1413,19 +1413,18 @@ mod win_stream {
                 return Ok(None);
             }
 
-            let (normalized, is_keyframe) = self.normalize_annex_b(&raw_bytes, clean_point);
+            let (normalized, is_keyframe) = self.normalize_annex_b(raw_bytes, clean_point);
             Ok(Some((normalized, is_keyframe)))
         }
 
-        fn normalize_annex_b(&mut self, data: &[u8], clean_point: bool) -> (Vec<u8>, bool) {
+        fn normalize_annex_b(&mut self, data: Vec<u8>, clean_point: bool) -> (Vec<u8>, bool) {
             let mut has_sps = false;
             let mut has_pps = false;
             let mut has_idr = false;
 
-            let nalus = split_annex_b_nalus(data);
-            for nalu in &nalus {
+            for_each_annex_b_nalu(&data, |nalu| {
                 if nalu.is_empty() {
-                    continue;
+                    return;
                 }
                 let nal_type = nalu[0] & 0x1F;
                 match nal_type {
@@ -1446,7 +1445,7 @@ mod win_stream {
                     }
                     _ => {}
                 }
-            }
+            });
 
             let is_keyframe = clean_point || has_idr;
             if is_keyframe
@@ -1462,11 +1461,11 @@ mod win_stream {
                 if !has_pps {
                     combined.extend_from_slice(&self.cached_pps);
                 }
-                combined.extend_from_slice(data);
+                combined.extend_from_slice(&data);
                 return (combined, true);
             }
 
-            (data.to_vec(), is_keyframe)
+            (data, is_keyframe)
         }
     }
 
@@ -1478,36 +1477,42 @@ mod win_stream {
         }
     }
 
-    fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
-        let mut starts = Vec::new();
+    fn for_each_annex_b_nalu(data: &[u8], mut on_nalu: impl FnMut(&[u8])) {
+        let len = data.len();
         let mut i = 0usize;
-        while i + 3 < data.len() {
-            if data[i] == 0 && data[i + 1] == 0 {
+        let mut payload_start: Option<usize> = None;
+
+        while i + 2 < len {
+            let sc_len = if data[i] == 0 && data[i + 1] == 0 {
                 if data[i + 2] == 1 {
-                    starts.push((i, i + 3));
-                    i += 3;
-                    continue;
-                } else if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                    starts.push((i, i + 4));
-                    i += 4;
-                    continue;
+                    3
+                } else if i + 3 < len && data[i + 2] == 0 && data[i + 3] == 1 {
+                    4
+                } else {
+                    0
                 }
-            }
-            i += 1;
-        }
-        let mut out = Vec::with_capacity(starts.len());
-        for idx in 0..starts.len() {
-            let payload_start = starts[idx].1;
-            let payload_end = if idx + 1 < starts.len() {
-                starts[idx + 1].0
             } else {
-                data.len()
+                0
             };
-            if payload_start < payload_end {
-                out.push(&data[payload_start..payload_end]);
+
+            if sc_len > 0 {
+                if let Some(start) = payload_start {
+                    if start < i {
+                        on_nalu(&data[start..i]);
+                    }
+                }
+                i += sc_len;
+                payload_start = Some(i);
+            } else {
+                i += 1;
             }
         }
-        out
+
+        if let Some(start) = payload_start {
+            if start < len {
+                on_nalu(&data[start..len]);
+            }
+        }
     }
 
     /// Аппаратный конвертер и масштабировщик BGRA -> NV12 на базе D3D11 VideoProcessor

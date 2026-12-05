@@ -731,17 +731,6 @@ export async function onAppUpdateAvailable(
   );
 }
 
-export async function appendDiagnosticEvent(
-  entry: Record<string, unknown>
-): Promise<void> {
-  if (!isTauriRuntime()) return;
-  try {
-    await invoke("append_diagnostic_event", { entry });
-  } catch {
-    // Избегаем рекурсивного логирования ошибок самой диагностики
-  }
-}
-
 export interface WebView2FrontendPerfMetrics {
   domNodes: number;
   jsHeapMb: number | null;

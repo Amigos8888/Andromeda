@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   EyeOff,
   Maximize2,
@@ -14,7 +14,7 @@ import type { StreamTelemetry } from "../types/app";
 import { audioEngine } from "../webrtc/audioEngine";
 import { meshManager } from "../webrtc/meshManager";
 
-export function StreamPlayer() {
+export const StreamPlayer = memo(function StreamPlayer() {
   const localScreenStream = useAppStore((s) => s.localScreenStream);
   const remoteScreens = useAppStore((s) => s.remoteScreens);
   const focusedStreamPeerId = useAppStore((s) => s.focusedStreamPeerId);
@@ -511,4 +511,4 @@ export function StreamPlayer() {
       </div>
     </div>
   );
-}
+});

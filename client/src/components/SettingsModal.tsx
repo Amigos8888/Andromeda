@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   Bell,
   Check,
@@ -35,14 +35,11 @@ import {
 } from "../features/overlay/overlayMetrics";
 import { CreatorBadge } from "../features/profile/CreatorBadge";
 import { GameActivityCard } from "../features/profile/GameActivityCard";
-import { AboutAppTab } from "../features/settings/AboutAppTab";
 import {
   findSettingsNavItem,
   getVisibleSettingsCategories,
   type SettingsTabId,
 } from "../features/settings/settingsNavigation";
-import { VideoScreenSettingsTab } from "../features/video/VideoScreenSettingsTab";
-import { MicTestCard } from "../features/voice/MicTestCard";
 import { writeClipboardText } from "../services/clipboardService";
 import {
   cancelPttKeyCapture,
@@ -66,6 +63,22 @@ import { AVATAR_PALETTE, encodeNsec } from "../utils/identity";
 import { soundFX } from "../utils/sounds";
 import { audioEngine, resolveAudioDeviceMatch } from "../webrtc/audioEngine";
 import { UserAvatar } from "./UserAvatar";
+
+const AboutAppTab = lazy(() =>
+  import("../features/settings/AboutAppTab").then((m) => ({
+    default: m.AboutAppTab,
+  }))
+);
+const VideoScreenSettingsTab = lazy(() =>
+  import("../features/video/VideoScreenSettingsTab").then((m) => ({
+    default: m.VideoScreenSettingsTab,
+  }))
+);
+const MicTestCard = lazy(() =>
+  import("../features/voice/MicTestCard").then((m) => ({
+    default: m.MicTestCard,
+  }))
+);
 
 const OVERLAY_CORNERS: Array<{
   id: OverlayCorner;
@@ -237,6 +250,15 @@ export function SettingsModal() {
       void cancelPttKeyCapture();
     }
   }, [open, capturingPttKey, setCapturingPttKey]);
+
+  useEffect(() => {
+    return () => {
+      if (useAppStore.getState().capturingPttKey) {
+        useAppStore.getState().setCapturingPttKey(false);
+        void cancelPttKeyCapture();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) {
@@ -1111,10 +1133,12 @@ export function SettingsModal() {
                   )}
                 </div>
 
-                <MicTestCard
-                  audioSettings={audioSettings}
-                  onNotify={pushToast}
-                />
+                <Suspense fallback={null}>
+                  <MicTestCard
+                    audioSettings={audioSettings}
+                    onNotify={pushToast}
+                  />
+                </Suspense>
 
                 <div className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-3.5">
                   <button
@@ -1223,7 +1247,11 @@ export function SettingsModal() {
             )}
 
             {/* 3. ВИДЕО И ЭКРАН */}
-            {tab === "video" && <VideoScreenSettingsTab />}
+            {tab === "video" && (
+              <Suspense fallback={null}>
+                <VideoScreenSettingsTab />
+              </Suspense>
+            )}
 
             {/* 4. ИГРОВОЙ ОВЕРЛЕЙ И ИНДИКАТОР АКТИВНОСТИ */}
             {tab === "overlay" && (
@@ -1865,7 +1893,11 @@ export function SettingsModal() {
             )}
 
             {/* 7. О ПРИЛОЖЕНИИ */}
-            {tab === "about" && <AboutAppTab />}
+            {tab === "about" && (
+              <Suspense fallback={null}>
+                <AboutAppTab />
+              </Suspense>
+            )}
           </div>
         </div>
       </div>

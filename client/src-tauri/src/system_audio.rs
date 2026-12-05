@@ -848,16 +848,21 @@ mod win_wasapi {
 
                 let _ = unsafe { capture_client.ReleaseBuffer(frames_avail) };
 
-                while pending_pcm.len() >= chunk_bytes {
-                    let chunk: Vec<u8> = pending_pcm.drain(..chunk_bytes).collect();
+                let mut consumed = 0usize;
+                while pending_pcm.len().saturating_sub(consumed) >= chunk_bytes {
+                    let pcm_b64 = encode_base64(&pending_pcm[consumed..consumed + chunk_bytes]);
+                    consumed += chunk_bytes;
                     let payload = SystemAudioPcmPayload {
-                        pcm_b64: encode_base64(&chunk),
+                        pcm_b64,
                         frames: CHUNK_FRAMES,
                         sample_rate: TARGET_SAMPLE_RATE,
                         channels: TARGET_CHANNELS,
                         capture_underruns: std::mem::take(&mut pending_capture_underruns),
                     };
                     let _ = app.emit_to("main", "system-audio-pcm", payload);
+                }
+                if consumed > 0 {
+                    pending_pcm.drain(..consumed);
                 }
             }
 

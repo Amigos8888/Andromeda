@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Crown, Shield } from "lucide-react";
 import { getSaoRoleBadge } from "./saoBadges";
 
@@ -6,7 +7,7 @@ interface CreatorBadgeProps {
   compact?: boolean;
 }
 
-export function CreatorBadge({ pubkey, compact = false }: CreatorBadgeProps) {
+export const CreatorBadge = memo(function CreatorBadge({ pubkey, compact = false }: CreatorBadgeProps) {
   const badge = getSaoRoleBadge(pubkey);
   if (!badge) return null;
 
@@ -47,4 +48,4 @@ export function CreatorBadge({ pubkey, compact = false }: CreatorBadgeProps) {
       <span>{badge.label}</span>
     </span>
   );
-}
+});

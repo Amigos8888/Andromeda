@@ -1,12 +1,19 @@
-import React from "react";
+import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
-import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { GameOverlay } from "./components/GameOverlay";
 import { blackBox } from "./features/diagnostics/blackBox";
-import { IncomingCallWindow } from "./features/voice/IncomingCallWindow";
 import { installGlobalAppGuards } from "./utils/appGuards";
 import "./index.css";
+
+const App = lazy(() => import("./App"));
+const GameOverlay = lazy(() =>
+  import("./components/GameOverlay").then((m) => ({ default: m.GameOverlay }))
+);
+const IncomingCallWindow = lazy(() =>
+  import("./features/voice/IncomingCallWindow").then((m) => ({
+    default: m.IncomingCallWindow,
+  }))
+);
 
 installGlobalAppGuards();
 
@@ -22,18 +29,20 @@ if (isOverlayRoute || isIncomingCallRoute) {
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    {isOverlayRoute ? (
-      <ErrorBoundary mode="overlay">
-        <GameOverlay />
-      </ErrorBoundary>
-    ) : isIncomingCallRoute ? (
-      <ErrorBoundary mode="overlay">
-        <IncomingCallWindow />
-      </ErrorBoundary>
-    ) : (
-      <ErrorBoundary mode="app">
-        <App />
-      </ErrorBoundary>
-    )}
+    <Suspense fallback={null}>
+      {isOverlayRoute ? (
+        <ErrorBoundary mode="overlay">
+          <GameOverlay />
+        </ErrorBoundary>
+      ) : isIncomingCallRoute ? (
+        <ErrorBoundary mode="overlay">
+          <IncomingCallWindow />
+        </ErrorBoundary>
+      ) : (
+        <ErrorBoundary mode="app">
+          <App />
+        </ErrorBoundary>
+      )}
+    </Suspense>
   </React.StrictMode>
 );

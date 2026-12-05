@@ -19,5 +19,34 @@ export default defineConfig({
     target: "es2022",
     minify: "esbuild",
     sourcemap: false,
+    cssCodeSplit: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return;
+          if (
+            id.includes("node_modules/react/") ||
+            id.includes("node_modules/react-dom/") ||
+            id.includes("node_modules/scheduler/") ||
+            id.includes("node_modules/zustand/")
+          ) {
+            return "react-vendor";
+          }
+          if (
+            id.includes("node_modules/nostr-tools/") ||
+            id.includes("node_modules/@noble/") ||
+            id.includes("node_modules/@scure/")
+          ) {
+            return "nostr-vendor";
+          }
+          if (id.includes("node_modules/lucide-react/")) {
+            return "lucide-vendor";
+          }
+          if (id.includes("node_modules/@tauri-apps/")) {
+            return "tauri-vendor";
+          }
+        },
+      },
+    },
   },
 });

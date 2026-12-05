@@ -1,26 +1,65 @@
-import { useEffect } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo } from "react";
 import { CallStage } from "./components/CallStage";
-import { ChatPanel } from "./components/ChatPanel";
 import { ControlDock } from "./components/ControlDock";
 import { DesktopInputContextMenu } from "./components/DesktopInputContextMenu";
-import { IncomingCallModal } from "./components/IncomingCallModal";
-import { InviteModal } from "./components/InviteModal";
-import { LogoutConfirmModal } from "./components/LogoutConfirmModal";
-import { OnboardingModal } from "./components/OnboardingModal";
-import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
-import { StreamConfigModal } from "./components/StreamConfigModal";
 import { TitleBar } from "./components/TitleBar";
-import { FriendProfileModal } from "./features/profile/FriendProfileModal";
 import { getActiveRoomForFriend } from "./features/rooms/persistentRooms";
-import { WhatsNewModal } from "./features/updater/WhatsNewModal";
 import { useAppStore } from "./store/useAppStore";
+
+const ChatPanel = lazy(() =>
+  import("./components/ChatPanel").then((m) => ({ default: m.ChatPanel }))
+);
+const IncomingCallModal = lazy(() =>
+  import("./components/IncomingCallModal").then((m) => ({
+    default: m.IncomingCallModal,
+  }))
+);
+const InviteModal = lazy(() =>
+  import("./components/InviteModal").then((m) => ({ default: m.InviteModal }))
+);
+const LogoutConfirmModal = lazy(() =>
+  import("./components/LogoutConfirmModal").then((m) => ({
+    default: m.LogoutConfirmModal,
+  }))
+);
+const OnboardingModal = lazy(() =>
+  import("./components/OnboardingModal").then((m) => ({
+    default: m.OnboardingModal,
+  }))
+);
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then((m) => ({
+    default: m.SettingsModal,
+  }))
+);
+const StreamConfigModal = lazy(() =>
+  import("./components/StreamConfigModal").then((m) => ({
+    default: m.StreamConfigModal,
+  }))
+);
+const FriendProfileModal = lazy(() =>
+  import("./features/profile/FriendProfileModal").then((m) => ({
+    default: m.FriendProfileModal,
+  }))
+);
+const WhatsNewModal = lazy(() =>
+  import("./features/updater/WhatsNewModal").then((m) => ({
+    default: m.WhatsNewModal,
+  }))
+);
 
 export function App() {
   const profile = useAppStore((s) => s.profile);
   const configHydrating = useAppStore((s) => s.configHydrating);
   const friends = useAppStore((s) => s.friends);
   const activeRoomId = useAppStore((s) => s.activeRoomId);
+  const chatOpen = useAppStore((s) => s.chatOpen);
+  const hasIncomingCall = useAppStore((s) => s.incomingCall !== null);
+  const streamConfigOpen = useAppStore((s) => s.streamConfigOpen);
+  const inviteModalOpen = useAppStore((s) => s.inviteModalOpen);
+  const settingsOpen = useAppStore((s) => s.settingsOpen);
+  const logoutConfirmOpen = useAppStore((s) => s.logoutConfirmOpen);
   const connectionState = useAppStore((s) => s.connectionState);
   const profileModalFriendId = useAppStore((s) => s.profileModalFriendId);
   const toasts = useAppStore((s) => s.toasts);
@@ -46,17 +85,38 @@ export function App() {
   const inviteToCall = useAppStore((s) => s.inviteToCall);
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const inspectedFriend = profileModalFriendId
-    ? friends.find(
-        (f) =>
-          f.userId.trim().toLowerCase() ===
-          profileModalFriendId.trim().toLowerCase()
-      ) ?? null
-    : null;
-  const inspectedFriendActiveRoom =
-    inspectedFriend && !activeRoomId
-      ? getActiveRoomForFriend(inspectedFriend, friends, activeRoomId)
-      : null;
+  const inspectedFriend = useMemo(() => {
+    if (!profileModalFriendId) return null;
+    const norm = profileModalFriendId.trim().toLowerCase();
+    return friends.find((f) => f.userId.trim().toLowerCase() === norm) ?? null;
+  }, [profileModalFriendId, friends]);
+
+  const inspectedFriendActiveRoom = useMemo(
+    () =>
+      inspectedFriend && !activeRoomId
+        ? getActiveRoomForFriend(inspectedFriend, friends, activeRoomId)
+        : null,
+    [inspectedFriend, friends, activeRoomId]
+  );
+
+  const handleCloseFriendProfile = useCallback(
+    () => openFriendProfile(null),
+    [openFriendProfile]
+  );
+  const handleFriendCall = useCallback(
+    (userId: string) => {
+      if (activeRoomId) {
+        inviteToCall(userId);
+      } else {
+        startCall([userId]);
+      }
+    },
+    [activeRoomId, inviteToCall, startCall]
+  );
+  const handleCopiedToast = useCallback(
+    (msg: string) => pushToast(msg, "success"),
+    [pushToast]
+  );
 
   useEffect(() => {
     initializeApp();
@@ -72,7 +132,9 @@ export function App() {
           {configHydrating ? (
             <div className="flex flex-1 items-center justify-center bg-[#0d0f12]" />
           ) : (
-            <OnboardingModal />
+            <Suspense fallback={null}>
+              <OnboardingModal />
+            </Suspense>
           )}
         </div>
       ) : (
@@ -84,34 +146,36 @@ export function App() {
           <div className="flex min-w-0 flex-1 flex-col">
             <div className="flex min-h-0 flex-1 overflow-hidden">
               <CallStage />
-              <ChatPanel />
+              {chatOpen && (
+                <Suspense fallback={null}>
+                  <ChatPanel />
+                </Suspense>
+              )}
             </div>
             {activeRoomId && <ControlDock />}
           </div>
 
-          {/* Модальные окна */}
-          <IncomingCallModal />
-          <StreamConfigModal />
-          <InviteModal />
-          <SettingsModal />
-          <LogoutConfirmModal />
-          <FriendProfileModal
-            friend={inspectedFriend}
-            inActiveCall={Boolean(activeRoomId)}
-            friendActiveRoom={inspectedFriendActiveRoom}
-            connected={connectionState === "connected"}
-            onClose={() => openFriendProfile(null)}
-            onMessage={(userId) => openDmChat(userId)}
-            onCall={(userId) => {
-              if (activeRoomId) {
-                inviteToCall(userId);
-              } else {
-                startCall([userId]);
-              }
-            }}
-            onJoinRoom={(roomId) => joinRoom(roomId)}
-            onCopied={(msg) => pushToast(msg, "success")}
-          />
+          {/* Модальные окна — монтируются и подгружаются строго по требованию */}
+          <Suspense fallback={null}>
+            {hasIncomingCall && <IncomingCallModal />}
+            {streamConfigOpen && <StreamConfigModal />}
+            {inviteModalOpen && <InviteModal />}
+            {settingsOpen && <SettingsModal />}
+            {logoutConfirmOpen && <LogoutConfirmModal />}
+            {inspectedFriend && (
+              <FriendProfileModal
+                friend={inspectedFriend}
+                inActiveCall={Boolean(activeRoomId)}
+                friendActiveRoom={inspectedFriendActiveRoom}
+                connected={connectionState === "connected"}
+                onClose={handleCloseFriendProfile}
+                onMessage={openDmChat}
+                onCall={handleFriendCall}
+                onJoinRoom={joinRoom}
+                onCopied={handleCopiedToast}
+              />
+            )}
+          </Suspense>
 
           {/* Компактные уведомления (Toasts) */}
           {toasts.length > 0 && (
@@ -142,29 +206,31 @@ export function App() {
       )}
 
       {/* Глобальное модальное окно обновлений Windows Desktop */}
-      {(availableUpdate || updateDownloadUrl) && updateVersion && (
-        <WhatsNewModal
-          open={updateModalOpen}
-          currentVersion={appVersion}
-          targetVersion={updateVersion}
-          notes={updateNotes}
-          phase={
-            updateStatus === "downloading"
-              ? "downloading"
-              : updateStatus === "installing"
-                ? "installing"
-                : updateStatus === "error"
-                  ? "error"
-                  : "idle"
-          }
-          progressPercent={updateProgress}
-          downloadedBytes={updateDownloadedBytes}
-          totalBytes={updateTotalBytes}
-          error={updateError}
-          actionLabel={availableUpdate ? "Установить сейчас" : "Скачать обновление"}
-          onInstallNow={() => void installAvailableUpdate()}
-          onClose={dismissUpdateModal}
-        />
+      {(availableUpdate || updateDownloadUrl) && updateVersion && updateModalOpen && (
+        <Suspense fallback={null}>
+          <WhatsNewModal
+            open={updateModalOpen}
+            currentVersion={appVersion}
+            targetVersion={updateVersion}
+            notes={updateNotes}
+            phase={
+              updateStatus === "downloading"
+                ? "downloading"
+                : updateStatus === "installing"
+                  ? "installing"
+                  : updateStatus === "error"
+                    ? "error"
+                    : "idle"
+            }
+            progressPercent={updateProgress}
+            downloadedBytes={updateDownloadedBytes}
+            totalBytes={updateTotalBytes}
+            error={updateError}
+            actionLabel={availableUpdate ? "Установить сейчас" : "Скачать обновление"}
+            onInstallNow={() => void installAvailableUpdate()}
+            onClose={dismissUpdateModal}
+          />
+        </Suspense>
       )}
       <DesktopInputContextMenu />
     </div>

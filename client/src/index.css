@@ -97,27 +97,8 @@ input[type="range"].sparta-range::-webkit-slider-thumb:hover {
   background: #3b82f6;
 }
 
-/* GPU-оптимизированная обводка голосовой активности (без blur box-shadow и reflow) */
-.speaking-ring {
-  outline: 2.5px solid #10b981;
-  outline-offset: 2px;
-}
-
-.speaking-card {
-  border-color: rgba(16, 185, 129, 0.65);
-}
-
+/* GPU-оптимизированный слой голосовой активности (без reflow) */
 .speaking-layer {
   will-change: transform, opacity;
   contain: layout style;
-}
-
-/* Скрытие полосы прокрутки для вспомогательных горизонтальных списков */
-.no-scrollbar {
-  -ms-overflow-style: none;
-  scrollbar-width: none;
-}
-
-.no-scrollbar::-webkit-scrollbar {
-  display: none;
 }

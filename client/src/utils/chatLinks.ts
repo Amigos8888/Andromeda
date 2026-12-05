@@ -86,18 +86,3 @@ export function parseMessageTextSegments(text: string): MessageTextSegment[] {
 
   return segments;
 }
-
-import { writeClipboardText } from "../services/clipboardService";
-
-/**
- * Кроссплатформенное копирование текста в буфер обмена через единый сервис
- * (`native Win32` → `navigator.clipboard.writeText` → `execCommand("copy")`)
- * с автоматической записью `CLIPBOARD_ERROR` в «Чёрный ящик» при техническом отказе.
- */
-export async function copyTextToClipboard(
-  text: string,
-  context = "copy_text"
-): Promise<boolean> {
-  const res = await writeClipboardText(text, context);
-  return res.ok;
-}

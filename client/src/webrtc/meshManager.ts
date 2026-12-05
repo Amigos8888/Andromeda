@@ -48,7 +48,6 @@ import {
   resolveLockedTargetDimensions,
   type CapturedScreenResult,
   type PeerCandidateType,
-  type StatsSnapshot,
 } from "./screenCapture";
 import { hasActiveMediaSection, tuneSdpForSparta } from "./sdpUtils";
 
@@ -156,7 +155,6 @@ interface ManagedPeer {
   remoteNativeDecoder: NativeH264CanvasDecoder | null;
   awaitingNativeKeyframe: boolean;
   voiceSender: RTCRtpSender | null;
-  screenVideoSender: RTCRtpSender | null;
   screenAudioSender: RTCRtpSender | null;
   expectedScreenStreamId: string | null;
   remoteVoiceStreamId: string | null;
@@ -185,8 +183,6 @@ interface ManagedPeer {
   lastNativeSendErrorLogAt: number;
   maxRemoteFractionLostInSlice: number;
   nativeOutboundBytesInSlice: number;
-  outboundStatsSnapshot: StatsSnapshot | null;
-  inboundStatsSnapshot: StatsSnapshot | null;
 }
 
 /**
@@ -408,10 +404,6 @@ export class WebRtcMeshManager {
       "INFO",
       `Session TURN preference reset (reason=${reason})`
     );
-  }
-
-  public isSessionTurnPreferred(peerId: string): boolean {
-    return this.sessionTurnPreferred.has(peerKey(peerId));
   }
 
   private hasConfiguredTurnServers(): boolean {
@@ -837,7 +829,6 @@ export class WebRtcMeshManager {
     }
 
     for (const peer of this.callPeers.values()) {
-      peer.outboundStatsSnapshot = null;
       peer.awaitingNativeKeyframe = true;
       peer.nativeOutboundBytesInSlice = 0;
       peer.lastNetSliceAt = Date.now();
@@ -863,24 +854,11 @@ export class WebRtcMeshManager {
     this.localScreenConfig = null;
 
     for (const peer of this.callPeers.values()) {
-      peer.outboundStatsSnapshot = null;
       peer.awaitingNativeKeyframe = false;
       peer.nativeOutboundBytesInSlice = 0;
       let removedAny = false;
       peer.suppressNegotiation = true;
       try {
-        if (peer.screenVideoSender) {
-          try {
-            peer.pc.removeTrack(peer.screenVideoSender);
-            removedAny = true;
-          } catch (err) {
-            console.warn(
-              `[WebRTC][${peer.peerId}] removeTrack(screenVideo) warning:`,
-              err
-            );
-          }
-          peer.screenVideoSender = null;
-        }
         if (
           peer.screenAudioSender &&
           peer.screenAudioSender !== peer.voiceSender
@@ -1093,10 +1071,6 @@ export class WebRtcMeshManager {
         viewerCount,
       });
     }
-  }
-
-  public getLocalScreenStream(): MediaStream | null {
-    return this.localScreenStream;
   }
 
   /**
@@ -1871,7 +1845,6 @@ export class WebRtcMeshManager {
       remoteNativeDecoder: null,
       awaitingNativeKeyframe: true,
       voiceSender: null,
-      screenVideoSender: null,
       screenAudioSender: null,
       expectedScreenStreamId: null,
       remoteVoiceStreamId: null,
@@ -1900,8 +1873,6 @@ export class WebRtcMeshManager {
       lastNativeSendErrorLogAt: 0,
       maxRemoteFractionLostInSlice: 0,
       nativeOutboundBytesInSlice: 0,
-      outboundStatsSnapshot: null,
-      inboundStatsSnapshot: null,
     };
 
     if (scope === "call") {
@@ -2286,7 +2257,6 @@ export class WebRtcMeshManager {
           target.remoteNativeDecoder = null;
           target.remoteScreenStream = null;
           target.remoteScreenAudioStreamId = null;
-          target.inboundStatsSnapshot = null;
           audioEngine.detachRemoteStreamAudio(target.peerId);
           blackBox.clearActiveVideoTelemetry();
           this.callbacks?.onRemoteScreenRemoved(target.peerId);
@@ -2419,7 +2389,6 @@ export class WebRtcMeshManager {
           peer.remoteNativeDecoder = null;
           peer.remoteScreenStream = null;
           peer.remoteScreenAudioStreamId = null;
-          peer.inboundStatsSnapshot = null;
           audioEngine.detachRemoteStreamAudio(peer.peerId);
           blackBox.clearActiveVideoTelemetry();
           this.callbacks?.onRemoteScreenRemoved(peer.peerId);
@@ -3777,7 +3746,6 @@ export class WebRtcMeshManager {
       audioEngine.detachRemoteStreamAudio(peer.peerId);
     }
     peer.voiceSender = null;
-    peer.screenVideoSender = null;
     peer.screenAudioSender = null;
     if (peer.nativeVideoChannel) {
       peer.nativeVideoChannel.onmessage = null;

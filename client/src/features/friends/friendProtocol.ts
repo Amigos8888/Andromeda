@@ -1,11 +1,20 @@
 import * as nip19 from "nostr-tools/nip19";
-import { USER_ID_REGEX, type PeerProfile } from "../../types/signaling";
+import { USER_ID_REGEX } from "../../types/signaling";
+import {
+  FRIEND_RELATION_EVENT_KIND,
+  FRIEND_RELATION_TAG,
+  isValidHexPubkey,
+} from "../nostr/nostrProtocol";
+
+export {
+  FRIEND_RELATION_EVENT_KIND,
+  FRIEND_RELATION_TAG,
+  isValidHexPubkey,
+};
 
 export const USER_DIRECTORY_EVENT_KIND = 30078;
 export const USER_DIRECTORY_D_TAG = "andromeda-directory-v1";
 export const USER_DIRECTORY_TAG = "andromeda-directory";
-export const FRIEND_RELATION_EVENT_KIND = 30078;
-export const FRIEND_RELATION_TAG = "andromeda-fr-v1";
 export const CALLSIGN_TAG_PREFIX = "andromeda-id:";
 
 export type FriendRelationAction =
@@ -119,10 +128,6 @@ export function buildCallsignTag(userId: string): string {
 
 export function buildFriendRelationDTag(peerPubkey: string): string {
   return `${FRIEND_RELATION_TAG}:${peerPubkey.trim().toLowerCase()}`;
-}
-
-export function isValidHexPubkey(raw: string | undefined | null): raw is string {
-  return typeof raw === "string" && /^[0-9a-f]{64}$/i.test(raw.trim());
 }
 
 /**
@@ -336,19 +341,6 @@ export function extractLatestPeerSnapshot(
     };
   }
   return (peerEdge ?? myEdge)?.peer ?? null;
-}
-
-export function toPeerProfileSnapshot(
-  profile: PeerProfile & { nostrPubkey: string }
-): FriendPeerSnapshot {
-  return {
-    userId: profile.userId,
-    nickname: profile.nickname || (profile.userId.split("#")[0] ?? profile.userId),
-    avatarColor: profile.avatarColor || "#3b82f6",
-    avatarUrl: profile.avatarUrl,
-    about: profile.about,
-    nostrPubkey: profile.nostrPubkey.toLowerCase(),
-  };
 }
 
 export function sanitizePersistedEdgesMap(

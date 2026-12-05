@@ -1,26 +1,29 @@
-import { sha256 } from "@noble/hashes/sha2.js";
 import * as nip44 from "nostr-tools/nip44";
 import { verifyEvent, type Event as NostrEvent } from "nostr-tools/pure";
-import { hexToBytes, utf8Encoder } from "nostr-tools/utils";
+import { hexToBytes } from "nostr-tools/utils";
+import {
+  APP_UPDATE_SUB_ID,
+  APP_UPDATE_TAG,
+  bootstrapEncryptionKey,
+  CONTACTS_EVENT_KIND,
+  CONTACTS_SET_D_TAG,
+  CONTACTS_SET_EVENT_KIND,
+  EVENT_MAX_AGE_SEC,
+  FRIEND_RELATION_EVENT_KIND,
+  FRIEND_RELATION_TAG,
+  HISTORY_SYNC_EVENT_KIND,
+  HISTORY_SYNC_TAG,
+  INBOX_SUB_ID,
+  isValidHexPubkey,
+  LOOKUP_SUB_PREFIX,
+  normalizeId,
+  PING_SUB_ID,
+  PROFILE_EVENT_KIND,
+  SPARTA_EVENT_KIND,
+  STATUS_SUB_ID,
+  statusEncryptionKey,
+} from "../features/nostr/nostrProtocol";
 
-const SPARTA_EVENT_KIND = 24242;
-const PROFILE_EVENT_KIND = 0;
-const CONTACTS_EVENT_KIND = 3;
-const CONTACTS_SET_EVENT_KIND = 30000;
-const CONTACTS_SET_D_TAG = "andromeda-friends";
-const FRIEND_RELATION_EVENT_KIND = 30078;
-const FRIEND_RELATION_TAG = "andromeda-fr-v1";
-const HISTORY_SYNC_EVENT_KIND = 4444;
-const HISTORY_SYNC_TAG = "andromeda-hist-v1";
-
-const INBOX_SUB_ID = "sparta-inbox";
-const STATUS_SUB_ID = "sparta-status";
-const LOOKUP_SUB_PREFIX = "sparta-lookup-";
-const APP_UPDATE_SUB_ID = "sparta-app-update";
-const APP_UPDATE_TAG = "andromeda-app-update";
-const PING_SUB_ID = "sparta-ping";
-
-const EVENT_MAX_AGE_SEC = 120;
 const SEEN_IDS_LIMIT = 1_800;
 
 export type NostrWorkerInMessage =
@@ -95,23 +98,11 @@ const statusKeyCache = new Map<string, Uint8Array>();
 const conversationKeyCache = new Map<string, Uint8Array>();
 const seenEventIds = new Set<string>();
 
-function normalizeId(userId: string): string {
-  return userId.trim().toLowerCase();
-}
-
-function isValidHexPubkey(raw: string | undefined): raw is string {
-  return typeof raw === "string" && /^[0-9a-f]{64}$/i.test(raw.trim());
-}
-
-function sha256Bytes(text: string): Uint8Array {
-  return sha256(utf8Encoder.encode(text));
-}
-
 function getStatusKey(userId: string): Uint8Array {
   const norm = normalizeId(userId);
   let key = statusKeyCache.get(norm);
   if (!key) {
-    key = sha256Bytes(`sparta:v2:status-key:${norm}`);
+    key = statusEncryptionKey(norm);
     statusKeyCache.set(norm, key);
   }
   return key;
@@ -384,9 +375,7 @@ self.onmessage = (ev: MessageEvent<NostrWorkerInMessage>) => {
     selfPubkey = msg.selfPubkey;
     selfPubkeyLower = msg.selfPubkey.toLowerCase();
     selfUserId = msg.selfUserId;
-    selfBootstrapKey = sha256Bytes(
-      `sparta:v2:bootstrap-key:${normalizeId(selfUserId)}`
-    );
+    selfBootstrapKey = bootstrapEncryptionKey(selfUserId);
     conversationKeyCache.clear();
     seenEventIds.clear();
     friendHashToId.clear();

@@ -349,11 +349,6 @@ export function hasActiveMediaSection(sdp: string | null | undefined): boolean {
   return /^m=(?:audio|video|application)\s+\S+/m.test(sdp);
 }
 
-export function hasBundleGroup(sdp: string | null | undefined): boolean {
-  if (!sdp) return false;
-  return /^a=group:BUNDLE(?:\s+\S+)+/mi.test(sdp);
-}
-
 /**
  * Оптимизирует локальный/удаленный SDP:
  * - Opus 64–128 kbps, 10ms фрейминг, FEC для речи + 192 kbps stereo для аудио стрима игры

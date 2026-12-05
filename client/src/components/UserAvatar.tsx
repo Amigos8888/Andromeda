@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { useResolvedAvatarSrc } from "../features/profile/localAvatarCache";
 import { isValidAvatarUrl } from "../utils/avatar";
 import { getInitials } from "../utils/identity";
@@ -11,7 +11,7 @@ interface UserAvatarProps {
   hiDpi?: boolean;
 }
 
-export function UserAvatar({
+export const UserAvatar = memo(function UserAvatar({
   nickname,
   avatarColor,
   avatarUrl,
@@ -50,4 +50,4 @@ export function UserAvatar({
       )}
     </div>
   );
-}
+});

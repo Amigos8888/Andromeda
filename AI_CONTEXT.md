@@ -9,8 +9,8 @@
 | Параметр | Текущее значение |
 | --- | --- |
 | **Проект / Репозиторий** | **Andromeda** (`Amigos8888/Andromeda`, корень `d:\sparta\`) — бессерверный P2P-мессенджер (голос, нативный Rust-стрим игр 60 FPS, чат/файлы) |
-| **Актуальная версия** | **`3.0.0`**, `identifier`: **`app.sparta.messenger`** |
-| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v3.0.0-setup.exe`) |
+| **Актуальная версия** | **`4.0.0`**, `identifier`: **`app.sparta.messenger`** |
+| **Целевая платформа** | **Исключительно Windows Desktop x64** (`WebView2`, NSIS `Andromeda-v4.0.0-setup.exe`) |
 | **Каркас и Rust-ядро** | Tauri v2 **`2.13.0`** (`tauri`, `@tauri-apps/api`, `@tauri-apps/cli`) · Rust **`1.100.1`** (`edition = 2021`, `serde 1.0.229`, `serde_json 1.0.154`, `rustls 0.23.46` (`ring`), `reqwest 0.13.5`) |
 | **Нативные Windows API** | `windows 0.62` + `windows-core 0.62` (WGC, D3D11, DXGI Duplication, Media Foundation H.264 MFT, WASAPI Process Loopback) · `windows-sys 0.59.0` (Win32 UI/Shell/Clipboard/Hook) |
 | **Плагины Tauri** | `tauri-plugin-single-instance 2.5.5`, `tauri-plugin-updater 2.14.1`, `tauri-plugin-process 2.4.0` |
@@ -58,13 +58,13 @@ d:\sparta\
 └── client/
     ├── package.json, package-lock.json, vite.config.ts, tailwind.config.js
     ├── src/
-    │   ├── main.tsx (роуты: #/ App, #/overlay GameOverlay, #/incoming-call IncomingCallWindow; все в ErrorBoundary)
-    │   ├── App.tsx, index.css, types/{app,signaling}.ts
+    │   ├── main.tsx (lazy-роуты: #/ App, #/overlay GameOverlay, #/incoming-call IncomingCallWindow; все в ErrorBoundary)
+    │   ├── App.tsx (React.lazy + Suspense + условное монтирование модалок и ChatPanel), index.css, types/{app,signaling}.ts
     │   ├── store/useAppStore.ts + slices/{types,storeShared,authProfileSlice,friendsPresenceSlice,
     │   │                                  voiceAudioSlice,callWebRtcSlice,screenStreamSlice,chatHistorySlice,settingsUiSlice}.ts
     │   ├── webrtc/{meshManager,audioEngine,screenCapture,sdpUtils,dataChannel}.ts
-    │   ├── services/{nostrSignaling,tauriBridge,updaterService,clipboardService}.ts
-    │   ├── utils/{avatar,identity,sounds,chatLinks,desktopClipboard,appGuards,backgroundTimer}.ts
+    │   ├── services/{nostrSignaling,nostrCryptoWorker,tauriBridge,updaterService,clipboardService}.ts
+    │   ├── utils/{avatar,identity,sounds,chatLinks,webglGpu,appGuards,backgroundTimer}.ts
     │   ├── components/{TitleBar,Sidebar,CallStage,ControlDock,ChatPanel,DesktopInputContextMenu,StreamPlayer,
     │   │               StreamConfigModal,SettingsModal,OnboardingModal,LogoutConfirmModal,IncomingCallModal,
     │   │               InviteModal,GameOverlay,UserAvatar,ErrorBoundary}.tsx
@@ -103,17 +103,17 @@ d:\sparta\
 | `services/tauriBridge.ts` + `updaterService.ts` + `clipboardService.ts` | Типизированные обёртки 45 IPC-команд + `Channel` стрима; безлимитный OTA (`User-Agent: Andromeda-Updater`, `/releases/latest` -> `latest.json` -> резервный API с логом HTTP 403/429 в `[UPDATER]`); неблокирующий Win32 буфер обмена (`spawn_blocking`) |
 | `features/friends/*`, `features/rooms/*` | `friendProtocol.ts` (`Ник#цифры`/`npub`/hex, NIP-78, Lamport CRDT), `FriendSearchBox.tsx`, `FriendRequestsPanel.tsx`; `rooms/persistentRooms.ts` (группировка активных комнат `<6`, тайминги 180с/20с, формат отсчёта, диагностика `[VOICE]`) |
 | `features/voice/*` | `rnnoiseWorklet.ts` + `noiseSuppressor.ts` (WASM 480 сэмплов @ 48 кГц), `MicTestCard.tsx` (7с тест в ОЗУ), `IncomingCallWindow.tsx` (`#/incoming-call`) |
-| `features/profile/*` | `avatarUploader.ts`, `localAvatarCache.ts`, `presenceStatus.ts`, `saoBadges.ts` + `CreatorBadge.tsx`, `FriendProfileModal.tsx`, `GameActivityCard.tsx`, `NsecQrModal.tsx` (QR `npub` + защищённый `nsec` с чекбоксом подтверждения и 60с таймером), `qrCodeEncoder.ts` |
+| `features/profile/*` | `avatarUploader.ts`, `localAvatarCache.ts`, `presenceStatus.ts`, `saoBadges.ts` + `CreatorBadge.tsx`, `FriendProfileModal.tsx`, `GameActivityCard.tsx` |
 | `features/diagnostics/blackBox.ts` | `UniversalBlackBoxV2`: 15-мин кольцевой буфер, 5с дедупликация `(xN)`, 9 слоёв (вкл. `[PERF]`), точная маршрутизация (`MIC_CAPTURE_ERROR`/`REMOTE_VAD_ATTACH_ERROR`/`settings_toggle_ptt_capture` → `[VOICE]`, штатные авто-восстановления ICE/TURN/MIC → `WARN`), детектор фризов `PerformanceObserver(longtask >= 250мс, 1/5с)` (`UI_LAG`), перехват `window.onerror`/`unhandledrejection` (вкл. `#/overlay` и `#/incoming-call` без дубля снимка) и `ErrorBoundary`, синхронизированный скраббер секретов, экспорт `.zip` («Выгрузить архив (.zip)»), `window.__ANDROMEDA_BLACKBOX__` |
-| `features/video/VideoScreenSettingsTab.tsx`, `settings/*`, `overlay/*`, `updater/*`, `nostr/*` | Вкладка «Видео и экран» (сверху «Обнаруженные мониторы», ниже компактная двухколоночная карточка захвата экрана с `720p/1080p/2K/4K` и `w-fit` «Нативное», ниже умный статус видеокарт `Активна` / `В режиме ожидания` / `CPU (Совместимость)`), `settingsNavigation.ts`, `AboutAppTab.tsx`, `overlayMetrics.ts`, `WhatsNewModal.tsx`, `historySync.ts`, `NetworkStatusSummary.tsx` |
-| `utils/*` | `avatar.ts`, `identity.ts` (`encodeNsec`/`encodeNpub`), `sounds.ts`, `chatLinks.ts`, `desktopClipboard.ts`, `appGuards.ts`, `backgroundTimer.ts` |
+| `features/video/VideoScreenSettingsTab.tsx`, `settings/*`, `overlay/*`, `updater/*`, `nostr/*` | Вкладка «Видео и экран» (сверху «Обнаруженные мониторы», ниже компактная двухколоночная карточка захвата экрана с `720p/1080p/2K/4K` и `w-fit` «Нативное», ниже умный статус видеокарт `Активна` / `В режиме ожидания` / `CPU (Совместимость)`), `settingsNavigation.ts`, `AboutAppTab.tsx`, `overlayMetrics.ts`, `WhatsNewModal.tsx`, `nostrProtocol.ts` (единый источник констант и крипто-хелперов Nostr для main + worker), `historySync.ts`, `NetworkStatusSummary.tsx` |
+| `utils/*` | `avatar.ts`, `identity.ts` (`encodeNsec`/`encodeNpub`), `sounds.ts`, `chatLinks.ts`, `webglGpu.ts` (кэшированный `detectWebGlRenderer` с обязательным `loseContext`), `appGuards.ts`, `backgroundTimer.ts` |
 
 ### 2.5. UI-компоненты и замороженная геометрия (`client/src/components/`, 16 файлов)
 
 | Компонент | Зона экрана и инварианты |
 | --- | --- |
 | `TitleBar.tsx` | Верхняя полоса ПК (`data-tauri-drag-region`): логотип `Λ Andromeda` + кнопки `_`, `□`, `×` (в трей); без кнопок OTA |
-| `Sidebar.tsx` | Левая панель (`240px`): шапка (`v3.0.0`, неинтерактивный `<div>` статус-бейдж релеев `N/6` со стилизованным hover-тултипом «Сеть Andromeda» без открытия настроек), умный поиск `FriendSearchBox` + 2 вкладки на всю ширину (`Друзья` / `Заявки` со счётчиком входящих и кнопками «Принять» / «Отклонить`), список друзей (единая кнопка «Подключиться» для друзей в активных комнатах `< 6`), нижний профиль + **единственная шестерёнка** настроек |
+| `Sidebar.tsx` | Левая панель (`240px`, `React.memo` + `useMemo`): шапка (`v4.0.0`, неинтерактивный `<div>` статус-бейдж релеев `N/6` со стилизованным hover-тултипом «Сеть Andromeda» без открытия настроек), умный поиск `FriendSearchBox` + 2 вкладки на всю ширину (`Друзья` / `Заявки` со счётчиком входящих и кнопками «Принять» / «Отклонить`), список друзей (единая кнопка «Подключиться» для друзей в активных комнатах `< 6`), нижний профиль + **единственная шестерёнка** настроек |
 | `CallStage.tsx` | Центр: вне звонка — **неприкосновенный** заголовок `«Andromeda готова к звонкам»`, ID, карточки активных постоянных комнат с единой кнопкой **«Подключиться»** (`< 6` уч.) и быстрые звонки; в звонке — сетка до 6 карточек (`speaking-ring`, `P2P/TURN · RTT`, громкость `0–200%`) и обратный отсчёт 3-мин автовыхода при одиночестве |
 | `ControlDock.tsx` | Нижний док: **отсутствует в DOM** при `activeRoomId === null`; порядок кнопок фиксирован: Микрофон (`PTT`) · Наушники · «Стрим экрана» · «Выйти» (без шестерёнки!) |
 | `ChatPanel.tsx` + `DesktopInputContextMenu.tsx` | Правая панель (`320px`, сворачиваемая) + единое глобальное portal-меню для всех `<input>`/`<textarea>` строго из 3 пунктов («Вставить», «Копировать», «Вырезать»), `Ctrl+V` скриншоты Win32 `CF_DIB`, оконный рендер, кликабельные URL |
@@ -199,7 +199,7 @@ d:\sparta\
 | **Звонок, PTT, захват, аудио** | `set_ptt_config`, `start_ptt_key_capture`, `cancel_ptt_key_capture`, `update_call_runtime_state`, `set_screen_share_priority`, `list_capture_sources`, `start_system_audio_loopback`, `stop_system_audio_loopback`, `get_process_memory_mb`, `optimize_memory`, `get_current_game` |
 | **Окна, оверлей, буфер, ссылки** | `focus_main_window`, `is_main_window_foreground`, `configure_game_overlay`, `set_game_overlay_visible`, `emit_game_overlay_state`, `set_incoming_call_window_visible`, `emit_incoming_call_state`, `show_system_notification`, `check_desktop_clipboard`, `read_desktop_clipboard`, `write_desktop_clipboard_text`, `open_external_url` |
 | **Постоянное хранилище** | `save_persistent_avatar`, `load_persistent_avatar`, `clear_persistent_avatar`, `load_persistent_app_config`, `save_persistent_app_config`, `load_persistent_history`, `save_persistent_history` |
-| **Чёрный ящик v2 и OTA** | `get_hardware_profile`, `get_build_runtime_info`, `check_update_nocache`, `resolve_latest_github_release`, `append_diagnostic_event`, `append_black_box_log`, `get_black_box_report`, `export_black_box_txt`, `export_black_box_zip` |
+| **Чёрный ящик v2 и OTA** | `get_hardware_profile`, `get_build_runtime_info`, `check_update_nocache`, `resolve_latest_github_release`, `append_black_box_log`, `get_black_box_report`, `export_black_box_txt`, `export_black_box_zip`, `report_webview2_perf_metrics` |
 | **События Rust -> JS** | `ptt-state`, `ptt-key-captured`, `tray-action`, `main-window-visibility`, `game-overlay-state`, `game-overlay-monitor-metrics`, `game-overlay-ready`, `incoming-call-state`, `incoming-call-ready`, `incoming-call-action`, `notification-open-chat`, `system-audio-pcm`, `game-activity-changed`, `app:update_available` |
 
 ### 4.4. Бинарные протоколы нативного стриминга (`ANDV` и `AVCH`)
@@ -239,7 +239,7 @@ d:\sparta\
 
 | Тег слоя | Источники | Фиксируемые события и инварианты |
 | --- | --- | --- |
-| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `ErrorBoundary.tsx`, `clipboardService.ts`, `overlay.rs`, `incoming_call.rs`, `tray.rs`, `game_activity.rs`, `lib.rs` | Мгновенный стартовый снимок (версия `3.0.0`, Windows, `Runtime`, CPU, RAM, драйверы GPU, `HAGS`, мониторы с Гц/DPI; WASAPI лениво при экспорте), `Memory: app/webview2/total`, `UI_LAG` (`longtask >= 250мс`, 1/5с), `ErrorBoundary`, `window.onerror`/`unhandledrejection`, паники Rust, системные предупреждения, IPC и буфер обмена |
+| **`[APP]`** | `diagnostics.rs`, `blackBox.ts`, `ErrorBoundary.tsx`, `clipboardService.ts`, `overlay.rs`, `incoming_call.rs`, `tray.rs`, `game_activity.rs`, `lib.rs` | Мгновенный стартовый снимок (версия `4.0.0`, Windows, `Runtime`, CPU, RAM, драйверы GPU, `HAGS`, мониторы с Гц/DPI; WASAPI лениво при экспорте), `Memory: app/webview2/total`, `UI_LAG` (`longtask >= 250мс`, 1/5с), `ErrorBoundary`, `window.onerror`/`unhandledrejection`, паники Rust, системные предупреждения, IPC и буфер обмена |
 | **`[UPDATER]`** | `updater_watch.rs`, `updaterService.ts`, `settingsUiSlice.ts` | Старт/результат проверки обновлений, HTTP-статусы (`403`/`429`), скачивание, установка; backoff `25с→1м→5м` без спама `WARN` при офлайне |
 | **`[VOICE]`** | `audioEngine.ts`, `voiceAudioSlice.ts`, `callWebRtcSlice.ts`, `meshManager.ts`, `blackBox.ts` | Звонки, микрофон/вывод, RNNoise AI, `devicechange` + backoff-восстановление (`400→1000→2000мс`) с fallback на default, `MIC_CAPTURE_ERROR`/`REMOTE_VAD_ATTACH_ERROR`/`settings_toggle_ptt_capture`, `MIC_AUTO_RECOVERY` (`WARN`), 15с статистика голоса |
 | **`[NOSTR]`** | `nostrSignaling.ts` | Подключение к 6 уникальным релеям со ступенчатым стартом (`100 мс`) и `latencyMs`, обрывы сокетов с `CloseEvent.code`/`reason`, таймауты и переподключения |
@@ -253,10 +253,10 @@ d:\sparta\
 
 | Файл | Критические настройки |
 | --- | --- |
-| `tauri.conf.json` | Версия `3.0.0`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
+| `tauri.conf.json` | Версия `4.0.0`, одно статическое окно `"main"` (`1240×780`, `decorations: false`, `additionalBrowserArgs` GPU/anti-throttling), `targets: ["nsis"]` (`compression: "zlib"`, `downloadBootstrapper`), `createUpdaterArtifacts: true`, `plugins.updater.pubkey` + `latest.json` |
 | `capabilities/default.json` | `platforms: ["windows"]`, `windows: ["main","game-overlay","incoming-call"]`, права `core:window:*`, `core:tray:default`, `updater:default`, `process:default` |
-| `Cargo.toml` (`[profile.release]`) | `panic = "abort"`, `codegen-units = 1`, `lto = "thin"`, `opt-level = 3`, `strip = false` |
-| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v3.0.0-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
+| `Cargo.toml` (`[profile.release]`) | `panic = "abort"`, `codegen-units = 1`, `lto = "fat"`, `opt-level = 3`, `strip = true`, `crate-type = ["rlib"]` |
+| `.github/workflows/release.yml` | Исключительно `build-windows` + `publish-release` (строго 2 ассета: `Andromeda-v4.0.0-setup.exe` + `latest.json` с `windows-x86_64`), русские релиз-ноты без жаргона |
 
 ---
 

@@ -409,11 +409,15 @@ export async function startNativeSystemAudioTrack(
     };
     activePipeline = pipeline;
 
-    track.addEventListener("ended", () => {
-      if (activePipeline?.track === track) {
-        stopNativeSystemAudioTrack();
-      }
-    });
+    track.addEventListener(
+      "ended",
+      () => {
+        if (activePipeline?.track === track) {
+          stopNativeSystemAudioTrack();
+        }
+      },
+      { once: true }
+    );
 
     return { track, info };
   } catch (err) {
