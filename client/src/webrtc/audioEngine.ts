@@ -1,4 +1,4 @@
-import { blackBox } from "../features/diagnostics/blackBox";
+import { blackBox, formatDiagnosticError } from "../features/diagnostics/blackBox";
 import {
   getSystemLoopbackAudioLevel,
   registerLoopbackMicHealthProvider,
@@ -577,9 +577,9 @@ export class AudioEngine {
           }
         }
       } catch (err) {
-        console.warn(
-          "[AudioEngine] enumerateDevices failed on devicechange:",
-          err
+        blackBox.logVoice(
+          "WARN",
+          `enumerateDevices failed on devicechange: ${formatDiagnosticError(err)}`
         );
       }
     }
@@ -700,7 +700,10 @@ export class AudioEngine {
     try {
       await el.setSinkId(target);
     } catch (err) {
-      console.warn("[AudioEngine] setSinkId unsupported on output device:", err);
+      blackBox.logVoice(
+        "WARN",
+        `setSinkId unsupported on output device: ${formatDiagnosticError(err)}`
+      );
     }
   }
 
@@ -864,9 +867,9 @@ export class AudioEngine {
         boostEl.srcObject = boostDest.stream;
         this.ensureAudioMountRoot()?.appendChild(boostEl);
       } catch (err) {
-        console.warn(
-          "[AudioEngine] Boost MediaStreamAudioDestination fallback to ctx.destination:",
-          err
+        blackBox.logVoice(
+          "WARN",
+          `Boost MediaStreamAudioDestination fallback to ctx.destination: ${formatDiagnosticError(err)}`
         );
         boostDest = null;
         boostEl = null;
@@ -898,7 +901,10 @@ export class AudioEngine {
       try {
         await this.ctx.resume();
       } catch (err) {
-        console.warn("[AudioEngine] AudioContext.resume deferred:", err);
+        blackBox.logVoice(
+          "WARN",
+          `AudioContext.resume deferred: ${formatDiagnosticError(err)}`
+        );
       }
     }
 
@@ -978,7 +984,10 @@ export class AudioEngine {
       this.keepaliveOsc = osc;
       this.keepaliveGain = gain;
     } catch (err) {
-      console.warn("[AudioEngine] Failed to start anti-sleep oscillator:", err);
+      blackBox.logVoice(
+        "WARN",
+        `Failed to start anti-sleep oscillator: ${formatDiagnosticError(err)}`
+      );
     }
   }
 
@@ -1233,7 +1242,10 @@ export class AudioEngine {
           }
         }
       } catch (enumErr) {
-        console.warn("[AudioEngine] enumerateDevices warning:", enumErr);
+        blackBox.logVoice(
+          "WARN",
+          `enumerateDevices warning: ${formatDiagnosticError(enumErr)}`
+        );
       }
     }
 
@@ -1833,10 +1845,6 @@ export class AudioEngine {
         gain.connect(this.masterOutputGain);
       }
     } catch (err) {
-      console.warn(
-        `[WebRTC][${peerId}] AudioContext недоступен, используем прямой <audio>:`,
-        err
-      );
       blackBox.logError(
         "REMOTE_VAD_ATTACH_ERROR",
         err instanceof Error ? err.message : String(err),
@@ -1901,9 +1909,9 @@ export class AudioEngine {
       chain.playbackBlocked = false;
     } catch (err) {
       chain.playbackBlocked = true;
-      console.warn(
-        `[WebRTC][${peerId}] ontrack audio play blocked (will auto-retry):`,
-        err
+      blackBox.logVoice(
+        "WARN",
+        `Remote audio play blocked for ${peerId} (will auto-retry): ${formatDiagnosticError(err)}`
       );
     }
 
@@ -1947,9 +1955,9 @@ export class AudioEngine {
             chain.playbackBlocked = false;
           } catch (err) {
             chain.playbackBlocked = true;
-            console.warn(
-              `[AudioEngine][${peerId}] Remote voice play recovery warning:`,
-              err
+            blackBox.logVoice(
+              "WARN",
+              `Remote voice play recovery warning (${peerId}): ${formatDiagnosticError(err)}`
             );
           }
         }
@@ -2089,9 +2097,9 @@ export class AudioEngine {
         gain.connect(this.masterOutputGain);
       }
     } catch (err) {
-      console.warn(
-        `[WebRTC][${peerId}] Stream AudioContext fallback to direct <audio>:`,
-        err
+      blackBox.logVoice(
+        "WARN",
+        `Stream AudioContext fallback to direct <audio> (${peerId}): ${formatDiagnosticError(err)}`
       );
     }
 
@@ -2169,7 +2177,10 @@ export class AudioEngine {
       try {
         await this.ctx.setSinkId(target);
       } catch (err) {
-        console.warn("[AudioEngine] AudioContext.setSinkId unsupported:", err);
+        blackBox.logVoice(
+          "WARN",
+          `AudioContext.setSinkId unsupported: ${formatDiagnosticError(err)}`
+        );
       }
     }
     if (this.boostOutputAudioEl) {
@@ -2298,7 +2309,10 @@ export class AudioEngine {
       try {
         await ctx.close();
       } catch (err) {
-        console.warn("[AudioEngine] AudioContext.close warning:", err);
+        blackBox.logVoice(
+          "WARN",
+          `AudioContext.close warning: ${formatDiagnosticError(err)}`
+        );
       }
     }
   }

@@ -9,7 +9,7 @@ import {
   startBackgroundInterval,
   type BackgroundTicker,
 } from "../../utils/backgroundTimer";
-import { blackBox } from "../diagnostics/blackBox";
+import { blackBox, formatDiagnosticError } from "../diagnostics/blackBox";
 
 const LOOPBACK_HEALTH_LOG_INTERVAL_MS = 15_000;
 const PCM_PACKET_HEADER_LEN = 16;
@@ -515,7 +515,10 @@ export async function startNativeSystemAudioTrack(
 
     return { track, info };
   } catch (err) {
-    console.warn("[SystemAudio] Native WASAPI fallback unavailable:", err);
+    blackBox.logRustAudio(
+      "WARN",
+      `Native WASAPI fallback unavailable: ${formatDiagnosticError(err)}`
+    );
     if (unlistenError) {
       try {
         unlistenError();

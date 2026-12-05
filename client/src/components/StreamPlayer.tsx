@@ -220,7 +220,6 @@ export const StreamPlayer = memo(function StreamPlayer() {
         await el.requestFullscreen();
       }
     } catch (err) {
-      console.warn("[StreamPlayer] Fullscreen toggle warning:", err);
       blackBox.logUiActionError("stream_player_toggle_fullscreen", err);
     }
   };
@@ -274,7 +273,6 @@ export const StreamPlayer = memo(function StreamPlayer() {
       setIsPip(true);
     } catch (err) {
       cleanupTempPip();
-      console.warn("[StreamPlayer] Picture-in-Picture toggle warning:", err);
       blackBox.logUiActionError("stream_player_toggle_pip", err);
     }
   };

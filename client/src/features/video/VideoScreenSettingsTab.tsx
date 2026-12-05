@@ -310,7 +310,6 @@ export function VideoScreenSettingsTab({
       const devices = await navigator.mediaDevices.enumerateDevices();
       setCameras(devices.filter((d) => d.kind === "videoinput"));
     } catch (err) {
-      console.warn("[VideoSettings] enumerateDevices warning:", err);
       blackBox.logUiActionError("video_settings_enumerate_cameras", err);
     }
   };

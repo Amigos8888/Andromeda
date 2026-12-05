@@ -1,5 +1,6 @@
 import {
   blackBox,
+  formatDiagnosticError,
   type DiagnosticTelemetrySnapshot,
 } from "../features/diagnostics/blackBox";
 import {
@@ -404,9 +405,9 @@ export class WebRtcMeshManager {
           try {
             peer.pc.setConfiguration(nextConfig);
           } catch (err) {
-            console.warn(
-              `[WebRTC][${peer.peerId}] Не удалось обновить ICE-конфигурацию:`,
-              err
+            blackBox.logWebRtcNet(
+              "WARN",
+              `Failed to update ICE configuration (${peer.peerId}): ${formatDiagnosticError(err)}`
             );
           }
           if (
@@ -560,9 +561,9 @@ export class WebRtcMeshManager {
         }
         return stream;
       } catch (err) {
-        console.warn(
-          "[WebRTC][room] Не удалось захватить микрофон, вход в режиме слушателя:",
-          err
+        blackBox.logVoice(
+          "WARN",
+          `Failed to capture microphone, joining in listen-only mode: ${formatDiagnosticError(err)}`
         );
         return null;
       } finally {
@@ -759,9 +760,9 @@ export class WebRtcMeshManager {
         if (peer.pc.signalingState === "closed") continue;
         if (peer.voiceSender) {
           await peer.voiceSender.replaceTrack(newTrack).catch((err) => {
-            console.warn(
-              `[WebRTC][${peer.peerId}] voice replaceTrack failed during recovery:`,
-              err
+            blackBox.logVoice(
+              "WARN",
+              `Voice replaceTrack failed during recovery (${peer.peerId}): ${formatDiagnosticError(err)}`
             );
           });
           await applyVoiceSenderParameters(
@@ -901,9 +902,9 @@ export class WebRtcMeshManager {
             peer.pc.removeTrack(peer.screenAudioSender);
             removedAny = true;
           } catch (err) {
-            console.warn(
-              `[WebRTC][${peer.peerId}] removeTrack(screenAudio) warning:`,
-              err
+            blackBox.logWebRtcNet(
+              "WARN",
+              `removeTrack(screenAudio) warning (${peer.peerId}): ${formatDiagnosticError(err)}`
             );
           }
           peer.screenAudioSender = null;
@@ -1640,7 +1641,10 @@ export class WebRtcMeshManager {
             }
           }
         } catch (err) {
-          console.warn("[BlackBox] Stats snapshot warning:", err);
+          blackBox.logWebRtcNet(
+            "WARN",
+            `Stats snapshot warning: ${formatDiagnosticError(err)}`
+          );
         }
       }
 
@@ -2561,9 +2565,9 @@ export class WebRtcMeshManager {
           try {
             peer.pc.removeTrack(peer.screenAudioSender);
           } catch (err) {
-            console.warn(
-              `[WebRTC][${peer.peerId}] removeTrack(old screenAudio) warning:`,
-              err
+            blackBox.logWebRtcNet(
+              "WARN",
+              `removeTrack(old screenAudio) warning (${peer.peerId}): ${formatDiagnosticError(err)}`
             );
           }
           peer.screenAudioSender = null;
@@ -2576,9 +2580,9 @@ export class WebRtcMeshManager {
         try {
           await applyScreenAudioSenderParameters(peer.screenAudioSender);
         } catch (err) {
-          console.warn(
-            `[WebRTC][${peer.peerId}] screenAudio parameters warning:`,
-            err
+          blackBox.logWebRtcNet(
+            "WARN",
+            `screenAudio parameters warning (${peer.peerId}): ${formatDiagnosticError(err)}`
           );
         }
       }
@@ -2633,9 +2637,9 @@ export class WebRtcMeshManager {
       try {
         await peer.pc.setLocalDescription({ type: "rollback" });
       } catch (rbErr) {
-        console.warn(
-          `[WebRTC][${peer.peerId}] rollback before ICE restart skipped:`,
-          rbErr
+        blackBox.logWebRtcNet(
+          "WARN",
+          `Rollback before ICE restart skipped (${peer.peerId}): ${formatDiagnosticError(rbErr)}`
         );
       }
     }
@@ -2661,9 +2665,9 @@ export class WebRtcMeshManager {
         try {
           peer.pc.restartIce();
         } catch (restartErr) {
-          console.warn(
-            `[WebRTC][${peer.peerId}] pc.restartIce() warning:`,
-            restartErr
+          blackBox.logWebRtcNet(
+            "WARN",
+            `pc.restartIce() warning (${peer.peerId}): ${formatDiagnosticError(restartErr)}`
           );
         }
       }
@@ -2697,10 +2701,6 @@ export class WebRtcMeshManager {
       try {
         await peer.pc.setLocalDescription({ type: "offer", sdp: tunedSdp });
       } catch (sdpErr) {
-        console.warn(
-          `[WebRTC][${peer.peerId}] Fallback на оригинальный SDP offer:`,
-          sdpErr
-        );
         blackBox.logUiActionError("webrtc_set_local_offer_sdp", sdpErr, {
           peerId: peer.peerId,
         });
@@ -2739,9 +2739,9 @@ export class WebRtcMeshManager {
         }
       }
     } catch (err) {
-      console.warn(
-        `[WebRTC][${peer.peerId}] Ошибка генерации WebRTC offer:`,
-        err
+      blackBox.logWebRtcNet(
+        "WARN",
+        `WebRTC offer generation error (${peer.peerId}): ${formatDiagnosticError(err)}`
       );
     } finally {
       peer.makingOffer = false;
@@ -2789,8 +2789,9 @@ export class WebRtcMeshManager {
         description.type === "answer" &&
         peer.pc.signalingState !== "have-local-offer"
       ) {
-        console.warn(
-          `[WebRTC][${peer.peerId}] ignoring unexpected Answer in signalingState=${peer.pc.signalingState}`
+        blackBox.logWebRtcNet(
+          "WARN",
+          `Ignoring unexpected Answer (${peer.peerId}) in signalingState=${peer.pc.signalingState}`
         );
         return;
       }
@@ -2820,10 +2821,6 @@ export class WebRtcMeshManager {
           sdp: tunedRemoteSdp,
         });
       } catch (remoteErr) {
-        console.warn(
-          `[WebRTC][${peer.peerId}] Fallback на оригинальный удаленный SDP:`,
-          remoteErr
-        );
         blackBox.logUiActionError("webrtc_set_remote_sdp", remoteErr, {
           peerId: peer.peerId,
           type: description.type,
@@ -2875,10 +2872,6 @@ export class WebRtcMeshManager {
             sdp: tunedAnswer,
           });
         } catch (ansErr) {
-          console.warn(
-            `[WebRTC][${peer.peerId}] Fallback на оригинальный SDP answer:`,
-            ansErr
-          );
           blackBox.logUiActionError("webrtc_set_local_answer_sdp", ansErr, {
             peerId: peer.peerId,
           });
@@ -2920,7 +2913,10 @@ export class WebRtcMeshManager {
       }
     } catch (err) {
       peer.isSettingRemoteDescription = false;
-      console.warn(`[WebRTC][${peer.peerId}] Ошибка обработки SDP:`, err);
+      blackBox.logWebRtcNet(
+        "WARN",
+        `SDP processing error (${peer.peerId}): ${formatDiagnosticError(err)}`
+      );
     }
   }
 

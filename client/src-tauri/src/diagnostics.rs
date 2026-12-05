@@ -1,14 +1,17 @@
 use serde::Serialize;
 use std::{
     collections::VecDeque,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{BufWriter, Write},
+    net::Ipv6Addr,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        atomic::{AtomicIsize, AtomicU64, Ordering},
+        mpsc::{self, SyncSender, TrySendError},
+        Arc, OnceLock,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
 
@@ -37,49 +40,65 @@ struct RingEntry {
     level: String,
     message: String,
     count: u32,
+    flushed_count: u32,
+    dedup_closed: bool,
 }
 
+#[derive(Debug)]
+struct DiagEntry {
+    ts_ms: u64,
+    tag: String,
+    level: String,
+    message: String,
+    is_panic: bool,
+}
+
+enum WriterCmd {
+    Record(DiagEntry),
+    RecordPanicRingOnly {
+        ts_ms: u64,
+        message: String,
+    },
+    InitDirs {
+        primary_dir: PathBuf,
+        dev_dir: Option<PathBuf>,
+        persistent_dir: Option<PathBuf>,
+    },
+    FlushSync(mpsc::SyncSender<()>),
+    SnapshotRing(mpsc::SyncSender<Vec<RingEntry>>),
+}
+
+const MAX_ACTIVE_SEGMENT_BYTES: u64 = 8 * 1024 * 1024; // 8 МБ на активный сегмент (Audit 7.4)
 const MAX_SESSION_FILES: usize = 5;
-const MAX_TOTAL_DIAGNOSTICS_BYTES: u64 = 15 * 1024 * 1024;
+const MAX_TOTAL_DIAGNOSTICS_BYTES: u64 = 40 * 1024 * 1024; // до 5 сегментов * 8 МБ (Audit 7.4)
 const RING_WINDOW_MS: u64 = 15 * 60 * 1_000; // 15 минут
 const RING_MAX_ENTRIES: usize = 4_000;
-const DEDUP_WINDOW_MS: u64 = 5_000; // 5 секунд (xN)
-const PRUNE_EVERY_N_WRITES: u64 = 50;
+const DEDUP_WINDOW_MS: u64 = 5_000; // 5 секунд (xN / "repeat": N)
+const DEDUP_LOOKBACK: usize = 16;
+const WRITER_CHANNEL_CAPACITY: usize = 2_048;
+const WRITER_FLUSH_INTERVAL: Duration = Duration::from_millis(300);
+const DEDUP_SWEEP_INTERVAL: Duration = Duration::from_millis(1_000);
+const MAX_EARLY_BUFFERED_LINES: usize = 512;
 const VERSION_MARKER_FILE: &str = "last_logged_version.txt";
+const PREV_VERSION_JSONL_SUFFIX: &str = "-prev-version.jsonl";
 
 #[cfg(all(windows, debug_assertions))]
 const DEV_DIAGNOSTICS_DIR: &str = r"d:\sparta\diagnostics";
 #[cfg(all(windows, debug_assertions))]
 const DEV_REPO_MARKER: &str = r"d:\sparta\AGENTS.md";
 
-static SESSION_FILENAME: OnceLock<String> = OnceLock::new();
-static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static DIAGNOSTICS_DIR_CACHE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
-static VERSION_SYNC_DONE: OnceLock<()> = OnceLock::new();
+static SESSION_BASE_STEM: OnceLock<String> = OnceLock::new();
+static PRIMARY_DIAGNOSTICS_DIR: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(debug_assertions)]
+static DEV_MIRROR_DIR_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+static WRITER_TX: OnceLock<SyncSender<WriterCmd>> = OnceLock::new();
 static STARTUP_SNAPSHOT_LOGGED: OnceLock<()> = OnceLock::new();
-static RING_BUFFER: OnceLock<Mutex<VecDeque<RingEntry>>> = OnceLock::new();
 static STATIC_HW_CACHE: OnceLock<HardwareProfileInfo> = OnceLock::new();
-static DISK_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn next_write_should_prune() -> bool {
-    let count = DISK_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-    count.is_multiple_of(PRUNE_EVERY_N_WRITES)
-}
+static DROPPED_DIAG_EVENTS: AtomicU64 = AtomicU64::new(0);
+static PANIC_JSONL_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
 fn current_app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
-}
-
-fn write_mutex() -> &'static Mutex<()> {
-    WRITE_LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn diagnostics_dir_cache() -> &'static Mutex<Option<PathBuf>> {
-    DIAGNOSTICS_DIR_CACHE.get_or_init(|| Mutex::new(None))
-}
-
-fn ring_buffer() -> &'static Mutex<VecDeque<RingEntry>> {
-    RING_BUFFER.get_or_init(|| Mutex::new(VecDeque::with_capacity(512)))
 }
 
 fn unix_seconds_now() -> u64 {
@@ -128,11 +147,11 @@ fn format_utc_hms_ms(ts_ms: u64) -> String {
     format!("{hh:02}:{mm:02}:{ss:02}.{ms:03}")
 }
 
-fn session_file_name() -> &'static str {
-    SESSION_FILENAME.get_or_init(|| {
+fn session_base_stem() -> &'static str {
+    SESSION_BASE_STEM.get_or_init(|| {
         let stamp = format_utc_stamp(unix_seconds_now());
         let pid = std::process::id();
-        format!("session-{stamp}-{pid}.jsonl")
+        format!("session-{stamp}-{pid}")
     })
 }
 
@@ -153,7 +172,7 @@ fn normalize_tag(raw: &str) -> String {
 
 fn normalize_level(raw: &str) -> String {
     match raw.trim().to_ascii_uppercase().as_str() {
-        "ERROR" | "ERR" | "FATAL" => "ERROR".to_string(),
+        "ERROR" | "ERR" | "FATAL" | "PANIC" => "ERROR".to_string(),
         "WARN" | "WARNING" => "WARN".to_string(),
         _ => "INFO".to_string(),
     }
@@ -183,99 +202,13 @@ const SENSITIVE_KV_KEYS_LOWER: &[&str] = &[
     "ciphertext",
 ];
 
-/// Автоматически маскирует приватные ключи `nsec1...`, `Bearer`-токены, hex-секреты,
-/// TURN-пароли, ключи NIP-44, пути с именем пользователя Windows, IPv4 и поля текста переписок
-/// (синхронно с фронтендом `blackBox.ts`, Audit 10.5).
-pub fn scrub_sensitive_secrets(input: &str) -> String {
-    let mut text = scrub_nsec_bech32(input);
-    text = scrub_bearer_tokens(&text);
-    for key_lower in SENSITIVE_KV_KEYS_LOWER {
-        text = redact_kv_field_ci(&text, key_lower);
-    }
-    text = scrub_windows_user_paths(&text);
-    scrub_ipv4_addresses(&text)
+fn starts_with_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    haystack.len() >= needle_lower.len()
+        && haystack[..needle_lower.len()].eq_ignore_ascii_case(needle_lower)
 }
 
-fn scrub_windows_user_paths(input: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    if !lower.contains(":\\users\\") {
-        return input.to_string();
-    }
-    let bytes = input.as_bytes();
-    let lower_bytes = lower.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if i + 9 <= lower_bytes.len()
-            && bytes[i].is_ascii_alphabetic()
-            && &lower_bytes[i + 1..i + 9] == b":\\users\\"
-        {
-            out.push_str(&input[i..i + 9]);
-            let mut j = i + 9;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if b == b'\\'
-                    || b == b'/'
-                    || b == b':'
-                    || b == b'*'
-                    || b == b'?'
-                    || b == b'"'
-                    || b == b'<'
-                    || b == b'>'
-                    || b == b'|'
-                    || b.is_ascii_whitespace()
-                {
-                    break;
-                }
-                j += 1;
-            }
-            if j > i + 9 {
-                out.push_str("<USER>");
-                i = j;
-                continue;
-            }
-            i += 9;
-            continue;
-        }
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn scrub_ipv4_addresses(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let prev_boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.');
-        if prev_boundary && bytes[i].is_ascii_digit() {
-            if let Some((end_idx, is_loopback)) = match_ipv4_at(bytes, i) {
-                let next_boundary = end_idx >= bytes.len()
-                    || !(bytes[end_idx].is_ascii_alphanumeric() || bytes[end_idx] == b'.');
-                if next_boundary {
-                    if is_loopback {
-                        out.push_str(&input[i..end_idx]);
-                    } else {
-                        out.push_str("[REDACTED_IP]");
-                    }
-                    i = end_idx;
-                    continue;
-                }
-            }
-        }
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
+fn is_bearer_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
 }
 
 fn match_ipv4_at(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
@@ -308,23 +241,197 @@ fn match_ipv4_at(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
     Some((idx, is_loopback))
 }
 
-fn is_bearer_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+fn match_ipv6_at(input: &str, bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let prev_ok = start == 0
+        || !(bytes[start - 1].is_ascii_alphanumeric()
+            || bytes[start - 1] == b'.'
+            || bytes[start - 1] == b'_'
+            || bytes[start - 1] == b':');
+    if !prev_ok {
+        return None;
+    }
+    let mut end = start;
+    let mut colon_count = 0usize;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b.is_ascii_hexdigit() || b == b':' || b == b'.' {
+            if b == b':' {
+                colon_count += 1;
+            }
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if colon_count < 2 || end <= start + 2 {
+        return None;
+    }
+
+    // Срезаем хвостовые точки/одиночные двоеточия (например, `2001:db8::1:` в логе)
+    while end > start && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
+    if end > start && bytes[end - 1] == b':' && (end - start < 2 || bytes[end - 2] != b':') {
+        end -= 1;
+    }
+
+    let next_ok = end >= bytes.len()
+        || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'.' || bytes[end] == b'_');
+    if !next_ok || end <= start + 2 {
+        return None;
+    }
+
+    let candidate = &input[start..end];
+    let Ok(addr) = Ipv6Addr::from_str(candidate) else {
+        return None;
+    };
+    if addr.is_loopback() || addr.is_unspecified() {
+        return Some((end, true));
+    }
+
+    // Защита от ложных срабатываний на идентификаторах Rust/C++ вида `a::b` или `dead::beef`
+    let in_brackets = start > 0 && bytes[start - 1] == b'[' && end < bytes.len() && bytes[end] == b']';
+    let non_empty_groups = candidate.split(':').filter(|g| !g.is_empty()).count();
+    let has_ipv4_tail = candidate.contains('.');
+    let has_digit = candidate.bytes().any(|b| b.is_ascii_digit());
+    let low = candidate.to_ascii_lowercase();
+    let global_or_ula_prefix = low.starts_with('2')
+        || low.starts_with('3')
+        || low.starts_with("fc")
+        || low.starts_with("fd")
+        || low.starts_with("fe8")
+        || low.starts_with("fe9")
+        || low.starts_with("fea")
+        || low.starts_with("feb");
+
+    if in_brackets || non_empty_groups >= 3 || has_ipv4_tail || (global_or_ula_prefix && has_digit) {
+        Some((end, false))
+    } else {
+        None
+    }
 }
 
-fn scrub_bearer_tokens(input: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    if !lower.contains("bearer") {
-        return input.to_string();
+fn match_windows_user_path_prefix(bytes: &[u8], start: usize) -> Option<usize> {
+    if !bytes[start].is_ascii_alphabetic() {
+        return None;
+    }
+    let rest = &bytes[start + 1..];
+    if starts_with_ignore_ascii_case(rest, b":\\\\users\\\\") {
+        return Some(11);
+    }
+    if starts_with_ignore_ascii_case(rest, b":\\users\\")
+        || starts_with_ignore_ascii_case(rest, b":/users/")
+    {
+        return Some(9);
+    }
+    None
+}
+
+fn find_unescaped_quote(s: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn try_match_sensitive_kv(input: &str, bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let first_lower = bytes[start].to_ascii_lowercase();
+    let rest_bytes = &bytes[start..];
+
+    for &key_lower in SENSITIVE_KV_KEYS_LOWER {
+        let key_bytes = key_lower.as_bytes();
+        if key_bytes[0] != first_lower || !starts_with_ignore_ascii_case(rest_bytes, key_bytes) {
+            continue;
+        }
+        let end_key = start + key_bytes.len();
+        let after_key = &input[end_key..];
+        let trimmed = after_key.trim_start_matches(['\\', '"', '\'', ' ']);
+        let consumed_ws = after_key.len() - trimmed.len();
+        if !trimmed.starts_with(':') && !trimmed.starts_with('=') {
+            continue;
+        }
+
+        let sep_end = end_key + consumed_ws + 1;
+        let after_sep = &input[sep_end..];
+        let val_trimmed = after_sep.trim_start_matches(' ');
+        let ws2 = after_sep.len() - val_trimmed.len();
+        let val_start = sep_end + ws2;
+        let val_rest = &input[val_start..];
+
+        let mut prefix = String::with_capacity(val_start - start + 18);
+        prefix.push_str(&input[start..val_start]);
+
+        if let Some(after_escaped) = val_rest.strip_prefix("\\\"") {
+            if let Some(close_q) = after_escaped.find("\\\"") {
+                prefix.push_str("\\\"[REDACTED]\\\"");
+                return Some((prefix, val_start + 2 + close_q + 2));
+            }
+        } else if let Some(after_quote) = val_rest.strip_prefix('"') {
+            if let Some(close_q) = find_unescaped_quote(after_quote, '"') {
+                prefix.push_str("\"[REDACTED]\"");
+                return Some((prefix, val_start + 1 + close_q + 1));
+            }
+        } else if let Some(after_quote) = val_rest.strip_prefix('\'') {
+            if let Some(close_q) = find_unescaped_quote(after_quote, '\'') {
+                prefix.push_str("'[REDACTED]'");
+                return Some((prefix, val_start + 1 + close_q + 1));
+            }
+        } else {
+            let tok_end = val_rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | '&' | ';'))
+                .unwrap_or(val_rest.len());
+            if tok_end > 0 {
+                prefix.push_str("[REDACTED]");
+                return Some((prefix, val_start + tok_end));
+            }
+        }
+    }
+    None
+}
+
+/// Однопроходный O(N) скраббер секретов Чёрного ящика v3 (Audit 7.5, 10.5):
+/// за один проход маскирует `nsec1...`, `Bearer`-токены, чувствительные KV-поля (включая `\"` в JSON),
+/// пути с именем пользователя Windows (`C:\Users\<USER>`, `C:\\Users\\<USER>`, `C:/Users/<USER>`),
+/// публичные IPv4 и IPv6 адреса (сохраняя loopback `127.0.0.1` / `0.0.0.0` / `::1`).
+pub fn scrub_sensitive_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
     }
     let bytes = input.as_bytes();
-    let lower_bytes = lower.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
+
     while i < bytes.len() {
-        if i + 6 <= lower_bytes.len() && &lower_bytes[i..i + 6] == b"bearer" {
-            let prev_ok =
-                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let b = bytes[i];
+        let low = b.to_ascii_lowercase();
+
+        // 1. Bech32 приватный ключ nsec1...
+        if low == b'n' && starts_with_ignore_ascii_case(&bytes[i..], b"nsec1") {
+            let mut j = i + 5;
+            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if j - i >= 20 {
+                out.push_str("[REDACTED_NSEC]");
+                i = j;
+                continue;
+            }
+        }
+
+        // 2. Bearer-токен
+        if low == b'b' && starts_with_ignore_ascii_case(&bytes[i..], b"bearer") {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             if prev_ok {
                 let mut ws = i + 6;
                 while ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
@@ -343,35 +450,83 @@ fn scrub_bearer_tokens(input: &str) -> String {
                 }
             }
         }
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
 
-fn scrub_nsec_bech32(input: &str) -> String {
-    if !input.contains("nsec1") && !input.contains("NSEC1") {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b"nsec1") {
-            let mut j = i + 5;
-            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
-                j += 1;
+        // 3. Путь Windows с именем пользователя (`C:\Users\<USER>`, `C:\\Users\\<USER>`, `C:/Users/<USER>`)
+        if b.is_ascii_alphabetic() {
+            if let Some(prefix_len) = match_windows_user_path_prefix(bytes, i) {
+                let user_start = i + prefix_len;
+                let mut j = user_start;
+                while j < bytes.len() {
+                    let ub = bytes[j];
+                    if ub == b'\\'
+                        || ub == b'/'
+                        || ub == b':'
+                        || ub == b'*'
+                        || ub == b'?'
+                        || ub == b'"'
+                        || ub == b'<'
+                        || ub == b'>'
+                        || ub == b'|'
+                        || ub == b','
+                        || ub == b'}'
+                        || ub == b']'
+                        || ub == b'\''
+                        || ub.is_ascii_whitespace()
+                    {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j > user_start {
+                    out.push_str(&input[i..user_start]);
+                    out.push_str("<USER>");
+                    i = j;
+                    continue;
+                }
             }
-            if j - i >= 20 {
-                out.push_str("[REDACTED_NSEC]");
-                i = j;
+
+            // 4. Чувствительные KV-поля (включая экранированный JSON `\"key\":\"val\"`)
+            if let Some((redacted, next_idx)) = try_match_sensitive_kv(input, bytes, i) {
+                out.push_str(&redacted);
+                i = next_idx;
                 continue;
             }
         }
+
+        // 5. IPv6 (проверяем до IPv4, чтобы корректно захватить IPv4-mapped `::ffff:203.0.113.42`)
+        if b.is_ascii_hexdigit() || b == b':' {
+            if let Some((end_idx, keep_as_is)) = match_ipv6_at(input, bytes, i) {
+                if keep_as_is {
+                    out.push_str(&input[i..end_idx]);
+                } else {
+                    out.push_str("[REDACTED_IP]");
+                }
+                i = end_idx;
+                continue;
+            }
+        }
+
+        // 6. IPv4
+        if b.is_ascii_digit() {
+            let prev_boundary =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.');
+            if prev_boundary {
+                if let Some((end_idx, is_loopback)) = match_ipv4_at(bytes, i) {
+                    let next_boundary = end_idx >= bytes.len()
+                        || !(bytes[end_idx].is_ascii_alphanumeric() || bytes[end_idx] == b'.');
+                    if next_boundary {
+                        if is_loopback {
+                            out.push_str(&input[i..end_idx]);
+                        } else {
+                            out.push_str("[REDACTED_IP]");
+                        }
+                        i = end_idx;
+                        continue;
+                    }
+                }
+            }
+        }
+
         if let Some(ch) = input[i..].chars().next() {
             out.push(ch);
             i += ch.len_utf8();
@@ -379,168 +534,644 @@ fn scrub_nsec_bech32(input: &str) -> String {
             break;
         }
     }
+
     out
 }
 
-fn redact_kv_field_ci(input: &str, key_lower: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    if !lower.contains(key_lower) {
-        return input.to_string();
+#[cfg(windows)]
+fn update_lockfree_panic_jsonl_handle(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: HANDLE,
+        ) -> HANDLE;
     }
-    let mut result = String::with_capacity(input.len());
-    let mut pos_offset = 0usize;
-    while let Some(rel_pos) = lower[pos_offset..].find(key_lower) {
-        let match_start = pos_offset + rel_pos;
-        let end_key = match_start + key_lower.len();
-        result.push_str(&input[pos_offset..end_key]);
-        pos_offset = end_key;
 
-        // Ищем разделитель `:` или `=` после имени поля (в т.ч. JSON `"key": "val"` и экранированный `\"key\":\"val\"`)
-        let rest = &input[pos_offset..];
-        let trimmed = rest.trim_start_matches(['\\', '"', '\'', ' ']);
-        let consumed_ws = rest.len() - trimmed.len();
-        if trimmed.starts_with(':') || trimmed.starts_with('=') {
-            result.push_str(&rest[..consumed_ws + 1]);
-            pos_offset += consumed_ws + 1;
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const FILE_SHARE_ALL: u32 = 0x0001 | 0x0002 | 0x0004;
+    const OPEN_ALWAYS: u32 = 4;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
-            let after_sep = &input[pos_offset..];
-            let val_trimmed = after_sep.trim_start_matches(' ');
-            let ws2 = after_sep.len() - val_trimmed.len();
-            result.push_str(&after_sep[..ws2]);
-            pos_offset += ws2;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_APPEND_DATA,
+            FILE_SHARE_ALL,
+            std::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+    let prev = PANIC_JSONL_HANDLE.swap(handle as isize, Ordering::AcqRel);
+    if prev != 0 && prev != INVALID_HANDLE_VALUE as isize {
+        unsafe {
+            let _ = CloseHandle(prev as HANDLE);
+        }
+    }
+}
 
-            let val_rest = &input[pos_offset..];
-            if let Some(after_escaped) = val_rest.strip_prefix("\\\"") {
-                if let Some(close_q) = after_escaped.find("\\\"") {
-                    result.push_str("\\\"[REDACTED]\\\"");
-                    pos_offset += 2 + close_q + 2;
-                    continue;
-                }
-            } else if let Some(after_quote) = val_rest.strip_prefix('"') {
-                if let Some(close_q) = after_quote.find('"') {
-                    result.push_str("\"[REDACTED]\"");
-                    pos_offset += 1 + close_q + 1;
-                    continue;
-                }
-            } else if let Some(after_quote) = val_rest.strip_prefix('\'') {
-                if let Some(close_q) = after_quote.find('\'') {
-                    result.push_str("'[REDACTED]'");
-                    pos_offset += 1 + close_q + 1;
-                    continue;
-                }
-            } else {
-                let tok_end = val_rest
-                    .find(|c: char| {
-                        c.is_whitespace() || matches!(c, ',' | '}' | ']' | '&' | ';')
-                    })
-                    .unwrap_or(val_rest.len());
-                if tok_end > 0 {
-                    result.push_str("[REDACTED]");
-                    pos_offset += tok_end;
-                    continue;
+#[cfg(not(windows))]
+fn update_lockfree_panic_jsonl_handle(_path: &Path) {}
+
+#[cfg(windows)]
+fn write_panic_jsonl_lockfree(bytes: &[u8]) -> bool {
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WriteFile(
+            h_file: HANDLE,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    let raw = PANIC_JSONL_HANDLE.load(Ordering::Acquire);
+    if raw == 0 || raw == INVALID_HANDLE_VALUE as isize || bytes.is_empty() {
+        return false;
+    }
+    let len = bytes.len().min(u32::MAX as usize) as u32;
+    let mut written: u32 = 0;
+    unsafe {
+        WriteFile(
+            raw as HANDLE,
+            bytes.as_ptr(),
+            len,
+            &mut written,
+            std::ptr::null_mut(),
+        ) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn write_panic_jsonl_lockfree(_bytes: &[u8]) -> bool {
+    false
+}
+
+fn format_jsonl_record(ts_ms: u64, tag: &str, level: &str, msg: &str, repeat: Option<u32>) -> Option<String> {
+    let val = match repeat {
+        Some(n) if n > 1 => serde_json::json!({
+            "v": current_app_version(),
+            "ts_ms": ts_ms,
+            "tag": tag,
+            "level": level,
+            "msg": msg,
+            "repeat": n,
+        }),
+        _ => serde_json::json!({
+            "v": current_app_version(),
+            "ts_ms": ts_ms,
+            "tag": tag,
+            "level": level,
+            "msg": msg,
+        }),
+    };
+    serde_json::to_string(&val).ok()
+}
+
+struct DedupRing {
+    entries: VecDeque<RingEntry>,
+}
+
+impl DedupRing {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(512),
+        }
+    }
+
+    fn has_pending_repeats(&self) -> bool {
+        let len = self.entries.len();
+        let start = len.saturating_sub(DEDUP_LOOKBACK);
+        self.entries
+            .iter()
+            .skip(start)
+            .any(|e| !e.dedup_closed && e.count > e.flushed_count)
+    }
+
+    fn flush_entry_repeat(entry: &mut RingEntry, out_lines: &mut Vec<String>) {
+        entry.dedup_closed = true;
+        if entry.count > entry.flushed_count {
+            if let Some(line) = format_jsonl_record(
+                entry.last_ts_ms,
+                &entry.tag,
+                &entry.level,
+                &entry.message,
+                Some(entry.count),
+            ) {
+                out_lines.push(line);
+            }
+            entry.flushed_count = entry.count;
+        }
+    }
+
+    /// Сбрасывает в `.jsonl` протухшие (> 5 с) окна дедупликации с полем `"repeat": N` (Audit 7.4).
+    fn sweep_expired_repeats(&mut self, now_ms: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        let len = self.entries.len();
+        let start = len.saturating_sub(DEDUP_LOOKBACK);
+        for entry in self.entries.iter_mut().skip(start) {
+            if !entry.dedup_closed && now_ms.saturating_sub(entry.last_ts_ms) > DEDUP_WINDOW_MS {
+                Self::flush_entry_repeat(entry, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Принудительно сбрасывает все активные окна дедупликации (перед экспортом / выходом, Audit 7.4).
+    fn flush_all_pending_repeats(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in &mut self.entries {
+            if !entry.dedup_closed && entry.count > entry.flushed_count {
+                Self::flush_entry_repeat(entry, &mut out);
+            }
+        }
+        out
+    }
+
+    fn push_event(
+        &mut self,
+        tag: String,
+        level: String,
+        message: String,
+        ts_ms: u64,
+    ) -> Vec<String> {
+        let single_line = message.replace(['\r', '\n'], " ");
+        let safe_msg = scrub_sensitive_secrets(single_line.trim());
+        if safe_msg.is_empty() {
+            return Vec::new();
+        }
+
+        let mut out = self.sweep_expired_repeats(ts_ms);
+
+        // Проверяем дедупликацию в пределах последних DEDUP_LOOKBACK записей и 5 с
+        let len = self.entries.len();
+        let lookback_start = len.saturating_sub(DEDUP_LOOKBACK);
+        for existing in self.entries.iter_mut().skip(lookback_start).rev() {
+            if existing.dedup_closed {
+                continue;
+            }
+            if ts_ms.saturating_sub(existing.last_ts_ms) > DEDUP_WINDOW_MS {
+                continue;
+            }
+            if existing.tag == tag && existing.level == level && existing.message == safe_msg {
+                existing.count = existing.count.saturating_add(1);
+                existing.last_ts_ms = ts_ms;
+                return out;
+            }
+        }
+
+        // Если текущая запись вытолкнет 16-ю с конца за пределы окна дедупликации — сбрасываем её "repeat": N
+        if len >= DEDUP_LOOKBACK {
+            if let Some(leaving) = self.entries.get_mut(len - DEDUP_LOOKBACK) {
+                if !leaving.dedup_closed {
+                    Self::flush_entry_repeat(leaving, &mut out);
                 }
             }
         }
+
+        // Очищаем записи старше 15 минут / превышающие лимит кольцевого буфера
+        let cutoff = ts_ms.saturating_sub(RING_WINDOW_MS);
+        while let Some(front) = self.entries.front() {
+            if front.last_ts_ms < cutoff || self.entries.len() >= RING_MAX_ENTRIES {
+                if let Some(mut evicted) = self.entries.pop_front() {
+                    if !evicted.dedup_closed && evicted.count > evicted.flushed_count {
+                        Self::flush_entry_repeat(&mut evicted, &mut out);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+
+        if let Some(line) = format_jsonl_record(ts_ms, &tag, &level, &safe_msg, None) {
+            out.push(line);
+        }
+
+        self.entries.push_back(RingEntry {
+            ts_ms,
+            last_ts_ms: ts_ms,
+            tag,
+            level,
+            message: safe_msg,
+            count: 1,
+            flushed_count: 1,
+            dedup_closed: false,
+        });
+
+        out
     }
-    result.push_str(&input[pos_offset..]);
-    result
+
+    fn push_panic_ring_only(&mut self, ts_ms: u64, safe_msg: String) {
+        if safe_msg.is_empty() {
+            return;
+        }
+        if self.entries.len() >= RING_MAX_ENTRIES {
+            let _ = self.entries.pop_front();
+        }
+        self.entries.push_back(RingEntry {
+            ts_ms,
+            last_ts_ms: ts_ms,
+            tag: "APP".to_string(),
+            level: "ERROR".to_string(),
+            message: safe_msg,
+            count: 1,
+            flushed_count: 1,
+            dedup_closed: true,
+        });
+    }
+
+    fn snapshot_recent(&self, now_ms: u64) -> Vec<RingEntry> {
+        let cutoff = now_ms.saturating_sub(RING_WINDOW_MS);
+        self.entries
+            .iter()
+            .filter(|e| e.last_ts_ms >= cutoff)
+            .cloned()
+            .collect()
+    }
 }
 
-fn push_ring_entry(tag: String, level: String, message: String, ts_ms: u64) -> Option<String> {
-    let single_line = message.replace(['\r', '\n'], " ");
-    let safe_msg = scrub_sensitive_secrets(single_line.trim());
-    if safe_msg.is_empty() {
-        return None;
+struct RotatingFileWriter {
+    dir: PathBuf,
+    base_stem: String,
+    segment_index: u32,
+    active_file_name: String,
+    writer: Option<BufWriter<File>>,
+    bytes_in_file: u64,
+    max_segment_bytes: u64,
+    update_panic_handle: bool,
+}
+
+impl RotatingFileWriter {
+    fn new(
+        dir: PathBuf,
+        base_stem: String,
+        max_segment_bytes: u64,
+        update_panic_handle: bool,
+    ) -> Self {
+        let active_file_name = format!("{base_stem}.jsonl");
+        Self {
+            dir,
+            base_stem,
+            segment_index: 0,
+            active_file_name,
+            writer: None,
+            bytes_in_file: 0,
+            max_segment_bytes: max_segment_bytes.max(128),
+            update_panic_handle,
+        }
     }
 
-    let Ok(mut buf) = ring_buffer().lock() else {
-        return None;
-    };
+    fn open_current_segment(&mut self) -> bool {
+        if fs::create_dir_all(&self.dir).is_err() {
+            return false;
+        }
+        let path = self.dir.join(&self.active_file_name);
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_ALL: u32 = 0x0001 | 0x0002 | 0x0004;
+            opts.share_mode(FILE_SHARE_ALL);
+        }
+        let Ok(file) = opts.open(&path) else {
+            return false;
+        };
+        self.bytes_in_file = file.metadata().map(|m| m.len()).unwrap_or(0);
+        self.writer = Some(BufWriter::with_capacity(16 * 1024, file));
+        if self.update_panic_handle {
+            update_lockfree_panic_jsonl_handle(&path);
+        }
+        true
+    }
 
-    // Удаляем записи старше 15 минут
-    let cutoff = ts_ms.saturating_sub(RING_WINDOW_MS);
-    while let Some(front) = buf.front() {
-        if front.last_ts_ms < cutoff || buf.len() >= RING_MAX_ENTRIES {
-            buf.pop_front();
+    fn rotate(&mut self) {
+        if let Some(mut w) = self.writer.take() {
+            let _ = w.flush();
+        }
+        self.segment_index = self.segment_index.saturating_add(1);
+        self.active_file_name = format!("{}-part{:02}.jsonl", self.base_stem, self.segment_index);
+        self.bytes_in_file = 0;
+        let _ = self.open_current_segment();
+        prune_diagnostics_dir(&self.dir, &self.active_file_name);
+    }
+
+    fn write_line(&mut self, line: &str) {
+        if self.writer.is_none() && !self.open_current_segment() {
+            return;
+        }
+        let line_bytes = (line.len() as u64).saturating_add(1);
+        if self.bytes_in_file > 0
+            && self.bytes_in_file.saturating_add(line_bytes) > self.max_segment_bytes
+        {
+            self.rotate();
+        }
+        if let Some(ref mut w) = self.writer {
+            if w.write_all(line.as_bytes()).is_ok() && w.write_all(b"\n").is_ok() {
+                self.bytes_in_file = self.bytes_in_file.saturating_add(line_bytes);
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(ref mut w) = self.writer {
+            let _ = w.flush();
+        }
+    }
+}
+
+struct DiagWriterActor {
+    ring: DedupRing,
+    primary: Option<RotatingFileWriter>,
+    dev_mirror: Option<RotatingFileWriter>,
+    early_lines: Vec<String>,
+    version_synced: bool,
+    dirty: bool,
+    last_flush: Instant,
+}
+
+impl DiagWriterActor {
+    fn new() -> Self {
+        Self {
+            ring: DedupRing::new(),
+            primary: None,
+            dev_mirror: None,
+            early_lines: Vec::new(),
+            version_synced: false,
+            dirty: false,
+            last_flush: Instant::now(),
+        }
+    }
+
+    fn write_lines(&mut self, lines: &[String]) {
+        if lines.is_empty() {
+            return;
+        }
+        if self.primary.is_none() && self.dev_mirror.is_none() {
+            for line in lines {
+                if self.early_lines.len() < MAX_EARLY_BUFFERED_LINES {
+                    self.early_lines.push(line.clone());
+                }
+            }
+            return;
+        }
+        for line in lines {
+            if let Some(ref mut primary) = self.primary {
+                primary.write_line(line);
+            }
+            if let Some(ref mut dev) = self.dev_mirror {
+                dev.write_line(line);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn flush_writers(&mut self) {
+        if let Some(ref mut primary) = self.primary {
+            primary.flush();
+        }
+        if let Some(ref mut dev) = self.dev_mirror {
+            dev.flush();
+        }
+        self.dirty = false;
+        self.last_flush = Instant::now();
+    }
+
+    fn handle_init_dirs(
+        &mut self,
+        primary_dir: PathBuf,
+        dev_dir: Option<PathBuf>,
+        persistent_dir: Option<PathBuf>,
+    ) {
+        if !self.version_synced {
+            let ver = current_app_version();
+            let primary_rotated = sync_dir_version_marker(&primary_dir, ver);
+            if primary_rotated {
+                if let Some(ref pdir) = persistent_dir {
+                    crate::storage::archive_crash_log_for_prev_version(pdir);
+                }
+            }
+            if let Some(ref ddir) = dev_dir {
+                if ddir != &primary_dir {
+                    let _ = sync_dir_version_marker(ddir, ver);
+                }
+            }
+            self.version_synced = true;
+        }
+
+        let base_stem = session_base_stem().to_string();
+        if self.primary.is_none() {
+            let mut writer = RotatingFileWriter::new(
+                primary_dir.clone(),
+                base_stem.clone(),
+                MAX_ACTIVE_SEGMENT_BYTES,
+                true,
+            );
+            let _ = writer.open_current_segment();
+            prune_diagnostics_dir(&primary_dir, &writer.active_file_name);
+            self.primary = Some(writer);
+        }
+
+        if self.dev_mirror.is_none() {
+            if let Some(ddir) = dev_dir {
+                if ddir != primary_dir {
+                    let mut dev_writer = RotatingFileWriter::new(
+                        ddir.clone(),
+                        base_stem,
+                        MAX_ACTIVE_SEGMENT_BYTES,
+                        false,
+                    );
+                    let _ = dev_writer.open_current_segment();
+                    prune_diagnostics_dir(&ddir, &dev_writer.active_file_name);
+                    self.dev_mirror = Some(dev_writer);
+                }
+            }
+        }
+
+        if !self.early_lines.is_empty() {
+            let buffered = std::mem::take(&mut self.early_lines);
+            self.write_lines(&buffered);
+            self.flush_writers();
+        }
+    }
+
+    fn handle_record(&mut self, entry: DiagEntry) {
+        let norm_tag = normalize_tag(&entry.tag);
+        let norm_level = if entry.is_panic {
+            "ERROR".to_string()
         } else {
-            break;
+            normalize_level(&entry.level)
+        };
+        let is_error = (norm_level == "ERROR" || entry.is_panic) && norm_tag != "PERF";
+        let is_idr_reset = norm_tag != "PERF" && entry.message.contains("reset_request_idr");
+
+        let enriched_msg = if is_error && !entry.is_panic {
+            if let Some(perf_snap) = crate::performance::get_latest_system_load_summary() {
+                format!("{} | perf_snapshot={{{perf_snap}}}", entry.message)
+            } else {
+                entry.message
+            }
+        } else {
+            entry.message
+        };
+
+        if !entry.is_panic {
+            if is_error {
+                crate::performance::trigger_immediate_perf_snapshot("error_event");
+            } else if is_idr_reset {
+                crate::performance::trigger_immediate_perf_snapshot("reset_request_idr");
+            }
+        }
+
+        let lines = self
+            .ring
+            .push_event(norm_tag, norm_level.clone(), enriched_msg, entry.ts_ms);
+        if !lines.is_empty() {
+            self.write_lines(&lines);
+        }
+
+        // Немедленный flush на ERROR/PANIC (Audit 7.1)
+        if norm_level == "ERROR" || entry.is_panic {
+            self.flush_writers();
         }
     }
 
-    // Дедупликация повторяющихся записей в пределах 5 секунд -> (xN)
-    for existing in buf.iter_mut().rev().take(16) {
-        if ts_ms.saturating_sub(existing.last_ts_ms) > DEDUP_WINDOW_MS {
-            break;
-        }
-        if existing.tag == tag && existing.level == level && existing.message == safe_msg {
-            existing.count = existing.count.saturating_add(1);
-            existing.last_ts_ms = ts_ms;
-            return None; // Схлопнуто в существующую строку
+    fn handle_cmd(&mut self, cmd: WriterCmd) {
+        match cmd {
+            WriterCmd::Record(entry) => self.handle_record(entry),
+            WriterCmd::RecordPanicRingOnly { ts_ms, message } => {
+                self.ring.push_panic_ring_only(ts_ms, message);
+            }
+            WriterCmd::InitDirs {
+                primary_dir,
+                dev_dir,
+                persistent_dir,
+            } => self.handle_init_dirs(primary_dir, dev_dir, persistent_dir),
+            WriterCmd::FlushSync(ack) => {
+                let repeat_lines = self.ring.flush_all_pending_repeats();
+                if !repeat_lines.is_empty() {
+                    self.write_lines(&repeat_lines);
+                }
+                let dropped = DROPPED_DIAG_EVENTS.swap(0, Ordering::AcqRel);
+                if dropped > 0 {
+                    let drop_lines = self.ring.push_event(
+                        "APP".to_string(),
+                        "WARN".to_string(),
+                        format!("DIAGNOSTICS_BACKPRESSURE: dropped {dropped} non-critical events"),
+                        unix_millis_now(),
+                    );
+                    if !drop_lines.is_empty() {
+                        self.write_lines(&drop_lines);
+                    }
+                }
+                self.flush_writers();
+                let _ = ack.send(());
+            }
+            WriterCmd::SnapshotRing(ack) => {
+                let repeat_lines = self.ring.sweep_expired_repeats(unix_millis_now());
+                if !repeat_lines.is_empty() {
+                    self.write_lines(&repeat_lines);
+                }
+                let snap = self.ring.snapshot_recent(unix_millis_now());
+                let _ = ack.send(snap);
+            }
         }
     }
+}
 
-    buf.push_back(RingEntry {
-        ts_ms,
-        last_ts_ms: ts_ms,
-        tag: tag.clone(),
-        level: level.clone(),
-        message: safe_msg.clone(),
-        count: 1,
-    });
+fn writer_sender() -> &'static SyncSender<WriterCmd> {
+    WRITER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<WriterCmd>(WRITER_CHANNEL_CAPACITY);
+        let _ = std::thread::Builder::new()
+            .name("andromeda-diag-writer".to_string())
+            .spawn(move || {
+                let mut actor = DiagWriterActor::new();
+                loop {
+                    let wait_res = if actor.dirty {
+                        let rem = WRITER_FLUSH_INTERVAL.saturating_sub(actor.last_flush.elapsed());
+                        rx.recv_timeout(rem)
+                    } else if actor.ring.has_pending_repeats() {
+                        rx.recv_timeout(DEDUP_SWEEP_INTERVAL)
+                    } else {
+                        rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                    };
 
-    let json = serde_json::json!({
-        "v": current_app_version(),
-        "ts_ms": ts_ms,
-        "tag": tag,
-        "level": level,
-        "msg": safe_msg,
-    });
-    serde_json::to_string(&json).ok()
+                    match wait_res {
+                        Ok(first_cmd) => {
+                            actor.handle_cmd(first_cmd);
+                            // Дренируем накопленный пакет сообщений без лишних sleep
+                            for _ in 0..64 {
+                                match rx.try_recv() {
+                                    Ok(cmd) => actor.handle_cmd(cmd),
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            let repeat_lines = actor.ring.flush_all_pending_repeats();
+                            if !repeat_lines.is_empty() {
+                                actor.write_lines(&repeat_lines);
+                            }
+                            actor.flush_writers();
+                            return;
+                        }
+                    }
+
+                    let expired = actor.ring.sweep_expired_repeats(unix_millis_now());
+                    if !expired.is_empty() {
+                        actor.write_lines(&expired);
+                    }
+
+                    if actor.dirty && actor.last_flush.elapsed() >= WRITER_FLUSH_INTERVAL {
+                        actor.flush_writers();
+                    }
+                }
+            });
+        tx
+    })
+}
+
+/// Неблокирующая запись события Чёрного ящика v3 через ограниченный MPSC-канал (`SyncSender`).
+/// INVARIANT: diagnostics::record MUST be strictly non-blocking (bounded SyncSender::try_send, zero locks and zero disk I/O on calling thread, Audit 7.1).
+pub fn record(tag: &str, level: &str, message: &str) {
+    let entry = DiagEntry {
+        ts_ms: unix_millis_now(),
+        tag: tag.to_string(),
+        level: level.to_string(),
+        message: message.to_string(),
+        is_panic: false,
+    };
+    if let Err(TrySendError::Full(_)) = writer_sender().try_send(WriterCmd::Record(entry)) {
+        DROPPED_DIAG_EVENTS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Записывает событие из любого Rust-модуля (`[APP]`, `[UPDATER]`, `[RUST-CAPTURE]`, `[RUST-AUDIO]`, `[PERF]`)
-/// в единый 15-минутный кольцевой буфер с 5-секундной дедупликацией и в сессионный JSONL.
+/// в единый неблокирующий MPSC-контур Чёрного ящика v3 (совместимость со всеми существующими вызовами).
 pub fn log_rust_event(tag: &str, level: &str, message: &str) {
-    let norm_tag = normalize_tag(tag);
-    let norm_level = normalize_level(level);
-    let ts_ms = unix_millis_now();
-    let is_error = norm_level == "ERROR" && norm_tag != "PERF";
-    let is_idr_reset = norm_tag != "PERF" && message.contains("reset_request_idr");
-
-    let enriched_msg = if is_error {
-        if let Some(perf_snap) = crate::performance::get_latest_system_load_summary() {
-            format!("{message} | perf_snapshot={{{perf_snap}}}")
-        } else {
-            message.to_string()
-        }
-    } else {
-        message.to_string()
-    };
-
-    if is_error {
-        crate::performance::trigger_immediate_perf_snapshot("error_event");
-    } else if is_idr_reset {
-        crate::performance::trigger_immediate_perf_snapshot("reset_request_idr");
-    }
-
-    let Some(jsonl_line) = push_ring_entry(norm_tag, norm_level, enriched_msg, ts_ms) else {
-        return;
-    };
-
-    let file_name = session_file_name();
-    let should_prune = next_write_should_prune();
-    if let Ok(_guard) = write_mutex().try_lock() {
-        let cached_dir = diagnostics_dir_cache()
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
-        if let Some(primary_dir) = cached_dir {
-            let _ = append_line_to_dir(&primary_dir, file_name, &jsonl_line, should_prune);
-        }
-        if let Some(dev_dir) = resolve_dev_mirror_dir() {
-            let _ = append_line_to_dir(&dev_dir, file_name, &jsonl_line, should_prune);
-        }
-    }
+    record(tag, level, message);
 }
 
 /// Единоразовый лёгкий снимок окружения при старте приложения в `[APP]`.
@@ -565,7 +1196,7 @@ pub fn log_startup_environment_once() {
     } else {
         hw.monitors.join(" | ")
     };
-    log_rust_event(
+    record(
         "APP",
         "INFO",
         &format!(
@@ -585,10 +1216,10 @@ pub fn log_startup_environment_once() {
     );
 }
 
-/// Фиксирует суммарный Working Set процесса `sparta.exe` и всех дочерних `msedgewebview2.exe`.
+/// Фиксирует суммарный Private Working Set процесса `sparta.exe` и дочерних `msedgewebview2.exe`.
 pub fn log_memory_snapshot(context: &str) {
     let mem = crate::performance::query_process_tree_memory();
-    log_rust_event(
+    record(
         "APP",
         "INFO",
         &format!(
@@ -635,7 +1266,7 @@ pub fn start_memory_telemetry_monitor(state: Arc<crate::state::AppRuntimeState>)
         });
 }
 
-/// Записывает панику Rust-бэкенда напрямую в Чёрный ящик v2 (`[APP]`).
+/// Записывает панику Rust-бэкенда напрямую в Чёрный ящик v3 (`[APP]`).
 /// INVARIANT: Panic hook diagnostics path MUST be strictly non-blocking (try_lock only, never blocking .lock() or perf queries, Audit 1.2).
 pub fn append_rust_panic_event(location: &str, payload: &str) {
     let safe_loc = scrub_sensitive_secrets(location).replace(['\r', '\n'], " ");
@@ -643,72 +1274,44 @@ pub fn append_rust_panic_event(location: &str, payload: &str) {
     let full_msg = format!("RUST_PANIC at {safe_loc}: {safe_msg}");
     let ts_ms = unix_millis_now();
 
-    if let Some(lock) = RING_BUFFER.get() {
-        if let Ok(mut buf) = lock.try_lock() {
-            if buf.len() >= RING_MAX_ENTRIES {
-                let _ = buf.pop_front();
-            }
-            buf.push_back(RingEntry {
-                ts_ms,
-                last_ts_ms: ts_ms,
-                tag: "APP".to_string(),
-                level: "ERROR".to_string(),
-                message: full_msg.clone(),
-                count: 1,
-            });
-        }
-    }
-
-    let Ok(jsonl_line) = serde_json::to_string(&serde_json::json!({
-        "v": current_app_version(),
-        "ts_ms": ts_ms,
-        "tag": "APP",
-        "level": "ERROR",
-        "msg": full_msg,
-    })) else {
-        return;
-    };
-
-    if let Some(wl) = WRITE_LOCK.get() {
-        if let Ok(_guard) = wl.try_lock() {
-            let file_name = session_file_name();
-            if let Some(dir_lock) = DIAGNOSTICS_DIR_CACHE.get() {
-                if let Ok(dir_guard) = dir_lock.try_lock() {
-                    if let Some(primary_dir) = dir_guard.as_ref() {
-                        let _ = append_line_to_dir(primary_dir, file_name, &jsonl_line, false);
-                    }
-                }
-            }
-            if let Some(dev_dir) = resolve_dev_mirror_dir() {
-                let _ = append_line_to_dir(&dev_dir, file_name, &jsonl_line, false);
+    if let Some(mut jsonl_line) = format_jsonl_record(ts_ms, "APP", "ERROR", &full_msg, None) {
+        jsonl_line.push('\n');
+        // При panic = "abort" пишем немедленно в заранее открытый lock-free HANDLE активного session-*.jsonl
+        let written_direct = write_panic_jsonl_lockfree(jsonl_line.as_bytes());
+        if let Some(tx) = WRITER_TX.get() {
+            if written_direct {
+                let _ = tx.try_send(WriterCmd::RecordPanicRingOnly {
+                    ts_ms,
+                    message: full_msg,
+                });
+            } else {
+                let _ = tx.try_send(WriterCmd::Record(DiagEntry {
+                    ts_ms,
+                    tag: "APP".to_string(),
+                    level: "ERROR".to_string(),
+                    message: full_msg,
+                    is_panic: true,
+                }));
             }
         }
     }
 }
 
-/// Завершающий сброс состояния диагностики при выходе из приложения (`shutdown_all_subsystems`, Audit 1.3).
-pub fn flush() {
-    let ts_ms = unix_millis_now();
-    if let Ok(jsonl_line) = serde_json::to_string(&serde_json::json!({
-        "v": current_app_version(),
-        "ts_ms": ts_ms,
-        "tag": "APP",
-        "level": "INFO",
-        "msg": "App shutdown: diagnostics flushed cleanly",
-    })) {
-        if let Some(wl) = WRITE_LOCK.get() {
-            if let Ok(_guard) = wl.try_lock() {
-                let file_name = session_file_name();
-                if let Some(dir_lock) = DIAGNOSTICS_DIR_CACHE.get() {
-                    if let Ok(dir_guard) = dir_lock.try_lock() {
-                        if let Some(primary_dir) = dir_guard.as_ref() {
-                            let _ = append_line_to_dir(primary_dir, file_name, &jsonl_line, false);
-                        }
-                    }
-                }
-            }
-        }
+/// Синхронно сбрасывает накопленные пакеты дедупликатора (`"repeat": N`) и `BufWriter<File>` на диск (Audit 7.1).
+pub fn flush_sync() {
+    let Some(tx) = WRITER_TX.get() else {
+        return;
+    };
+    let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+    if tx.send(WriterCmd::FlushSync(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(Duration::from_secs(2));
     }
+}
+
+/// Завершающий сброс состояния диагностики при выходе из приложения (`shutdown_all_subsystems`, Audit 1.3, 7.1).
+pub fn flush() {
+    record("APP", "INFO", "App shutdown: diagnostics flushed cleanly");
+    flush_sync();
 }
 
 pub fn append_black_box_log(
@@ -717,72 +1320,39 @@ pub fn append_black_box_log(
     level: String,
     message: String,
 ) -> Result<(), String> {
-    let norm_tag = normalize_tag(&tag);
-    let norm_level = normalize_level(&level);
-    let ts_ms = unix_millis_now();
-    let is_error = norm_level == "ERROR" && norm_tag != "PERF";
-    let is_idr_reset = norm_tag != "PERF" && message.contains("reset_request_idr");
-
-    let enriched_msg = if is_error {
-        if let Some(perf_snap) = crate::performance::get_latest_system_load_summary() {
-            format!("{message} | perf_snapshot={{{perf_snap}}}")
-        } else {
-            message
-        }
-    } else {
-        message
-    };
-
-    if is_error {
-        crate::performance::trigger_immediate_perf_snapshot("error_event");
-    } else if is_idr_reset {
-        crate::performance::trigger_immediate_perf_snapshot("reset_request_idr");
+    if PRIMARY_DIAGNOSTICS_DIR.get().is_none() {
+        update_diagnostics_dir_cache(app);
     }
-
-    let Some(jsonl_line) = push_ring_entry(norm_tag, norm_level, enriched_msg, ts_ms) else {
-        return Ok(());
-    };
-
-    let file_name = session_file_name();
-    let should_prune = next_write_should_prune();
-    let _guard = write_mutex()
-        .lock()
-        .map_err(|_| "Diagnostics write lock poisoned".to_string())?;
-    let primary_dir = resolve_primary_diagnostics_dir(app)?;
-    ensure_version_sync_locked(app, &primary_dir);
-    append_line_to_dir(&primary_dir, file_name, &jsonl_line, should_prune)?;
-    if let Some(dev_dir) = resolve_dev_mirror_dir() {
-        if dev_dir != primary_dir {
-            let _ = append_line_to_dir(&dev_dir, file_name, &jsonl_line, should_prune);
-        }
-    }
+    record(&tag, &level, &message);
     Ok(())
 }
 
-/// Возвращает хронологический отчёт Чёрного ящика v2 за последние 15 минут с очисткой секретов.
+/// Возвращает хронологический отчёт Чёрного ящика v3 за последние 15 минут (однопроходная сборка в Rust).
 pub fn get_black_box_report() -> String {
     let hw = get_hardware_profile();
     let runtime = crate::updater_watch::get_build_runtime_info();
     let webview_ver = runtime.webview_version.as_deref().unwrap_or("unknown");
     let now_ms = unix_millis_now();
-    let cutoff = now_ms.saturating_sub(RING_WINDOW_MS);
 
-    let mut out = String::with_capacity(8192);
-    out.push_str(&format!(
-        "=== Andromeda Black Box v2 Report (v{}) ===\n",
+    let mut header = String::with_capacity(1024);
+    header.push_str(&format!(
+        "=== Andromeda Black Box v3 Report (v{}) ===\n",
         hw.app_version
     ));
-    out.push_str(&format!("Generated (UTC): {}\n", format_utc_stamp(now_ms / 1_000)));
-    out.push_str(&format!("OS: {}\n", hw.os_version));
-    out.push_str(&format!(
+    header.push_str(&format!(
+        "Generated (UTC): {}\n",
+        format_utc_stamp(now_ms / 1_000)
+    ));
+    header.push_str(&format!("OS: {}\n", hw.os_version));
+    header.push_str(&format!(
         "Runtime: WebView2={} | Tauri={} | Arch={}\n",
         webview_ver, runtime.tauri_version, runtime.arch
     ));
-    out.push_str(&format!(
+    header.push_str(&format!(
         "CPU: {} ({} cores) | RAM: {} MB\n",
         hw.cpu_model, hw.cpu_cores, hw.ram_total_mb
     ));
-    out.push_str(&format!(
+    header.push_str(&format!(
         "GPU: {}\n",
         if !hw.gpu_drivers.is_empty() {
             hw.gpu_drivers.join(" | ")
@@ -792,8 +1362,8 @@ pub fn get_black_box_report() -> String {
             "N/A".to_string()
         }
     ));
-    out.push_str(&format!("HAGS: {}\n", hw.hags_status));
-    out.push_str(&format!(
+    header.push_str(&format!("HAGS: {}\n", hw.hags_status));
+    header.push_str(&format!(
         "Monitors: {}\n",
         if hw.monitors.is_empty() {
             "N/A".to_string()
@@ -801,7 +1371,7 @@ pub fn get_black_box_report() -> String {
             hw.monitors.join(" | ")
         }
     ));
-    out.push_str(&format!(
+    header.push_str(&format!(
         "Audio Outputs: {}\n",
         if hw.audio_outputs.is_empty() {
             "N/A".to_string()
@@ -809,7 +1379,7 @@ pub fn get_black_box_report() -> String {
             hw.audio_outputs.join(", ")
         }
     ));
-    out.push_str(&format!(
+    header.push_str(&format!(
         "Audio Inputs: {}\n",
         if hw.audio_inputs.is_empty() {
             "N/A".to_string()
@@ -817,43 +1387,41 @@ pub fn get_black_box_report() -> String {
             hw.audio_inputs.join(", ")
         }
     ));
-    out.push_str("------------------------------------------------------------\n");
+    header.push_str("------------------------------------------------------------\n");
 
-    if let Ok(buf) = ring_buffer().lock() {
-        for entry in buf.iter() {
-            if entry.last_ts_ms < cutoff {
-                continue;
-            }
-            let ts = format_utc_hms_ms(entry.ts_ms);
-            if entry.count > 1 {
-                out.push_str(&format!(
-                    "{} [{}] [{}] {} (x{})\n",
-                    ts, entry.tag, entry.level, entry.message, entry.count
-                ));
-            } else {
-                out.push_str(&format!(
-                    "{} [{}] [{}] {}\n",
-                    ts, entry.tag, entry.level, entry.message
-                ));
-            }
+    // Однопроходный скраббинг заголовка; записи из кольцевого буфера уже прошли скраббер при записи (Audit 7.5).
+    let mut out = String::with_capacity(8192);
+    out.push_str(&scrub_sensitive_secrets(&header));
+
+    let entries = {
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<Vec<RingEntry>>(1);
+        if writer_sender().send(WriterCmd::SnapshotRing(ack_tx)).is_ok() {
+            ack_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
+        } else {
+            Vec::new()
         }
-    }
-
-    scrub_sensitive_secrets(&out)
-}
-
-fn purge_files_with_extension(dir: &Path, ext: &str) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
-            let _ = fs::remove_file(&path);
+
+    for entry in entries {
+        let ts = format_utc_hms_ms(entry.ts_ms);
+        if entry.count > 1 {
+            out.push_str(&format!(
+                "{} [{}] [{}] {} (x{})\n",
+                ts, entry.tag, entry.level, entry.message, entry.count
+            ));
+        } else {
+            out.push_str(&format!(
+                "{} [{}] [{}] {}\n",
+                ts, entry.tag, entry.level, entry.message
+            ));
         }
     }
+
+    out
 }
 
+/// При смене версии архивирует последний `.jsonl` предыдущей версии с суффиксом `-prev-version.jsonl`
+/// вместо полного удаления, а остальные устаревшие `.jsonl` удаляет (Audit 7.4).
 fn sync_dir_version_marker(dir: &Path, expected_version: &str) -> bool {
     if fs::create_dir_all(dir).is_err() {
         return false;
@@ -866,53 +1434,66 @@ fn sync_dir_version_marker(dir: &Path, expected_version: &str) -> bool {
         return false;
     }
 
-    purge_files_with_extension(dir, "jsonl");
+    let mut current_candidates: Vec<(PathBuf, SystemTime, String, u64)> = Vec::new();
+    let mut old_prev_archives: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if name.ends_with(PREV_VERSION_JSONL_SUFFIX) {
+                old_prev_archives.push(path);
+                continue;
+            }
+            let meta = entry.metadata().ok();
+            let modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(UNIX_EPOCH);
+            let size = meta.map(|m| m.len()).unwrap_or(0);
+            current_candidates.push((path, modified, name, size));
+        }
+    }
+
+    // Удаляем устаревшие архивы позапрошлых версий
+    for old in old_prev_archives {
+        let _ = fs::remove_file(old);
+    }
+
+    // Выбираем 1 самый свежий непустой .jsonl предыдущей версии для архивации
+    current_candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    let mut archived_one = false;
+    for (path, _, name, size) in current_candidates {
+        if !archived_one && size > 0 {
+            let stem = name.strip_suffix(".jsonl").unwrap_or(&name);
+            let archived_path = dir.join(format!("{stem}{PREV_VERSION_JSONL_SUFFIX}"));
+            if fs::rename(&path, &archived_path).is_ok() {
+                archived_one = true;
+                continue;
+            }
+        }
+        let _ = fs::remove_file(&path);
+    }
+
     if crate::storage::atomic_write_bytes(&marker_path, expected_version.as_bytes()).is_err() {
         let _ = fs::write(&marker_path, expected_version.as_bytes());
     }
     true
 }
 
-fn ensure_version_sync_locked(app: &AppHandle, primary_dir: &Path) {
-    if VERSION_SYNC_DONE.get().is_some() {
-        return;
-    }
-    let current_ver = current_app_version();
-
-    let primary_purged = sync_dir_version_marker(primary_dir, current_ver);
-    if primary_purged {
-        if let Ok(cfg_dir) = crate::storage::resolve_persistent_dir(app) {
-            let crash_path = cfg_dir.join("crash.log");
-            if crash_path.is_file() {
-                let _ = fs::remove_file(&crash_path);
-            }
-        }
-    }
-
-    if let Some(dev_dir) = resolve_dev_mirror_dir() {
-        if dev_dir != primary_dir {
-            let _ = sync_dir_version_marker(&dev_dir, current_ver);
-        }
-    }
-
-    let _ = VERSION_SYNC_DONE.set(());
-}
-
 pub fn update_diagnostics_dir_cache(app: &AppHandle) {
-    let file_name = session_file_name();
-    if let Ok(dir) = resolve_primary_diagnostics_dir(app) {
-        if let Ok(_guard) = write_mutex().lock() {
-            ensure_version_sync_locked(app, &dir);
-            prune_diagnostics_dir(&dir, file_name);
-            if let Some(dev_dir) = resolve_dev_mirror_dir() {
-                if dev_dir != dir {
-                    prune_diagnostics_dir(&dev_dir, file_name);
-                }
-            }
-        }
-        if let Ok(mut guard) = diagnostics_dir_cache().lock() {
-            *guard = Some(dir);
-        }
+    if let Ok(primary_dir) = resolve_primary_diagnostics_dir(app) {
+        let dev_dir = resolve_dev_mirror_dir();
+        let persistent_dir = crate::storage::resolve_persistent_dir(app).ok();
+        let _ = writer_sender().send(WriterCmd::InitDirs {
+            primary_dir,
+            dev_dir,
+            persistent_dir,
+        });
     }
     log_startup_environment_once();
 }
@@ -1366,13 +1947,17 @@ pub fn get_os_version_fast() -> String {
     get_hardware_profile_light().os_version
 }
 
-/// Полный профиль железа (включая активные WASAPI-аудиоустройства).
-/// Вызывается строго лениво в фоновом потоке при экспорте отчёта Чёрного ящика,
-/// никогда не блокирует старт окна и экран входа.
+/// Полный профиль железа (включая актуальные мониторы и активные WASAPI-аудиоустройства).
+/// Вызывается строго лениво в фоновом потоке при экспорте отчёта Чёрного ящика или первом звонке,
+/// никогда не блокирует старт окна и экран входа (Audit 7.5).
 pub fn get_hardware_profile() -> HardwareProfileInfo {
     let mut profile = get_hardware_profile_light();
     #[cfg(windows)]
     {
+        let fresh_monitors = win_hw::query_monitors();
+        if !fresh_monitors.is_empty() {
+            profile.monitors = fresh_monitors;
+        }
         let (audio_outputs, audio_inputs) = win_hw::query_active_audio_devices();
         profile.audio_outputs = audio_outputs;
         profile.audio_inputs = audio_inputs;
@@ -1380,37 +1965,58 @@ pub fn get_hardware_profile() -> HardwareProfileInfo {
     profile
 }
 
+/// Разрешает и безусловно кэширует основную директорию диагностики `app_data_dir()/diagnostics` (Audit 7.2).
 fn resolve_primary_diagnostics_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(cached) = PRIMARY_DIAGNOSTICS_DIR.get() {
+        return Ok(cached.clone());
+    }
     let base = app
         .path()
-        .app_log_dir()
+        .app_data_dir()
         .ok()
-        .or_else(|| app.path().app_data_dir().ok())
+        .or_else(|| app.path().app_log_dir().ok())
         .or_else(|| app.path().app_config_dir().ok())
         .or_else(|| {
             std::env::var_os("LOCALAPPDATA")
-                .map(|p| PathBuf::from(p).join("Andromeda").join("logs"))
+                .map(|p| PathBuf::from(p).join("Andromeda").join("data"))
         })
         .ok_or_else(|| "Unable to resolve diagnostics log directory".to_string())?;
     let dir = base.join("diagnostics");
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create diagnostics dir: {e}"))?;
+    let _ = PRIMARY_DIAGNOSTICS_DIR.set(dir.clone());
     Ok(dir)
 }
 
-// INVARIANT: Hardcoded dev mirror path d:\sparta\diagnostics is allowed ONLY under #[cfg(debug_assertions)] (Audit 7.5).
-#[cfg(all(windows, debug_assertions))]
+// INVARIANT: Hardcoded dev mirror path d:\sparta\diagnostics is allowed ONLY under #[cfg(debug_assertions)] (Audit 7.2, 7.5).
+#[cfg(debug_assertions)]
 fn resolve_dev_mirror_dir() -> Option<PathBuf> {
-    let dir = PathBuf::from(DEV_DIAGNOSTICS_DIR);
-    if dir.exists() {
-        return Some(dir);
-    }
-    if Path::new(DEV_REPO_MARKER).exists() && fs::create_dir_all(&dir).is_ok() {
-        return Some(dir);
-    }
-    None
+    DEV_MIRROR_DIR_CACHE
+        .get_or_init(|| {
+            if let Ok(env_dir) = std::env::var("ANDROMEDA_DIAG_DIR") {
+                let trimmed = env_dir.trim();
+                if !trimmed.is_empty() {
+                    let path = PathBuf::from(trimmed);
+                    if fs::create_dir_all(&path).is_ok() {
+                        return Some(path);
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                let dir = PathBuf::from(DEV_DIAGNOSTICS_DIR);
+                if dir.exists() {
+                    return Some(dir);
+                }
+                if Path::new(DEV_REPO_MARKER).exists() && fs::create_dir_all(&dir).is_ok() {
+                    return Some(dir);
+                }
+            }
+            None
+        })
+        .clone()
 }
 
-#[cfg(not(all(windows, debug_assertions)))]
+#[cfg(not(debug_assertions))]
 fn resolve_dev_mirror_dir() -> Option<PathBuf> {
     None
 }
@@ -1420,40 +2026,34 @@ fn prune_diagnostics_dir(dir: &Path, keep_file_name: &str) {
         return;
     };
 
-    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut files: Vec<(PathBuf, u64, SystemTime, String)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        let is_session_log = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.starts_with("session-"))
-            .unwrap_or(false);
-        if !is_session_log {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            continue;
+        };
+        // Архив предыдущей версии (`*-prev-version.jsonl`) сохраняется отдельно от активных сегментов (Audit 7.4)
+        if !name.starts_with("session-") || name.ends_with(PREV_VERSION_JSONL_SUFFIX) {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
             if meta.is_file() {
                 let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-                files.push((path, meta.len(), modified));
+                files.push((path, meta.len(), modified, name));
             }
         }
     }
 
-    files.sort_by_key(|(_, _, modified)| *modified);
+    files.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.3.cmp(&b.3)));
 
-    let mut total_bytes: u64 = files.iter().map(|(_, sz, _)| *sz).sum();
+    let mut total_bytes: u64 = files.iter().map(|(_, sz, _, _)| *sz).sum();
     let mut remaining_count = files.len();
 
-    for (path, size, _) in files {
-        let is_current = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n == keep_file_name)
-            .unwrap_or(false);
-        if is_current {
+    for (path, size, _, name) in files {
+        if name == keep_file_name {
             continue;
         }
         if remaining_count > MAX_SESSION_FILES || total_bytes > MAX_TOTAL_DIAGNOSTICS_BYTES {
@@ -1465,25 +2065,6 @@ fn prune_diagnostics_dir(dir: &Path, keep_file_name: &str) {
             break;
         }
     }
-}
-
-fn append_line_to_dir(
-    dir: &Path,
-    file_name: &str,
-    line: &str,
-    should_prune: bool,
-) -> Result<(), String> {
-    let path = dir.join(file_name);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| format!("Failed to open diagnostic log: {e}"))?;
-    writeln!(file, "{line}").map_err(|e| format!("Failed to write diagnostic line: {e}"))?;
-    if should_prune {
-        prune_diagnostics_dir(dir, file_name);
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1590,7 +2171,10 @@ fn resolve_export_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .ok_or_else(|| "Не удалось определить папку Рабочего стола".to_string())
 }
 
-fn filter_jsonl_bytes_by_version(raw: &[u8], expected_version: &str) -> Vec<u8> {
+fn filter_jsonl_bytes_by_version(
+    raw: &[u8],
+    expected_version: Option<&str>,
+) -> Vec<u8> {
     let text = String::from_utf8_lossy(raw);
     let mut filtered = String::with_capacity(text.len());
     for line in text.lines() {
@@ -1598,15 +2182,18 @@ fn filter_jsonl_bytes_by_version(raw: &[u8], expected_version: &str) -> Vec<u8> 
         if trimmed.is_empty() {
             continue;
         }
-        let matches_version = serde_json::from_str::<serde_json::Value>(trimmed)
-            .ok()
-            .and_then(|val| {
-                val.get("v")
-                    .and_then(|v| v.as_str())
-                    .map(|ver| ver == expected_version)
-            })
-            .unwrap_or(false);
-        if matches_version {
+        let include = match expected_version {
+            Some(ver_req) => serde_json::from_str::<serde_json::Value>(trimmed)
+                .ok()
+                .and_then(|val| {
+                    val.get("v")
+                        .and_then(|v| v.as_str())
+                        .map(|ver| ver == ver_req)
+                })
+                .unwrap_or(false),
+            None => true,
+        };
+        if include {
             let safe = scrub_sensitive_secrets(trimmed);
             filtered.push_str(&safe);
             filtered.push('\n');
@@ -1615,12 +2202,19 @@ fn filter_jsonl_bytes_by_version(raw: &[u8], expected_version: &str) -> Vec<u8> 
     filtered.into_bytes()
 }
 
-fn filter_crash_log_by_version(raw: &[u8], expected_version: &str) -> Vec<u8> {
-    let tag = format!("[v:{expected_version}]");
+fn filter_crash_log_bytes(raw: &[u8], expected_version: Option<&str>) -> Vec<u8> {
+    let tag = expected_version.map(|v| format!("[v:{v}]"));
     let text = String::from_utf8_lossy(raw);
     let mut filtered = String::new();
     for line in text.lines() {
-        if line.contains(&tag) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let include = match tag {
+            Some(ref t) => line.contains(t),
+            None => true,
+        };
+        if include {
             filtered.push_str(&scrub_sensitive_secrets(line));
             filtered.push('\n');
         }
@@ -1645,7 +2239,12 @@ fn collect_jsonl_from_dir(
                     continue;
                 }
                 if let Ok(bytes) = fs::read(&path) {
-                    let filtered = filter_jsonl_bytes_by_version(&bytes, expected_version);
+                    let version_filter = if name.ends_with(PREV_VERSION_JSONL_SUFFIX) {
+                        None
+                    } else {
+                        Some(expected_version)
+                    };
+                    let filtered = filter_jsonl_bytes_by_version(&bytes, version_filter);
                     if !filtered.is_empty() {
                         entries.push((name.to_string(), filtered));
                     }
@@ -1664,8 +2263,7 @@ fn reveal_file_in_explorer(path: &Path) {
             .spawn()
         {
             let msg = format!("Explorer reveal warning for BlackBox export: {err}");
-            crate::storage::append_crash_log(&msg);
-            log_rust_event("APP", "WARN", &msg);
+            record("APP", "WARN", &msg);
         }
     }
     #[cfg(not(windows))]
@@ -1674,11 +2272,13 @@ fn reveal_file_in_explorer(path: &Path) {
     }
 }
 
-/// Сохраняет текстовый отчёт Чёрного ящика v2 (.txt, UTF-8 без BOM) на Рабочий стол.
+/// Сохраняет текстовый отчёт Чёрного ящика v3 (.txt, UTF-8 без BOM) на Рабочий стол.
+/// Сборка и однопроходный скраббинг выполняются целиком на стороне Rust (Audit 7.5).
 pub fn export_black_box_txt(
     app: &AppHandle,
     frontend_report: Option<String>,
 ) -> Result<String, String> {
+    flush_sync();
     let report = match frontend_report {
         Some(text) if !text.trim().is_empty() => scrub_sensitive_secrets(&text),
         _ => get_black_box_report(),
@@ -1704,6 +2304,11 @@ pub fn export_black_box_zip(
     label: Option<String>,
     frontend_report: Option<String>,
 ) -> Result<String, String> {
+    if PRIMARY_DIAGNOSTICS_DIR.get().is_none() {
+        update_diagnostics_dir_cache(app);
+    }
+    flush_sync();
+
     let primary_dir = resolve_primary_diagnostics_dir(app)?;
     let expected_version = current_app_version();
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1714,18 +2319,10 @@ pub fn export_black_box_zip(
     };
     entries.push(("blackbox-report.txt".to_string(), report_txt.into_bytes()));
 
-    {
-        let _guard = write_mutex()
-            .lock()
-            .map_err(|_| "Diagnostics write lock poisoned".to_string())?;
-
-        ensure_version_sync_locked(app, &primary_dir);
-        collect_jsonl_from_dir(&primary_dir, expected_version, &mut entries);
-
-        if entries.len() <= 1 {
-            if let Some(dev_dir) = resolve_dev_mirror_dir() {
-                collect_jsonl_from_dir(&dev_dir, expected_version, &mut entries);
-            }
+    collect_jsonl_from_dir(&primary_dir, expected_version, &mut entries);
+    if entries.len() <= 1 {
+        if let Some(dev_dir) = resolve_dev_mirror_dir() {
+            collect_jsonl_from_dir(&dev_dir, expected_version, &mut entries);
         }
     }
 
@@ -1733,9 +2330,18 @@ pub fn export_black_box_zip(
         let crash_path = cfg_dir.join("crash.log");
         if crash_path.exists() {
             if let Ok(bytes) = fs::read(&crash_path) {
-                let filtered_crash = filter_crash_log_by_version(&bytes, expected_version);
+                let filtered_crash = filter_crash_log_bytes(&bytes, Some(expected_version));
                 if !filtered_crash.is_empty() {
                     entries.push(("crash.log".to_string(), filtered_crash));
+                }
+            }
+        }
+        let prev_crash_path = cfg_dir.join("crash-prev-version.log");
+        if prev_crash_path.exists() {
+            if let Ok(bytes) = fs::read(&prev_crash_path) {
+                let cleaned_prev = filter_crash_log_bytes(&bytes, None);
+                if !cleaned_prev.is_empty() {
+                    entries.push(("crash-prev-version.log".to_string(), cleaned_prev));
                 }
             }
         }
@@ -1762,18 +2368,41 @@ pub fn export_black_box_zip(
 
 #[cfg(test)]
 mod tests {
-    use super::{get_black_box_report, get_hardware_profile_light, scrub_sensitive_secrets};
+    use super::{
+        flush_sync, get_black_box_report, get_hardware_profile_light, record,
+        scrub_sensitive_secrets, sync_dir_version_marker, DedupRing, RotatingFileWriter,
+        PREV_VERSION_JSONL_SUFFIX,
+    };
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sparta-diag-test-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
 
     #[test]
-    fn scrubs_all_frontend_and_rust_secret_patterns() {
+    fn scrubs_all_frontend_and_rust_secret_patterns_single_pass() {
         let sample = concat!(
             "nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq ",
             "Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig ",
             "token=abc12345 privateKey=deadbeef sharedSecret=\"s3cr3t\" ",
             "conversationKey='k123' bootstrapKey=boot99 ",
             "api_key=my_api_key_99 \\\"secret_key\\\":\\\"esc_secret\\\" ",
-            "path=C:\\Users\\AliceSmith\\AppData\\Local\\Temp ",
+            "path1=C:\\Users\\AliceSmith\\AppData\\Local\\Temp ",
+            "path2=C:\\\\Users\\\\BobJones\\\\Documents ",
+            "path3=D:/Users/Charlie/Logs ",
             "peer=203.0.113.42 local=127.0.0.1 ver=4.1.0 ",
+            "ipv6=2001:db8:85a3::8a2e:370:7334 bracket=[2606:4700:4700::1111]:443 ",
+            "loop6=::1 time=12:34:56.789 rust=a::b ",
             "\"chatText\": \"Привет секрет\" messageBody=\"hello\" plaintext=topsecret"
         );
         let cleaned = scrub_sensitive_secrets(sample);
@@ -1788,11 +2417,21 @@ mod tests {
         assert!(!cleaned.contains("boot99"));
         assert!(!cleaned.contains("my_api_key_99"));
         assert!(!cleaned.contains("esc_secret"));
+        assert!(cleaned.contains("\\\"secret_key\\\":\\\"[REDACTED]\\\""));
         assert!(!cleaned.contains("AliceSmith"));
         assert!(cleaned.contains("C:\\Users\\<USER>\\AppData"));
+        assert!(!cleaned.contains("BobJones"));
+        assert!(cleaned.contains("C:\\\\Users\\\\<USER>\\\\Documents"));
+        assert!(!cleaned.contains("Charlie"));
+        assert!(cleaned.contains("D:/Users/<USER>/Logs"));
         assert!(!cleaned.contains("203.0.113.42"));
+        assert!(!cleaned.contains("2001:db8:85a3"));
+        assert!(!cleaned.contains("2606:4700:4700"));
         assert!(cleaned.contains("[REDACTED_IP]"));
         assert!(cleaned.contains("127.0.0.1"));
+        assert!(cleaned.contains("loop6=::1"));
+        assert!(cleaned.contains("time=12:34:56.789"));
+        assert!(cleaned.contains("rust=a::b"));
         assert!(cleaned.contains("4.1.0"));
         assert!(!cleaned.contains("Привет секрет"));
         assert!(!cleaned.contains("hello"));
@@ -1800,17 +2439,123 @@ mod tests {
     }
 
     #[test]
-    fn hardware_snapshot_and_report_include_runtime_hags_monitors_and_gpu_drivers() {
+    fn dedup_ring_emits_repeat_count_on_window_flush() {
+        let mut ring = DedupRing::new();
+        let first = ring.push_event(
+            "VOICE".to_string(),
+            "WARN".to_string(),
+            "ICE jitter spike".to_string(),
+            10_000,
+        );
+        assert_eq!(first.len(), 1);
+        assert!(!first[0].contains("\"repeat\""));
+
+        // 4 повтора в пределах 5с окна -> подавлены без немедленных строк
+        for offset in [500u64, 1_000, 2_000, 3_000] {
+            let dup = ring.push_event(
+                "VOICE".to_string(),
+                "WARN".to_string(),
+                "ICE jitter spike".to_string(),
+                10_000 + offset,
+            );
+            assert!(dup.is_empty());
+        }
+
+        // По истечении окна 5с дедупликатор сбрасывает итоговую запись с "repeat": 5
+        let flushed = ring.sweep_expired_repeats(20_000);
+        assert_eq!(flushed.len(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&flushed[0]).expect("valid jsonl");
+        assert_eq!(parsed["repeat"].as_u64(), Some(5));
+        assert_eq!(parsed["msg"].as_str(), Some("ICE jitter spike"));
+
+        // Повторный sweep не дублирует уже сброшенный счётчик
+        assert!(ring.sweep_expired_repeats(25_000).is_empty());
+    }
+
+    #[test]
+    fn version_change_archives_latest_jsonl_and_crash_log_as_prev_version() {
+        let dir = make_temp_test_dir("prev-ver");
+        fs::write(dir.join("last_logged_version.txt"), "4.0.0").expect("write marker");
+        fs::write(
+            dir.join("session-20261201-100000-100.jsonl"),
+            "{\"v\":\"4.0.0\",\"msg\":\"older\"}\n",
+        )
+        .expect("write older");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(
+            dir.join("session-20261205-120000-200.jsonl"),
+            "{\"v\":\"4.0.0\",\"msg\":\"latest\"}\n",
+        )
+        .expect("write latest");
+        fs::write(dir.join("crash.log"), "[v:4.0.0] PANIC test\n").expect("write crash");
+
+        let changed = sync_dir_version_marker(&dir, "4.1.0");
+        assert!(changed);
+        crate::storage::archive_crash_log_for_prev_version(&dir);
+
+        let archived_jsonl = dir.join(format!(
+            "session-20261205-120000-200{PREV_VERSION_JSONL_SUFFIX}"
+        ));
+        assert!(archived_jsonl.is_file());
+        assert!(!dir.join("session-20261201-100000-100.jsonl").exists());
+        assert!(dir.join("crash-prev-version.log").is_file());
+        let prev_crash = fs::read_to_string(dir.join("crash-prev-version.log")).expect("read");
+        assert!(prev_crash.contains("PANIC test"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotating_writer_splits_active_file_and_keeps_max_5_segments() {
+        let dir = make_temp_test_dir("rotate");
+        let mut writer =
+            RotatingFileWriter::new(dir.clone(), "session-20261205-160000-999".to_string(), 200, false);
+
+        for idx in 0..40 {
+            let line = format!(
+                "{{\"v\":\"4.1.0\",\"ts_ms\":{},\"tag\":\"APP\",\"level\":\"INFO\",\"msg\":\"segment-line-{idx:03}-padding-padding-padding\"}}",
+                1_000 + idx
+            );
+            writer.write_line(&line);
+        }
+        writer.flush();
+
+        let mut session_files: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| n.starts_with("session-") && n.ends_with(".jsonl"))
+            .collect();
+        session_files.sort();
+        assert!(
+            session_files.len() <= super::MAX_SESSION_FILES,
+            "expected <= 5 segments, got {:?}",
+            session_files
+        );
+        assert!(
+            session_files.iter().any(|n| n.contains("-part")),
+            "expected rotated -part segments, got {:?}",
+            session_files
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hardware_snapshot_and_mpsc_report_work_non_blocking() {
         let hw = get_hardware_profile_light();
         assert_eq!(hw.app_version, "4.1.0");
         assert!(hw.hags_status == "Enabled" || hw.hags_status == "Disabled");
+
+        record("APP", "INFO", "stage3-mpsc-smoke-event");
+        flush_sync();
+
         let report = get_black_box_report();
         assert!(report.contains("Runtime: WebView2="));
         assert!(report.contains(" | Tauri="));
         assert!(report.contains(" | Arch="));
         assert!(report.contains("HAGS: "));
         assert!(report.contains("Monitors: "));
-        let header: String = report.lines().take(12).collect::<Vec<_>>().join("\n");
-        eprintln!("--- SAMPLE BLACKBOX HEADER ---\n{header}\n------------------------------");
+        assert!(report.contains("stage3-mpsc-smoke-event"));
     }
 }

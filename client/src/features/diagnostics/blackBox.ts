@@ -6,6 +6,7 @@ import {
   getHardwareProfile,
   isTauriRuntime,
   registerTauriBridgeErrorReporter,
+  registerTauriBridgeWarnReporter,
   reportWebView2PerfMetrics,
   type WebView2FrontendPerfMetrics,
 } from "../../services/tauriBridge";
@@ -107,9 +108,12 @@ const KV_SECRET_PATTERN =
   /((?:nostrSecretKeyHex|secretKeyHex|secret_?key|api_?key|privateKey|turnCredential|credential|password|token|authorization|sharedSecret|conversationKey|bootstrapKey|chatText|messageBody|plaintext|bodyText|ciphertext)(?:\\["']|["'])?\s*[:=]\s*)(?:\\"(?:[^"\\]|\\.)*\\"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,}&;]+)/gi;
 const SENSITIVE_KEY_PATTERN =
   /(nsec|secret|password|credential|token|api_?key|privatekey|convkey|conversationkey|bootstrapkey|sharedsecret|keyhex|chattext|messagebody|plaintext|bodytext|ciphertext)/i;
-const WINDOWS_USER_PATH_PATTERN = /([A-Za-z]:\\Users\\)([^\\/:*?"<>|\s]+)/gi;
+const WINDOWS_USER_PATH_PATTERN =
+  /([A-Za-z]:(?:\\\\Users\\\\|\\Users\\|\/Users\/))([^\\/:*?"<>|\s,}\]]+)/gi;
 const IPV4_PATTERN =
   /\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g;
+const IPV6_PATTERN =
+  /\b(?:(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,5}(?::[0-9a-f]{1,4}){1,2}|::ffff:(?:\d{1,3}\.){3}\d{1,3})\b/gi;
 
 export function scrubSensitiveSecrets(raw: string): string {
   if (!raw) return "";
@@ -118,6 +122,15 @@ export function scrubSensitiveSecrets(raw: string): string {
     .replace(BEARER_PATTERN, "Bearer [REDACTED_TOKEN]")
     .replace(KV_SECRET_PATTERN, "$1[REDACTED]")
     .replace(WINDOWS_USER_PATH_PATTERN, "$1<USER>")
+    .replace(IPV6_PATTERN, (ip) => {
+      const low = ip.toLowerCase();
+      if (low === "::1" || low === "::") return ip;
+      const groups = low.split(":").filter(Boolean);
+      if (groups.length < 3 && !low.includes(".") && !/^[23]|^f[cd]|^fe[89ab]/.test(low)) {
+        return ip;
+      }
+      return "[REDACTED_IP]";
+    })
     .replace(IPV4_PATTERN, (ip) =>
       ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[REDACTED_IP]"
     );
@@ -324,6 +337,7 @@ class UniversalBlackBoxV2 {
   private startupSnapshotLogged = false;
   private lastUiLagLogAt = 0;
   private hwProfile: HardwareProfileInfo | null = null;
+  private hwProfilePromise: Promise<HardwareProfileInfo | null> | null = null;
   private browserAudioSummary: { inputs: string[]; outputs: string[] } = {
     inputs: [],
     outputs: [],
@@ -382,6 +396,11 @@ class UniversalBlackBoxV2 {
 
       registerTauriBridgeErrorReporter((action, err, details) => {
         this.logUiActionError(action, err, details);
+      });
+      registerTauriBridgeWarnReporter((tag, message, err) => {
+        const suffix =
+          err !== undefined ? `: ${formatDiagnosticError(err)}` : "";
+        this.log(tag, "WARN", `${message}${suffix}`);
       });
 
       const onWindowError = (event: ErrorEvent) => {
@@ -536,21 +555,40 @@ class UniversalBlackBoxV2 {
     };
   }
 
+  /**
+   * Ленивая загрузка профиля железа (только при первом звонке/стриме или локальном фолбэк-экспорте,
+   * никогда на старте приложения — Audit 7.5).
+   */
+  public ensureHardwareProfileLoaded(): Promise<HardwareProfileInfo | null> {
+    if (this.hwProfile) {
+      return Promise.resolve(this.hwProfile);
+    }
+    if (!isTauriRuntime()) {
+      return Promise.resolve(null);
+    }
+    if (!this.hwProfilePromise) {
+      this.hwProfilePromise = getHardwareProfile()
+        .then((hw) => {
+          if (hw) {
+            this.hwProfile = hw;
+          }
+          return hw;
+        })
+        .catch(() => null)
+        .finally(() => {
+          this.hwProfilePromise = null;
+        });
+    }
+    return this.hwProfilePromise;
+  }
+
   private async captureStartupEnvironmentOnce(): Promise<void> {
     if (this.startupSnapshotLogged) return;
     this.startupSnapshotLogged = true;
 
     if (isTauriRuntime()) {
       // В Tauri нативный лёгкий снимок [APP] пишется в фоновом потоке Rust без инициализации WASAPI.
-      // Не создаём WebGL2-контекст и не дёргаем enumerateDevices на экране входа, чтобы исключить
-      // пробуждение дискретной видеокарты (Optimus) и фризы на старте окна.
-      window.setTimeout(() => {
-        void getHardwareProfile().then((hw) => {
-          if (hw) {
-            this.hwProfile = hw;
-          }
-        });
-      }, 1_200);
+      // getHardwareProfile() вызывается строго лениво при первом звонке/стриме или экспорте (Audit 7.5).
       return;
     }
 
@@ -630,23 +668,11 @@ class UniversalBlackBoxV2 {
           message: safeMsg,
           count: 1,
         });
-      }
 
-      if (typeof window !== "undefined") {
-        try {
-          window.dispatchEvent(
-            new CustomEvent("andromeda:blackbox", {
-              detail: { tsMs: now, tag, level, message: safeMsg },
-            })
-          );
-        } catch {
-          // Игнорируем
+        // Отправляем IPC appendBlackBoxLog только для неподавленных записей (Audit 7.5)
+        if (isTauriRuntime()) {
+          void appendBlackBoxLog(tag, level, safeMsg);
         }
-      }
-
-      if (isTauriRuntime()) {
-        // Пробрасываем в единый сквозной Rust-буфер (Rust выполняет собственную 5с дедупликацию без лишней записи на диск)
-        void appendBlackBoxLog(tag, level, safeMsg);
       }
     } catch {
       // Телеметрия никогда не ломает основной поток
@@ -849,6 +875,7 @@ class UniversalBlackBoxV2 {
   public startCallTelemetry(): void {
     if (this.callTelemetryActive) return;
     this.callTelemetryActive = true;
+    void this.ensureHardwareProfileLoaded();
     this.uiPerfRafFrames = 0;
     this.uiPerfLastSampledFps = 0;
     this.uiPerfWindowStartMs =
@@ -1054,28 +1081,29 @@ class UniversalBlackBoxV2 {
   }
 
   /**
-   * Возвращает единый хронологический plain-text отчёт «Чёрного ящика v2»
-   * (Rust + Frontend за последние 15 минут, с 5-секундной дедупликацией и вырезанными секретами).
+   * Возвращает единый хронологический plain-text отчёт «Чёрного ящика v3»
+   * (Rust собирает и очищает отчёт за один проход без повторного скраббинга в JS, Audit 7.5).
    */
   public async buildBlackBoxReport(): Promise<string> {
     if (isTauriRuntime()) {
       const rustReport = await getBlackBoxReport();
       if (rustReport && rustReport.trim().length > 0) {
-        return scrubSensitiveSecrets(rustReport);
+        return rustReport;
       }
+      await this.ensureHardwareProfileLoaded();
     }
     return this.buildLocalReportSync();
   }
 
   /**
-   * Сохраняет отчёт Чёрного ящика v2 в `.txt` (UTF-8 без BOM):
-   * в Tauri — на Рабочий стол с открытием в Проводнике; в браузере — скачивание файла.
+   * Сохраняет отчёт Чёрного ящика v3 в `.txt` (UTF-8 без BOM):
+   * в Tauri сборка и однопроходный скраббинг выполняются целиком в Rust без прогона через JS (Audit 7.5).
    */
   public async exportTextReport(): Promise<string> {
-    const report = await this.buildBlackBoxReport();
     if (isTauriRuntime()) {
-      return exportBlackBoxTxt(report);
+      return exportBlackBoxTxt();
     }
+    const report = this.buildLocalReportSync();
     const fileName = `Andromeda-BlackBox-v${this.appVersion}-${formatUtcStamp(Date.now())}.txt`;
     if (typeof document !== "undefined" && typeof Blob !== "undefined") {
       const blob = new Blob([report], { type: "text/plain;charset=utf-8" });
@@ -1092,7 +1120,11 @@ class UniversalBlackBoxV2 {
   }
 
   public async exportZipArchive(label?: string): Promise<string> {
-    const report = await this.buildBlackBoxReport();
+    if (isTauriRuntime()) {
+      // В Tauri сборка отчёта, однопроходный скраббинг и упаковка .zip выполняются целиком в Rust (Audit 7.5).
+      return exportBlackBoxZip(label);
+    }
+    const report = this.buildLocalReportSync();
     return exportBlackBoxZip(label, report);
   }
 

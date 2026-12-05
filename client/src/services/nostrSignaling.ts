@@ -5,7 +5,7 @@ import {
   type Event as NostrEvent,
 } from "nostr-tools/pure";
 import { hexToBytes } from "nostr-tools/utils";
-import { blackBox } from "../features/diagnostics/blackBox";
+import { blackBox, formatDiagnosticError } from "../features/diagnostics/blackBox";
 import {
   buildCallsignTag,
   buildFriendRelationDTag,
@@ -1281,7 +1281,6 @@ export class NostrSignalingTransport {
 
       return sentPersistent;
     } catch (err) {
-      console.warn("[Nostr] Failed to publish friend action:", err);
       blackBox.logUiActionError("nostr_publish_friend_action", err, {
         action: payload.action,
       });
@@ -1536,7 +1535,10 @@ export class NostrSignalingTransport {
       this.broadcastEvent(event);
       return event.id;
     } catch (err) {
-      console.warn("[Nostr] Failed to publish history sync record:", err);
+      blackBox.logNostr(
+        "WARN",
+        `Failed to publish history sync record: ${formatDiagnosticError(err)}`
+      );
       return null;
     }
   }
@@ -2002,7 +2004,10 @@ export class NostrSignalingTransport {
         ])
       );
     } catch (err) {
-      console.warn("[Nostr] Failed to subscribe own inbox:", err);
+      blackBox.logNostr(
+        "WARN",
+        `Failed to subscribe own inbox: ${formatDiagnosticError(err)}`
+      );
     }
   }
 
@@ -2013,7 +2018,10 @@ export class NostrSignalingTransport {
       try {
         ws.send(JSON.stringify(["CLOSE", STATUS_SUB_ID]));
       } catch (err) {
-        console.warn("[Nostr] Failed to close status subscription:", err);
+        blackBox.logNostr(
+          "WARN",
+          `Failed to close status subscription: ${formatDiagnosticError(err)}`
+        );
       }
       return;
     }
@@ -2033,7 +2041,10 @@ export class NostrSignalingTransport {
         ])
       );
     } catch (err) {
-      console.warn("[Nostr] Failed to subscribe friend statuses:", err);
+      blackBox.logNostr(
+        "WARN",
+        `Failed to subscribe friend statuses: ${formatDiagnosticError(err)}`
+      );
     }
   }
 
@@ -2056,7 +2067,10 @@ export class NostrSignalingTransport {
         ])
       );
     } catch (err) {
-      console.warn("[Nostr] Failed to subscribe friend profiles:", err);
+      blackBox.logNostr(
+        "WARN",
+        `Failed to subscribe friend profiles: ${formatDiagnosticError(err)}`
+      );
     }
   }
 
@@ -2079,7 +2093,10 @@ export class NostrSignalingTransport {
         ])
       );
     } catch (err) {
-      console.warn("[Nostr] Failed to subscribe self restore:", err);
+      blackBox.logNostr(
+        "WARN",
+        `Failed to subscribe self restore: ${formatDiagnosticError(err)}`
+      );
     }
   }
 
@@ -2105,7 +2122,10 @@ export class NostrSignalingTransport {
         ])
       );
     } catch (err) {
-      console.warn("[Nostr] Failed to subscribe friend relations:", err);
+      blackBox.logNostr(
+        "WARN",
+        `Failed to subscribe friend relations: ${formatDiagnosticError(err)}`
+      );
     }
   }
 
@@ -2133,7 +2153,10 @@ export class NostrSignalingTransport {
         ])
       );
     } catch (err) {
-      console.warn("[Nostr] Failed to subscribe history sync:", err);
+      blackBox.logNostr(
+        "WARN",
+        `Failed to subscribe history sync: ${formatDiagnosticError(err)}`
+      );
     }
   }
 
@@ -2150,7 +2173,10 @@ export class NostrSignalingTransport {
     try {
       ws.send(JSON.stringify(["REQ", APP_UPDATE_SUB_ID, filter]));
     } catch (err) {
-      console.warn("[Nostr] Failed to subscribe app update push:", err);
+      blackBox.logNostr(
+        "WARN",
+        `Failed to subscribe app update push: ${formatDiagnosticError(err)}`
+      );
     }
   }
 
@@ -2165,7 +2191,10 @@ export class NostrSignalingTransport {
           managed.ws.send(serialized);
           sentCount += 1;
         } catch (err) {
-          console.warn(`[Nostr] Send error on ${managed.url}:`, err);
+          blackBox.logNostr(
+            "WARN",
+            `Send error on ${managed.url}: ${formatDiagnosticError(err)}`
+          );
         }
       }
     }

@@ -114,12 +114,36 @@ type BridgeErrorReporter = (
   details?: Record<string, unknown>
 ) => void;
 
+type BridgeWarnTag =
+  | "APP"
+  | "UPDATER"
+  | "VOICE"
+  | "NOSTR"
+  | "FRIENDS"
+  | "RUST-CAPTURE"
+  | "RUST-AUDIO"
+  | "WEBRTC-NET"
+  | "PERF";
+
+type BridgeWarnReporter = (
+  tag: BridgeWarnTag,
+  message: string,
+  error?: unknown
+) => void;
+
 let bridgeErrorReporter: BridgeErrorReporter | null = null;
+let bridgeWarnReporter: BridgeWarnReporter | null = null;
 
 export function registerTauriBridgeErrorReporter(
   reporter: BridgeErrorReporter | null
 ): void {
   bridgeErrorReporter = reporter;
+}
+
+export function registerTauriBridgeWarnReporter(
+  reporter: BridgeWarnReporter | null
+): void {
+  bridgeWarnReporter = reporter;
 }
 
 function reportBridgeError(
@@ -129,6 +153,18 @@ function reportBridgeError(
 ): void {
   try {
     bridgeErrorReporter?.(action, error, details);
+  } catch {
+    // Телеметрия не должна прерывать работу нативного моста
+  }
+}
+
+function reportBridgeWarn(
+  tag: BridgeWarnTag,
+  message: string,
+  error?: unknown
+): void {
+  try {
+    bridgeWarnReporter?.(tag, message, error);
   } catch {
     // Телеметрия не должна прерывать работу нативного моста
   }
@@ -248,7 +284,6 @@ export async function configureGameOverlay(
   try {
     await invoke("configure_game_overlay", { config });
   } catch (err) {
-    console.warn("[Overlay] configureGameOverlay skipped:", err);
     reportBridgeError("tauri_configure_game_overlay", err);
   }
 }
@@ -264,7 +299,6 @@ export async function setGameOverlayVisible(
       config: config ?? null,
     });
   } catch (err) {
-    console.warn("[Overlay] setGameOverlayVisible skipped:", err);
     reportBridgeError("tauri_set_game_overlay_visible", err, { visible });
   }
 }
@@ -276,7 +310,6 @@ export async function emitGameOverlayState(
   try {
     await invoke("emit_game_overlay_state", { payload });
   } catch (err) {
-    console.warn("[Overlay] emitGameOverlayState skipped:", err);
     reportBridgeError("tauri_emit_game_overlay_state", err);
   }
 }
@@ -286,7 +319,6 @@ export async function closeGameOverlay(): Promise<void> {
   try {
     await invoke("close_game_overlay");
   } catch (err) {
-    console.warn("[Overlay] closeGameOverlay skipped:", err);
     reportBridgeError("tauri_close_game_overlay", err);
   }
 }
@@ -298,7 +330,6 @@ export async function setIncomingCallWindowVisible(
   try {
     await invoke("set_incoming_call_window_visible", { visible });
   } catch (err) {
-    console.warn("[IncomingCall] setIncomingCallWindowVisible skipped:", err);
     reportBridgeError("tauri_set_incoming_call_window_visible", err, {
       visible,
     });
@@ -312,7 +343,6 @@ export async function emitIncomingCallState(
   try {
     await invoke("emit_incoming_call_state", { payload });
   } catch (err) {
-    console.warn("[IncomingCall] emitIncomingCallState skipped:", err);
     reportBridgeError("tauri_emit_incoming_call_state", err);
   }
 }
@@ -369,7 +399,6 @@ export async function savePersistentAvatar(
       payload,
     });
   } catch (err) {
-    console.warn("[Storage] savePersistentAvatar failed:", err);
     reportBridgeError("tauri_save_persistent_avatar", err);
     return null;
   }
@@ -384,7 +413,6 @@ export async function loadPersistentAvatar(
       pubkey: pubkey ?? null,
     });
   } catch (err) {
-    console.warn("[Storage] loadPersistentAvatar failed:", err);
     reportBridgeError("tauri_load_persistent_avatar", err);
     return null;
   }
@@ -395,7 +423,6 @@ export async function clearPersistentAvatar(pubkey?: string): Promise<void> {
   try {
     await invoke("clear_persistent_avatar", { pubkey: pubkey ?? null });
   } catch (err) {
-    console.warn("[Storage] clearPersistentAvatar failed:", err);
     reportBridgeError("tauri_clear_persistent_avatar", err);
   }
 }
@@ -407,7 +434,6 @@ export async function loadPersistentAppConfig(): Promise<PersistedAppConfigSnaps
       "load_persistent_app_config"
     );
   } catch (err) {
-    console.warn("[Storage] loadPersistentAppConfig failed:", err);
     reportBridgeError("tauri_load_persistent_app_config", err);
     return null;
   }
@@ -421,7 +447,6 @@ export async function savePersistentAppConfig(
     await invoke("save_persistent_app_config", { config });
     return true;
   } catch (err) {
-    console.warn("[Storage] savePersistentAppConfig failed:", err);
     reportBridgeError("tauri_save_persistent_app_config", err);
     return false;
   }
@@ -437,7 +462,6 @@ export async function loadPersistentHistory(
       { pubkey }
     );
   } catch (err) {
-    console.warn("[Storage] loadPersistentHistory failed:", err);
     reportBridgeError("tauri_load_persistent_history", err);
     return null;
   }
@@ -452,7 +476,6 @@ export async function savePersistentHistory(
     await invoke("save_persistent_history", { pubkey, history });
     return true;
   } catch (err) {
-    console.warn("[Storage] savePersistentHistory failed:", err);
     reportBridgeError("tauri_save_persistent_history", err);
     return false;
   }
@@ -477,7 +500,6 @@ export async function showSystemNotification(params: {
       silent: Boolean(params.silent),
     });
   } catch (err) {
-    console.warn("[Notification] showSystemNotification skipped:", err);
     reportBridgeError("tauri_show_system_notification", err);
     return false;
   }
@@ -534,7 +556,7 @@ export async function startSystemAudioLoopback(
       onPcm: channel,
     });
   } catch (err) {
-    console.warn("[SystemAudio] WASAPI loopback start failed:", err);
+    reportBridgeWarn("RUST-AUDIO", "WASAPI loopback start failed", err);
     return null;
   }
 }
@@ -616,7 +638,7 @@ export async function openExternalUrl(rawUrl: string): Promise<boolean> {
       return true;
     } catch (err) {
       nativeErr = err;
-      console.warn("[ExternalUrl] open_external_url failed:", err);
+      reportBridgeWarn("APP", "open_external_url failed, falling back to window.open", err);
     }
   }
 
@@ -687,7 +709,6 @@ export async function setScreenSharePriority(
   try {
     return await invoke<boolean>("set_screen_share_priority", { streaming });
   } catch (err) {
-    console.warn("[Performance] setScreenSharePriority failed:", err);
     reportBridgeError("tauri_set_screen_share_priority", err, { streaming });
     return false;
   }
@@ -698,7 +719,7 @@ export async function getCurrentGame(): Promise<string | null> {
   try {
     return await invoke<string | null>("get_current_game");
   } catch (err) {
-    console.warn("[GameActivity] getCurrentGame failed:", err);
+    reportBridgeWarn("APP", "getCurrentGame failed", err);
     return null;
   }
 }
@@ -708,7 +729,7 @@ export async function setGameActivityEnabled(enabled: boolean): Promise<void> {
   try {
     await invoke("set_game_activity_enabled", { enabled });
   } catch (err) {
-    console.warn("[GameActivity] setGameActivityEnabled failed:", err);
+    reportBridgeWarn("APP", "setGameActivityEnabled failed", err);
   }
 }
 
@@ -726,7 +747,7 @@ export async function getHardwareProfile(): Promise<HardwareProfileInfo | null> 
   try {
     return await invoke<HardwareProfileInfo>("get_hardware_profile");
   } catch (err) {
-    console.warn("[BlackBox] getHardwareProfile failed:", err);
+    reportBridgeWarn("APP", "getHardwareProfile failed", err);
     return null;
   }
 }
@@ -769,7 +790,6 @@ export async function getBuildRuntimeInfo(): Promise<BuildRuntimeInfo | null> {
   try {
     return await invoke<BuildRuntimeInfo>("get_build_runtime_info");
   } catch (err) {
-    console.warn("[BuildInfo] getBuildRuntimeInfo failed:", err);
     reportBridgeError("tauri_get_build_runtime_info", err);
     return null;
   }

@@ -136,8 +136,7 @@ fn resolve_active_work_area_win32() -> Option<(i32, i32, i32, i32, f64)> {
 }
 
 fn log_incoming_call_warning(message: String) {
-    crate::storage::append_crash_log(&message);
-    crate::diagnostics::log_rust_event("APP", "WARN", &message);
+    crate::diagnostics::record("APP", "WARN", &message);
 }
 
 fn position_floating_call_window(app: &AppHandle, win: &WebviewWindow) {

@@ -279,7 +279,6 @@ export function SettingsModal() {
         void updateAudioSettings(patch, false);
       }
     } catch (err) {
-      console.warn("[Settings] enumerateDevices warning:", err);
       blackBox.logUiActionError("settings_load_audio_devices", err);
     }
   };

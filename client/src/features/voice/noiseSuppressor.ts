@@ -1,5 +1,6 @@
 import rnnoiseWasmUrl from "@shiguredo/rnnoise-wasm/rnnoise.wasm?url";
 import rnnoiseWorkletUrl from "./rnnoiseWorklet.ts?worker&url";
+import { blackBox, formatDiagnosticError } from "../diagnostics/blackBox";
 
 const PROCESSOR_NAME = "andromeda-rnnoise-processor";
 const loadedContexts = new WeakMap<AudioContext, Promise<boolean>>();
@@ -56,8 +57,8 @@ async function ensureRnnoiseWasmModule(
   try {
     return await sharedWasmModulePromise;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn("[RNNoise] Failed to load/compile RNNoise WASM binary:", msg);
+    const msg = formatDiagnosticError(err);
+    blackBox.logVoice("WARN", `RNNoise WASM binary load/compile failed: ${msg}`);
     onDiagnosticError?.(msg);
     return null;
   }
@@ -74,7 +75,10 @@ async function ensureWorkletModuleLoaded(ctx: AudioContext): Promise<boolean> {
       .addModule(rnnoiseWorkletUrl)
       .then(() => true)
       .catch((err) => {
-        console.warn("[RNNoise] Failed to load AudioWorklet module:", err);
+        blackBox.logVoice(
+          "WARN",
+          `RNNoise AudioWorklet module load failed: ${formatDiagnosticError(err)}`
+        );
         loadedContexts.delete(ctx);
         return false;
       });
@@ -124,7 +128,7 @@ export async function createRnnoiseSuppressor(
       event: MessageEvent<{ type?: string; message?: string; count?: number }>
     ) => {
       if (event.data?.type === "error" && event.data.message) {
-        console.warn("[RNNoise] WASM worklet error:", event.data.message);
+        blackBox.logVoice("WARN", `RNNoise WASM worklet error: ${event.data.message}`);
         onDiagnosticError?.(event.data.message);
       } else if (
         event.data?.type === "underrun" &&
@@ -136,7 +140,10 @@ export async function createRnnoiseSuppressor(
     };
 
     node.onprocessorerror = (ev) => {
-      console.warn("[RNNoise] AudioWorklet processor error:", ev);
+      blackBox.logVoice(
+        "WARN",
+        `RNNoise AudioWorklet processor error: ${formatDiagnosticError(ev)}`
+      );
       onDiagnosticError?.("AudioWorklet processor runtime error");
     };
 
@@ -168,8 +175,8 @@ export async function createRnnoiseSuppressor(
       },
     };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn("[RNNoise] Unable to instantiate AudioWorkletNode:", msg);
+    const msg = formatDiagnosticError(err);
+    blackBox.logVoice("WARN", `RNNoise AudioWorkletNode instantiation failed: ${msg}`);
     onDiagnosticError?.(msg);
     return null;
   }

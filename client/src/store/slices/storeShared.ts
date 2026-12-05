@@ -317,7 +317,6 @@ export function writeStorage(key: string, value: unknown): void {
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch (err) {
-    console.warn(`[Storage] Failed to persist ${key}:`, err);
     blackBox.logError(
       "STORAGE_WRITE_ERROR",
       err instanceof Error ? err.message : String(err),

@@ -263,7 +263,34 @@ fn trim_crash_log_if_oversized(path: &Path) {
     }
 }
 
-pub fn append_crash_log(message: &str) {
+/// Архивирует `crash.log` предыдущей версии в `crash-prev-version.log` при смене версии приложения
+/// вместо удаления, сохраняя доказательства краша перед обновлением (Audit 7.4).
+pub fn archive_crash_log_for_prev_version(dir: &Path) {
+    let crash_path = dir.join("crash.log");
+    let Ok(meta) = fs::metadata(&crash_path) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    if meta.len() == 0 {
+        let _ = fs::remove_file(&crash_path);
+        reopen_lockfree_crash_handle(dir);
+        return;
+    }
+
+    let archived_path = dir.join("crash-prev-version.log");
+    let _ = fs::remove_file(&archived_path);
+    if fs::rename(&crash_path, &archived_path).is_err()
+        && fs::copy(&crash_path, &archived_path).is_ok()
+    {
+        let _ = fs::write(&crash_path, b"");
+    }
+    reopen_lockfree_crash_handle(dir);
+}
+
+// INVARIANT: crash.log is reserved strictly for panic/SEH crashes — normal warnings go to diagnostics::record (Audit 7.5).
+fn append_crash_log(message: &str) {
     let scrubbed = crate::diagnostics::scrub_sensitive_secrets(message);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)

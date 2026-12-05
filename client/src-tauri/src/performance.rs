@@ -84,11 +84,21 @@ pub fn trim_working_set() -> bool {
 
 #[cfg(windows)]
 mod win_perf {
-    use super::AndromedaWebView2Tree;
+    use super::{
+        compute_culprit_score, format_luid_hex, AndromedaWebView2Tree, GpuAdapterLoad,
+        GpuEngineBreakdown, ProcessResourceCounters,
+    };
     use std::collections::{HashMap, HashSet};
     use std::mem::size_of;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::core::Interface;
+    use windows::Win32::Foundation::HANDLE as WinHandle;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    };
+    use windows::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentProcessId, GetPriorityClass, OpenProcess, SetPriorityClass,
         ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
@@ -102,7 +112,9 @@ mod win_perf {
     const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
     const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 
-    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
 
@@ -116,6 +128,7 @@ mod win_perf {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct UnicodeString {
         length: u16,
         maximum_length: u16,
@@ -123,17 +136,41 @@ mod win_perf {
     }
 
     #[repr(C)]
-    struct ProcessEntry32W {
-        dw_size: u32,
-        cnt_usage: u32,
-        th32_process_id: u32,
-        th32_default_heap_id: usize,
-        th32_module_id: u32,
-        cnt_threads: u32,
-        th32_parent_process_id: u32,
-        pc_pri_class_base: i32,
-        dw_flags: u32,
-        sz_exe_file: [u16; 260],
+    pub(super) struct SystemProcessInformation {
+        next_entry_offset: u32,
+        number_of_threads: u32,
+        working_set_private_size: i64,
+        hard_fault_count: u32,
+        number_of_threads_high_watermark: u32,
+        cycle_time: u64,
+        create_time: i64,
+        user_time: i64,
+        kernel_time: i64,
+        image_name: UnicodeString,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+        handle_count: u32,
+        session_id: u32,
+        unique_process_key: usize,
+        peak_virtual_size: usize,
+        virtual_size: usize,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_page_count: usize,
+        read_operation_count: i64,
+        write_operation_count: i64,
+        other_operation_count: i64,
+        read_transfer_count: i64,
+        write_transfer_count: i64,
+        other_transfer_count: i64,
     }
 
     #[link(name = "kernel32")]
@@ -151,18 +188,8 @@ mod win_perf {
             process_information_size: u32,
         ) -> i32;
         fn SetThreadExecutionState(es_flags: u32) -> u32;
-        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> HANDLE;
-        fn Process32FirstW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
-        fn Process32NextW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
         fn GetSystemTimes(
             lp_idle_time: *mut FileTime,
-            lp_kernel_time: *mut FileTime,
-            lp_user_time: *mut FileTime,
-        ) -> i32;
-        fn GetProcessTimes(
-            h_process: HANDLE,
-            lp_creation_time: *mut FileTime,
-            lp_exit_time: *mut FileTime,
             lp_kernel_time: *mut FileTime,
             lp_user_time: *mut FileTime,
         ) -> i32;
@@ -239,6 +266,12 @@ mod win_perf {
 
     #[link(name = "ntdll")]
     extern "system" {
+        fn NtQuerySystemInformation(
+            system_information_class: u32,
+            system_information: *mut std::ffi::c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
         fn NtQueryInformationProcess(
             process_handle: HANDLE,
             process_information_class: u32,
@@ -254,51 +287,162 @@ mod win_perf {
         fn timeEndPeriod(u_period: u32) -> u32;
     }
 
+    #[derive(Clone)]
     pub(super) struct SnapshotProcess {
         pub pid: u32,
         pub parent_pid: u32,
         pub exe_name: String,
+        pub creation_100ns: u64,
+        pub cpu_100ns: u64,
+        pub private_ws_bytes: u64,
+        pub peak_ws_bytes: u64,
+        pub handles: u32,
+        pub threads: u32,
     }
 
+    /// Единый системный вызов `NtQuerySystemInformation(SystemProcessInformation)` без `OpenProcess`:
+    /// видит 100% процессов Windows (SYSTEM, античиты, PPL, игры от Администратора),
+    /// сразу возвращает CPU-время, `PrivateWorkingSet`, `HandleCount` и `NumberOfThreads`.
+    // INVARIANT: Enumerate all Windows processes via single NtQuerySystemInformation(SystemProcessInformation) syscall — zero per-process OpenProcess loops so SYSTEM/PPL/Admin processes are visible (Audit 7.3).
     pub(super) fn snapshot_all_processes() -> Vec<SnapshotProcess> {
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
-            return Vec::new();
+        const INITIAL_U64_LEN: usize = 32_768; // 256 КБ
+        const MAX_BUF_BYTES: usize = 32 * 1024 * 1024; // 32 МБ верхний предел
+
+        let mut buf: Vec<u64> = vec![0u64; INITIAL_U64_LEN];
+        let mut return_len: u32 = 0;
+
+        for _ in 0..8 {
+            let buf_bytes = (buf.len() * size_of::<u64>()).min(u32::MAX as usize) as u32;
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_PROCESS_INFORMATION_CLASS,
+                    buf.as_mut_ptr() as *mut std::ffi::c_void,
+                    buf_bytes,
+                    &mut return_len,
+                )
+            };
+            if status >= 0 {
+                let valid_bytes = if return_len > 0 && (return_len as usize) <= buf.len() * size_of::<u64>() {
+                    return_len as usize
+                } else {
+                    buf.len() * size_of::<u64>()
+                };
+                return parse_system_process_buffer(&buf, valid_bytes);
+            }
+            if status != STATUS_INFO_LENGTH_MISMATCH {
+                return Vec::new();
+            }
+            let target_bytes = (return_len as usize)
+                .max(buf.len() * size_of::<u64>() * 2)
+                .saturating_add(65_536);
+            if target_bytes > MAX_BUF_BYTES {
+                return Vec::new();
+            }
+            let next_u64_len = target_bytes.div_ceil(size_of::<u64>());
+            buf.resize(next_u64_len, 0u64);
         }
 
-        let mut list = Vec::with_capacity(256);
-        let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
-        entry.dw_size = size_of::<ProcessEntry32W>() as u32;
+        Vec::new()
+    }
 
-        if unsafe { Process32FirstW(snapshot, &mut entry) != 0 } {
-            loop {
-                let nul_pos = entry
-                    .sz_exe_file
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.sz_exe_file.len());
-                let exe_name = String::from_utf16_lossy(&entry.sz_exe_file[..nul_pos])
-                    .trim()
-                    .to_string();
-                list.push(SnapshotProcess {
-                    pid: entry.th32_process_id,
-                    parent_pid: entry.th32_parent_process_id,
-                    exe_name,
-                });
-                if unsafe { Process32NextW(snapshot, &mut entry) == 0 } {
-                    break;
+    fn parse_system_process_buffer(buf: &[u64], valid_bytes: usize) -> Vec<SnapshotProcess> {
+        let mut list = Vec::with_capacity(320);
+        let base_ptr = buf.as_ptr() as *const u8;
+        let buf_start = base_ptr as usize;
+        let max_bytes = valid_bytes.min(std::mem::size_of_val(buf));
+        let buf_end = buf_start.saturating_add(max_bytes);
+        let spi_size = size_of::<SystemProcessInformation>();
+
+        let mut offset = 0usize;
+        for _ in 0..65_536 {
+            if offset.saturating_add(spi_size) > max_bytes {
+                break;
+            }
+            // INVARIANT: Verify slice bounds and read SystemProcessInformation/UTF-16 via read_unaligned to prevent UB (Audit 1.10).
+            let info = unsafe {
+                std::ptr::read_unaligned(base_ptr.add(offset) as *const SystemProcessInformation)
+            };
+
+            let pid = info.unique_process_id as u32;
+            let parent_pid = info.inherited_from_unique_process_id as u32;
+
+            let mut exe_name = if !info.image_name.buffer.is_null() && info.image_name.length >= 2 {
+                let str_start = info.image_name.buffer as usize;
+                let str_bytes = info.image_name.length as usize;
+                let str_end = str_start.saturating_add(str_bytes);
+                if str_start >= buf_start
+                    && str_end <= buf_end
+                    && str_bytes.is_multiple_of(2)
+                {
+                    let unit_count = (str_bytes / 2).min(260);
+                    let mut units = Vec::with_capacity(unit_count);
+                    for i in 0..unit_count {
+                        let ch = unsafe { std::ptr::read_unaligned(info.image_name.buffer.add(i)) };
+                        if ch == 0 {
+                            break;
+                        }
+                        units.push(ch);
+                    }
+                    String::from_utf16_lossy(&units).trim().to_string()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+
+            if exe_name.is_empty() {
+                if pid == 0 {
+                    exe_name = "System Idle Process".to_string();
+                } else if pid == 4 {
+                    exe_name = "System".to_string();
                 }
             }
+
+            let creation_100ns = info.create_time.max(0) as u64;
+            let kernel_100ns = info.kernel_time.max(0) as u64;
+            let user_100ns = info.user_time.max(0) as u64;
+            let cpu_100ns = kernel_100ns.saturating_add(user_100ns);
+
+            // PrivateWorkingSet (`WorkingSetPrivateSize`) вместо суммирования разделяемых DLL (`WorkingSetSize`, Audit 7.3).
+            let private_ws_bytes = if info.working_set_private_size > 0 {
+                info.working_set_private_size as u64
+            } else if info.private_page_count > 0 {
+                info.private_page_count as u64
+            } else {
+                info.working_set_size as u64
+            };
+
+            list.push(SnapshotProcess {
+                pid,
+                parent_pid,
+                exe_name,
+                creation_100ns,
+                cpu_100ns,
+                private_ws_bytes,
+                peak_ws_bytes: info.peak_working_set_size as u64,
+                handles: info.handle_count,
+                threads: info.number_of_threads,
+            });
+
+            if info.next_entry_offset == 0 {
+                break;
+            }
+            let step = info.next_entry_offset as usize;
+            if step < spi_size {
+                break;
+            }
+            let Some(next_off) = offset.checked_add(step) else {
+                break;
+            };
+            offset = next_off;
         }
 
-        unsafe {
-            let _ = CloseHandle(snapshot);
-        }
         list
     }
 
     /// Читает командную строку процесса через `NtQueryInformationProcess(ProcessCommandLineInformation)`
-    /// (требует только `PROCESS_QUERY_LIMITED_INFORMATION`, работает для всех дочерних WebView2).
+    /// (вызывается исключительно для собственных дочерних WebView2-процессов текущей Sparta).
     pub(super) fn query_process_command_line(pid: u32) -> Option<String> {
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
@@ -372,23 +516,14 @@ mod win_perf {
         }
     }
 
-    fn current_exe_basename_lower() -> String {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "sparta.exe".to_string())
-    }
-
-    /// Определяет все процессы `msedgewebview2.exe`, принадлежащие текущему экземпляру Andromeda
-    /// (как прямые потомки в дереве процессов `sparta.exe`, так и связанные процессы пула WebView2,
-    /// привязанные к нашему исполняемому файлу или профилю `app.sparta.messenger`).
-    pub fn collect_andromeda_webview2_tree_from_snapshot(
+    /// Определяет все процессы `msedgewebview2.exe`, принадлежащие строго дереву родительских PID
+    /// текущего экземпляра `sparta.exe` (исключая смешивание с чужими WebView2-приложениями, Audit 7.3).
+    // INVARIANT: Filter msedgewebview2.exe strictly by parent-PID descendant tree of current sparta.exe — never mix foreign WebView2 processes (Audit 7.3).
+    pub(super) fn collect_webview2_tree_for_root_pid(
         procs: &[SnapshotProcess],
+        root_pid: u32,
+        classify_roles: bool,
     ) -> AndromedaWebView2Tree {
-        let self_pid = unsafe { GetCurrentProcessId() };
-        let self_exe = current_exe_basename_lower();
-
         let mut children_by_parent: HashMap<u32, Vec<(u32, &str)>> = HashMap::new();
         let mut parent_map: HashMap<u32, u32> = HashMap::new();
         for p in procs {
@@ -400,11 +535,11 @@ mod win_perf {
         }
 
         let mut visited: HashSet<u32> = HashSet::new();
-        let mut queue: Vec<u32> = vec![self_pid];
+        let mut queue: Vec<u32> = vec![root_pid];
         let mut wv_pids: HashSet<u32> = HashSet::new();
-        visited.insert(self_pid);
+        visited.insert(root_pid);
 
-        // 1. Обход прямого дерева потомков текущего sparta.exe
+        // Строгий обход дерева потомков текущего sparta.exe по parent_pid
         while let Some(parent_pid) = queue.pop() {
             if let Some(kids) = children_by_parent.get(&parent_pid) {
                 for &(kid_pid, exe_name) in kids {
@@ -413,44 +548,6 @@ mod win_perf {
                             wv_pids.insert(kid_pid);
                         }
                         queue.push(kid_pid);
-                    }
-                }
-            }
-        }
-
-        // 2. Поиск отвязанных / переродительских процессов пула WebView2 нашего экземпляра
-        let mut extra_roots: Vec<u32> = Vec::new();
-        for p in procs {
-            if !p.exe_name.eq_ignore_ascii_case("msedgewebview2.exe") || wv_pids.contains(&p.pid) {
-                continue;
-            }
-            if let Some(cmd) = query_process_command_line(p.pid) {
-                let lower = cmd.to_ascii_lowercase();
-                let matches_self = lower.contains("app.sparta.messenger")
-                    || lower.contains(&format!("--webview-exe-name={self_exe}"))
-                    || lower.contains(&format!("--webview-exe-name=\"{self_exe}\""));
-                if matches_self {
-                    extra_roots.push(p.pid);
-                }
-            }
-        }
-
-        for root in extra_roots {
-            if visited.insert(root) {
-                wv_pids.insert(root);
-                queue.push(root);
-            } else {
-                wv_pids.insert(root);
-            }
-            while let Some(parent_pid) = queue.pop() {
-                if let Some(kids) = children_by_parent.get(&parent_pid) {
-                    for &(kid_pid, exe_name) in kids {
-                        if visited.insert(kid_pid) {
-                            if exe_name.eq_ignore_ascii_case("msedgewebview2.exe") {
-                                wv_pids.insert(kid_pid);
-                            }
-                            queue.push(kid_pid);
-                        }
                     }
                 }
             }
@@ -468,19 +565,24 @@ mod win_perf {
             let parent_pid = parent_map.get(&pid).copied().unwrap_or(0);
             parent_by_pid.insert(pid, parent_pid);
 
-            if let Some(cmd) = query_process_command_line(pid) {
-                let lower = cmd.to_ascii_lowercase();
-                if lower.contains("audio.mojom.audioservice")
-                    || (lower.contains("--type=utility") && lower.contains("audioservice"))
-                {
-                    audio_service_pids.push(pid);
-                } else if lower.contains("--type=gpu-process") {
-                    gpu_process_pids.push(pid);
-                } else if !lower.contains("--type=") || lower.contains("--embedded-browser-webview")
-                {
-                    browser_root_pids.push(pid);
+            if classify_roles {
+                if let Some(cmd) = query_process_command_line(pid) {
+                    let lower = cmd.to_ascii_lowercase();
+                    if lower.contains("audio.mojom.audioservice")
+                        || (lower.contains("--type=utility") && lower.contains("audioservice"))
+                    {
+                        audio_service_pids.push(pid);
+                    } else if lower.contains("--type=gpu-process") {
+                        gpu_process_pids.push(pid);
+                    } else if !lower.contains("--type=")
+                        || lower.contains("--embedded-browser-webview")
+                    {
+                        browser_root_pids.push(pid);
+                    }
+                    continue;
                 }
-            } else if parent_pid == self_pid || !wv_pids.contains(&parent_pid) {
+            }
+            if parent_pid == root_pid || !wv_pids.contains(&parent_pid) {
                 browser_root_pids.push(pid);
             }
         }
@@ -494,9 +596,15 @@ mod win_perf {
         }
     }
 
+    pub fn collect_andromeda_webview2_tree_from_snapshot(
+        procs: &[SnapshotProcess],
+    ) -> AndromedaWebView2Tree {
+        let self_pid = unsafe { GetCurrentProcessId() };
+        collect_webview2_tree_for_root_pid(procs, self_pid, true)
+    }
+
     const WEBVIEW2_TREE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
     const SHARED_GPU_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(900);
-    const ACCESS_DENIED_NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
     struct SharedTelemetryState {
         pdh_gpu: PdhGpuSampler,
@@ -671,45 +779,40 @@ mod win_perf {
         list
     }
 
-    pub fn query_webview2_descendants_working_set_bytes() -> (u64, u32) {
-        use windows_sys::Win32::System::{
-            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-            Threading::PROCESS_VM_READ,
-        };
+    /// Возвращает `(private_ws_bytes, peak_ws_bytes)` текущего процесса `sparta.exe` через `NtQuerySystemInformation`.
+    pub fn query_self_private_ws_bytes() -> (u64, u64) {
+        let self_pid = unsafe { GetCurrentProcessId() };
+        let procs = snapshot_all_processes();
+        for p in procs {
+            if p.pid == self_pid {
+                return (p.private_ws_bytes, p.peak_ws_bytes);
+            }
+        }
+        (0, 0)
+    }
 
-        let wv_tree = collect_andromeda_webview2_tree();
-        let mut total_bytes: u64 = 0;
-        let mut count: u32 = 0;
+    /// Возвращает `(app_private_ws_bytes, webview2_private_ws_bytes, webview2_count)` за 1 системный вызов
+    /// `NtQuerySystemInformation` с учётом `PrivateWorkingSet` и строгой фильтрацией WebView2 по дереву PID (Audit 7.3).
+    pub fn query_process_tree_private_ws_bytes() -> (u64, u64, u32) {
+        let self_pid = unsafe { GetCurrentProcessId() };
+        let procs = snapshot_all_processes();
+        let wv_tree = collect_webview2_tree_for_root_pid(&procs, self_pid, false);
+        let wv_set: HashSet<u32> = wv_tree.all_pids.iter().copied().collect();
 
-        for pid in wv_tree.all_pids {
-            let mut handle = unsafe {
-                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid)
-            };
-            if handle.is_null() {
-                handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-            }
-            if handle.is_null() {
-                continue;
-            }
-            let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
-            counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-            let ok = unsafe {
-                GetProcessMemoryInfo(
-                    handle,
-                    &mut counters,
-                    size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                ) != 0
-            };
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-            if ok {
-                total_bytes = total_bytes.saturating_add(counters.WorkingSetSize as u64);
-                count = count.saturating_add(1);
+        let mut app_bytes: u64 = 0;
+        let mut wv_bytes: u64 = 0;
+        let mut wv_count: u32 = 0;
+
+        for p in &procs {
+            if p.pid == self_pid {
+                app_bytes = p.private_ws_bytes;
+            } else if wv_set.contains(&p.pid) {
+                wv_bytes = wv_bytes.saturating_add(p.private_ws_bytes);
+                wv_count = wv_count.saturating_add(1);
             }
         }
 
-        (total_bytes, count)
+        (app_bytes, wv_bytes, wv_count)
     }
 
     fn apply_to_webview_descendants(priority_class: u32, mode: PowerThrottleMode) {
@@ -975,7 +1078,59 @@ mod win_perf {
         }
     }
 
-    pub(super) fn parse_pdh_gpu_instance_name(name: &str) -> Option<(u32, String)> {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub(super) enum GpuEngineKind {
+        ThreeD,
+        Encode,
+        Decode,
+        Copy,
+        Other,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct ParsedPdhGpuInstance {
+        pub pid: u32,
+        pub luid: u64,
+        pub engine_key: String,
+        pub kind: GpuEngineKind,
+    }
+
+    fn parse_luid_from_engine_key(engine_key: &str) -> u64 {
+        let Some(pos) = engine_key.find("luid_") else {
+            return 0;
+        };
+        let rest = &engine_key[pos + 5..];
+        let mut parts = rest.split('_');
+        let Some(high_str) = parts.next() else {
+            return 0;
+        };
+        let Some(low_str) = parts.next() else {
+            return 0;
+        };
+        let high = u32::from_str_radix(high_str.trim_start_matches("0x"), 16).unwrap_or(0);
+        let low = u32::from_str_radix(low_str.trim_start_matches("0x"), 16).unwrap_or(0);
+        ((high as u64) << 32) | (low as u64)
+    }
+
+    fn classify_gpu_engine_kind(engine_key: &str) -> GpuEngineKind {
+        let Some(pos) = engine_key.find("engtype_") else {
+            return GpuEngineKind::Other;
+        };
+        let eng_type = engine_key[pos + 8..].trim();
+        if eng_type == "3d" || eng_type == "highpriority3d" {
+            GpuEngineKind::ThreeD
+        } else if eng_type.starts_with("videoencode") || eng_type == "encode" {
+            GpuEngineKind::Encode
+        } else if eng_type.starts_with("videodecode") || eng_type == "decode" {
+            GpuEngineKind::Decode
+        } else if eng_type.starts_with("copy") {
+            GpuEngineKind::Copy
+        } else {
+            GpuEngineKind::Other
+        }
+    }
+
+    pub(super) fn parse_pdh_gpu_instance_details(name: &str) -> Option<ParsedPdhGpuInstance> {
         let lower = name.trim().to_ascii_lowercase();
         let rest = lower.strip_prefix("pid_")?;
         let sep = rest.find('_')?;
@@ -984,53 +1139,182 @@ mod win_perf {
         if engine_key.is_empty() {
             return None;
         }
-        Some((pid, engine_key.to_string()))
+        let luid = parse_luid_from_engine_key(engine_key);
+        let kind = classify_gpu_engine_kind(engine_key);
+        Some(ParsedPdhGpuInstance {
+            pid,
+            luid,
+            engine_key: engine_key.to_string(),
+            kind,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn parse_pdh_gpu_instance_name(name: &str) -> Option<(u32, String)> {
+        parse_pdh_gpu_instance_details(name).map(|p| (p.pid, p.engine_key))
+    }
+
+    #[derive(Clone, Copy)]
+    struct PdhEngineEntry {
+        luid: u64,
+        kind: GpuEngineKind,
+        pct: f64,
+    }
+
+    fn aggregate_engine_entries<'a>(
+        entries: impl Iterator<Item = (&'a str, PdhEngineEntry)>,
+    ) -> (GpuEngineBreakdown, HashMap<u64, GpuEngineBreakdown>) {
+        // 1. Суммируем загрузку разных PID на одном и том же физическом движке (`engine_key`), зажимая до 100%
+        let mut by_engine: HashMap<&'a str, PdhEngineEntry> = HashMap::new();
+        for (eng_key, item) in entries {
+            by_engine
+                .entry(eng_key)
+                .and_modify(|acc| {
+                    acc.pct = (acc.pct + item.pct).clamp(0.0, 100.0);
+                })
+                .or_insert(PdhEngineEntry {
+                    luid: item.luid,
+                    kind: item.kind,
+                    pct: item.pct.clamp(0.0, 100.0),
+                });
+        }
+
+        // 2. Агрегируем по LUID адаптера, разделяя 3D / VideoEncode / VideoDecode / Copy (Audit 7.3)
+        let mut by_luid: HashMap<u64, GpuEngineBreakdown> = HashMap::new();
+        for item in by_engine.values() {
+            let slot = by_luid.entry(item.luid).or_insert(GpuEngineBreakdown {
+                primary_luid: if item.luid != 0 { Some(item.luid) } else { None },
+                ..GpuEngineBreakdown::default()
+            });
+            slot.gpu_pct = slot.gpu_pct.max(item.pct);
+            match item.kind {
+                GpuEngineKind::ThreeD => slot.gpu_3d_pct = slot.gpu_3d_pct.max(item.pct),
+                GpuEngineKind::Encode => slot.gpu_encode_pct = slot.gpu_encode_pct.max(item.pct),
+                GpuEngineKind::Decode => slot.gpu_decode_pct = slot.gpu_decode_pct.max(item.pct),
+                GpuEngineKind::Copy => slot.gpu_copy_pct = slot.gpu_copy_pct.max(item.pct),
+                GpuEngineKind::Other => {}
+            }
+        }
+
+        // 3. Сводная нагрузка по системе/группе PID + LUID наиболее нагруженного адаптера
+        let mut overall = GpuEngineBreakdown::default();
+        let mut best_luid_load = -1.0f64;
+        for (&luid, br) in &by_luid {
+            overall.gpu_pct = overall.gpu_pct.max(br.gpu_pct);
+            overall.gpu_3d_pct = overall.gpu_3d_pct.max(br.gpu_3d_pct);
+            overall.gpu_encode_pct = overall.gpu_encode_pct.max(br.gpu_encode_pct);
+            overall.gpu_decode_pct = overall.gpu_decode_pct.max(br.gpu_decode_pct);
+            overall.gpu_copy_pct = overall.gpu_copy_pct.max(br.gpu_copy_pct);
+            if luid != 0 && br.gpu_pct > best_luid_load {
+                best_luid_load = br.gpu_pct;
+                overall.primary_luid = Some(luid);
+            }
+        }
+
+        (overall, by_luid)
     }
 
     #[derive(Clone)]
     struct PdhGpuSample {
-        sys_gpu_pct: f64,
-        /// `pid -> (engine_key -> utilization_pct)`
-        by_pid_engine: HashMap<u32, HashMap<String, f64>>,
+        sys_breakdown: GpuEngineBreakdown,
+        sys_by_luid: HashMap<u64, GpuEngineBreakdown>,
+        /// `pid -> (engine_key -> (luid, kind, utilization_pct))`
+        by_pid_engine: HashMap<u32, HashMap<String, PdhEngineEntry>>,
     }
 
     impl PdhGpuSample {
         fn empty() -> Self {
             Self {
-                sys_gpu_pct: 0.0,
+                sys_breakdown: GpuEngineBreakdown::default(),
+                sys_by_luid: HashMap::new(),
                 by_pid_engine: HashMap::new(),
             }
         }
 
-        fn gpu_pct_for_pid(&self, pid: u32) -> f64 {
+        fn gpu_breakdown_for_pid(&self, pid: u32) -> GpuEngineBreakdown {
             let Some(engines) = self.by_pid_engine.get(&pid) else {
-                return 0.0;
+                return GpuEngineBreakdown::default();
             };
-            engines
-                .values()
-                .copied()
-                .fold(0.0f64, f64::max)
-                .clamp(0.0, 100.0)
+            aggregate_engine_entries(engines.iter().map(|(k, v)| (k.as_str(), *v))).0
+        }
+
+        fn gpu_breakdown_for_pids(&self, pids: &[u32]) -> GpuEngineBreakdown {
+            if pids.is_empty() {
+                return GpuEngineBreakdown::default();
+            }
+            let iter = pids.iter().flat_map(|pid| {
+                self.by_pid_engine
+                    .get(pid)
+                    .into_iter()
+                    .flat_map(|engines| engines.iter().map(|(k, v)| (k.as_str(), *v)))
+            });
+            aggregate_engine_entries(iter).0
         }
 
         fn gpu_pct_for_pids(&self, pids: &[u32]) -> f64 {
-            if pids.is_empty() {
-                return 0.0;
-            }
-            let mut per_engine: HashMap<&str, f64> = HashMap::new();
-            for &pid in pids {
-                if let Some(engines) = self.by_pid_engine.get(&pid) {
-                    for (eng, &val) in engines {
-                        *per_engine.entry(eng.as_str()).or_insert(0.0) += val;
-                    }
-                }
-            }
-            per_engine
-                .values()
-                .copied()
-                .fold(0.0f64, f64::max)
-                .clamp(0.0, 100.0)
+            self.gpu_breakdown_for_pids(pids).gpu_pct
         }
+    }
+
+    #[derive(Clone)]
+    pub(super) struct DxgiAdapterVramInfo {
+        name: String,
+        vram_used_mb: f64,
+        vram_budget_mb: f64,
+    }
+
+    /// Опрашивает `IDXGIAdapter3::QueryVideoMemoryInfo` для каждого аппаратного видеоадаптера с привязкой к LUID (Audit 7.3).
+    pub(super) fn query_dxgi_vram_by_luid() -> HashMap<u64, DxgiAdapterVramInfo> {
+        const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
+        let mut out = HashMap::new();
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+            return out;
+        };
+
+        for idx in 0..16u32 {
+            let Ok(adapter1) = (unsafe { factory.EnumAdapters1(idx) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { adapter1.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                continue;
+            }
+            let luid = ((desc.AdapterLuid.HighPart as u32 as u64) << 32)
+                | (desc.AdapterLuid.LowPart as u64);
+            let nul_pos = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..nul_pos])
+                .trim()
+                .to_string();
+
+            let Ok(adapter3) = adapter1.cast::<IDXGIAdapter3>() else {
+                continue;
+            };
+            let mut mem_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            if unsafe {
+                adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut mem_info)
+            }
+            .is_ok()
+            {
+                out.insert(
+                    luid,
+                    DxgiAdapterVramInfo {
+                        name,
+                        vram_used_mb: ((mem_info.CurrentUsage as f64 / BYTES_PER_MB) * 10.0)
+                            .round()
+                            / 10.0,
+                        vram_budget_mb: ((mem_info.Budget as f64 / BYTES_PER_MB) * 10.0).round()
+                            / 10.0,
+                    },
+                );
+            }
+        }
+        out
     }
 
     /// Без аллокаций извлекает `pid` из UTF-16 имени PDH-счётчика вида `pid_<num>_luid_...`.
@@ -1215,8 +1499,8 @@ mod win_perf {
                 )
             };
 
-            let mut by_pid_engine: HashMap<u32, HashMap<String, f64>> = HashMap::new();
-            let mut sys_by_engine: HashMap<String, f64> = HashMap::new();
+            let mut by_pid_engine: HashMap<u32, HashMap<String, PdhEngineEntry>> = HashMap::new();
+            let mut sys_by_engine: HashMap<String, PdhEngineEntry> = HashMap::new();
 
             for item in items {
                 let c_status = item.fmt_value.c_status;
@@ -1235,22 +1519,33 @@ mod win_perf {
                     continue;
                 };
                 let name = String::from_utf16_lossy(&name_units);
-                if let Some((pid, engine_key)) = parse_pdh_gpu_instance_name(&name) {
-                    *sys_by_engine.entry(engine_key.clone()).or_insert(0.0) += clamped;
-                    let pid_engines = by_pid_engine.entry(pid).or_default();
-                    let entry = pid_engines.entry(engine_key).or_insert(0.0);
-                    *entry = (*entry + clamped).min(100.0);
+                if let Some(parsed) = parse_pdh_gpu_instance_details(&name) {
+                    sys_by_engine
+                        .entry(parsed.engine_key.clone())
+                        .and_modify(|e| e.pct = (e.pct + clamped).min(100.0))
+                        .or_insert(PdhEngineEntry {
+                            luid: parsed.luid,
+                            kind: parsed.kind,
+                            pct: clamped,
+                        });
+                    let pid_engines = by_pid_engine.entry(parsed.pid).or_default();
+                    pid_engines
+                        .entry(parsed.engine_key)
+                        .and_modify(|e| e.pct = (e.pct + clamped).min(100.0))
+                        .or_insert(PdhEngineEntry {
+                            luid: parsed.luid,
+                            kind: parsed.kind,
+                            pct: clamped,
+                        });
                 }
             }
 
-            let sys_gpu_pct = sys_by_engine
-                .values()
-                .copied()
-                .fold(0.0f64, f64::max)
-                .clamp(0.0, 100.0);
+            let (sys_breakdown, sys_by_luid) =
+                aggregate_engine_entries(sys_by_engine.iter().map(|(k, v)| (k.as_str(), *v)));
 
             PdhGpuSample {
-                sys_gpu_pct,
+                sys_breakdown,
+                sys_by_luid,
                 by_pid_engine,
             }
         }
@@ -1307,70 +1602,30 @@ mod win_perf {
         unsafe { GetPriorityClass(handle) == IDLE_PRIORITY_CLASS }
     }
 
-    struct RawProcStats {
-        creation_100ns: u64,
-        cpu_100ns: u64,
-        ram_mb: f64,
-        eco_qos: bool,
-    }
-
-    fn query_raw_proc_stats(pid: u32, check_eco_qos: bool) -> Option<RawProcStats> {
-        use windows_sys::Win32::System::ProcessStatus::{
-            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-        };
-
-        let self_pid = unsafe { GetCurrentProcessId() };
+    /// Опрашивает `eco_qos`, `gdi_objs` и `user_objs` исключительно для собственных процессов Andromeda
+    /// (`sparta.exe` и её ~5 дочерних `msedgewebview2.exe`, никогда не вызывается для чужих процессов ОС).
+    fn query_own_proc_eco_and_gui(pid: u32, self_pid: u32) -> (bool, u32, u32) {
         let (handle, owned) = if pid == self_pid {
             (unsafe { GetCurrentProcess() }, false)
         } else {
             let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if h.is_null() {
-                return None;
+                return (false, 0, 0);
             }
             (h, true)
         };
 
-        let mut creation = FileTime::default();
-        let mut exit_ft = FileTime::default();
-        let mut kernel = FileTime::default();
-        let mut user = FileTime::default();
-        let times_ok = unsafe {
-            GetProcessTimes(handle, &mut creation, &mut exit_ft, &mut kernel, &mut user) != 0
-        };
-
-        let mut mem: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
-        mem.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-        let mem_ok = unsafe {
-            GetProcessMemoryInfo(handle, &mut mem, size_of::<PROCESS_MEMORY_COUNTERS>() as u32) != 0
-        };
-
-        let eco_qos = if check_eco_qos {
-            is_handle_eco_qos(handle)
-        } else {
-            false
-        };
+        let eco_qos = is_handle_eco_qos(handle);
+        let win_handle = WinHandle(handle);
+        let gdi_objs = unsafe { GetGuiResources(win_handle, GR_GDIOBJECTS) };
+        let user_objs = unsafe { GetGuiResources(win_handle, GR_USEROBJECTS) };
 
         if owned {
             unsafe {
                 let _ = CloseHandle(handle);
             }
         }
-
-        const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
-        Some(RawProcStats {
-            creation_100ns: if times_ok { creation.to_u64() } else { 0 },
-            cpu_100ns: if times_ok {
-                kernel.to_u64().saturating_add(user.to_u64())
-            } else {
-                0
-            },
-            ram_mb: if mem_ok {
-                (mem.WorkingSetSize as f64) / BYTES_PER_MB
-            } else {
-                0.0
-            },
-            eco_qos,
-        })
+        (eco_qos, gdi_objs, user_objs)
     }
 
     pub struct SystemLoadTracker {
@@ -1387,11 +1642,7 @@ mod win_perf {
                 if p.pid == 0 {
                     continue;
                 }
-                if let Some(raw) = query_raw_proc_stats(p.pid, false) {
-                    if raw.creation_100ns > 0 {
-                        prev_proc_cpu.insert(p.pid, (raw.creation_100ns, raw.cpu_100ns));
-                    }
-                }
+                prev_proc_cpu.insert(p.pid, (p.creation_100ns, p.cpu_100ns));
             }
             // Прогреваем единый кэшируемый PDH GPU сэмплер (Audit 2.4)
             let _ = sample_shared_gpu_full();
@@ -1402,6 +1653,8 @@ mod win_perf {
         }
 
         pub fn sample(&mut self) -> super::SystemLoadSnapshot {
+            const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
+
             let cur_sys_times = query_system_cpu_ticks();
             let (sys_cpu_pct, sys_total_delta) = match (self.prev_sys_times, cur_sys_times) {
                 (Some((pi, pk, pu)), Some((ci, ck, cu))) => {
@@ -1423,23 +1676,35 @@ mod win_perf {
 
             let (sys_ram_used_mb, sys_ram_total_mb, sys_ram_free_mb) = query_system_memory_mb();
             let gpu_sample = sample_shared_gpu_full();
+            let dxgi_vram_map = query_dxgi_vram_by_luid();
+
+            // Единый syscall NtQuerySystemInformation(SystemProcessInformation) для 100% процессов ОС (Audit 7.3)
             let procs = snapshot_all_processes();
             let self_pid = unsafe { GetCurrentProcessId() };
             let wv_tree = collect_andromeda_webview2_tree_from_snapshot(&procs);
             store_cached_webview2_tree(&wv_tree);
             let wv_pid_set: HashSet<u32> = wv_tree.all_pids.iter().copied().collect();
 
-            let mut next_proc_cpu: HashMap<u32, (u64, u64)> = HashMap::with_capacity(procs.len());
-            let mut per_pid_metrics: HashMap<u32, (f64, f64, f64, bool)> =
-                HashMap::with_capacity(procs.len());
+            struct ProcMetrics {
+                cpu_pct: f64,
+                gpu: GpuEngineBreakdown,
+                ram_mb: f64,
+                handles: u32,
+                threads: u32,
+            }
 
-            // Агрегация всех приложений ОС по имени EXE для Топ-5
+            let mut next_proc_cpu: HashMap<u32, (u64, u64)> = HashMap::with_capacity(procs.len());
+            let mut per_pid_metrics: HashMap<u32, ProcMetrics> = HashMap::with_capacity(procs.len());
+
+            // Агрегация всех приложений ОС по EXE для Топ-5 CPU/GPU-виновников (без смешивания чужих WebView2)
             struct ExeAccum {
                 display_name: String,
                 primary_pid: u32,
                 primary_score: f64,
                 cpu_pct: f64,
                 ram_mb: f64,
+                handles: u32,
+                threads: u32,
                 pids: Vec<u32>,
             }
             let mut by_exe: HashMap<String, ExeAccum> = HashMap::new();
@@ -1448,18 +1713,12 @@ mod win_perf {
                 if p.pid == 0 {
                     continue;
                 }
-                let is_andromeda_proc = p.pid == self_pid || wv_pid_set.contains(&p.pid);
-                let Some(raw) = query_raw_proc_stats(p.pid, is_andromeda_proc) else {
-                    continue;
-                };
-                if raw.creation_100ns > 0 {
-                    next_proc_cpu.insert(p.pid, (raw.creation_100ns, raw.cpu_100ns));
-                }
+                next_proc_cpu.insert(p.pid, (p.creation_100ns, p.cpu_100ns));
 
-                let cpu_pct = if sys_total_delta > 0 && raw.creation_100ns > 0 {
+                let cpu_pct = if sys_total_delta > 0 {
                     match self.prev_proc_cpu.get(&p.pid) {
-                        Some(&(prev_create, prev_cpu)) if prev_create == raw.creation_100ns => {
-                            let delta = raw.cpu_100ns.saturating_sub(prev_cpu);
+                        Some(&(prev_create, prev_cpu)) if prev_create == p.creation_100ns => {
+                            let delta = p.cpu_100ns.saturating_sub(prev_cpu);
                             ((delta as f64 / sys_total_delta as f64) * 100.0).clamp(0.0, 100.0)
                         }
                         _ => 0.0,
@@ -1467,8 +1726,19 @@ mod win_perf {
                 } else {
                     0.0
                 };
-                let gpu_pct = gpu_sample.gpu_pct_for_pid(p.pid);
-                per_pid_metrics.insert(p.pid, (cpu_pct, gpu_pct, raw.ram_mb, raw.eco_qos));
+                let gpu = gpu_sample.gpu_breakdown_for_pid(p.pid);
+                let ram_mb = (p.private_ws_bytes as f64) / BYTES_PER_MB;
+
+                per_pid_metrics.insert(
+                    p.pid,
+                    ProcMetrics {
+                        cpu_pct,
+                        gpu,
+                        ram_mb,
+                        handles: p.handles,
+                        threads: p.threads,
+                    },
+                );
 
                 let exe_lower = p.exe_name.to_ascii_lowercase();
                 if exe_lower.is_empty()
@@ -1477,17 +1747,40 @@ mod win_perf {
                 {
                     continue;
                 }
-                let proc_score = cpu_pct * 1.2 + gpu_pct * 1.2 + (raw.ram_mb / 1024.0) * 5.0;
-                let entry = by_exe.entry(exe_lower).or_insert_with(|| ExeAccum {
-                    display_name: p.exe_name.clone(),
+
+                // Изолируем собственные процессы msedgewebview2.exe текущей Sparta от чужих WebView2 Windows (Audit 7.3)
+                let (group_key, display_name) = if exe_lower == "msedgewebview2.exe" {
+                    if wv_pid_set.contains(&p.pid) {
+                        (
+                            "msedgewebview2.exe[sparta]".to_string(),
+                            "msedgewebview2.exe[sparta]".to_string(),
+                        )
+                    } else {
+                        (
+                            "msedgewebview2.exe[other]".to_string(),
+                            "msedgewebview2.exe[other]".to_string(),
+                        )
+                    }
+                } else {
+                    (exe_lower, p.exe_name.clone())
+                };
+
+                // INVARIANT: Rank CPU/GPU culprit processes purely by CPU+GPU load with zero RAM weight (Audit 7.3).
+                let proc_score = compute_culprit_score(cpu_pct, gpu.gpu_pct);
+                let entry = by_exe.entry(group_key).or_insert_with(|| ExeAccum {
+                    display_name,
                     primary_pid: p.pid,
                     primary_score: -1.0,
                     cpu_pct: 0.0,
                     ram_mb: 0.0,
+                    handles: 0,
+                    threads: 0,
                     pids: Vec::new(),
                 });
                 entry.cpu_pct = (entry.cpu_pct + cpu_pct).min(100.0);
-                entry.ram_mb += raw.ram_mb;
+                entry.ram_mb += ram_mb;
+                entry.handles = entry.handles.saturating_add(p.handles);
+                entry.threads = entry.threads.saturating_add(p.threads);
                 entry.pids.push(p.pid);
                 if proc_score > entry.primary_score {
                     entry.primary_score = proc_score;
@@ -1497,27 +1790,41 @@ mod win_perf {
 
             self.prev_proc_cpu = next_proc_cpu;
 
-            // 1. Главный процесс Andromeda
-            let (app_cpu_pct, app_gpu_pct, app_ram_mb, app_eco_qos) = per_pid_metrics
+            // 1. Главный процесс Andromeda (`sparta.exe`) + счётчики утечек ОС (`handles`, `threads`, `gdi_objs`, `user_objs`)
+            let (app_eco_qos, app_gdi_objs, app_user_objs) =
+                query_own_proc_eco_and_gui(self_pid, self_pid);
+            let (app_cpu_pct, app_gpu, app_ram_mb, app_handles, app_threads) = per_pid_metrics
                 .get(&self_pid)
-                .copied()
-                .unwrap_or((0.0, 0.0, 0.0, false));
+                .map(|m| (m.cpu_pct, m.gpu, m.ram_mb, m.handles, m.threads))
+                .unwrap_or((0.0, GpuEngineBreakdown::default(), 0.0, 0, 0));
+            let app_resources = ProcessResourceCounters {
+                handles: app_handles,
+                threads: app_threads,
+                gdi_objs: app_gdi_objs,
+                user_objs: app_user_objs,
+            };
 
-            // 2. Суммарно все дочерние msedgewebview2.exe нашего экземпляра Andromeda
+            // 2. Суммарно все строгие дочерние msedgewebview2.exe текущей Sparta (`PrivateWorkingSet` + утечки ОС)
             let mut webview2_cpu_pct = 0.0f64;
             let mut webview2_ram_mb = 0.0f64;
             let mut webview2_eco_qos = false;
+            let mut webview2_resources = ProcessResourceCounters::default();
             for &pid in &wv_tree.all_pids {
-                if let Some(&(cpu, _gpu, ram, eco)) = per_pid_metrics.get(&pid) {
-                    webview2_cpu_pct += cpu;
-                    webview2_ram_mb += ram;
-                    if eco {
-                        webview2_eco_qos = true;
-                    }
+                if let Some(m) = per_pid_metrics.get(&pid) {
+                    webview2_cpu_pct += m.cpu_pct;
+                    webview2_ram_mb += m.ram_mb;
+                    webview2_resources.handles = webview2_resources.handles.saturating_add(m.handles);
+                    webview2_resources.threads = webview2_resources.threads.saturating_add(m.threads);
                 }
+                let (eco, gdi, user) = query_own_proc_eco_and_gui(pid, self_pid);
+                if eco {
+                    webview2_eco_qos = true;
+                }
+                webview2_resources.gdi_objs = webview2_resources.gdi_objs.saturating_add(gdi);
+                webview2_resources.user_objs = webview2_resources.user_objs.saturating_add(user);
             }
             webview2_cpu_pct = webview2_cpu_pct.clamp(0.0, 100.0);
-            let webview2_gpu_pct = gpu_sample.gpu_pct_for_pids(&wv_tree.all_pids);
+            let webview2_gpu = gpu_sample.gpu_breakdown_for_pids(&wv_tree.all_pids);
             let webview2_count = wv_tree.all_pids.len() as u32;
 
             // 3. Отдельно GPU-подпроцесс WebView2 (`--type=gpu-process` или самый нагруженный по GPU)
@@ -1526,49 +1833,106 @@ mod win_perf {
                 .iter()
                 .copied()
                 .max_by(|a, b| {
-                    let ga = per_pid_metrics.get(a).map(|m| m.1).unwrap_or(0.0);
-                    let gb = per_pid_metrics.get(b).map(|m| m.1).unwrap_or(0.0);
+                    let ga = per_pid_metrics.get(a).map(|m| m.gpu.gpu_pct).unwrap_or(0.0);
+                    let gb = per_pid_metrics.get(b).map(|m| m.gpu.gpu_pct).unwrap_or(0.0);
                     ga.total_cmp(&gb)
                 })
                 .or_else(|| {
                     wv_tree.all_pids.iter().copied().max_by(|a, b| {
-                        let ga = per_pid_metrics.get(a).map(|m| m.1).unwrap_or(0.0);
-                        let gb = per_pid_metrics.get(b).map(|m| m.1).unwrap_or(0.0);
+                        let ga = per_pid_metrics.get(a).map(|m| m.gpu.gpu_pct).unwrap_or(0.0);
+                        let gb = per_pid_metrics.get(b).map(|m| m.gpu.gpu_pct).unwrap_or(0.0);
                         ga.total_cmp(&gb)
                     })
                 });
             let webview2_gpu_proc = wv2_gpu_pid.map(|pid| {
-                let (cpu, gpu, ram, _) = per_pid_metrics
+                let (cpu, gpu, ram) = per_pid_metrics
                     .get(&pid)
-                    .copied()
-                    .unwrap_or((0.0, 0.0, 0.0, false));
+                    .map(|m| (m.cpu_pct, m.gpu, m.ram_mb))
+                    .unwrap_or((0.0, GpuEngineBreakdown::default(), 0.0));
                 super::WebView2GpuProcessLoad {
                     pid,
                     cpu_pct: cpu,
-                    gpu_pct: gpu,
+                    gpu_pct: gpu.gpu_pct,
+                    gpu_3d_pct: gpu.gpu_3d_pct,
+                    gpu_encode_pct: gpu.gpu_encode_pct,
+                    gpu_decode_pct: gpu.gpu_decode_pct,
+                    gpu_copy_pct: gpu.gpu_copy_pct,
                     ram_mb: ram,
                 }
             });
 
-            // 4. Топ-5 ресурсоёмких приложений по EXE
+            // 4. Агрегация видеоадаптеров по LUID (PDH движки + DXGI QueryVideoMemoryInfo VRAM)
+            let mut all_luids: HashSet<u64> = gpu_sample.sys_by_luid.keys().copied().collect();
+            all_luids.extend(dxgi_vram_map.keys().copied());
+            all_luids.remove(&0);
+            let mut gpu_adapters: Vec<GpuAdapterLoad> = all_luids
+                .into_iter()
+                .map(|luid| {
+                    let br = gpu_sample
+                        .sys_by_luid
+                        .get(&luid)
+                        .copied()
+                        .unwrap_or_default();
+                    let vram = dxgi_vram_map.get(&luid);
+                    GpuAdapterLoad {
+                        luid,
+                        luid_hex: format_luid_hex(luid),
+                        name: vram.map(|v| v.name.clone()).unwrap_or_default(),
+                        gpu_pct: br.gpu_pct,
+                        gpu_3d_pct: br.gpu_3d_pct,
+                        gpu_encode_pct: br.gpu_encode_pct,
+                        gpu_decode_pct: br.gpu_decode_pct,
+                        gpu_copy_pct: br.gpu_copy_pct,
+                        vram_used_mb: vram.map(|v| v.vram_used_mb).unwrap_or(0.0),
+                        vram_budget_mb: vram.map(|v| v.vram_budget_mb).unwrap_or(0.0),
+                    }
+                })
+                .collect();
+            gpu_adapters.sort_by(|a, b| {
+                b.gpu_pct
+                    .total_cmp(&a.gpu_pct)
+                    .then_with(|| b.vram_used_mb.total_cmp(&a.vram_used_mb))
+                    .then_with(|| a.luid.cmp(&b.luid))
+            });
+
+            let vram_used_mb = gpu_sample
+                .sys_breakdown
+                .primary_luid
+                .and_then(|luid| dxgi_vram_map.get(&luid).map(|v| v.vram_used_mb))
+                .or_else(|| gpu_adapters.first().map(|a| a.vram_used_mb))
+                .unwrap_or(0.0);
+
+            // 5. Топ-5 CPU/GPU-виновников по EXE (без RAM-коэффициента, Audit 7.3)
             let mut top_apps: Vec<(f64, super::TopProcessLoad)> = by_exe
                 .into_values()
                 .map(|acc| {
-                    let gpu_pct = gpu_sample.gpu_pct_for_pids(&acc.pids);
-                    let score = acc.cpu_pct * 1.2 + gpu_pct * 1.2 + (acc.ram_mb / 1024.0) * 5.0;
+                    let gpu = gpu_sample.gpu_breakdown_for_pids(&acc.pids);
+                    let score = compute_culprit_score(acc.cpu_pct, gpu.gpu_pct);
                     (
                         score,
                         super::TopProcessLoad {
                             exe_name: acc.display_name,
                             pid: acc.primary_pid,
                             cpu_pct: acc.cpu_pct,
-                            gpu_pct,
+                            gpu_pct: gpu.gpu_pct,
+                            gpu_3d_pct: gpu.gpu_3d_pct,
+                            gpu_encode_pct: gpu.gpu_encode_pct,
+                            gpu_decode_pct: gpu.gpu_decode_pct,
+                            gpu_copy_pct: gpu.gpu_copy_pct,
+                            gpu_luid: gpu.primary_luid,
                             ram_mb: acc.ram_mb,
+                            handles: acc.handles,
+                            threads: acc.threads,
                         },
                     )
                 })
                 .collect();
-            top_apps.sort_by(|a, b| b.0.total_cmp(&a.0));
+            top_apps.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| b.1.cpu_pct.total_cmp(&a.1.cpu_pct))
+                    .then_with(|| b.1.gpu_pct.total_cmp(&a.1.gpu_pct))
+                    .then_with(|| a.1.pid.cmp(&b.1.pid))
+            });
             let top_processes: Vec<super::TopProcessLoad> = top_apps
                 .into_iter()
                 .take(5)
@@ -1577,19 +1941,36 @@ mod win_perf {
 
             super::SystemLoadSnapshot {
                 sys_cpu_pct,
-                sys_gpu_pct: gpu_sample.sys_gpu_pct,
+                sys_gpu_pct: gpu_sample.sys_breakdown.gpu_pct,
+                sys_gpu_3d_pct: gpu_sample.sys_breakdown.gpu_3d_pct,
+                sys_gpu_encode_pct: gpu_sample.sys_breakdown.gpu_encode_pct,
+                sys_gpu_decode_pct: gpu_sample.sys_breakdown.gpu_decode_pct,
+                sys_gpu_copy_pct: gpu_sample.sys_breakdown.gpu_copy_pct,
+                sys_gpu_luid: gpu_sample.sys_breakdown.primary_luid,
+                vram_used_mb,
+                gpu_adapters,
                 sys_ram_used_mb,
                 sys_ram_total_mb,
                 sys_ram_free_mb,
                 app_cpu_pct,
-                app_gpu_pct,
+                app_gpu_pct: app_gpu.gpu_pct,
+                app_gpu_3d_pct: app_gpu.gpu_3d_pct,
+                app_gpu_encode_pct: app_gpu.gpu_encode_pct,
+                app_gpu_decode_pct: app_gpu.gpu_decode_pct,
+                app_gpu_copy_pct: app_gpu.gpu_copy_pct,
                 app_ram_mb,
                 app_eco_qos,
+                app_resources,
                 webview2_cpu_pct,
-                webview2_gpu_pct,
+                webview2_gpu_pct: webview2_gpu.gpu_pct,
+                webview2_gpu_3d_pct: webview2_gpu.gpu_3d_pct,
+                webview2_gpu_encode_pct: webview2_gpu.gpu_encode_pct,
+                webview2_gpu_decode_pct: webview2_gpu.gpu_decode_pct,
+                webview2_gpu_copy_pct: webview2_gpu.gpu_copy_pct,
                 webview2_ram_mb,
                 webview2_count,
                 webview2_eco_qos,
+                webview2_resources,
                 webview2_gpu_proc,
                 webview2_frontend: super::get_fresh_webview2_frontend_metrics(),
                 top_processes,
@@ -1598,13 +1979,11 @@ mod win_perf {
     }
 
     /// Лёгкий 1-секундный трекер потребления ресурсов строго самой Andromeda
-    /// (`sparta.exe` + её дочерние процессы `msedgewebview2.exe`, без влияния игр и сторонних приложений).
-    /// Использует единый кэшируемый PDH GPU сэмплер и 60-секундный negative cache на ACCESS_DENIED PID (Audit 2.4).
+    /// (`sparta.exe` + её строгие дочерние процессы `msedgewebview2.exe`, `PrivateWorkingSet`).
+    /// Использует единый syscall `NtQuerySystemInformation` и кэшируемый PDH GPU сэмплер (Audit 2.4, 7.3).
     pub struct AppOnlyPerfTracker {
         self_pid: u32,
         cached_pids: Vec<u32>,
-        last_tree_refresh: Option<std::time::Instant>,
-        denied_pids: HashMap<u32, std::time::Instant>,
         prev_sys_times: Option<(u64, u64, u64)>,
         prev_proc_cpu: HashMap<u32, (u64, u64)>,
     }
@@ -1614,8 +1993,6 @@ mod win_perf {
             Self {
                 self_pid: unsafe { GetCurrentProcessId() },
                 cached_pids: Vec::with_capacity(12),
-                last_tree_refresh: None,
-                denied_pids: HashMap::new(),
                 prev_sys_times: None,
                 prev_proc_cpu: HashMap::with_capacity(12),
             }
@@ -1624,23 +2001,12 @@ mod win_perf {
         pub fn pause(&mut self) {
             self.prev_sys_times = None;
             self.prev_proc_cpu.clear();
-            self.denied_pids.clear();
-            self.last_tree_refresh = None;
+            self.cached_pids.clear();
             close_shared_gpu_if_idle();
         }
 
-        fn ensure_app_pids(&mut self) {
-            let need_refresh = self
-                .last_tree_refresh
-                .map(|t| t.elapsed() >= WEBVIEW2_TREE_CACHE_TTL)
-                .unwrap_or(true);
-            if !need_refresh && !self.cached_pids.is_empty() {
-                return;
-            }
-            let now = std::time::Instant::now();
-            self.denied_pids
-                .retain(|_, &mut ts| now.duration_since(ts) < ACCESS_DENIED_NEGATIVE_TTL);
-            let wv_tree = collect_andromeda_webview2_tree_cached(false);
+        fn update_app_pids_from_snapshot(&mut self, procs: &[SnapshotProcess]) {
+            let wv_tree = collect_webview2_tree_for_root_pid(procs, self.self_pid, false);
             self.cached_pids.clear();
             self.cached_pids.push(self.self_pid);
             for pid in wv_tree.all_pids {
@@ -1648,26 +2014,27 @@ mod win_perf {
                     self.cached_pids.push(pid);
                 }
             }
-            self.last_tree_refresh = Some(now);
         }
 
         pub fn prime(&mut self) {
-            self.ensure_app_pids();
+            let procs = snapshot_all_processes();
+            self.update_app_pids_from_snapshot(&procs);
             self.prev_sys_times = query_system_cpu_ticks();
             self.prev_proc_cpu.clear();
-            for &pid in &self.cached_pids {
-                if let Some(raw) = query_raw_proc_stats(pid, false) {
-                    if raw.creation_100ns > 0 {
-                        self.prev_proc_cpu
-                            .insert(pid, (raw.creation_100ns, raw.cpu_100ns));
-                    }
+            let pid_set: HashSet<u32> = self.cached_pids.iter().copied().collect();
+            for p in &procs {
+                if pid_set.contains(&p.pid) {
+                    self.prev_proc_cpu.insert(p.pid, (p.creation_100ns, p.cpu_100ns));
                 }
             }
             let _ = sample_shared_gpu_for_pids(&self.cached_pids);
         }
 
         pub fn sample(&mut self) -> super::AppPerfStatsPayload {
-            self.ensure_app_pids();
+            const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
+
+            let procs = snapshot_all_processes();
+            self.update_app_pids_from_snapshot(&procs);
 
             let cur_sys_times = query_system_cpu_ticks();
             let sys_total_delta = match (self.prev_sys_times, cur_sys_times) {
@@ -1678,37 +2045,24 @@ mod win_perf {
             };
             self.prev_sys_times = cur_sys_times;
 
+            let pid_set: HashSet<u32> = self.cached_pids.iter().copied().collect();
             let mut total_cpu_pct = 0.0f64;
             let mut total_ram_mb = 0.0f64;
             let mut next_proc_cpu: HashMap<u32, (u64, u64)> =
                 HashMap::with_capacity(self.cached_pids.len());
-            let now = std::time::Instant::now();
 
-            for &pid in &self.cached_pids {
-                if pid != self.self_pid {
-                    if let Some(&denied_at) = self.denied_pids.get(&pid) {
-                        if now.duration_since(denied_at) < ACCESS_DENIED_NEGATIVE_TTL {
-                            continue;
-                        }
-                    }
-                }
-                let Some(raw) = query_raw_proc_stats(pid, false) else {
-                    if pid != self.self_pid {
-                        // Не сбрасываем last_tree_refresh на каждом тике — кэшируем недоступный PID на 60 с (Audit 2.4)
-                        self.denied_pids.insert(pid, now);
-                    }
+            for p in &procs {
+                if !pid_set.contains(&p.pid) {
                     continue;
-                };
-                total_ram_mb += raw.ram_mb;
-                if raw.creation_100ns > 0 {
-                    next_proc_cpu.insert(pid, (raw.creation_100ns, raw.cpu_100ns));
-                    if sys_total_delta > 0 {
-                        if let Some(&(prev_create, prev_cpu)) = self.prev_proc_cpu.get(&pid) {
-                            if prev_create == raw.creation_100ns {
-                                let delta = raw.cpu_100ns.saturating_sub(prev_cpu);
-                                total_cpu_pct += ((delta as f64 / sys_total_delta as f64) * 100.0)
-                                    .clamp(0.0, 100.0);
-                            }
+                }
+                total_ram_mb += (p.private_ws_bytes as f64) / BYTES_PER_MB;
+                next_proc_cpu.insert(p.pid, (p.creation_100ns, p.cpu_100ns));
+                if sys_total_delta > 0 {
+                    if let Some(&(prev_create, prev_cpu)) = self.prev_proc_cpu.get(&p.pid) {
+                        if prev_create == p.creation_100ns {
+                            let delta = p.cpu_100ns.saturating_sub(prev_cpu);
+                            total_cpu_pct += ((delta as f64 / sys_total_delta as f64) * 100.0)
+                                .clamp(0.0, 100.0);
                         }
                     }
                 }
@@ -1726,13 +2080,65 @@ mod win_perf {
     }
 }
 
+/// Чистая формула рейтинга CPU/GPU-виновников без перекоса на объём RAM (Audit 7.3).
+pub fn compute_culprit_score(cpu_pct: f64, gpu_pct: f64) -> f64 {
+    let c = if cpu_pct.is_finite() { cpu_pct.max(0.0) } else { 0.0 };
+    let g = if gpu_pct.is_finite() { gpu_pct.max(0.0) } else { 0.0 };
+    c + g
+}
+
+pub fn format_luid_hex(luid: u64) -> String {
+    let high = (luid >> 32) as u32;
+    let low = luid as u32;
+    format!("0x{high:08x}_{low:08x}")
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuEngineBreakdown {
+    pub gpu_pct: f64,
+    pub gpu_3d_pct: f64,
+    pub gpu_encode_pct: f64,
+    pub gpu_decode_pct: f64,
+    pub gpu_copy_pct: f64,
+    pub primary_luid: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuAdapterLoad {
+    pub luid: u64,
+    pub luid_hex: String,
+    pub name: String,
+    pub gpu_pct: f64,
+    pub gpu_3d_pct: f64,
+    pub gpu_encode_pct: f64,
+    pub gpu_decode_pct: f64,
+    pub gpu_copy_pct: f64,
+    pub vram_used_mb: f64,
+    pub vram_budget_mb: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessResourceCounters {
+    pub handles: u32,
+    pub threads: u32,
+    pub gdi_objs: u32,
+    pub user_objs: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct TopProcessLoad {
     pub exe_name: String,
     pub pid: u32,
     pub cpu_pct: f64,
     pub gpu_pct: f64,
+    pub gpu_3d_pct: f64,
+    pub gpu_encode_pct: f64,
+    pub gpu_decode_pct: f64,
+    pub gpu_copy_pct: f64,
+    pub gpu_luid: Option<u64>,
     pub ram_mb: f64,
+    pub handles: u32,
+    pub threads: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1740,6 +2146,10 @@ pub struct WebView2GpuProcessLoad {
     pub pid: u32,
     pub cpu_pct: f64,
     pub gpu_pct: f64,
+    pub gpu_3d_pct: f64,
+    pub gpu_encode_pct: f64,
+    pub gpu_decode_pct: f64,
+    pub gpu_copy_pct: f64,
     pub ram_mb: f64,
 }
 
@@ -1755,18 +2165,35 @@ pub struct WebView2FrontendMetrics {
 pub struct SystemLoadSnapshot {
     pub sys_cpu_pct: f64,
     pub sys_gpu_pct: f64,
+    pub sys_gpu_3d_pct: f64,
+    pub sys_gpu_encode_pct: f64,
+    pub sys_gpu_decode_pct: f64,
+    pub sys_gpu_copy_pct: f64,
+    pub sys_gpu_luid: Option<u64>,
+    pub vram_used_mb: f64,
+    pub gpu_adapters: Vec<GpuAdapterLoad>,
     pub sys_ram_used_mb: u64,
     pub sys_ram_total_mb: u64,
     pub sys_ram_free_mb: u64,
     pub app_cpu_pct: f64,
     pub app_gpu_pct: f64,
+    pub app_gpu_3d_pct: f64,
+    pub app_gpu_encode_pct: f64,
+    pub app_gpu_decode_pct: f64,
+    pub app_gpu_copy_pct: f64,
     pub app_ram_mb: f64,
     pub app_eco_qos: bool,
+    pub app_resources: ProcessResourceCounters,
     pub webview2_cpu_pct: f64,
     pub webview2_gpu_pct: f64,
+    pub webview2_gpu_3d_pct: f64,
+    pub webview2_gpu_encode_pct: f64,
+    pub webview2_gpu_decode_pct: f64,
+    pub webview2_gpu_copy_pct: f64,
     pub webview2_ram_mb: f64,
     pub webview2_count: u32,
     pub webview2_eco_qos: bool,
+    pub webview2_resources: ProcessResourceCounters,
     pub webview2_gpu_proc: Option<WebView2GpuProcessLoad>,
     pub webview2_frontend: Option<WebView2FrontendMetrics>,
     pub top_processes: Vec<TopProcessLoad>,
@@ -1794,10 +2221,61 @@ impl SystemLoadSnapshot {
         self.top_processes
             .iter()
             .map(|p| {
+                let luid_part = p
+                    .gpu_luid
+                    .map(|l| format!(" luid={}", format_luid_hex(l)))
+                    .unwrap_or_default();
                 format!(
-                    "{}(pid={} cpu_pct={:.1}% gpu_pct={:.1}% ram_mb={:.0})",
-                    p.exe_name, p.pid, p.cpu_pct, p.gpu_pct, p.ram_mb
+                    "{}(pid={} cpu_pct={:.1}% gpu_pct={:.1}% gpu_3d_pct={:.1}% gpu_encode_pct={:.1}% gpu_decode_pct={:.1}% gpu_copy_pct={:.1}%{} ram_mb={:.0} handles={} threads={})",
+                    p.exe_name,
+                    p.pid,
+                    p.cpu_pct,
+                    p.gpu_pct,
+                    p.gpu_3d_pct,
+                    p.gpu_encode_pct,
+                    p.gpu_decode_pct,
+                    p.gpu_copy_pct,
+                    luid_part,
+                    p.ram_mb,
+                    p.handles,
+                    p.threads
                 )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn format_gpu_adapters(&self) -> String {
+        if self.gpu_adapters.is_empty() {
+            return "none".to_string();
+        }
+        self.gpu_adapters
+            .iter()
+            .map(|a| {
+                if a.name.is_empty() {
+                    format!(
+                        "luid={} 3d={:.1}% enc={:.1}% dec={:.1}% copy={:.1}% vram_used_mb={:.1}/{:.0}",
+                        a.luid_hex,
+                        a.gpu_3d_pct,
+                        a.gpu_encode_pct,
+                        a.gpu_decode_pct,
+                        a.gpu_copy_pct,
+                        a.vram_used_mb,
+                        a.vram_budget_mb
+                    )
+                } else {
+                    format!(
+                        "{}(luid={} 3d={:.1}% enc={:.1}% dec={:.1}% copy={:.1}% vram_used_mb={:.1}/{:.0})",
+                        a.name,
+                        a.luid_hex,
+                        a.gpu_3d_pct,
+                        a.gpu_encode_pct,
+                        a.gpu_decode_pct,
+                        a.gpu_copy_pct,
+                        a.vram_used_mb,
+                        a.vram_budget_mb
+                    )
+                }
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -1823,29 +2301,63 @@ impl SystemLoadSnapshot {
     pub fn format_perf_log_line(&self, trigger: &str) -> String {
         let wv2_gpu_part = match &self.webview2_gpu_proc {
             Some(g) => format!(
-                "pid={} cpu_pct={:.1}% gpu_pct={:.1}% ram_mb={:.1}",
-                g.pid, g.cpu_pct, g.gpu_pct, g.ram_mb
+                "pid={} cpu_pct={:.1}% gpu_pct={:.1}% gpu_3d_pct={:.1}% gpu_encode_pct={:.1}% gpu_decode_pct={:.1}% gpu_copy_pct={:.1}% ram_mb={:.1}",
+                g.pid,
+                g.cpu_pct,
+                g.gpu_pct,
+                g.gpu_3d_pct,
+                g.gpu_encode_pct,
+                g.gpu_decode_pct,
+                g.gpu_copy_pct,
+                g.ram_mb
             ),
             None => "none".to_string(),
         };
+        let sys_luid = self
+            .sys_gpu_luid
+            .map(format_luid_hex)
+            .unwrap_or_else(|| "none".to_string());
         let wv2_frontend_part = self.format_webview2_frontend_part(trigger);
         format!(
-            "trigger={} | sys_cpu_pct={:.1}% sys_gpu_pct={:.1}% sys_ram={}/{}MB sys_ram_free_mb={} | app_cpu_pct={:.1}% app_gpu_pct={:.1}% app_ram_mb={:.1} eco_qos={} | webview2_count={} webview2_cpu_pct={:.1}% webview2_gpu_pct={:.1}% webview2_ram_mb={:.1} webview2_eco_qos={}{} | webview2_gpu_proc=[{}] | top5=[{}]",
+            "trigger={} | sys_cpu_pct={:.1}% sys_gpu_pct={:.1}% gpu_3d_pct={:.1}% gpu_encode_pct={:.1}% gpu_decode_pct={:.1}% gpu_copy_pct={:.1}% gpu_luid={} vram_used_mb={:.1} sys_ram={}/{}MB sys_ram_free_mb={} | gpu_adapters=[{}] | app_cpu_pct={:.1}% app_gpu_pct={:.1}% app_gpu_3d={:.1}% app_gpu_enc={:.1}% app_gpu_dec={:.1}% app_gpu_copy={:.1}% app_ram_mb={:.1} eco_qos={} handles={} threads={} gdi_objs={} user_objs={} | webview2_count={} webview2_cpu_pct={:.1}% webview2_gpu_pct={:.1}% webview2_gpu_3d={:.1}% webview2_gpu_enc={:.1}% webview2_gpu_dec={:.1}% webview2_gpu_copy={:.1}% webview2_ram_mb={:.1} webview2_eco_qos={} wv2_handles={} wv2_threads={} wv2_gdi_objs={} wv2_user_objs={}{} | webview2_gpu_proc=[{}] | top5=[{}]",
             trigger,
             self.sys_cpu_pct,
             self.sys_gpu_pct,
+            self.sys_gpu_3d_pct,
+            self.sys_gpu_encode_pct,
+            self.sys_gpu_decode_pct,
+            self.sys_gpu_copy_pct,
+            sys_luid,
+            self.vram_used_mb,
             self.sys_ram_used_mb,
             self.sys_ram_total_mb,
             self.sys_ram_free_mb,
+            self.format_gpu_adapters(),
             self.app_cpu_pct,
             self.app_gpu_pct,
+            self.app_gpu_3d_pct,
+            self.app_gpu_encode_pct,
+            self.app_gpu_decode_pct,
+            self.app_gpu_copy_pct,
             self.app_ram_mb,
             self.app_eco_qos,
+            self.app_resources.handles,
+            self.app_resources.threads,
+            self.app_resources.gdi_objs,
+            self.app_resources.user_objs,
             self.webview2_count,
             self.webview2_cpu_pct,
             self.webview2_gpu_pct,
+            self.webview2_gpu_3d_pct,
+            self.webview2_gpu_encode_pct,
+            self.webview2_gpu_decode_pct,
+            self.webview2_gpu_copy_pct,
             self.webview2_ram_mb,
             self.webview2_eco_qos,
+            self.webview2_resources.handles,
+            self.webview2_resources.threads,
+            self.webview2_resources.gdi_objs,
+            self.webview2_resources.user_objs,
             wv2_frontend_part,
             wv2_gpu_part,
             self.format_top_processes()
@@ -1861,20 +2373,36 @@ impl SystemLoadSnapshot {
                 .take(3)
                 .map(|p| {
                     format!(
-                        "{}(pid={} cpu={:.1}% gpu={:.1}% ram={:.0}MB)",
-                        p.exe_name, p.pid, p.cpu_pct, p.gpu_pct, p.ram_mb
+                        "{}(pid={} cpu={:.1}% gpu={:.1}%[3d={:.0}/enc={:.0}/dec={:.0}] ram={:.0}MB)",
+                        p.exe_name,
+                        p.pid,
+                        p.cpu_pct,
+                        p.gpu_pct,
+                        p.gpu_3d_pct,
+                        p.gpu_encode_pct,
+                        p.gpu_decode_pct,
+                        p.ram_mb
                     )
                 })
                 .collect::<Vec<_>>()
                 .join(",")
         };
         format!(
-            "sys_cpu={:.1}% sys_gpu={:.1}% sys_ram_free={}MB app_cpu={:.1}% app_ram={:.1}MB eco_qos={} wv2_cpu={:.1}% wv2_gpu={:.1}% wv2_ram={:.1}MB top=[{}]",
+            "sys_cpu={:.1}% sys_gpu={:.1}%[3d={:.0}/enc={:.0}/dec={:.0}/copy={:.0}] vram={:.0}MB sys_ram_free={}MB app_cpu={:.1}% app_ram={:.1}MB handles={} threads={} gdi={} user={} eco_qos={} wv2_cpu={:.1}% wv2_gpu={:.1}% wv2_ram={:.1}MB top=[{}]",
             self.sys_cpu_pct,
             self.sys_gpu_pct,
+            self.sys_gpu_3d_pct,
+            self.sys_gpu_encode_pct,
+            self.sys_gpu_decode_pct,
+            self.sys_gpu_copy_pct,
+            self.vram_used_mb,
             self.sys_ram_free_mb,
             self.app_cpu_pct,
             self.app_ram_mb,
+            self.app_resources.handles,
+            self.app_resources.threads,
+            self.app_resources.gdi_objs,
+            self.app_resources.user_objs,
             self.is_eco_qos_active(),
             self.webview2_cpu_pct,
             self.webview2_gpu_pct,
@@ -2416,38 +2944,14 @@ pub fn collect_andromeda_webview2_tree() -> AndromedaWebView2Tree {
     AndromedaWebView2Tree::default()
 }
 
-/// Возвращает текущее потребление физической ОЗУ процессом Rust-оболочки (в МБ).
+/// Возвращает текущее потребление приватной физической ОЗУ (`PrivateWorkingSet`) процессом Rust-оболочки (в МБ).
 #[cfg(windows)]
 pub fn query_process_memory() -> ProcessMemoryInfo {
-    use std::mem::size_of;
-    use windows_sys::Win32::System::{
-        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-        Threading::GetCurrentProcess,
-    };
-
-    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
-    counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-
-    let ok = unsafe {
-        GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut counters,
-            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ) != 0
-    };
-
-    if !ok {
-        return ProcessMemoryInfo {
-            working_set_mb: 0.0,
-            peak_working_set_mb: 0.0,
-        };
-    }
-
     const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
+    let (private_ws_bytes, peak_ws_bytes) = win_perf::query_self_private_ws_bytes();
     ProcessMemoryInfo {
-        working_set_mb: ((counters.WorkingSetSize as f64 / BYTES_PER_MB) * 10.0).round() / 10.0,
-        peak_working_set_mb: ((counters.PeakWorkingSetSize as f64 / BYTES_PER_MB) * 10.0).round()
-            / 10.0,
+        working_set_mb: ((private_ws_bytes as f64 / BYTES_PER_MB) * 10.0).round() / 10.0,
+        peak_working_set_mb: ((peak_ws_bytes as f64 / BYTES_PER_MB) * 10.0).round() / 10.0,
     }
 }
 
@@ -2459,33 +2963,13 @@ pub fn query_process_memory() -> ProcessMemoryInfo {
     }
 }
 
-/// Возвращает суммарный Working Set процесса `sparta.exe` и всех дочерних `msedgewebview2.exe` (в МБ).
+/// Возвращает суммарный `PrivateWorkingSet` процесса `sparta.exe` и строгих дочерних `msedgewebview2.exe` (в МБ, Audit 7.3).
 #[cfg(windows)]
 pub fn query_process_tree_memory() -> ProcessTreeMemoryInfo {
-    use std::mem::size_of;
-    use windows_sys::Win32::System::{
-        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-        Threading::GetCurrentProcess,
-    };
-
-    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
-    counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    let app_bytes: u64 = if unsafe {
-        GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut counters,
-            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ) != 0
-    } {
-        counters.WorkingSetSize as u64
-    } else {
-        0
-    };
-
-    let (webview2_bytes, webview2_processes) = win_perf::query_webview2_descendants_working_set_bytes();
-    let total_bytes = app_bytes.saturating_add(webview2_bytes);
-
     const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
+    let (app_bytes, webview2_bytes, webview2_processes) =
+        win_perf::query_process_tree_private_ws_bytes();
+    let total_bytes = app_bytes.saturating_add(webview2_bytes);
     ProcessTreeMemoryInfo {
         app_mb: ((app_bytes as f64 / BYTES_PER_MB) * 10.0).round() / 10.0,
         webview2_mb: ((webview2_bytes as f64 / BYTES_PER_MB) * 10.0).round() / 10.0,
@@ -2507,30 +2991,83 @@ pub fn query_process_tree_memory() -> ProcessTreeMemoryInfo {
 #[cfg(test)]
 mod tests {
     use super::{
+        compute_culprit_score, format_luid_hex, GpuAdapterLoad, ProcessResourceCounters,
         SystemLoadSnapshot, TopProcessLoad, WebView2FrontendMetrics, WebView2GpuProcessLoad,
     };
+
+    #[test]
+    fn culprit_score_excludes_ram_weight() {
+        // Простаивающий Chrome с 8 ГБ RAM (0.5% CPU, 0% GPU) НЕ должен вытеснять активный CPU/GPU-процесс (12% CPU, 0% GPU)
+        let idle_browser = compute_culprit_score(0.5, 0.0);
+        let active_game = compute_culprit_score(12.0, 0.0);
+        let active_encoder = compute_culprit_score(1.0, 35.0);
+        assert!(active_game > idle_browser);
+        assert!(active_encoder > active_game);
+    }
 
     #[test]
     fn system_load_snapshot_thresholds_and_formatting() {
         let snap = SystemLoadSnapshot {
             sys_cpu_pct: 88.5,
             sys_gpu_pct: 91.2,
+            sys_gpu_3d_pct: 91.2,
+            sys_gpu_encode_pct: 24.5,
+            sys_gpu_decode_pct: 6.0,
+            sys_gpu_copy_pct: 11.3,
+            sys_gpu_luid: Some(0x0000_0000_0000_F234),
+            vram_used_mb: 512.5,
+            gpu_adapters: vec![GpuAdapterLoad {
+                luid: 0x0000_0000_0000_F234,
+                luid_hex: format_luid_hex(0x0000_0000_0000_F234),
+                name: "RTX 4080".to_string(),
+                gpu_pct: 91.2,
+                gpu_3d_pct: 91.2,
+                gpu_encode_pct: 24.5,
+                gpu_decode_pct: 6.0,
+                gpu_copy_pct: 11.3,
+                vram_used_mb: 512.5,
+                vram_budget_mb: 14800.0,
+            }],
             sys_ram_used_mb: 15000,
             sys_ram_total_mb: 16384,
             sys_ram_free_mb: 1384,
             app_cpu_pct: 1.5,
-            app_gpu_pct: 0.2,
+            app_gpu_pct: 24.5,
+            app_gpu_3d_pct: 0.2,
+            app_gpu_encode_pct: 24.5,
+            app_gpu_decode_pct: 0.0,
+            app_gpu_copy_pct: 1.4,
             app_ram_mb: 64.0,
             app_eco_qos: false,
+            app_resources: ProcessResourceCounters {
+                handles: 410,
+                threads: 22,
+                gdi_objs: 38,
+                user_objs: 21,
+            },
             webview2_cpu_pct: 27.4,
             webview2_gpu_pct: 49.0,
+            webview2_gpu_3d_pct: 49.0,
+            webview2_gpu_encode_pct: 0.0,
+            webview2_gpu_decode_pct: 6.0,
+            webview2_gpu_copy_pct: 2.0,
             webview2_ram_mb: 340.5,
             webview2_count: 5,
             webview2_eco_qos: true,
+            webview2_resources: ProcessResourceCounters {
+                handles: 1205,
+                threads: 74,
+                gdi_objs: 60,
+                user_objs: 35,
+            },
             webview2_gpu_proc: Some(WebView2GpuProcessLoad {
                 pid: 4242,
                 cpu_pct: 8.1,
                 gpu_pct: 49.0,
+                gpu_3d_pct: 49.0,
+                gpu_encode_pct: 0.0,
+                gpu_decode_pct: 6.0,
+                gpu_copy_pct: 2.0,
                 ram_mb: 110.0,
             }),
             webview2_frontend: Some(WebView2FrontendMetrics {
@@ -2543,7 +3080,14 @@ mod tests {
                 pid: 9001,
                 cpu_pct: 45.2,
                 gpu_pct: 52.0,
+                gpu_3d_pct: 52.0,
+                gpu_encode_pct: 0.0,
+                gpu_decode_pct: 0.0,
+                gpu_copy_pct: 4.1,
+                gpu_luid: Some(0x0000_0000_0000_F234),
                 ram_mb: 4200.0,
+                handles: 980,
+                threads: 64,
             }],
         };
 
@@ -2554,6 +3098,14 @@ mod tests {
         let line = snap.format_perf_log_line("periodic_call_10s");
         assert!(line.contains("sys_cpu_pct=88.5%"));
         assert!(line.contains("sys_gpu_pct=91.2%"));
+        assert!(line.contains("gpu_3d_pct=91.2%"));
+        assert!(line.contains("gpu_encode_pct=24.5%"));
+        assert!(line.contains("gpu_decode_pct=6.0%"));
+        assert!(line.contains("gpu_copy_pct=11.3%"));
+        assert!(line.contains("gpu_luid=0x00000000_0000f234"));
+        assert!(line.contains("vram_used_mb=512.5"));
+        assert!(line.contains("handles=410 threads=22 gdi_objs=38 user_objs=21"));
+        assert!(line.contains("wv2_handles=1205 wv2_threads=74 wv2_gdi_objs=60 wv2_user_objs=35"));
         assert!(line.contains("sys_ram_free_mb=1384"));
         assert!(line.contains("webview2_count=5"));
         assert!(line.contains("dom_nodes=412"));
@@ -2574,29 +3126,103 @@ mod tests {
         let err_attach = snap.format_error_attachment();
         assert!(err_attach.contains("sys_cpu=88.5%"));
         assert!(err_attach.contains("eco_qos=true"));
+        assert!(err_attach.contains("handles=410"));
         assert!(err_attach.contains("cs2.exe(pid=9001"));
     }
 
     #[cfg(windows)]
     #[test]
-    fn pdh_instance_parser_and_live_tracker_work() {
-        let parsed = super::win_perf::parse_pdh_gpu_instance_name(
-            "pid_14820_luid_0x00000000_0x0000F234_phys_0_eng_0_engtype_3D",
-        );
+    fn strict_webview2_parent_tree_excludes_foreign_webview2() {
+        use super::win_perf::{collect_webview2_tree_for_root_pid, SnapshotProcess};
+
+        let mk = |pid: u32, parent_pid: u32, exe: &str| SnapshotProcess {
+            pid,
+            parent_pid,
+            exe_name: exe.to_string(),
+            creation_100ns: 1,
+            cpu_100ns: 1,
+            private_ws_bytes: 1024 * 1024,
+            peak_ws_bytes: 1024 * 1024,
+            handles: 10,
+            threads: 2,
+        };
+        let procs = vec![
+            mk(100, 1, "sparta.exe"),
+            mk(101, 100, "msedgewebview2.exe"),
+            mk(102, 101, "msedgewebview2.exe"),
+            mk(900, 1, "Widgets.exe"),
+            mk(901, 900, "msedgewebview2.exe"),
+            mk(902, 901, "msedgewebview2.exe"),
+        ];
+
+        let tree = collect_webview2_tree_for_root_pid(&procs, 100, false);
+        assert_eq!(tree.all_pids, vec![101, 102]);
+        assert!(!tree.all_pids.contains(&901));
+        assert!(!tree.all_pids.contains(&902));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pdh_instance_parser_nt_snapshot_dxgi_vram_and_live_tracker_work() {
+        #[cfg(target_pointer_width = "64")]
         assert_eq!(
-            parsed,
-            Some((
-                14820,
-                "luid_0x00000000_0x0000f234_phys_0_eng_0_engtype_3d".to_string()
-            ))
+            std::mem::size_of::<super::win_perf::SystemProcessInformation>(),
+            256
         );
+
+        let parsed_3d = super::win_perf::parse_pdh_gpu_instance_details(
+            "pid_14820_luid_0x00000000_0x0000F234_phys_0_eng_0_engtype_3D",
+        )
+        .expect("parse 3D");
+        assert_eq!(parsed_3d.pid, 14820);
+        assert_eq!(parsed_3d.luid, 0x0000_0000_0000_F234);
+        assert_eq!(parsed_3d.kind, super::win_perf::GpuEngineKind::ThreeD);
+
+        let parsed_enc = super::win_perf::parse_pdh_gpu_instance_details(
+            "pid_14820_luid_0x00000000_0x0000F234_phys_0_eng_2_engtype_VideoEncode",
+        )
+        .expect("parse Encode");
+        assert_eq!(parsed_enc.kind, super::win_perf::GpuEngineKind::Encode);
+
+        let parsed_dec = super::win_perf::parse_pdh_gpu_instance_details(
+            "pid_14820_luid_0x00000000_0x0000F234_phys_0_eng_1_engtype_VideoDecode",
+        )
+        .expect("parse Decode");
+        assert_eq!(parsed_dec.kind, super::win_perf::GpuEngineKind::Decode);
+
+        let parsed_copy = super::win_perf::parse_pdh_gpu_instance_details(
+            "pid_14820_luid_0x00000000_0x0000F234_phys_0_eng_3_engtype_Copy",
+        )
+        .expect("parse Copy");
+        assert_eq!(parsed_copy.kind, super::win_perf::GpuEngineKind::Copy);
+
         assert_eq!(super::win_perf::parse_pdh_gpu_instance_name("invalid"), None);
+
+        // Проверяем NtQuerySystemInformation(SystemProcessInformation): видим собственный PID и SYSTEM PID 4
+        let procs = super::win_perf::snapshot_all_processes();
+        let self_pid = std::process::id();
+        let self_proc = procs
+            .iter()
+            .find(|p| p.pid == self_pid)
+            .expect("current process must be in NtQuerySystemInformation snapshot");
+        assert!(self_proc.private_ws_bytes > 0);
+        assert!(self_proc.handles > 0);
+        assert!(self_proc.threads > 0);
+        assert!(
+            procs.iter().any(|p| p.pid == 4),
+            "SYSTEM (PID 4) must be visible via NtQuerySystemInformation"
+        );
+
+        // Проверяем DXGI IDXGIAdapter3::QueryVideoMemoryInfo (не падает и возвращает карту адаптеров)
+        let _vram = super::win_perf::query_dxgi_vram_by_luid();
 
         let mut tracker = super::win_perf::SystemLoadTracker::new();
         std::thread::sleep(std::time::Duration::from_millis(80));
         let snap = tracker.sample();
         assert!(snap.sys_ram_total_mb > 0);
         assert!(snap.app_ram_mb > 0.0);
+        assert!(snap.app_resources.handles > 0);
+        assert!(snap.app_resources.threads > 0);
         assert!(!snap.top_processes.is_empty());
 
         let utf16_name: Vec<u16> =

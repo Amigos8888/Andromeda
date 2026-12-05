@@ -344,17 +344,13 @@ async fn resolve_latest_github_release() -> Result<ResolvedLatestRelease, String
 }
 
 #[tauri::command]
-async fn append_black_box_log(
+fn append_black_box_log(
     app: AppHandle,
     tag: String,
     level: String,
     message: String,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        diagnostics::append_black_box_log(&app, tag, level, message)
-    })
-    .await
-    .map_err(|err| format!("Ошибка фоновой записи чёрного ящика: {err}"))?
+    diagnostics::append_black_box_log(&app, tag, level, message)
 }
 
 #[tauri::command]
@@ -609,8 +605,7 @@ pub fn run() {
             );
             if let Err(err) = tray::init_tray(app) {
                 let msg = format!("Tray init warning: {err}");
-                storage::append_crash_log(&msg);
-                diagnostics::log_rust_event("APP", "WARN", &msg);
+                diagnostics::record("APP", "WARN", &msg);
             }
             ptt::start_ptt_listener(app.handle().clone(), Arc::clone(&hook_state));
             system_events::start_system_events_listener(
@@ -641,8 +636,7 @@ pub fn run() {
                     performance::notify_perf_badge_state_changed();
                     if let Err(err) = window.hide() {
                         let msg = format!("Window hide warning: {err}");
-                        storage::append_crash_log(&msg);
-                        diagnostics::log_rust_event("APP", "WARN", &msg);
+                        diagnostics::record("APP", "WARN", &msg);
                     }
                     let _ = window.app_handle().emit_to(
                         "main",
@@ -799,8 +793,8 @@ pub fn run() {
         }
         Err(err) => {
             let msg = format!("Tauri runtime error: {err}");
-            storage::append_crash_log(&msg);
-            diagnostics::log_rust_event("APP", "ERROR", &msg);
+            diagnostics::record("APP", "ERROR", &msg);
+            diagnostics::flush_sync();
         }
     }
 }

@@ -302,7 +302,6 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       try {
         await audioEl.play();
       } catch (err) {
-        console.warn("[MicTest] Playback warning:", err);
         blackBox.logUiActionError("mic_test_playback", err);
         setPlayingSample(false);
         onNotify?.("Нажмите «Повторить», чтобы прослушать запись", "info");

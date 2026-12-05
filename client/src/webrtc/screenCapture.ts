@@ -1,4 +1,4 @@
-import { blackBox } from "../features/diagnostics/blackBox";
+import { blackBox, formatDiagnosticError } from "../features/diagnostics/blackBox";
 import {
   startNativeStreamSession,
   stopNativeStreamSession,
@@ -517,7 +517,10 @@ export async function applyVoiceSenderParameters(
     try {
       await sender.setParameters(params);
     } catch (err) {
-      console.warn("[WebRTC] Failed to set voice sender priority:", err);
+      blackBox.logWebRtcNet(
+        "WARN",
+        `Failed to set voice sender priority: ${formatDiagnosticError(err)}`
+      );
     }
   }
 }
@@ -544,7 +547,10 @@ export async function applyScreenAudioSenderParameters(
     try {
       await sender.setParameters(params);
     } catch (err) {
-      console.warn("[WebRTC] Failed to set screen audio parameters:", err);
+      blackBox.logWebRtcNet(
+        "WARN",
+        `Failed to set screen audio parameters: ${formatDiagnosticError(err)}`
+      );
     }
   }
 }

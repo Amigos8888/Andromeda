@@ -16,8 +16,7 @@ static TRAY_MUTE_ITEM: OnceLock<MenuItem<Wry>> = OnceLock::new();
 static TRAY_DEAFEN_ITEM: OnceLock<MenuItem<Wry>> = OnceLock::new();
 
 fn log_tray_warning(message: String) {
-    crate::storage::append_crash_log(&message);
-    crate::diagnostics::log_rust_event("APP", "WARN", &message);
+    crate::diagnostics::record("APP", "WARN", &message);
 }
 
 /// Синхронизирует подписи пунктов меню трея с текущим состоянием микрофона и наушников (Audit 6.3).

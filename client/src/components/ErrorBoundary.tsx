@@ -28,7 +28,6 @@ export class ErrorBoundary extends Component<
   }
 
   public componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error("[Andromeda][ErrorBoundary]", error, info.componentStack);
     const componentStack = info.componentStack
       ? info.componentStack
           .split("\n")

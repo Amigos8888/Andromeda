@@ -294,8 +294,7 @@ fn show_overlay_no_activate(overlay: &WebviewWindow) {
 }
 
 fn log_overlay_warning(message: String) {
-    crate::storage::append_crash_log(&message);
-    crate::diagnostics::log_rust_event("APP", "WARN", &message);
+    crate::diagnostics::record("APP", "WARN", &message);
 }
 
 fn enforce_click_through_flags(overlay: &WebviewWindow) {
