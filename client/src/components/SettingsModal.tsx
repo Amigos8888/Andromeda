@@ -112,11 +112,13 @@ export function SettingsModal() {
   const networkSettings = useAppStore((s) => s.networkSettings);
   const relays = useAppStore((s) => s.relays);
   const capturingPttKey = useAppStore((s) => s.capturingPttKey);
+  const showPerfBadge = useAppStore((s) => s.showPerfBadge);
 
   const setOpen = useAppStore((s) => s.setSettingsOpen);
   const setLogoutConfirmOpen = useAppStore((s) => s.setLogoutConfirmOpen);
   const updateAudioSettings = useAppStore((s) => s.updateAudioSettings);
   const updateOverlaySettings = useAppStore((s) => s.updateOverlaySettings);
+  const setShowPerfBadge = useAppStore((s) => s.setShowPerfBadge);
   const triggerOverlayTest = useAppStore((s) => s.triggerOverlayTest);
   const updateNetworkSettings = useAppStore((s) => s.updateNetworkSettings);
   const updateProfile = useAppStore((s) => s.updateProfile);
@@ -1815,6 +1817,40 @@ export function SettingsModal() {
             {/* 6. СИСТЕМА И ДИАГНОСТИКА */}
             {tab === "system" && (
               <div className="space-y-4">
+                <div className="rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={showPerfBadge}
+                    data-testid="perf-badge-toggle"
+                    onClick={() => setShowPerfBadge(!showPerfBadge)}
+                    className="flex w-full cursor-pointer items-center justify-between gap-3 text-left"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-zinc-200">
+                        Показывать нагрузку на железо в панели
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-zinc-400">
+                        Отображает потребление CPU, GPU и ОЗУ самой Andromeda над профилем с обновлением раз в секунду.
+                      </div>
+                    </div>
+                    <span
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                        showPerfBadge ? "bg-[#10b981]" : "bg-white/[0.12]"
+                      }`}
+                    >
+                      <span
+                        className="inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform"
+                        style={{
+                          transform: showPerfBadge
+                            ? "translateX(18px)"
+                            : "translateX(3px)",
+                        }}
+                      />
+                    </span>
+                  </button>
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0d0f12] p-4">
                   <div className="flex min-w-0 items-center gap-3">
                     <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#10b981]/15 text-[#10b981]">

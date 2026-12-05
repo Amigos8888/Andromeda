@@ -17,7 +17,7 @@ export const UNIFIED_OTA_MANIFEST_URL =
 export const GITHUB_RELEASES_API_BASE =
   "https://api.github.com/repos/Amigos8888/Andromeda/releases";
 
-export const FALLBACK_APP_VERSION = "4.0.0";
+export const FALLBACK_APP_VERSION = "4.1.0";
 
 export const NO_CACHE_REQUEST_HEADERS: Record<string, string> = {
   "User-Agent": UPDATER_USER_AGENT,

@@ -35,6 +35,12 @@ pub fn restore_main_window(app: &AppHandle) {
     ) {
         log_tray_warning(format!("Tray visibility emit warning: {err}"));
     }
+    if let Some(state) = app.try_state::<std::sync::Arc<crate::state::AppRuntimeState>>() {
+        state
+            .main_window_visible
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    crate::performance::notify_perf_badge_state_changed();
 }
 
 pub fn init_tray(app: &App) -> tauri::Result<()> {

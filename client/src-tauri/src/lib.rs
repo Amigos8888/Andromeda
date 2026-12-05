@@ -117,6 +117,12 @@ fn report_webview2_perf_metrics(metrics: Option<WebView2FrontendMetrics>) {
 }
 
 #[tauri::command]
+fn set_perf_badge_enabled(state: State<'_, Arc<AppRuntimeState>>, enabled: bool) {
+    state.perf_badge_enabled.store(enabled, Ordering::Release);
+    performance::notify_perf_badge_state_changed();
+}
+
+#[tauri::command]
 fn set_screen_share_priority(state: State<'_, Arc<AppRuntimeState>>, streaming: bool) -> bool {
     state.streaming.store(streaming, Ordering::Release);
     let in_call = state.in_call.load(Ordering::Acquire);
@@ -482,6 +488,7 @@ pub fn run() {
     let hook_state = Arc::clone(&runtime_state);
     let mem_state = Arc::clone(&runtime_state);
     let perf_state = Arc::clone(&runtime_state);
+    let badge_state = Arc::clone(&runtime_state);
     let close_state = Arc::clone(&runtime_state);
     let was_minimized = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let resize_was_minimized = Arc::clone(&was_minimized);
@@ -498,6 +505,10 @@ pub fn run() {
             let _ = performance::disable_eco_qos_for_process_tree();
             diagnostics::start_memory_telemetry_monitor(Arc::clone(&mem_state));
             performance::start_system_load_monitor(Arc::clone(&perf_state));
+            performance::start_app_perf_badge_ticker(
+                app.handle().clone(),
+                Arc::clone(&badge_state),
+            );
             if let Err(err) = tray::init_tray(app) {
                 let msg = format!("Tray init warning: {err}");
                 storage::append_crash_log(&msg);
@@ -520,6 +531,10 @@ pub fn run() {
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
+                    close_state
+                        .main_window_visible
+                        .store(false, Ordering::Release);
+                    performance::notify_perf_badge_state_changed();
                     if let Err(err) = window.hide() {
                         let msg = format!("Window hide warning: {err}");
                         storage::append_crash_log(&msg);
@@ -547,6 +562,10 @@ pub fn run() {
                     let minimized = window.is_minimized().unwrap_or(false);
                     let visible = window.is_visible().unwrap_or(false);
                     let obscured = !focused || minimized || !visible;
+                    close_state
+                        .main_window_visible
+                        .store(visible && !minimized, Ordering::Release);
+                    performance::notify_perf_badge_state_changed();
                     let _ = window.app_handle().emit_to(
                         "main",
                         "main-window-visibility",
@@ -565,8 +584,15 @@ pub fn run() {
                 }
                 WindowEvent::Resized(_) => {
                     let minimized = window.is_minimized().unwrap_or(false);
+                    let visible = window.is_visible().unwrap_or(false);
                     let prev_minimized = resize_was_minimized
                         .swap(minimized, std::sync::atomic::Ordering::AcqRel);
+                    close_state
+                        .main_window_visible
+                        .store(visible && !minimized, Ordering::Release);
+                    if minimized != prev_minimized {
+                        performance::notify_perf_badge_state_changed();
+                    }
                     if minimized {
                         let _ = window.app_handle().emit_to(
                             "main",
@@ -606,6 +632,7 @@ pub fn run() {
             cancel_ptt_key_capture,
             update_call_runtime_state,
             report_webview2_perf_metrics,
+            set_perf_badge_enabled,
             set_screen_share_priority,
             list_capture_sources,
             get_process_memory_mb,

@@ -7,6 +7,7 @@ import {
   isTauriRuntime,
   openExternalUrl,
   setGameOverlayVisible,
+  setPerfBadgeEnabled,
   type OverlayWindowConfig,
 } from "../../services/tauriBridge";
 import {
@@ -31,6 +32,7 @@ import {
   flushPersistentAppConfigNow,
   initialNetwork,
   initialOverlay,
+  initialShowPerfBadge,
   normKey,
   resolveOverlayAvatarUrl,
   resolvePublishedPresence,
@@ -286,6 +288,7 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
   overlaySettings: initialOverlay,
   overlayTestSecondsLeft: 0,
   mainWindowObscured: false,
+  showPerfBadge: initialShowPerfBadge,
 
   settingsOpen: false,
   logoutConfirmOpen: false,
@@ -344,6 +347,12 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
     writeStorage(STORAGE_KEYS.overlay, next);
     set({ overlaySettings: next });
     syncGameOverlayNow(get(), false);
+  },
+
+  setShowPerfBadge: (enabled) => {
+    writeStorage(STORAGE_KEYS.showPerfBadge, enabled);
+    set({ showPerfBadge: enabled });
+    void setPerfBadgeEnabled(enabled);
   },
 
   triggerOverlayTest: () => {

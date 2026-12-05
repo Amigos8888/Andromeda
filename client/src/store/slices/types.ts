@@ -184,6 +184,7 @@ export interface SettingsUiSlice {
   overlaySettings: OverlaySettings;
   overlayTestSecondsLeft: number;
   mainWindowObscured: boolean;
+  showPerfBadge: boolean;
 
   settingsOpen: boolean;
   logoutConfirmOpen: boolean;
@@ -213,6 +214,7 @@ export interface SettingsUiSlice {
 
   updateNetworkSettings: (patch: Partial<NetworkSettings>) => void;
   updateOverlaySettings: (patch: Partial<OverlaySettings>) => void;
+  setShowPerfBadge: (enabled: boolean) => void;
   triggerOverlayTest: () => void;
   setSettingsOpen: (open: boolean) => void;
   setLogoutConfirmOpen: (open: boolean) => void;

@@ -64,6 +64,7 @@ export interface PersistedAppConfigSnapshot {
   selfStatus?: string | null;
   overlaySettings?: Record<string, unknown>;
   showGameActivity?: boolean | null;
+  showPerfBadge?: boolean | null;
   explicitLogout?: boolean;
 }
 
@@ -735,6 +736,30 @@ export interface WebView2FrontendPerfMetrics {
   domNodes: number;
   jsHeapMb: number | null;
   uiFps: number;
+}
+
+export interface AppPerfStatsEvent {
+  cpu_pct: number;
+  gpu_pct: number;
+  ram_mb: number;
+}
+
+export async function setPerfBadgeEnabled(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("set_perf_badge_enabled", { enabled });
+  } catch {
+    // Игнорируем в браузерной среде
+  }
+}
+
+export async function onAppPerfStats(
+  handler: (payload: AppPerfStatsEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<AppPerfStatsEvent>("app-perf-stats", (event) =>
+    handler(event.payload)
+  );
 }
 
 export async function reportWebView2PerfMetrics(

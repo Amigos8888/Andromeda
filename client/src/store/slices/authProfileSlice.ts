@@ -28,6 +28,7 @@ import {
   onPttState,
   onTrayAction,
   savePersistentAvatar,
+  setPerfBadgeEnabled,
   setPttConfig,
 } from "../../services/tauriBridge";
 import { getCurrentAppVersion } from "../../services/updaterService";
@@ -390,6 +391,13 @@ async function hydratePersistentAppConfigOnStart(
           ? diskCfg.showGameActivity
           : current.showGameActivity;
 
+    const mergedShowPerfBadge =
+      localStorage.getItem(STORAGE_KEYS.showPerfBadge) !== null
+        ? current.showPerfBadge
+        : typeof diskCfg.showPerfBadge === "boolean"
+          ? diskCfg.showPerfBadge
+          : current.showPerfBadge;
+
     // Профиль: если localStorage пустой (например, после очистки кэша WebView), восстанавливаем из app_data_dir()
     let restoredProfile: UserProfile | null = current.profile;
     let profileRestoredFromDisk = false;
@@ -450,6 +458,7 @@ async function hydratePersistentAppConfigOnStart(
     writeStorage(STORAGE_KEYS.streamVolume, mergedStreamVolume);
     writeStorage(STORAGE_KEYS.selfStatus, mergedSelfStatus);
     writeStorage(STORAGE_KEYS.showGameActivity, mergedShowGame);
+    writeStorage(STORAGE_KEYS.showPerfBadge, mergedShowPerfBadge);
     if (mergedFriends.length > 0) {
       writeStorage(STORAGE_KEYS.friends, mergedFriends);
     }
@@ -491,7 +500,10 @@ async function hydratePersistentAppConfigOnStart(
       selfStatus: mergedSelfStatus,
       overlaySettings: mergedOverlay,
       showGameActivity: mergedShowGame,
+      showPerfBadge: mergedShowPerfBadge,
     });
+
+    void setPerfBadgeEnabled(mergedShowPerfBadge);
 
     audioEngine.hydratePeerVolumes(mergedPeerVolumes);
     audioEngine.setStreamVolume(mergedStreamVolume);
@@ -594,6 +606,7 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       get().audioSettings.pttEnabled,
       get().audioSettings.pttVkCode
     );
+    void setPerfBadgeEnabled(get().showPerfBadge);
 
     audioEngine.onSpeakingChange((speakingMap) => {
       set({ speakingPeers: speakingMap });

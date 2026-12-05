@@ -53,6 +53,7 @@ export const STORAGE_KEYS = {
   selfStatus: "sparta:selfStatus:v1",
   overlay: "sparta:overlay:v1",
   showGameActivity: "sparta:showGameActivity:v1",
+  showPerfBadge: "sparta:showPerfBadge:v1",
   presenceCache: "sparta:presenceLastSeen:v1",
   migrationV201: "sparta:migration:v201",
   migrationV207Bitrate: "sparta:migration:v207_bitrate",
@@ -102,6 +103,7 @@ const ACTIVE_STORAGE_KEY_SET = new Set<string>([
   STORAGE_KEYS.selfStatus,
   STORAGE_KEYS.overlay,
   STORAGE_KEYS.showGameActivity,
+  STORAGE_KEYS.showPerfBadge,
   STORAGE_KEYS.presenceCache,
   STORAGE_KEYS.migrationV201,
   "sparta:diag:last_logged_version",
@@ -599,6 +601,9 @@ export const initialOverlay: OverlaySettings = sanitizeOverlaySettings(
 export const initialShowGameActivity: boolean =
   readStorage<unknown>(STORAGE_KEYS.showGameActivity, true) !== false;
 
+export const initialShowPerfBadge: boolean =
+  readStorage<unknown>(STORAGE_KEYS.showPerfBadge, true) !== false;
+
 // ---------------------------------------------------------------------------
 // Регистрация subscribe без циклической зависимости на useAppStore.ts
 // ---------------------------------------------------------------------------
@@ -636,6 +641,7 @@ let lastPersistedConfigRefs: {
   selfStatus: UserSelfStatus;
   overlaySettings: OverlaySettings;
   showGameActivity: boolean;
+  showPerfBadge: boolean;
 } | null = null;
 
 export function setDiskConfigHydrated(hydrated: boolean): void {
@@ -679,6 +685,7 @@ export function buildPersistedConfigSnapshot(
       unknown
     >,
     showGameActivity: state.showGameActivity,
+    showPerfBadge: state.showPerfBadge,
     ...(explicitLogout ? { explicitLogout: true } : {}),
   };
 }
@@ -707,6 +714,7 @@ export function flushPersistentAppConfigNow(
     selfStatus: state.selfStatus,
     overlaySettings: state.overlaySettings,
     showGameActivity: state.showGameActivity,
+    showPerfBadge: state.showPerfBadge,
   };
   return savePersistentAppConfig(
     buildPersistedConfigSnapshot(state, explicitLogout)
@@ -738,7 +746,8 @@ export function schedulePersistAppConfig(
     prev.peerVolumes === state.peerVolumes &&
     prev.selfStatus === state.selfStatus &&
     prev.overlaySettings === state.overlaySettings &&
-    prev.showGameActivity === state.showGameActivity
+    prev.showGameActivity === state.showGameActivity &&
+    prev.showPerfBadge === state.showPerfBadge
   ) {
     return;
   }
@@ -756,6 +765,7 @@ export function schedulePersistAppConfig(
     selfStatus: state.selfStatus,
     overlaySettings: state.overlaySettings,
     showGameActivity: state.showGameActivity,
+    showPerfBadge: state.showPerfBadge,
   };
 
   if (configPersistTimer !== null) {

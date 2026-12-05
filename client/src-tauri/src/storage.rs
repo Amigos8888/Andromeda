@@ -214,6 +214,7 @@ pub struct PersistedAppConfig {
     pub self_status: Option<String>,
     pub overlay_settings: serde_json::Value,
     pub show_game_activity: Option<bool>,
+    pub show_perf_badge: Option<bool>,
 }
 
 impl Default for PersistedAppConfig {
@@ -233,6 +234,7 @@ impl Default for PersistedAppConfig {
             self_status: None,
             overlay_settings: serde_json::json!({}),
             show_game_activity: None,
+            show_perf_badge: None,
         }
     }
 }
@@ -372,6 +374,9 @@ fn parse_resilient_config(raw: &str) -> Option<PersistedAppConfig> {
     }
     if let Some(flag) = map.get("showGameActivity").and_then(|v| v.as_bool()) {
         cfg.show_game_activity = Some(flag);
+    }
+    if let Some(flag) = map.get("showPerfBadge").and_then(|v| v.as_bool()) {
+        cfg.show_perf_badge = Some(flag);
     }
 
     Some(cfg)

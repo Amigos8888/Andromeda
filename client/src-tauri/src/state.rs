@@ -14,6 +14,8 @@ pub struct AppRuntimeState {
     pub streaming: AtomicBool,
     pub muted: AtomicBool,
     pub deafened: AtomicBool,
+    pub perf_badge_enabled: AtomicBool,
+    pub main_window_visible: AtomicBool,
 }
 
 impl AppRuntimeState {
@@ -27,6 +29,8 @@ impl AppRuntimeState {
             streaming: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
+            perf_badge_enabled: AtomicBool::new(true),
+            main_window_visible: AtomicBool::new(true),
         }
     }
 
@@ -48,6 +52,14 @@ impl AppRuntimeState {
 
     pub fn is_streaming(&self) -> bool {
         self.streaming.load(Ordering::Relaxed)
+    }
+
+    pub fn is_perf_badge_enabled(&self) -> bool {
+        self.perf_badge_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn is_main_window_visible(&self) -> bool {
+        self.main_window_visible.load(Ordering::Acquire)
     }
 }
 

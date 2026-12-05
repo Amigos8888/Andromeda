@@ -14,6 +14,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
+import { AppPerfBadge } from "../features/diagnostics/AppPerfBadge";
 import {
   FriendRequestsList,
   FriendsSectionTabs,
@@ -432,6 +433,8 @@ export const Sidebar = memo(function Sidebar() {
           })
         )}
       </div>
+
+      {profile && <AppPerfBadge />}
 
       {profile && (
         <div

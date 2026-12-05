@@ -1,5 +1,12 @@
 use serde::Serialize;
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct AppPerfStatsPayload {
+    pub cpu_pct: u32,
+    pub gpu_pct: u32,
+    pub ram_mb: u32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessMemoryInfo {
@@ -757,10 +764,36 @@ mod win_perf {
         }
     }
 
+    /// Без аллокаций извлекает `pid` из UTF-16 имени PDH-счётчика вида `pid_<num>_luid_...`.
+    pub(super) fn parse_pdh_pid_prefix_utf16(slice: &[u16]) -> Option<u32> {
+        if slice.len() < 6 {
+            return None;
+        }
+        // "pid_" без учёта регистра
+        let b0 = slice[0] | 0x20;
+        let b1 = slice[1] | 0x20;
+        let b2 = slice[2] | 0x20;
+        if b0 != b'p' as u16 || b1 != b'i' as u16 || b2 != b'd' as u16 || slice[3] != b'_' as u16 {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        for (digits, &ch) in slice[4..].iter().enumerate() {
+            if ch == b'_' as u16 {
+                return if digits > 0 { Some(pid) } else { None };
+            }
+            if !(b'0' as u16..=b'9' as u16).contains(&ch) {
+                return None;
+            }
+            pid = pid.checked_mul(10)?.checked_add((ch - b'0' as u16) as u32)?;
+        }
+        None
+    }
+
     struct PdhGpuSampler {
         query: isize,
         counter: isize,
         primed: bool,
+        raw_buf: Vec<u64>,
     }
 
     impl PdhGpuSampler {
@@ -769,6 +802,7 @@ mod win_perf {
                 query: 0,
                 counter: 0,
                 primed: false,
+                raw_buf: Vec::new(),
             };
             sampler.ensure_open();
             sampler
@@ -918,6 +952,109 @@ mod win_perf {
                 sys_gpu_pct,
                 by_pid_engine,
             }
+        }
+
+        /// Сверхлёгкий срез GPU% строго для PID самой Andromeda (`sparta.exe` + `msedgewebview2.exe`):
+        /// пропускает 98%+ сторонних процессов без аллокаций строк и `HashMap`, учитывает все движки (3D, Video Encode/Decode, Copy).
+        fn sample_for_pids(&mut self, target_pids: &[u32]) -> f64 {
+            if target_pids.is_empty() || !self.ensure_open() {
+                return 0.0;
+            }
+
+            let status = unsafe { PdhCollectQueryData(self.query) };
+            if status != 0 {
+                self.close();
+                return 0.0;
+            }
+            if !self.primed {
+                self.primed = true;
+                return 0.0;
+            }
+
+            let mut buf_size: u32 = 0;
+            let mut item_count: u32 = 0;
+            let probe = unsafe {
+                PdhGetFormattedCounterArrayW(
+                    self.counter,
+                    PDH_FMT_DOUBLE,
+                    &mut buf_size,
+                    &mut item_count,
+                    std::ptr::null_mut(),
+                )
+            };
+            if probe != PDH_MORE_DATA || buf_size == 0 || buf_size > 16 * 1024 * 1024 {
+                return 0.0;
+            }
+
+            let u64_len = (buf_size as usize).div_ceil(size_of::<u64>()).max(4);
+            if self.raw_buf.len() < u64_len {
+                self.raw_buf.resize(u64_len, 0);
+            }
+            let fetch = unsafe {
+                PdhGetFormattedCounterArrayW(
+                    self.counter,
+                    PDH_FMT_DOUBLE,
+                    &mut buf_size,
+                    &mut item_count,
+                    self.raw_buf.as_mut_ptr() as *mut std::ffi::c_void,
+                )
+            };
+            if fetch != 0 || item_count == 0 {
+                return 0.0;
+            }
+
+            let max_items =
+                (self.raw_buf.len() * size_of::<u64>()) / size_of::<PdhFmtCounterValueItemW>();
+            let count = (item_count as usize).min(max_items);
+            let items = unsafe {
+                std::slice::from_raw_parts(
+                    self.raw_buf.as_ptr() as *const PdhFmtCounterValueItemW,
+                    count,
+                )
+            };
+
+            let mut engine_totals: HashMap<String, f64> = HashMap::new();
+            for item in items {
+                let c_status = item.fmt_value.c_status;
+                if c_status != PDH_CSTATUS_VALID_DATA && c_status != PDH_CSTATUS_NEW_DATA {
+                    continue;
+                }
+                let val = item.fmt_value.double_value;
+                if !val.is_finite() || val <= 0.0 || item.sz_name.is_null() {
+                    continue;
+                }
+
+                let mut len = 0usize;
+                while len < 512 {
+                    let ch = unsafe { *item.sz_name.add(len) };
+                    if ch == 0 {
+                        break;
+                    }
+                    len += 1;
+                }
+                if len == 0 {
+                    continue;
+                }
+                let name_slice = unsafe { std::slice::from_raw_parts(item.sz_name, len) };
+                let Some(pid) = parse_pdh_pid_prefix_utf16(name_slice) else {
+                    continue;
+                };
+                if !target_pids.contains(&pid) {
+                    continue;
+                }
+
+                let name = String::from_utf16_lossy(name_slice);
+                if let Some((_p, engine_key)) = parse_pdh_gpu_instance_name(&name) {
+                    let entry = engine_totals.entry(engine_key).or_insert(0.0);
+                    *entry = (*entry + val.clamp(0.0, 100.0)).min(100.0);
+                }
+            }
+
+            engine_totals
+                .values()
+                .copied()
+                .fold(0.0f64, f64::max)
+                .clamp(0.0, 100.0)
         }
     }
 
@@ -1257,6 +1394,124 @@ mod win_perf {
                 webview2_gpu_proc,
                 webview2_frontend: super::get_fresh_webview2_frontend_metrics(),
                 top_processes,
+            }
+        }
+    }
+
+    /// Лёгкий 1-секундный трекер потребления ресурсов строго самой Andromeda
+    /// (`sparta.exe` + её дочерние процессы `msedgewebview2.exe`, без влияния игр и сторонних приложений).
+    pub struct AppOnlyPerfTracker {
+        self_pid: u32,
+        cached_pids: Vec<u32>,
+        last_tree_refresh: Option<std::time::Instant>,
+        prev_sys_times: Option<(u64, u64, u64)>,
+        prev_proc_cpu: HashMap<u32, (u64, u64)>,
+        pdh_gpu: PdhGpuSampler,
+    }
+
+    impl AppOnlyPerfTracker {
+        pub fn new() -> Self {
+            Self {
+                self_pid: unsafe { GetCurrentProcessId() },
+                cached_pids: Vec::with_capacity(12),
+                last_tree_refresh: None,
+                prev_sys_times: None,
+                prev_proc_cpu: HashMap::with_capacity(12),
+                pdh_gpu: PdhGpuSampler::new(),
+            }
+        }
+
+        pub fn pause(&mut self) {
+            self.pdh_gpu.close();
+            self.prev_sys_times = None;
+            self.prev_proc_cpu.clear();
+            self.last_tree_refresh = None;
+        }
+
+        fn ensure_app_pids(&mut self) {
+            let need_refresh = self
+                .last_tree_refresh
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+                .unwrap_or(true);
+            if !need_refresh && !self.cached_pids.is_empty() {
+                return;
+            }
+            let wv_tree = collect_andromeda_webview2_tree();
+            self.cached_pids.clear();
+            self.cached_pids.push(self.self_pid);
+            for pid in wv_tree.all_pids {
+                if pid != 0 && pid != self.self_pid && !self.cached_pids.contains(&pid) {
+                    self.cached_pids.push(pid);
+                }
+            }
+            self.last_tree_refresh = Some(std::time::Instant::now());
+        }
+
+        pub fn prime(&mut self) {
+            self.ensure_app_pids();
+            self.prev_sys_times = query_system_cpu_ticks();
+            self.prev_proc_cpu.clear();
+            for &pid in &self.cached_pids {
+                if let Some(raw) = query_raw_proc_stats(pid, false) {
+                    if raw.creation_100ns > 0 {
+                        self.prev_proc_cpu
+                            .insert(pid, (raw.creation_100ns, raw.cpu_100ns));
+                    }
+                }
+            }
+            let _ = self.pdh_gpu.sample_for_pids(&self.cached_pids);
+        }
+
+        pub fn sample(&mut self) -> super::AppPerfStatsPayload {
+            self.ensure_app_pids();
+
+            let cur_sys_times = query_system_cpu_ticks();
+            let sys_total_delta = match (self.prev_sys_times, cur_sys_times) {
+                (Some((_pi, pk, pu)), Some((_ci, ck, cu))) => {
+                    ck.saturating_sub(pk).saturating_add(cu.saturating_sub(pu))
+                }
+                _ => 0,
+            };
+            self.prev_sys_times = cur_sys_times;
+
+            let mut total_cpu_pct = 0.0f64;
+            let mut total_ram_mb = 0.0f64;
+            let mut next_proc_cpu: HashMap<u32, (u64, u64)> =
+                HashMap::with_capacity(self.cached_pids.len());
+            let mut missing_any = false;
+
+            for &pid in &self.cached_pids {
+                let Some(raw) = query_raw_proc_stats(pid, false) else {
+                    if pid != self.self_pid {
+                        missing_any = true;
+                    }
+                    continue;
+                };
+                total_ram_mb += raw.ram_mb;
+                if raw.creation_100ns > 0 {
+                    next_proc_cpu.insert(pid, (raw.creation_100ns, raw.cpu_100ns));
+                    if sys_total_delta > 0 {
+                        if let Some(&(prev_create, prev_cpu)) = self.prev_proc_cpu.get(&pid) {
+                            if prev_create == raw.creation_100ns {
+                                let delta = raw.cpu_100ns.saturating_sub(prev_cpu);
+                                total_cpu_pct +=
+                                    ((delta as f64 / sys_total_delta as f64) * 100.0).clamp(0.0, 100.0);
+                            }
+                        }
+                    }
+                }
+            }
+            self.prev_proc_cpu = next_proc_cpu;
+            if missing_any {
+                self.last_tree_refresh = None;
+            }
+
+            let gpu_pct = self.pdh_gpu.sample_for_pids(&self.cached_pids);
+
+            super::AppPerfStatsPayload {
+                cpu_pct: total_cpu_pct.clamp(0.0, 100.0).round() as u32,
+                gpu_pct: gpu_pct.clamp(0.0, 100.0).round() as u32,
+                ram_mb: total_ram_mb.max(0.0).round() as u32,
             }
         }
     }
@@ -1723,6 +1978,129 @@ pub fn start_system_load_monitor(state: std::sync::Arc<crate::state::AppRuntimeS
 #[cfg(not(windows))]
 pub fn start_system_load_monitor(_state: std::sync::Arc<crate::state::AppRuntimeState>) {}
 
+static PERF_BADGE_WAKE: std::sync::OnceLock<
+    std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+> = std::sync::OnceLock::new();
+static PERF_BADGE_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn perf_badge_wake_pair() -> &'static std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)> {
+    PERF_BADGE_WAKE.get_or_init(|| {
+        std::sync::Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()))
+    })
+}
+
+/// Мгновенно пробуждает 1-секундный тикер индикатора нагрузки при показе окна или включении тумблера.
+pub fn notify_perf_badge_state_changed() {
+    let pair = perf_badge_wake_pair();
+    if let Ok(mut seq) = pair.0.lock() {
+        *seq = seq.wrapping_add(1);
+        pair.1.notify_one();
+    }
+}
+
+/// Запускает лёгкий 1-секундный фоновый тикер, отправляющий событие `app-perf-stats`
+/// строго при видимом (не свёрнутом в трей) главном окне и включённой настройке индикатора.
+#[cfg(windows)]
+pub fn start_app_perf_badge_ticker(
+    app: tauri::AppHandle,
+    state: std::sync::Arc<crate::state::AppRuntimeState>,
+) {
+    use tauri::{Emitter, Manager};
+
+    if PERF_BADGE_STARTED.set(()).is_err() {
+        return;
+    }
+
+    let wake_pair = std::sync::Arc::clone(perf_badge_wake_pair());
+    let _ = std::thread::Builder::new()
+        .name("andromeda-app-perf-badge".to_string())
+        .spawn(move || {
+            use std::time::{Duration, Instant};
+
+            const TICK_INTERVAL: Duration = Duration::from_millis(1000);
+            const PAUSED_POLL_INTERVAL: Duration = Duration::from_secs(2);
+            const RESUME_PRIME_WAIT: Duration = Duration::from_millis(350);
+
+            let mut tracker = win_perf::AppOnlyPerfTracker::new();
+            let mut active = false;
+            let mut last_seq = 0u64;
+
+            let wait_for = |dur: Duration, seen_seq: &mut u64| {
+                match wake_pair.0.lock() {
+                    Ok(guard) => {
+                        if *guard != *seen_seq {
+                            *seen_seq = *guard;
+                            return;
+                        }
+                        if !dur.is_zero() {
+                            match wake_pair.1.wait_timeout(guard, dur) {
+                                Ok((woken, _)) => {
+                                    *seen_seq = *woken;
+                                }
+                                Err(poisoned) => {
+                                    *seen_seq = *poisoned.into_inner().0;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        std::thread::sleep(dur);
+                    }
+                }
+            };
+
+            loop {
+                let enabled = state.is_perf_badge_enabled();
+                let window_visible = if enabled {
+                    let live_vis = app
+                        .get_webview_window("main")
+                        .map(|w| {
+                            w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    state
+                        .main_window_visible
+                        .store(live_vis, std::sync::atomic::Ordering::Release);
+                    live_vis
+                } else {
+                    false
+                };
+
+                if !enabled || !window_visible {
+                    if active {
+                        tracker.pause();
+                        active = false;
+                    }
+                    wait_for(PAUSED_POLL_INTERVAL, &mut last_seq);
+                    continue;
+                }
+
+                if !active {
+                    tracker.prime();
+                    active = true;
+                    wait_for(RESUME_PRIME_WAIT, &mut last_seq);
+                    if !state.is_perf_badge_enabled() || !state.is_main_window_visible() {
+                        continue;
+                    }
+                }
+
+                let tick_start = Instant::now();
+                let payload = tracker.sample();
+                let _ = app.emit_to("main", "app-perf-stats", payload);
+
+                let remaining = TICK_INTERVAL.saturating_sub(tick_start.elapsed());
+                wait_for(remaining, &mut last_seq);
+            }
+        });
+}
+
+#[cfg(not(windows))]
+pub fn start_app_perf_badge_ticker(
+    _app: tauri::AppHandle,
+    _state: std::sync::Arc<crate::state::AppRuntimeState>,
+) {
+}
+
 /// Устанавливает приоритет процесса и дочернего дерева WebView2 (`msedgewebview2.exe`):
 /// - активная демонстрация экрана: HIGH_PRIORITY_CLASS + 1 мс таймер Windows + анти-EcoQoS
 /// - активный голосовой звонок: ABOVE_NORMAL_PRIORITY_CLASS + анти-EcoQoS
@@ -1942,5 +2320,28 @@ mod tests {
         assert!(snap.sys_ram_total_mb > 0);
         assert!(snap.app_ram_mb > 0.0);
         assert!(!snap.top_processes.is_empty());
+
+        let utf16_name: Vec<u16> =
+            "pid_14820_luid_0x00000000_0x0000F234_phys_0_eng_0_engtype_3D"
+                .encode_utf16()
+                .collect();
+        assert_eq!(
+            super::win_perf::parse_pdh_pid_prefix_utf16(&utf16_name),
+            Some(14820)
+        );
+        let invalid_utf16: Vec<u16> = "bad_prefix".encode_utf16().collect();
+        assert_eq!(
+            super::win_perf::parse_pdh_pid_prefix_utf16(&invalid_utf16),
+            None
+        );
+
+        let mut app_tracker = super::win_perf::AppOnlyPerfTracker::new();
+        app_tracker.prime();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let app_sample = app_tracker.sample();
+        assert!(app_sample.ram_mb > 0);
+        assert!(app_sample.cpu_pct <= 100);
+        assert!(app_sample.gpu_pct <= 100);
+        app_tracker.pause();
     }
 }
