@@ -108,7 +108,6 @@ const ACTIVE_STORAGE_KEY_SET = new Set<string>([
   STORAGE_KEYS.presenceCache,
   STORAGE_KEYS.migrationV201,
   "sparta:diag:last_logged_version",
-  "sparta:preferredCameraId:v1",
 ]);
 
 const ACTIVE_STORAGE_PREFIXES = ["sparta:history:v1:"] as const;
@@ -586,7 +585,7 @@ export const initialAudio: AudioSettings = {
 };
 
 const storedNetwork = readStorageObject<
-  Partial<NetworkSettings> & { forceTurnRelay?: boolean }
+  Partial<NetworkSettings> & { forceRelay?: boolean; forceTurnRelay?: boolean }
 >(STORAGE_KEYS.network, {});
 export const hasLegacyLocalTurnCredential: boolean = Boolean(
   isTauriRuntime() &&
@@ -603,33 +602,29 @@ const hadLegacyForceRelay = Boolean(
 );
 export const initialNetwork: NetworkSettings = {
   ...DEFAULT_NETWORK_SETTINGS,
-  ...storedNetwork,
   relays:
     Array.isArray(storedNetwork.relays) && storedNetwork.relays.length > 0
       ? storedNetwork.relays.filter(
           (r): r is string => typeof r === "string" && r.trim().length > 0
         )
       : [...DEFAULT_NOSTR_RELAYS],
-  ...(needsDefaultTurnMigration
-    ? {
-        turnEnabled: true,
-        turnUrls: DEFAULT_NETWORK_SETTINGS.turnUrls,
-        turnUsername:
-          typeof storedNetwork.turnUsername === "string"
-            ? storedNetwork.turnUsername
-            : DEFAULT_NETWORK_SETTINGS.turnUsername,
-        turnCredential:
-          typeof storedNetwork.turnCredential === "string"
-            ? storedNetwork.turnCredential
-            : DEFAULT_NETWORK_SETTINGS.turnCredential,
-      }
-    : {}),
-  // Принудительно сбрасываем устаревший ручной Force TURN Relay: переключение на TURN теперь 100% автоматическое
-  forceRelay: false,
+  turnEnabled:
+    typeof storedNetwork.turnEnabled === "boolean"
+      ? storedNetwork.turnEnabled
+      : DEFAULT_NETWORK_SETTINGS.turnEnabled,
+  turnUrls:
+    needsDefaultTurnMigration
+      ? DEFAULT_NETWORK_SETTINGS.turnUrls
+      : storedTurnUrls,
+  turnUsername:
+    typeof storedNetwork.turnUsername === "string"
+      ? storedNetwork.turnUsername
+      : DEFAULT_NETWORK_SETTINGS.turnUsername,
+  turnCredential:
+    typeof storedNetwork.turnCredential === "string"
+      ? storedNetwork.turnCredential
+      : DEFAULT_NETWORK_SETTINGS.turnCredential,
 };
-if ("forceTurnRelay" in initialNetwork) {
-  delete (initialNetwork as { forceTurnRelay?: boolean }).forceTurnRelay;
-}
 if (initialNetwork.relays.length === 0) {
   initialNetwork.relays = [...DEFAULT_NOSTR_RELAYS];
 }

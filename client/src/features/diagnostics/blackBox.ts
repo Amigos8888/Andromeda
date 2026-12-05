@@ -35,38 +35,6 @@ export interface DiagnosticAppState {
   call: "idle" | "calling" | "in_call" | "streaming";
 }
 
-export interface DiagnosticTelemetrySnapshot {
-  audioContextState: string;
-  micTrackState: string;
-  micTrackMuted: boolean;
-  rnnoiseActive: boolean;
-  inCall: boolean;
-  screenSharing: boolean;
-  peers: Array<{
-    peerKey: string;
-    iceState: string;
-    transportType: string;
-    rttMs: number;
-    outboundVideo?: {
-      width: number;
-      height: number;
-      fps: number;
-      bitrateMbps: number;
-      codec: string;
-      hardwareMode: string;
-      qualityLimitationReason: string;
-    };
-    inboundVideo?: {
-      width: number;
-      height: number;
-      fps: number;
-      bitrateMbps: number;
-      codec: string;
-      hardwareMode: string;
-    };
-  }>;
-}
-
 interface RingEntry {
   tsMs: number;
   lastTsMs: number;
@@ -721,12 +689,6 @@ class UniversalBlackBoxV2 {
     this.appStateProvider = provider;
   }
 
-  public setTelemetryCollector(
-    _collector: (() => Promise<DiagnosticTelemetrySnapshot | null>) | null
-  ): void {
-    // Периодическая телеметрия передаётся напрямую через logVoice / logWebRtcNet / logRustCapture
-  }
-
   /**
    * Сохраняется для обратной совместимости: записывает только целевые системные
    * вехи (не клики UI!), направляя их в соответствующий слой Чёрного ящика v2.
@@ -927,10 +889,6 @@ class UniversalBlackBoxV2 {
     }
   }
 
-  public clearActiveVideoTelemetry(): void {
-    // No-op: телеметрия стрима активна только во время трансляции
-  }
-
   public logEvent(
     type: string,
     payload: Record<string, unknown> = {},
@@ -1004,10 +962,6 @@ class UniversalBlackBoxV2 {
   ): void {
     const detailsText = formatDetailsInline(details);
     this.log("FRIENDS", "WARN", `Presence mismatch (${reason})${detailsText}`);
-  }
-
-  public flushPendingForExport(): void {
-    // Все записи попадают в 15-минутный кольцевой буфер немедленно
   }
 
   public buildLocalReportSync(): string {
@@ -1126,13 +1080,6 @@ class UniversalBlackBoxV2 {
     }
     const report = this.buildLocalReportSync();
     return exportBlackBoxZip(label, report);
-  }
-
-  /**
-   * Обратная совместимость со старым именем метода.
-   */
-  public buildAiDiagnosticLog(): string {
-    return this.buildLocalReportSync();
   }
 
   public dispose(): void {

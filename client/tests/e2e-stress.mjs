@@ -543,7 +543,6 @@ async function setupClientPage(
               "turn:standard.relay.metered.ca:80, turns:standard.relay.metered.ca:443?transport=tcp",
             turnUsername: "162a94bdeef2d2fea750a067",
             turnCredential: "eIlaKVtLBOCkjaW9",
-            forceRelay: false,
           })
         );
       }

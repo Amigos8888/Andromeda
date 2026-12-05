@@ -56,6 +56,10 @@ pub fn restore_main_window(app: &AppHandle) {
         if let Err(err) = window.set_focus() {
             log_tray_warning(format!("Tray restore focus warning: {err}"));
         }
+        #[cfg(windows)]
+        if let Some(hwnd) = crate::win_util::hwnd::from_webview(&window) {
+            crate::win_util::hwnd::bring_window_to_foreground(hwnd);
+        }
     }
     if shown_ok {
         if let Err(err) = app.emit_to(

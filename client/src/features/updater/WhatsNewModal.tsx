@@ -170,7 +170,7 @@ export function WhatsNewModal({
             type="button"
             disabled={isBusy}
             onClick={onClose}
-            className="flex min-h-[44px] items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.04] px-4 py-2 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.08] hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-0"
+            className="flex items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.04] px-4 py-2 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.08] hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
           >
             Позже
           </button>
@@ -179,7 +179,7 @@ export function WhatsNewModal({
             type="button"
             disabled={isBusy}
             onClick={onInstallNow}
-            className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[#10b981] px-4 py-2 text-xs font-semibold text-[#051811] shadow-[0_0_16px_rgba(16,185,129,0.3)] transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60 sm:min-h-0"
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#10b981] px-4 py-2 text-xs font-semibold text-[#051811] shadow-[0_0_16px_rgba(16,185,129,0.3)] transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {isBusy ? (
               <>

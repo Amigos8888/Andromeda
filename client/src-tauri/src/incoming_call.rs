@@ -27,64 +27,22 @@ impl Drop for CreatingGuard {
 
 #[cfg(windows)]
 fn apply_win32_floating_call_styles(win: &WebviewWindow) {
-    use windows_sys::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{
-            GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        },
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
 
     // INVARIANT: Incoming call window MUST use WS_EX_NOACTIVATE + SW_SHOWNOACTIVATE so fullscreen games never minimize (Audit 9.2).
-    if let Ok(raw_hwnd) = win.hwnd() {
-        let hwnd = raw_hwnd.0 as HWND;
-        if !hwnd.is_null() {
-            unsafe {
-                let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let required_ex = (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize;
-                let next_ex = current_ex | required_ex;
-                let changed = next_ex != current_ex;
-                if changed {
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
-                }
-                let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-                if changed {
-                    flags |= SWP_FRAMECHANGED;
-                }
-                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-            }
-        }
+    if let Some(hwnd) = crate::win_util::hwnd::from_webview(win) {
+        let required_ex = (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0;
+        crate::win_util::hwnd::apply_floating_ex_style(hwnd, required_ex, false, false);
     }
 }
 
 #[cfg(windows)]
 fn show_window_no_activate(win: &WebviewWindow) {
-    use windows_sys::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{
-            SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
-        },
-    };
-
-    if let Ok(raw_hwnd) = win.hwnd() {
-        let hwnd = raw_hwnd.0 as HWND;
-        if !hwnd.is_null() {
-            unsafe {
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-            return;
-        }
+    if let Some(hwnd) = crate::win_util::hwnd::from_webview(win) {
+        crate::win_util::hwnd::show_no_activate(hwnd, true);
+        return;
     }
     if let Err(err) = win.show() {
         log_incoming_call_warning(format!("IncomingCall show fallback warning: {err}"));
@@ -93,46 +51,17 @@ fn show_window_no_activate(win: &WebviewWindow) {
 
 #[cfg(windows)]
 fn resolve_active_work_area_win32() -> Option<(i32, i32, i32, i32, f64)> {
-    use windows::Win32::Graphics::Gdi::HMONITOR as WinHmonitor;
-    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-    use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     let fg_hwnd = unsafe { GetForegroundWindow() };
-    if fg_hwnd.is_null() {
-        return None;
-    }
-    let hmon = unsafe { MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST) };
-    if hmon.is_null() {
-        return None;
-    }
-    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    if unsafe { GetMonitorInfoW(hmon, &mut info) } == 0 {
-        return None;
-    }
-    let mut dpi_x: u32 = 96;
-    let mut dpi_y: u32 = 96;
-    let scale = unsafe {
-        if GetDpiForMonitor(
-            WinHmonitor(hmon),
-            MDT_EFFECTIVE_DPI,
-            &mut dpi_x,
-            &mut dpi_y,
-        )
-        .is_ok()
-            && dpi_x >= 96
-        {
-            (dpi_x as f64 / 96.0).clamp(1.0, 4.0)
-        } else {
-            1.0
-        }
-    };
-    let w = (info.rcWork.right - info.rcWork.left).max(1);
-    let h = (info.rcWork.bottom - info.rcWork.top).max(1);
-    Some((info.rcWork.left, info.rcWork.top, w, h, scale))
+    let area = crate::win_util::hwnd::resolve_monitor_for_hwnd(fg_hwnd)?;
+    Some((
+        area.work_left,
+        area.work_top,
+        area.work_width,
+        area.work_height,
+        area.scale_factor,
+    ))
 }
 
 fn log_incoming_call_warning(message: String) {

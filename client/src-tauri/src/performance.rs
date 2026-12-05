@@ -67,21 +67,6 @@ impl AndromedaWebView2Tree {
     }
 }
 
-/// Высвобождает неиспользуемые страницы памяти процесса (минимальное ОЗУ в трее).
-#[cfg(windows)]
-pub fn trim_working_set() -> bool {
-    use windows_sys::Win32::System::{
-        ProcessStatus::EmptyWorkingSet, Threading::GetCurrentProcess,
-    };
-
-    unsafe { EmptyWorkingSet(GetCurrentProcess()) != 0 }
-}
-
-#[cfg(not(windows))]
-pub fn trim_working_set() -> bool {
-    false
-}
-
 #[cfg(windows)]
 mod win_perf {
     use super::{
@@ -92,18 +77,16 @@ mod win_perf {
     use std::mem::size_of;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::core::Interface;
-    use windows::Win32::Foundation::HANDLE as WinHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
         DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
     };
-    use windows::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentProcessId, GetPriorityClass, OpenProcess, SetPriorityClass,
-        ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
-        IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SET_INFORMATION,
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, GetGuiResources, GetPriorityClass, OpenProcess,
+        SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GR_GDIOBJECTS,
+        GR_USEROBJECTS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+        PROCESS_CREATION_FLAGS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
     };
 
     const PROCESS_POWER_THROTTLING_CLASS: u32 = 4;
@@ -193,7 +176,6 @@ mod win_perf {
             lp_kernel_time: *mut FileTime,
             lp_user_time: *mut FileTime,
         ) -> i32;
-        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
     }
 
     #[link(name = "pdh")]
@@ -231,19 +213,6 @@ mod win_perf {
         fn to_u64(self) -> u64 {
             ((self.dw_high_date_time as u64) << 32) | (self.dw_low_date_time as u64)
         }
-    }
-
-    #[repr(C)]
-    struct MemoryStatusEx {
-        dw_length: u32,
-        dw_memory_load: u32,
-        ull_total_phys: u64,
-        ull_avail_phys: u64,
-        ull_total_page_file: u64,
-        ull_avail_page_file: u64,
-        ull_total_virtual: u64,
-        ull_avail_virtual: u64,
-        ull_avail_extended_virtual: u64,
     }
 
     const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
@@ -444,10 +413,7 @@ mod win_perf {
     /// Читает командную строку процесса через `NtQueryInformationProcess(ProcessCommandLineInformation)`
     /// (вызывается исключительно для собственных дочерних WebView2-процессов текущей Sparta).
     pub(super) fn query_process_command_line(pid: u32) -> Option<String> {
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if handle.is_null() {
-            return None;
-        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
 
         let mut buf: Vec<u64> = vec![0u64; 512]; // 4096 байт, выровнено по 8 байт
         let mut return_len: u32 = 0;
@@ -815,19 +781,21 @@ mod win_perf {
         (app_bytes, wv_bytes, wv_count)
     }
 
-    fn apply_to_webview_descendants(priority_class: u32, mode: PowerThrottleMode) {
+    fn apply_to_webview_descendants(
+        priority_class: PROCESS_CREATION_FLAGS,
+        mode: PowerThrottleMode,
+    ) {
         let pids = collect_all_andromeda_child_pids();
         for pid in pids {
-            let handle = unsafe {
+            let Ok(handle) = (unsafe {
                 OpenProcess(
                     PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
-                    0,
+                    false,
                     pid,
                 )
-            };
-            if handle.is_null() {
+            }) else {
                 continue;
-            }
+            };
             let _ = unsafe { SetPriorityClass(handle, priority_class) };
             let _ = set_power_throttling_for_handle(handle, mode);
             unsafe {
@@ -842,7 +810,7 @@ mod win_perf {
         let mut touched = 0usize;
         let self_handle = unsafe { GetCurrentProcess() };
         let self_prio = unsafe { GetPriorityClass(self_handle) };
-        if self_prio == IDLE_PRIORITY_CLASS || self_prio == BELOW_NORMAL_PRIORITY_CLASS {
+        if self_prio == IDLE_PRIORITY_CLASS.0 || self_prio == BELOW_NORMAL_PRIORITY_CLASS.0 {
             let _ = unsafe { SetPriorityClass(self_handle, NORMAL_PRIORITY_CLASS) };
         }
         if set_power_throttling_for_handle(self_handle, PowerThrottleMode::DisableEcoQos) {
@@ -851,18 +819,17 @@ mod win_perf {
 
         let pids = collect_all_andromeda_child_pids();
         for pid in pids {
-            let handle = unsafe {
+            let Ok(handle) = (unsafe {
                 OpenProcess(
                     PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
-                    0,
+                    false,
                     pid,
                 )
-            };
-            if handle.is_null() {
+            }) else {
                 continue;
-            }
+            };
             let prio = unsafe { GetPriorityClass(handle) };
-            if prio == IDLE_PRIORITY_CLASS || prio == BELOW_NORMAL_PRIORITY_CLASS {
+            if prio == IDLE_PRIORITY_CLASS.0 || prio == BELOW_NORMAL_PRIORITY_CLASS.0 {
                 let _ = unsafe { SetPriorityClass(handle, NORMAL_PRIORITY_CLASS) };
             }
             if set_power_throttling_for_handle(handle, PowerThrottleMode::DisableEcoQos) {
@@ -886,16 +853,15 @@ mod win_perf {
         }
         let pids = collect_all_andromeda_child_pids();
         for pid in pids {
-            let handle = unsafe {
+            let Ok(handle) = (unsafe {
                 OpenProcess(
                     PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
-                    0,
+                    false,
                     pid,
                 )
-            };
-            if handle.is_null() {
+            }) else {
                 continue;
-            }
+            };
             let _ = unsafe { SetPriorityClass(handle, NORMAL_PRIORITY_CLASS) };
             if set_power_throttling_for_handle(handle, PowerThrottleMode::EnableTrayEcoQos) {
                 touched += 1;
@@ -1570,16 +1536,9 @@ mod win_perf {
     }
 
     fn query_system_memory_mb() -> (u64, u64, u64) {
-        let mut status: MemoryStatusEx = unsafe { std::mem::zeroed() };
-        status.dw_length = size_of::<MemoryStatusEx>() as u32;
-        if unsafe { GlobalMemoryStatusEx(&mut status) == 0 } {
-            return (0, 0, 0);
-        }
-        const BYTES_PER_MB: u64 = 1024 * 1024;
-        let total_mb = status.ull_total_phys / BYTES_PER_MB;
-        let free_mb = status.ull_avail_phys / BYTES_PER_MB;
-        let used_mb = total_mb.saturating_sub(free_mb);
-        (used_mb, total_mb, free_mb)
+        crate::win_util::query_system_memory_mb()
+            .map(|m| (m.used_mb, m.total_mb, m.avail_mb))
+            .unwrap_or((0, 0, 0))
     }
 
     fn is_handle_eco_qos(handle: HANDLE) -> bool {
@@ -1599,7 +1558,7 @@ mod win_perf {
         if ok && (state.state_mask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) != 0 {
             return true;
         }
-        unsafe { GetPriorityClass(handle) == IDLE_PRIORITY_CLASS }
+        unsafe { GetPriorityClass(handle) == IDLE_PRIORITY_CLASS.0 }
     }
 
     /// Опрашивает `eco_qos`, `gdi_objs` и `user_objs` исключительно для собственных процессов Andromeda
@@ -1608,17 +1567,16 @@ mod win_perf {
         let (handle, owned) = if pid == self_pid {
             (unsafe { GetCurrentProcess() }, false)
         } else {
-            let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-            if h.is_null() {
+            let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+            else {
                 return (false, 0, 0);
-            }
+            };
             (h, true)
         };
 
         let eco_qos = is_handle_eco_qos(handle);
-        let win_handle = WinHandle(handle);
-        let gdi_objs = unsafe { GetGuiResources(win_handle, GR_GDIOBJECTS) };
-        let user_objs = unsafe { GetGuiResources(win_handle, GR_USEROBJECTS) };
+        let gdi_objs = unsafe { GetGuiResources(handle, GR_GDIOBJECTS) };
+        let user_objs = unsafe { GetGuiResources(handle, GR_USEROBJECTS) };
 
         if owned {
             unsafe {

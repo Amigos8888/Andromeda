@@ -122,41 +122,29 @@ pub fn start_game_activity_monitor(_app_handle: AppHandle) {}
 mod win_detector {
     use super::sticky_foreground_cell;
     use std::collections::HashMap;
+    use crate::win_util::registry::{read_hkcu_dword, read_hkcu_string};
+    use crate::win_util::{to_wide_null, wide_slice_to_string};
     use std::ffi::c_void;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, TRUE},
-        Graphics::Gdi::{
-            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-        },
-        System::{
-            ProcessStatus::EnumProcesses,
-            Threading::{
-                OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_INFORMATION,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-            },
-        },
-        UI::WindowsAndMessaging::{
-            EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
-            GWL_STYLE, WS_CAPTION, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
-        },
+    use windows::core::{BOOL, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegGetValueW(
-            hkey: isize,
-            lp_sub_key: *const u16,
-            lp_value: *const u16,
-            dw_flags: u32,
-            pdw_type: *mut u32,
-            pv_data: *mut c_void,
-            pcb_data: *mut u32,
-        ) -> i32;
-    }
+    use windows::Win32::System::ProcessStatus::{
+        EnumProcessModulesEx, EnumProcesses, GetModuleBaseNameW, LIST_MODULES_ALL,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+        GWL_STYLE, WS_CAPTION, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+    };
 
     #[link(name = "version")]
     extern "system" {
@@ -166,36 +154,14 @@ mod win_detector {
             dw_handle: u32,
             dw_len: u32,
             lp_data: *mut c_void,
-        ) -> BOOL;
+        ) -> i32;
         fn VerQueryValueW(
             p_block: *const c_void,
             lp_sub_block: *const u16,
             lplp_buffer: *mut *mut c_void,
             pu_len: *mut u32,
-        ) -> BOOL;
+        ) -> i32;
     }
-
-    #[link(name = "psapi")]
-    extern "system" {
-        fn EnumProcessModulesEx(
-            h_process: *mut c_void,
-            lph_module: *mut *mut c_void,
-            cb: u32,
-            lpcb_needed: *mut u32,
-            dw_filter_flag: u32,
-        ) -> BOOL;
-        fn GetModuleBaseNameW(
-            h_process: *mut c_void,
-            h_module: *mut c_void,
-            lp_base_name: *mut u16,
-            n_size: u32,
-        ) -> u32;
-    }
-
-    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
-    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
-    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
-    const LIST_MODULES_ALL: u32 = 0x03;
 
     /// Маркеры стандартных директорий игр и лаунчеров (в нижнем регистре).
     const GAME_DIR_MARKERS: &[&str] = &[
@@ -462,64 +428,6 @@ mod win_detector {
         full_path: String,
         path_lower: String,
         exe_lower: String,
-    }
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        let mut out: Vec<u16> = s.encode_utf16().collect();
-        out.push(0);
-        out
-    }
-
-    fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
-        let sub_w = to_wide_null(subkey);
-        let val_w = to_wide_null(value_name);
-        let mut data: u32 = 0;
-        let mut cb_data = std::mem::size_of::<u32>() as u32;
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                sub_w.as_ptr(),
-                val_w.as_ptr(),
-                RRF_RT_REG_DWORD,
-                std::ptr::null_mut(),
-                &mut data as *mut u32 as *mut c_void,
-                &mut cb_data,
-            )
-        };
-        if status == 0 {
-            Some(data)
-        } else {
-            None
-        }
-    }
-
-    fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
-        let sub_w = to_wide_null(subkey);
-        let val_w = to_wide_null(value_name);
-        let mut buf = [0u16; 512];
-        let mut cb_data = (buf.len() * std::mem::size_of::<u16>()) as u32;
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                sub_w.as_ptr(),
-                val_w.as_ptr(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr() as *mut c_void,
-                &mut cb_data,
-            )
-        };
-        if status != 0 || cb_data < 2 {
-            return None;
-        }
-        let words = (cb_data as usize / 2).min(buf.len());
-        let nul_pos = buf[..words].iter().position(|&c| c == 0).unwrap_or(words);
-        let text = String::from_utf16_lossy(&buf[..nul_pos]).trim().to_string();
-        if text.is_empty() {
-            None
-        } else {
-            Some(text)
-        }
     }
 
     fn is_non_game_exe(exe_lower: &str) -> bool {
@@ -910,40 +818,43 @@ mod win_detector {
 
     fn collect_visible_window_titles() -> HashMap<u32, String> {
         unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let map = &mut *(lparam as *mut HashMap<u32, String>);
-            if IsWindowVisible(hwnd) == 0 {
-                return TRUE;
+            let map = &mut *(lparam.0 as *mut HashMap<u32, String>);
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
             }
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            if (ex_style & WS_EX_TOOLWINDOW) != 0 {
-                return TRUE;
+            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+                return BOOL(1);
             }
             let len = GetWindowTextLengthW(hwnd);
             if len <= 0 || len > 256 {
-                return TRUE;
+                return BOOL(1);
             }
             let mut buf = vec![0u16; (len + 1) as usize];
-            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            let copied = GetWindowTextW(hwnd, &mut buf);
             if copied <= 0 {
-                return TRUE;
+                return BOOL(1);
             }
             let title = String::from_utf16_lossy(&buf[..copied as usize])
                 .trim()
                 .to_string();
             if title.is_empty() || title == "Program Manager" {
-                return TRUE;
+                return BOOL(1);
             }
             let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid != 0 {
                 map.entry(pid).or_insert(title);
             }
-            TRUE
+            BOOL(1)
         }
 
         let mut map: HashMap<u32, String> = HashMap::new();
         unsafe {
-            EnumWindows(Some(callback), &mut map as *mut HashMap<u32, String> as LPARAM);
+            let _ = EnumWindows(
+                Some(callback),
+                LPARAM(&mut map as *mut HashMap<u32, String> as isize),
+            );
         }
         map
     }
@@ -956,7 +867,8 @@ mod win_detector {
                 pids.as_mut_ptr(),
                 (pids.len() * std::mem::size_of::<u32>()) as u32,
                 &mut bytes_returned,
-            ) != 0
+            )
+            .is_ok()
         };
         if !ok || bytes_returned == 0 {
             return Vec::new();
@@ -970,16 +882,23 @@ mod win_detector {
             if pid == 0 {
                 continue;
             }
-            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-            if handle.is_null() {
+            let Ok(handle) =
+                (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+            else {
                 continue;
-            }
+            };
             let mut len = buf.len() as u32;
             let queried = unsafe {
-                QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0
+                QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok()
             };
             unsafe {
-                CloseHandle(handle);
+                let _ = CloseHandle(handle);
             }
             if !queried || len == 0 {
                 continue;
@@ -1101,8 +1020,8 @@ mod win_detector {
     }
 
     fn is_window_fullscreen(hwnd: HWND) -> bool {
-        let mut rect: RECT = unsafe { std::mem::zeroed() };
-        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
             return false;
         }
         let width = rect.right - rect.left;
@@ -1112,12 +1031,14 @@ mod win_detector {
         }
 
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        if monitor.is_null() {
+        if monitor.0.is_null() {
             return false;
         }
-        let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
-        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if unsafe { GetMonitorInfoW(monitor, &mut mi) } == 0 {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool() {
             return false;
         }
 
@@ -1131,54 +1052,54 @@ mod win_detector {
         }
 
         let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 };
-        let has_caption = (style & WS_CAPTION) == WS_CAPTION;
-        let has_thickframe = (style & WS_THICKFRAME) != 0;
-        let is_popup = (style & WS_POPUP) != 0;
+        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+        let has_thickframe = (style & WS_THICKFRAME.0) != 0;
+        let is_popup = (style & WS_POPUP.0) != 0;
 
         is_popup || !has_caption || !has_thickframe
     }
 
     fn process_has_game_graphics_modules(pid: u32) -> bool {
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
-        if handle.is_null() {
+        let Ok(handle) =
+            (unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) })
+        else {
             return false;
-        }
+        };
 
-        let mut modules: [*mut c_void; 512] = [std::ptr::null_mut(); 512];
+        let mut modules: [HMODULE; 512] = [HMODULE::default(); 512];
         let mut needed: u32 = 0;
         let ok = unsafe {
             EnumProcessModulesEx(
                 handle,
                 modules.as_mut_ptr(),
-                (modules.len() * std::mem::size_of::<*mut c_void>()) as u32,
+                (modules.len() * std::mem::size_of::<HMODULE>()) as u32,
                 &mut needed,
                 LIST_MODULES_ALL,
-            ) != 0
+            )
+            .is_ok()
         };
         if !ok || needed == 0 {
             unsafe {
-                CloseHandle(handle);
+                let _ = CloseHandle(handle);
             }
             return false;
         }
 
-        let count = (needed as usize / std::mem::size_of::<*mut c_void>()).min(modules.len());
+        let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(modules.len());
         let mut has_graphics_api = false;
         let mut has_game_engine_hint = false;
         let mut has_non_game_ui_runtime = false;
         let mut name_buf = [0u16; 128];
 
         for &hmod in &modules[..count] {
-            if hmod.is_null() {
+            if hmod.0.is_null() {
                 continue;
             }
-            let len = unsafe {
-                GetModuleBaseNameW(handle, hmod, name_buf.as_mut_ptr(), name_buf.len() as u32)
-            };
+            let len = unsafe { GetModuleBaseNameW(handle, Some(hmod), &mut name_buf) };
             if len == 0 {
                 continue;
             }
-            let dll = String::from_utf16_lossy(&name_buf[..len as usize]).to_ascii_lowercase();
+            let dll = wide_slice_to_string(&name_buf[..len as usize]).to_ascii_lowercase();
 
             if dll == "d3d11.dll"
                 || dll == "d3d12.dll"
@@ -1218,7 +1139,7 @@ mod win_detector {
         }
 
         unsafe {
-            CloseHandle(handle);
+            let _ = CloseHandle(handle);
         }
 
         if has_non_game_ui_runtime && !has_game_engine_hint {
@@ -1233,7 +1154,7 @@ mod win_detector {
             return None;
         }
         let mut buf = vec![0u16; (len + 1) as usize];
-        let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
         if copied <= 0 {
             return None;
         }
@@ -1253,14 +1174,14 @@ mod win_detector {
         fg_pid: u32,
         processes: &[RunningProcess],
     ) -> Option<(u32, String, String)> {
-        if fg_hwnd.is_null() || fg_pid == 0 {
+        if fg_hwnd.0.is_null() || fg_pid == 0 {
             return None;
         }
-        if unsafe { IsWindowVisible(fg_hwnd) == 0 || IsIconic(fg_hwnd) != 0 } {
+        if unsafe { !IsWindowVisible(fg_hwnd).as_bool() || IsIconic(fg_hwnd).as_bool() } {
             return None;
         }
         let ex_style = unsafe { GetWindowLongW(fg_hwnd, GWL_EXSTYLE) as u32 };
-        if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
             return None;
         }
 
@@ -1269,8 +1190,8 @@ mod win_detector {
             return None;
         }
 
-        let mut rect: RECT = unsafe { std::mem::zeroed() };
-        if unsafe { GetWindowRect(fg_hwnd, &mut rect) } == 0 {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(fg_hwnd, &mut rect) }.is_err() {
             return None;
         }
         let w = rect.right - rect.left;
@@ -1321,12 +1242,12 @@ mod win_detector {
 
         let fg_hwnd = unsafe { GetForegroundWindow() };
         let mut fg_pid: u32 = 0;
-        if !fg_hwnd.is_null() {
+        if !fg_hwnd.0.is_null() {
             unsafe {
-                GetWindowThreadProcessId(fg_hwnd, &mut fg_pid);
+                GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
             }
         }
-        let fg_title = if !fg_hwnd.is_null() {
+        let fg_title = if !fg_hwnd.0.is_null() {
             let fg_is_non_game = processes
                 .iter()
                 .find(|p| p.pid == fg_pid)

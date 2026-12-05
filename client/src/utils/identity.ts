@@ -212,26 +212,4 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
 }
 
-export function formatCallDuration(
-  startedAt: number | null,
-  now: number
-): string {
-  if (!startedAt) return "00:00";
-  const totalSec = Math.max(0, Math.floor((now - startedAt) / 1000));
-  const hrs = Math.floor(totalSec / 3600);
-  const mins = Math.floor((totalSec % 3600) / 60);
-  const secs = totalSec % 60;
-  const mm = String(mins).padStart(2, "0");
-  const ss = String(secs).padStart(2, "0");
-  return hrs > 0
-    ? `${String(hrs).padStart(2, "0")}:${mm}:${ss}`
-    : `${mm}:${ss}`;
-}
-
-export function formatTimeShort(ts: number): string {
-  const date = new Date(ts);
-  return date.toLocaleTimeString("ru-RU", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+export { formatCallDuration, formatTimeShort } from "./formatTime";

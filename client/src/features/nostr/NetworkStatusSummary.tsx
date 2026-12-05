@@ -4,7 +4,6 @@ import type { RelayHealth } from "../../types/app";
 interface NetworkStatusSummaryProps {
   relays: RelayHealth[];
   turnEnabled: boolean;
-  forceRelay?: boolean;
 }
 
 /**

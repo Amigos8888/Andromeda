@@ -1,5 +1,9 @@
 import { blackBox } from "../../features/diagnostics/blackBox";
-import { setPttConfig, updateCallRuntimeState } from "../../services/tauriBridge";
+import {
+  setGlobalHotkeysConfig,
+  setPttConfig,
+  updateCallRuntimeState,
+} from "../../services/tauriBridge";
 import type { AudioSettings } from "../../types/app";
 import { soundFX } from "../../utils/sounds";
 import { audioEngine } from "../../webrtc/audioEngine";
@@ -116,6 +120,9 @@ export const createVoiceAudioSlice: AppSliceCreator<VoiceAudioSlice> = (
   speakingPeers: {},
   peerVolumes: initialPeerVolumes,
   capturingPttKey: false,
+  capturingHotkeyTarget: null,
+  uipiBlocked: false,
+  micErrorBanner: null,
 
   setFriendVolume: (userId, volume) => {
     const key = normKey(userId);
@@ -169,11 +176,32 @@ export const createVoiceAudioSlice: AppSliceCreator<VoiceAudioSlice> = (
       }
     }
 
+    if (
+      patch.muteHotkeyVk !== undefined ||
+      patch.muteHotkeyMods !== undefined ||
+      patch.deafenHotkeyVk !== undefined ||
+      patch.deafenHotkeyMods !== undefined
+    ) {
+      await setGlobalHotkeysConfig(
+        next.muteHotkeyVk,
+        next.muteHotkeyMods,
+        next.deafenHotkeyVk,
+        next.deafenHotkeyMods
+      );
+    }
+
     if (restartMic && get().activeRoomId) {
       try {
         await meshManager.restartMicrophoneWithSettings(next);
+        if (get().micErrorBanner) {
+          set({ micErrorBanner: null });
+        }
       } catch (err) {
         blackBox.logUiActionError("voice_apply_mic_settings", err);
+        set({
+          micErrorBanner:
+            "Микрофон недоступен или занят другим приложением — проверьте настройки звука",
+        });
         get().pushToast("Не удалось применить настройки микрофона", "error");
       }
     } else {
@@ -240,4 +268,24 @@ export const createVoiceAudioSlice: AppSliceCreator<VoiceAudioSlice> = (
   },
 
   setCapturingPttKey: (capturing) => set({ capturingPttKey: capturing }),
+
+  setCapturingHotkeyTarget: (target) => set({ capturingHotkeyTarget: target }),
+
+  clearGlobalHotkey: async (target) => {
+    if (target === "mute") {
+      await get().updateAudioSettings({
+        muteHotkeyVk: 0,
+        muteHotkeyMods: 0,
+        muteHotkeyLabel: "",
+      });
+    } else {
+      await get().updateAudioSettings({
+        deafenHotkeyVk: 0,
+        deafenHotkeyMods: 0,
+        deafenHotkeyLabel: "",
+      });
+    }
+  },
+
+  setMicErrorBanner: (message) => set({ micErrorBanner: message }),
 });

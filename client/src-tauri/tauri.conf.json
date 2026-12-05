@@ -48,7 +48,7 @@
       "nsis": {
         "installMode": "currentUser",
         "languages": ["Russian", "English"],
-        "compression": "zlib"
+        "compression": "lzma"
       },
       "webviewInstallMode": {
         "type": "downloadBootstrapper"

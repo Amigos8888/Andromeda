@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, ResourceId, Webview};
 use tauri_plugin_updater::UpdaterExt;
 
@@ -57,12 +57,6 @@ struct AppUpdateAvailablePayload {
     source: String,
 }
 
-pub fn ensure_rustls_crypto_provider() {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-}
-
 pub fn get_build_runtime_info() -> BuildRuntimeInfo {
     let os_version = crate::diagnostics::get_os_version_fast();
 
@@ -85,10 +79,7 @@ pub fn get_build_runtime_info() -> BuildRuntimeInfo {
 }
 
 fn unix_millis_now() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or_default()
+    crate::win_util::unix_millis_now() as u128
 }
 
 fn normalize_semver_version(raw: &str) -> Option<String> {
@@ -132,7 +123,6 @@ fn build_http_client(
     follow_redirects: bool,
     timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-    ensure_rustls_crypto_provider();
     let policy = if follow_redirects {
         reqwest::redirect::Policy::limited(8)
     } else {

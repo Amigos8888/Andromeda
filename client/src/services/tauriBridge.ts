@@ -104,6 +104,36 @@ export interface PttKeyCapturedEvent {
   label: string;
 }
 
+export interface GlobalHotkeyCapturedEvent {
+  target: "mute" | "deafen";
+  vkCode: number;
+  modifiers: number;
+  label: string;
+}
+
+export interface GlobalHotkeyTriggeredEvent {
+  action: "toggle_mute" | "toggle_deafen";
+}
+
+export interface PttUipiWarningEvent {
+  blocked: boolean;
+}
+
+export interface AutostartConfig {
+  enabled: boolean;
+  startMinimized: boolean;
+}
+
+export interface CaptureThumbnailItem {
+  id: string;
+  dataUrl: string;
+}
+
+export interface CaptureThumbnailsResponse {
+  monitors: CaptureThumbnailItem[];
+  windows: CaptureThumbnailItem[];
+}
+
 export interface TrayActionEvent {
   action: "toggle_mute" | "toggle_deafen";
 }
@@ -194,6 +224,71 @@ export async function cancelPttKeyCapture(): Promise<void> {
   await invoke("cancel_ptt_key_capture");
 }
 
+export async function setGlobalHotkeysConfig(
+  muteVk: number,
+  muteMods: number,
+  deafenVk: number,
+  deafenMods: number
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("set_global_hotkeys_config", {
+      muteVk,
+      muteMods,
+      deafenVk,
+      deafenMods,
+    });
+  } catch (err) {
+    reportBridgeError("tauri_set_global_hotkeys_config", err);
+  }
+}
+
+export async function startHotkeyCapture(
+  target: "mute" | "deafen" | "ptt"
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("start_hotkey_capture", { target });
+}
+
+export async function cancelHotkeyCapture(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("cancel_hotkey_capture");
+}
+
+export async function getUipiStatus(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("get_uipi_status");
+  } catch {
+    return false;
+  }
+}
+
+export async function getAutostartConfig(): Promise<AutostartConfig> {
+  if (!isTauriRuntime()) {
+    return { enabled: false, startMinimized: true };
+  }
+  try {
+    return await invoke<AutostartConfig>("get_autostart_config");
+  } catch (err) {
+    reportBridgeError("tauri_get_autostart_config", err);
+    return { enabled: false, startMinimized: true };
+  }
+}
+
+export async function setAutostartEnabled(
+  enabled: boolean,
+  startMinimized: boolean
+): Promise<AutostartConfig> {
+  if (!isTauriRuntime()) {
+    return { enabled, startMinimized };
+  }
+  return invoke<AutostartConfig>("set_autostart_enabled", {
+    enabled,
+    startMinimized,
+  });
+}
+
 export async function updateCallRuntimeState(
   inCall: boolean,
   muted: boolean,
@@ -210,16 +305,29 @@ export async function listCaptureSources(): Promise<CaptureSourcesResponse> {
   return invoke<CaptureSourcesResponse>("list_capture_sources");
 }
 
+export async function captureSourceThumbnails(
+  hmonitors: number[],
+  hwnds: number[]
+): Promise<CaptureThumbnailsResponse> {
+  if (!isTauriRuntime()) {
+    return { monitors: [], windows: [] };
+  }
+  try {
+    return await invoke<CaptureThumbnailsResponse>("capture_source_thumbnails", {
+      hmonitors,
+      hwnds,
+    });
+  } catch (err) {
+    reportBridgeError("tauri_capture_source_thumbnails", err);
+    return { monitors: [], windows: [] };
+  }
+}
+
 export async function getProcessMemoryMb(): Promise<ProcessMemoryInfo> {
   if (!isTauriRuntime()) {
     return { workingSetMb: 0, peakWorkingSetMb: 0 };
   }
   return invoke<ProcessMemoryInfo>("get_process_memory_mb");
-}
-
-export async function optimizeMemory(): Promise<boolean> {
-  if (!isTauriRuntime()) return false;
-  return invoke<boolean>("optimize_memory");
 }
 
 export async function focusMainWindow(): Promise<void> {
@@ -248,6 +356,40 @@ export async function onPttKeyCaptureCancelled(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen("ptt-key-capture-cancelled", () => handler());
+}
+
+export async function onGlobalHotkeyCaptured(
+  handler: (payload: GlobalHotkeyCapturedEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<GlobalHotkeyCapturedEvent>("hotkey-captured", (event) =>
+    handler(event.payload)
+  );
+}
+
+export async function onGlobalHotkeyCaptureCancelled(
+  handler: () => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen("hotkey-capture-cancelled", () => handler());
+}
+
+export async function onGlobalHotkeyTriggered(
+  handler: (payload: GlobalHotkeyTriggeredEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<GlobalHotkeyTriggeredEvent>("global-hotkey-triggered", (event) =>
+    handler(event.payload)
+  );
+}
+
+export async function onPttUipiWarning(
+  handler: (payload: PttUipiWarningEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<PttUipiWarningEvent>("ptt-uipi-warning", (event) =>
+    handler(event.payload)
+  );
 }
 
 export async function onSystemPowerEvent(

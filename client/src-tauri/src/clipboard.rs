@@ -32,18 +32,19 @@ impl DesktopClipboardContent {
 #[cfg(windows)]
 mod win_clipboard {
     use super::{ClipboardAvailability, DesktopClipboardContent};
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+    use crate::win_util::{base64_encode, to_wide_null, wide_slice_to_string};
+    use std::ffi::c_void;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
     use std::thread;
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HWND};
-    use windows_sys::Win32::System::DataExchange::{
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND};
+    use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
         IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{
+    use windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
 
@@ -67,11 +68,8 @@ mod win_clipboard {
     static SENSITIVE_CLEAR_GEN: AtomicU64 = AtomicU64::new(0);
 
     fn register_format_wide(name: &str) -> u32 {
-        let wide: Vec<u16> = OsStr::new(name)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
+        let wide = to_wide_null(name);
+        unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) }
     }
 
     fn png_clipboard_format() -> u32 {
@@ -107,15 +105,13 @@ mod win_clipboard {
     fn open_clipboard_with_retry(owner_hwnd: Option<isize>) -> Result<ClipboardGuard, String> {
         let hwnd = owner_hwnd
             .filter(|&raw| raw != 0)
-            .map(|raw| raw as HWND)
-            .unwrap_or(std::ptr::null_mut());
+            .map(|raw| HWND(raw as *mut c_void));
         let mut last_err = 0u32;
         for attempt in 0..8 {
-            let ok = unsafe { OpenClipboard(hwnd) != 0 };
-            if ok {
+            if unsafe { OpenClipboard(hwnd) }.is_ok() {
                 return Ok(ClipboardGuard);
             }
-            last_err = unsafe { GetLastError() };
+            last_err = unsafe { GetLastError().0 };
             if attempt < 7 {
                 thread::sleep(Duration::from_millis(15));
             }
@@ -127,14 +123,16 @@ mod win_clipboard {
         if format == 0 {
             return;
         }
-        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>()) };
-        if hmem.is_null() {
+        let Ok(hmem) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>()) }) else {
+            return;
+        };
+        if hmem.0.is_null() {
             return;
         }
         let ptr = unsafe { GlobalLock(hmem) };
         if ptr.is_null() {
             unsafe {
-                let _ = GlobalFree(hmem);
+                let _ = GlobalFree(Some(hmem));
             }
             return;
         }
@@ -146,10 +144,10 @@ mod win_clipboard {
             );
             let _ = GlobalUnlock(hmem);
         }
-        let set_res = unsafe { SetClipboardData(format, hmem) };
-        if set_res.is_null() {
+        let set_res = unsafe { SetClipboardData(format, Some(HANDLE(hmem.0))) };
+        if set_res.is_err() {
             unsafe {
-                let _ = GlobalFree(hmem);
+                let _ = GlobalFree(Some(hmem));
             }
         }
     }
@@ -193,14 +191,18 @@ mod win_clipboard {
     }
 
     fn read_clipboard_bytes(format: u32, max_bytes: usize) -> Result<Vec<u8>, String> {
-        let handle = unsafe { GetClipboardData(format) };
-        if handle.is_null() {
-            let code = unsafe { GetLastError() };
+        let handle = unsafe { GetClipboardData(format) }.map_err(|_| {
+            let code = unsafe { GetLastError().0 };
+            format!("Win32 GetClipboardData(format={format}) failed (code={code})")
+        })?;
+        let hglobal = HGLOBAL(handle.0);
+        if hglobal.0.is_null() {
+            let code = unsafe { GetLastError().0 };
             return Err(format!(
                 "Win32 GetClipboardData(format={format}) failed (code={code})"
             ));
         }
-        let size = unsafe { GlobalSize(handle) };
+        let size = unsafe { GlobalSize(hglobal) };
         if size == 0 {
             return Err(format!("Win32 clipboard payload empty (format={format})"));
         }
@@ -209,16 +211,16 @@ mod win_clipboard {
                 "Win32 clipboard payload exceeds limit ({size} > {max_bytes} bytes)"
             ));
         }
-        let ptr = unsafe { GlobalLock(handle) };
+        let ptr = unsafe { GlobalLock(hglobal) };
         if ptr.is_null() {
-            let code = unsafe { GetLastError() };
+            let code = unsafe { GetLastError().0 };
             return Err(format!(
                 "Win32 GlobalLock(format={format}) failed (code={code})"
             ));
         }
         let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size).to_vec() };
         unsafe {
-            let _ = GlobalUnlock(handle);
+            let _ = GlobalUnlock(hglobal);
         }
         Ok(bytes)
     }
@@ -487,48 +489,16 @@ mod win_clipboard {
         Some(bmp)
     }
 
-    fn base64_encode(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-        let mut i = 0;
-        while i + 3 <= input.len() {
-            let n = ((input[i] as u32) << 16)
-                | ((input[i + 1] as u32) << 8)
-                | (input[i + 2] as u32);
-            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-            out.push(TABLE[(n & 0x3F) as usize] as char);
-            i += 3;
-        }
-        let rem = input.len() - i;
-        if rem == 1 {
-            let n = (input[i] as u32) << 16;
-            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-            out.push('=');
-            out.push('=');
-        } else if rem == 2 {
-            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-            out.push('=');
-        }
-        out
-    }
-
     pub fn check_clipboard_availability() -> ClipboardAvailability {
         let png_fmt = png_clipboard_format();
         let has_text = unsafe {
-            IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
-                || IsClipboardFormatAvailable(CF_TEXT) != 0
+            IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok()
+                || IsClipboardFormatAvailable(CF_TEXT).is_ok()
         };
         let has_image = unsafe {
-            (png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0)
-                || IsClipboardFormatAvailable(CF_DIB) != 0
-                || IsClipboardFormatAvailable(CF_DIBV5) != 0
+            (png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok())
+                || IsClipboardFormatAvailable(CF_DIB).is_ok()
+                || IsClipboardFormatAvailable(CF_DIBV5).is_ok()
         };
         ClipboardAvailability {
             has_text,
@@ -538,35 +508,38 @@ mod win_clipboard {
 
     fn read_clipboard_unicode_text() -> Result<Option<String>, String> {
         if unsafe {
-            IsClipboardFormatAvailable(CF_UNICODETEXT) == 0
-                && IsClipboardFormatAvailable(CF_TEXT) == 0
+            IsClipboardFormatAvailable(CF_UNICODETEXT).is_err()
+                && IsClipboardFormatAvailable(CF_TEXT).is_err()
         } {
             return Ok(None);
         }
-        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
-        if handle.is_null() {
-            let code = unsafe { GetLastError() };
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) }.map_err(|_| {
+            let code = unsafe { GetLastError().0 };
+            format!("Win32 GetClipboardData(CF_UNICODETEXT) failed (code={code})")
+        })?;
+        let hglobal = HGLOBAL(handle.0);
+        if hglobal.0.is_null() {
+            let code = unsafe { GetLastError().0 };
             return Err(format!(
                 "Win32 GetClipboardData(CF_UNICODETEXT) failed (code={code})"
             ));
         }
-        let size_bytes = unsafe { GlobalSize(handle) };
+        let size_bytes = unsafe { GlobalSize(hglobal) };
         let max_units = (size_bytes / 2).min(MAX_CLIPBOARD_TEXT_UTF16_UNITS);
         if max_units == 0 {
             return Ok(None);
         }
-        let ptr = unsafe { GlobalLock(handle) };
+        let ptr = unsafe { GlobalLock(hglobal) };
         if ptr.is_null() {
-            let code = unsafe { GetLastError() };
+            let code = unsafe { GetLastError().0 };
             return Err(format!(
                 "Win32 GlobalLock(CF_UNICODETEXT) failed (code={code})"
             ));
         }
         let units = unsafe { std::slice::from_raw_parts(ptr as *const u16, max_units) };
-        let nul_pos = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-        let text = String::from_utf16_lossy(&units[..nul_pos]);
+        let text = wide_slice_to_string(units);
         unsafe {
-            let _ = GlobalUnlock(handle);
+            let _ = GlobalUnlock(hglobal);
         }
         if text.is_empty() {
             Ok(None)
@@ -612,7 +585,7 @@ mod win_clipboard {
 
         // 1. Оригинальный PNG (браузеры, Discord, Telegram, графические редакторы)
         let png_fmt = png_clipboard_format();
-        if png_fmt != 0 && unsafe { IsClipboardFormatAvailable(png_fmt) != 0 } {
+        if png_fmt != 0 && unsafe { IsClipboardFormatAvailable(png_fmt).is_ok() } {
             match read_clipboard_bytes(png_fmt, MAX_CLIPBOARD_IMAGE_BYTES) {
                 Ok(png_bytes) if png_bytes.len() >= 8 && &png_bytes[..4] == b"\x89PNG" => {
                     return Ok(DesktopClipboardContent {
@@ -633,7 +606,7 @@ mod win_clipboard {
         // 2. Скриншоты Windows (Win+Shift+S, PrintScreen, Ножницы -> CF_DIB / CF_DIBV5)
         // Кодируем напрямую в PNG на стороне Rust, избегая 160 МБ пика BMP+Base64 (Audit 2.8).
         for dib_fmt in [CF_DIBV5, CF_DIB] {
-            if unsafe { IsClipboardFormatAvailable(dib_fmt) != 0 } {
+            if unsafe { IsClipboardFormatAvailable(dib_fmt).is_ok() } {
                 match read_clipboard_bytes(dib_fmt, MAX_CLIPBOARD_IMAGE_BYTES) {
                     Ok(dib_bytes) => {
                         if let Some(png_bytes) = encode_dib_to_png(&dib_bytes) {
@@ -701,22 +674,25 @@ mod win_clipboard {
         let seq_after_write = {
             let _guard = open_clipboard_with_retry(owner_hwnd)?;
 
-            if unsafe { EmptyClipboard() == 0 } {
-                let code = unsafe { GetLastError() };
+            if unsafe { EmptyClipboard() }.is_err() {
+                let code = unsafe { GetLastError().0 };
                 return Err(format!("Win32 EmptyClipboard failed (code={code})"));
             }
 
-            let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
-            if hmem.is_null() {
-                let code = unsafe { GetLastError() };
+            let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) }.map_err(|_| {
+                let code = unsafe { GetLastError().0 };
+                format!("Win32 GlobalAlloc failed (code={code})")
+            })?;
+            if hmem.0.is_null() {
+                let code = unsafe { GetLastError().0 };
                 return Err(format!("Win32 GlobalAlloc failed (code={code})"));
             }
 
             let ptr = unsafe { GlobalLock(hmem) };
             if ptr.is_null() {
-                let code = unsafe { GetLastError() };
+                let code = unsafe { GetLastError().0 };
                 unsafe {
-                    let _ = GlobalFree(hmem);
+                    let _ = GlobalFree(Some(hmem));
                 }
                 return Err(format!("Win32 GlobalLock failed (code={code})"));
             }
@@ -726,11 +702,11 @@ mod win_clipboard {
                 let _ = GlobalUnlock(hmem);
             }
 
-            let set_res = unsafe { SetClipboardData(CF_UNICODETEXT, hmem) };
-            if set_res.is_null() {
-                let code = unsafe { GetLastError() };
+            let set_res = unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))) };
+            if set_res.is_err() {
+                let code = unsafe { GetLastError().0 };
                 unsafe {
-                    let _ = GlobalFree(hmem);
+                    let _ = GlobalFree(Some(hmem));
                 }
                 return Err(format!(
                     "Win32 SetClipboardData(CF_UNICODETEXT) failed (code={code})"

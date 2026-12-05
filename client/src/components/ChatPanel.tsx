@@ -1,4 +1,5 @@
 import {
+  Fragment,
   memo,
   startTransition,
   useCallback,
@@ -10,11 +11,11 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import {
-  ClipboardPaste,
   Copy,
   Download,
   FileText,
@@ -25,14 +26,12 @@ import {
   PhoneMissed,
   PhoneOutgoing,
   RefreshCw,
-  Scissors,
   Send,
   X,
 } from "lucide-react";
 import { blackBox } from "../features/diagnostics/blackBox";
 import { CreatorBadge } from "../features/profile/CreatorBadge";
 import {
-  hasDesktopClipboardContent,
   readClipboardForChatPaste,
   writeClipboardText,
 } from "../services/clipboardService";
@@ -40,8 +39,14 @@ import { isTauriRuntime, openExternalUrl } from "../services/tauriBridge";
 import { useAppStore } from "../store/useAppStore";
 import type { ChatMessage } from "../types/app";
 import { parseMessageTextSegments } from "../utils/chatLinks";
-import { formatBytes, formatTimeShort } from "../utils/identity";
+import {
+  formatChatDateSeparator,
+  formatTimeShort,
+  getLocalCalendarDayKey,
+} from "../utils/formatTime";
+import { formatBytes } from "../utils/identity";
 import { meshManager } from "../webrtc/meshManager";
+import { ANDROMEDA_IMAGE_PASTE_EVENT } from "./DesktopInputContextMenu";
 import { UserAvatar } from "./UserAvatar";
 
 interface MessageContextMenuState {
@@ -56,13 +61,18 @@ const FIRST_FRAME_MESSAGES = 16;
 const INITIAL_VISIBLE_MESSAGES = 50;
 const LOAD_MORE_STEP = 50;
 
+interface LightboxState {
+  url: string;
+  name: string;
+}
+
 interface ChatMessageRowProps {
   msg: ChatMessage;
   isSelf: boolean;
   displayNickname: string;
   displayColor: string;
   resolvedAvatarUrl: string | undefined;
-  onOpenLightbox: (url: string) => void;
+  onOpenLightbox: (url: string, name: string) => void;
   onBubbleContextMenu: (
     e: ReactMouseEvent<HTMLDivElement>,
     msgText: string
@@ -153,7 +163,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 <button
                   type="button"
                   onClick={() => {
-                    if (att.url) onOpenLightbox(att.url);
+                    if (att.url) onOpenLightbox(att.url, att.name || "screenshot.png");
                   }}
                   className="block overflow-hidden rounded-lg border border-white/[0.08]"
                 >
@@ -253,69 +263,64 @@ const MessageTextContent = memo(function MessageTextContent({
   );
 });
 
-interface InputContextMenuState {
-  x: number;
-  y: number;
-  selStart: number;
-  selEnd: number;
-  hasSelection: boolean;
-  canPaste: boolean;
-}
+const MAX_COMPOSER_HEIGHT_PX = 112;
 
 const ChatComposerForm = memo(function ChatComposerForm({
   onSendText,
   onSendFile,
-  onNotify,
 }: {
   onSendText: (text: string) => void;
   onSendFile: (file: File) => void;
-  onNotify: (text: string, tone?: "info" | "success" | "error") => void;
 }) {
   const [draft, setDraft] = useState("");
-  const [inputMenu, setInputMenu] = useState<InputContextMenuState | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const textInputRef = useRef<HTMLInputElement | null>(null);
-  const inputMenuRef = useRef<HTMLDivElement | null>(null);
-  const clipboardCheckSeqRef = useRef(0);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
+  // Авто-высота многострочного поля (Audit 12.5): от 1 строки (~36px) до 4–5 строк (~112px)
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const nextHeight = Math.max(36, Math.min(el.scrollHeight, MAX_COMPOSER_HEIGHT_PX));
+    el.style.height = `${nextHeight}px`;
+  }, [draft]);
+
+  // Получаем вставку изображения из единого DesktopInputContextMenu (Audit 8.2)
   useEffect(() => {
-    if (!inputMenu) return;
-    const close = () => setInputMenu(null);
-    const handlePointerDown = (e: Event) => {
-      const target = e.target as Node | null;
-      if (inputMenuRef.current && target && inputMenuRef.current.contains(target)) {
-        return;
-      }
-      setInputMenu(null);
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setInputMenu(null);
+    const el = textareaRef.current;
+    if (!el) return;
+    const onImagePaste = (ev: Event) => {
+      const custom = ev as CustomEvent<{ file?: File }>;
+      if (custom.detail?.file) {
+        onSendFile(custom.detail.file);
       }
     };
-    window.addEventListener("pointerdown", handlePointerDown, { capture: true });
-    window.addEventListener("keydown", handleKeyDown);
-    window.addEventListener("resize", close);
-    window.addEventListener("blur", close);
+    el.addEventListener(ANDROMEDA_IMAGE_PASTE_EVENT, onImagePaste);
     return () => {
-      window.removeEventListener("pointerdown", handlePointerDown, {
-        capture: true,
-      });
-      window.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("resize", close);
-      window.removeEventListener("blur", close);
+      el.removeEventListener(ANDROMEDA_IMAGE_PASTE_EVENT, onImagePaste);
     };
-  }, [inputMenu]);
+  }, [onSendFile]);
 
-  const handleSubmit = (e: FormEvent) => {
-    e.preventDefault();
+  const submitDraft = () => {
     if (!draft.trim()) return;
     onSendText(draft);
     setDraft("");
   };
 
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    submitDraft();
+  };
+
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      submitDraft();
+    }
+  };
+
   // Вставка скриншотов прямо из буфера обмена (Ctrl+V), включая резервный Win32 CF_DIB в WebView2
-  const handlePaste = (e: ClipboardEvent<HTMLInputElement>) => {
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const items = e.clipboardData?.items;
     if (items) {
       for (let i = 0; i < items.length; i += 1) {
@@ -368,244 +373,53 @@ const ChatComposerForm = memo(function ChatComposerForm({
     }
   };
 
-  // Кастомное контекстное меню поля ввода на ПК (строго 3 пункта: Вставить, Копировать, Вырезать).
-  // Рендерится через portal в document.body, чтобы CSS `contain: layout` у <aside> не смещал position: fixed.
-  const handleInputContextMenu = (e: ReactMouseEvent<HTMLInputElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-
-    try {
-      const inputEl = textInputRef.current ?? e.currentTarget;
-      const selStart = inputEl.selectionStart ?? draft.length;
-      const selEnd = inputEl.selectionEnd ?? draft.length;
-      const hasSelection = selEnd > selStart;
-
-      if (document.activeElement !== inputEl) {
-        inputEl.focus();
-        inputEl.setSelectionRange(selStart, selEnd);
-      }
-
-      const menuW = 184;
-      const menuH = 124;
-      const maxX = Math.max(8, window.innerWidth - menuW - 8);
-      const maxY = Math.max(8, window.innerHeight - menuH - 8);
-      const x = Math.max(8, Math.min(e.clientX, maxX));
-      const y = Math.max(8, Math.min(e.clientY, maxY));
-
-      const reqSeq = ++clipboardCheckSeqRef.current;
-      setInputMenu({
-        x,
-        y,
-        selStart,
-        selEnd,
-        hasSelection,
-        canPaste: true,
-      });
-
-      void hasDesktopClipboardContent("chat_input_context_menu")
-        .then((hasContent) => {
-          if (clipboardCheckSeqRef.current !== reqSeq) return;
-          if (hasContent === false) {
-            setInputMenu((prev) => (prev ? { ...prev, canPaste: false } : null));
-          }
-        })
-        .catch((err) => {
-          blackBox.logUiActionError("chat_input_context_menu_check", err);
-        });
-    } catch (err) {
-      blackBox.logUiActionError("chat_input_context_menu_open", err);
-    }
-  };
-
-  const handleMenuPaste = async () => {
-    const snapshot = inputMenu;
-    setInputMenu(null);
-    if (!snapshot || !snapshot.canPaste) return;
-
-    try {
-      // Отдаём 1 кадр закрытию меню перед асинхронным чтением буфера обмена, исключая UI_LAG фриз
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-      const payload = await readClipboardForChatPaste("chat_input_paste");
-      if (payload.kind === "image") {
-        onSendFile(payload.file);
-        return;
-      }
-      if (payload.kind === "text" && payload.text.length > 0) {
-        const capped =
-          payload.text.length > 16_384
-            ? payload.text.slice(0, 16_384)
-            : payload.text;
-        const normalized = capped.replace(/\r?\n/g, " ");
-        const start = Math.max(0, Math.min(snapshot.selStart, draft.length));
-        const end = Math.max(start, Math.min(snapshot.selEnd, draft.length));
-        const nextDraft = `${draft.slice(0, start)}${normalized}${draft.slice(end)}`;
-        const nextCaret = start + normalized.length;
-        setDraft(nextDraft);
-        window.requestAnimationFrame(() => {
-          const el = textInputRef.current;
-          if (el) {
-            el.focus();
-            el.setSelectionRange(nextCaret, nextCaret);
-          }
-        });
-        return;
-      }
-      if (payload.kind === "empty") {
-        onNotify("Буфер обмена пуст", "info");
-        return;
-      }
-      onNotify("Не удалось вставить данные из буфера обмена", "error");
-    } catch (err) {
-      blackBox.logUiActionError("chat_input_menu_paste", err);
-      onNotify("Не удалось вставить данные из буфера обмена", "error");
-    }
-  };
-
-  const handleMenuCopy = async () => {
-    const snapshot = inputMenu;
-    setInputMenu(null);
-    if (!snapshot || !snapshot.hasSelection) return;
-    try {
-      const selected = draft.slice(snapshot.selStart, snapshot.selEnd);
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-      if (selected) {
-        const res = await writeClipboardText(selected, "chat_input_copy");
-        if (!res.ok) {
-          onNotify("Не удалось скопировать текст", "error");
-        }
-      }
-      textInputRef.current?.focus();
-    } catch (err) {
-      blackBox.logUiActionError("chat_input_menu_copy", err);
-      onNotify("Не удалось скопировать текст", "error");
-    }
-  };
-
-  const handleMenuCut = async () => {
-    const snapshot = inputMenu;
-    setInputMenu(null);
-    if (!snapshot || !snapshot.hasSelection) return;
-    try {
-      const start = Math.max(0, Math.min(snapshot.selStart, draft.length));
-      const end = Math.max(start, Math.min(snapshot.selEnd, draft.length));
-      const selected = draft.slice(start, end);
-      if (!selected) return;
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-      const res = await writeClipboardText(selected, "chat_input_cut");
-      if (!res.ok) {
-        onNotify("Не удалось вырезать текст в буфер обмена", "error");
-        textInputRef.current?.focus();
-        return;
-      }
-      const nextDraft = `${draft.slice(0, start)}${draft.slice(end)}`;
-      setDraft(nextDraft);
-      window.requestAnimationFrame(() => {
-        const el = textInputRef.current;
-        if (el) {
-          el.focus();
-          el.setSelectionRange(start, start);
-        }
-      });
-    } catch (err) {
-      blackBox.logUiActionError("chat_input_menu_cut", err);
-      onNotify("Не удалось вырезать текст", "error");
-    }
-  };
-
   return (
-    <>
-      <form
-        onSubmit={handleSubmit}
-        className="flex shrink-0 items-center gap-2 border-t border-white/[0.06] p-3"
+    <form
+      onSubmit={handleSubmit}
+      className="flex shrink-0 items-end gap-2 border-t border-white/[0.06] p-3"
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) {
+            onSendFile(file);
+          }
+          e.target.value = "";
+        }}
+      />
+
+      <button
+        type="button"
+        onClick={() => fileInputRef.current?.click()}
+        title="Отправить файл (P2P до 256 МБ)"
+        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/[0.06] bg-[#0d0f12] text-zinc-400 transition hover:text-zinc-100"
       >
-        <input
-          ref={fileInputRef}
-          type="file"
-          className="hidden"
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) {
-              onSendFile(file);
-            }
-            e.target.value = "";
-          }}
-        />
+        <Paperclip className="h-4 w-4" />
+      </button>
 
-        <button
-          type="button"
-          onClick={() => fileInputRef.current?.click()}
-          title="Отправить файл (P2P до 256 МБ)"
-          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/[0.06] bg-[#0d0f12] text-zinc-400 transition hover:text-zinc-100"
-        >
-          <Paperclip className="h-4 w-4" />
-        </button>
+      <textarea
+        ref={textareaRef}
+        rows={1}
+        value={draft}
+        data-allow-image-paste="true"
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={handleKeyDown}
+        onPaste={handlePaste}
+        placeholder="Сообщение (Shift+Enter — перенос, Ctrl+V — скрин)..."
+        className="max-h-[112px] min-h-[36px] min-w-0 flex-1 resize-none overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0d0f12] px-3 py-2 text-xs leading-snug text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6]"
+      />
 
-        <input
-          ref={textInputRef}
-          type="text"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onPaste={handlePaste}
-          onContextMenu={handleInputContextMenu}
-          placeholder="Сообщение или Ctrl+V скрин..."
-          className="h-9 min-w-0 flex-1 rounded-xl border border-white/[0.06] bg-[#0d0f12] px-3 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-[#3b82f6]"
-        />
-
-        <button
-          type="submit"
-          disabled={!draft.trim()}
-          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#3b82f6] text-white transition hover:bg-blue-500 disabled:opacity-40"
-        >
-          <Send className="h-4 w-4" />
-        </button>
-      </form>
-
-      {inputMenu &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <div
-            ref={inputMenuRef}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-            }}
-            style={{ left: `${inputMenu.x}px`, top: `${inputMenu.y}px` }}
-            className="fixed z-[90] min-w-[176px] overflow-hidden rounded-xl border border-white/[0.1] bg-[#181c23] p-1 shadow-xl"
-          >
-            <button
-              type="button"
-              disabled={!inputMenu.canPaste}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => void handleMenuPaste()}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-100 transition hover:bg-white/[0.08] active:bg-white/[0.12] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
-            >
-              <ClipboardPaste className="h-3.5 w-3.5 shrink-0 text-blue-400" />
-              <span>Вставить</span>
-            </button>
-            <button
-              type="button"
-              disabled={!inputMenu.hasSelection}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => void handleMenuCopy()}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-100 transition hover:bg-white/[0.08] active:bg-white/[0.12] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
-            >
-              <Copy className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-              <span>Копировать</span>
-            </button>
-            <button
-              type="button"
-              disabled={!inputMenu.hasSelection}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => void handleMenuCut()}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-100 transition hover:bg-white/[0.08] active:bg-white/[0.12] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
-            >
-              <Scissors className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-              <span>Вырезать</span>
-            </button>
-          </div>,
-          document.body
-        )}
-    </>
+      <button
+        type="submit"
+        disabled={!draft.trim()}
+        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#3b82f6] text-white transition hover:bg-blue-500 disabled:opacity-40"
+      >
+        <Send className="h-4 w-4" />
+      </button>
+    </form>
   );
 });
 
@@ -637,7 +451,7 @@ export function ChatPanel() {
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [dragging, setDragging] = useState(false);
-  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const [visibleCount, setVisibleCount] = useState(FIRST_FRAME_MESSAGES);
   const [contextMenu, setContextMenu] =
     useState<MessageContextMenuState | null>(null);
@@ -651,9 +465,48 @@ export function ChatPanel() {
   const prevMessageCountRef = useRef<number>(0);
   const endRef = useRef<HTMLDivElement | null>(null);
 
-  const handleOpenLightbox = useCallback((url: string) => {
-    setLightboxUrl(url);
+  const handleOpenLightbox = useCallback((url: string, name: string) => {
+    setLightbox({ url, name });
   }, []);
+
+  // Закрытие лайтбокса изображения по клавише Escape (Audit 12.5)
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setLightbox(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightbox]);
+
+  const handleCopyLightboxImage = useCallback(async () => {
+    if (!lightbox) return;
+    try {
+      const resp = await fetch(lightbox.url);
+      const blob = await resp.blob();
+      const pngBlob =
+        blob.type === "image/png" ? blob : new Blob([blob], { type: "image/png" });
+      if (
+        typeof navigator !== "undefined" &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.write === "function" &&
+        typeof ClipboardItem !== "undefined"
+      ) {
+        await navigator.clipboard.write([
+          new ClipboardItem({ [pngBlob.type]: pngBlob }),
+        ]);
+        pushToast("Изображение скопировано", "success");
+        return;
+      }
+      pushToast("Копирование изображений недоступно — используйте «Скачать»", "info");
+    } catch (err) {
+      blackBox.logUiActionError("chat_lightbox_copy_image", err);
+      pushToast("Не удалось скопировать изображение — используйте «Скачать»", "info");
+    }
+  }, [lightbox, pushToast]);
 
   // O(1) карта аватаров участников и друзей (вместо O(N*M) поиска на каждом сообщении)
   const avatarBySenderNorm = useMemo(() => {
@@ -1076,7 +929,7 @@ export function ChatPanel() {
                   </button>
                 </div>
               )}
-              {visibleMessages.map((msg) => {
+              {visibleMessages.map((msg, idx) => {
                 const isSelf = msg.senderId === profile?.userId;
                 const senderNorm = msg.senderId.trim().toLowerCase();
                 const resolvedAvatarUrl = isSelf
@@ -1084,25 +937,41 @@ export function ChatPanel() {
                   : avatarBySenderNorm.has(senderNorm)
                     ? avatarBySenderNorm.get(senderNorm)
                     : msg.senderAvatarUrl;
+                const dayKey = getLocalCalendarDayKey(msg.timestamp);
+                const prevMsg = idx > 0 ? visibleMessages[idx - 1] : null;
+                const prevDayKey = prevMsg
+                  ? getLocalCalendarDayKey(prevMsg.timestamp)
+                  : null;
+                const showDateSeparator = dayKey !== prevDayKey;
                 return (
-                  <ChatMessageRow
-                    key={msg.id}
-                    msg={msg}
-                    isSelf={isSelf}
-                    displayNickname={
-                      isSelf
-                        ? (profile?.nickname ?? msg.senderName)
-                        : msg.senderName
-                    }
-                    displayColor={
-                      isSelf
-                        ? (profile?.avatarColor ?? msg.senderColor)
-                        : msg.senderColor
-                    }
-                    resolvedAvatarUrl={resolvedAvatarUrl}
-                    onOpenLightbox={handleOpenLightbox}
-                    onBubbleContextMenu={handleBubbleContextMenu}
-                  />
+                  <Fragment key={msg.id}>
+                    {showDateSeparator && (
+                      <div className="flex items-center gap-2 py-1">
+                        <div className="h-px flex-1 bg-white/[0.06]" />
+                        <span className="rounded-full border border-white/[0.07] bg-white/[0.03] px-2.5 py-0.5 text-[10px] font-medium text-zinc-400">
+                          {formatChatDateSeparator(msg.timestamp)}
+                        </span>
+                        <div className="h-px flex-1 bg-white/[0.06]" />
+                      </div>
+                    )}
+                    <ChatMessageRow
+                      msg={msg}
+                      isSelf={isSelf}
+                      displayNickname={
+                        isSelf
+                          ? (profile?.nickname ?? msg.senderName)
+                          : msg.senderName
+                      }
+                      displayColor={
+                        isSelf
+                          ? (profile?.avatarColor ?? msg.senderColor)
+                          : msg.senderColor
+                      }
+                      resolvedAvatarUrl={resolvedAvatarUrl}
+                      onOpenLightbox={handleOpenLightbox}
+                      onBubbleContextMenu={handleBubbleContextMenu}
+                    />
+                  </Fragment>
                 );
               })}
             </>
@@ -1123,7 +992,6 @@ export function ChatPanel() {
         <ChatComposerForm
           onSendText={sendChatText}
           onSendFile={handleSendFileCallback}
-          onNotify={pushToast}
         />
       </aside>
 
@@ -1172,17 +1040,50 @@ export function ChatPanel() {
           document.body
         )}
 
-      {/* Полноразмерный просмотр скриншота */}
-      {lightboxUrl && (
+      {/* Полноразмерный просмотр скриншота (Escape / Скачать / Копировать, Audit 12.5) */}
+      {lightbox && (
         <div
-          onClick={() => setLightboxUrl(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/90 p-6"
+          onClick={() => setLightbox(null)}
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/90 p-6"
         >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mb-3 flex items-center gap-2 rounded-xl border border-white/[0.1] bg-[#14171c]/95 px-2.5 py-1.5 shadow-xl"
+          >
+            <span className="max-w-[240px] truncate px-1 text-xs font-medium text-zinc-300">
+              {lightbox.name}
+            </span>
+            <a
+              href={lightbox.url}
+              download={lightbox.name}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.05] px-2.5 py-1 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.12] hover:text-white"
+            >
+              <Download className="h-3.5 w-3.5 text-blue-400" />
+              <span>Скачать</span>
+            </a>
+            <button
+              type="button"
+              onClick={() => void handleCopyLightboxImage()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.05] px-2.5 py-1 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.12] hover:text-white"
+            >
+              <Copy className="h-3.5 w-3.5 text-zinc-300" />
+              <span>Копировать</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setLightbox(null)}
+              title="Закрыть (Esc)"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-white/[0.1] hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
           <img
-            src={lightboxUrl}
-            alt="Скриншот"
+            src={lightbox.url}
+            alt={lightbox.name}
+            onClick={(e) => e.stopPropagation()}
             referrerPolicy="no-referrer"
-            className="max-h-full max-w-full rounded-xl border border-white/10 shadow-2xl"
+            className="max-h-[calc(100vh-110px)] max-w-full rounded-xl border border-white/10 shadow-2xl"
           />
         </div>
       )}

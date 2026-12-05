@@ -1,5 +1,6 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   Copy,
   Eye,
@@ -9,10 +10,12 @@ import {
   MicOff,
   Monitor,
   Phone,
+  RefreshCw,
   ShieldCheck,
   UserPlus,
   Volume2,
   VolumeX,
+  WifiOff,
   X,
 } from "lucide-react";
 import { CreatorBadge } from "../features/profile/CreatorBadge";
@@ -20,7 +23,9 @@ import {
   deriveActiveRoomsFromFriends,
   formatSoloCountdown,
 } from "../features/rooms/persistentRooms";
+import { ConnectionQualityBadge } from "../features/voice/ConnectionQualityBadge";
 import { writeClipboardText } from "../services/clipboardService";
+import { nostrSignaling } from "../services/nostrSignaling";
 import { getFriendPresence } from "../store/slices/storeShared";
 import { useAppStore } from "../store/useAppStore";
 import type { FriendEntry } from "../types/app";
@@ -324,10 +329,17 @@ export const CallStage = memo(function CallStage() {
   const chatOpen = useAppStore((s) => s.chatOpen);
   const activeChatChannel = useAppStore((s) => s.activeChatChannel);
   const callUnread = useAppStore((s) => s.unreadByChannel["call"] ?? 0);
+  const uipiBlocked = useAppStore((s) => s.uipiBlocked);
+  const micErrorBanner = useAppStore((s) => s.micErrorBanner);
+  const streamErrorBanner = useAppStore((s) => s.streamErrorBanner);
 
   const setFriendVolume = useAppStore((s) => s.setFriendVolume);
   const openStreamViewer = useAppStore((s) => s.openStreamViewer);
   const setStreamViewerVisible = useAppStore((s) => s.setStreamViewerVisible);
+  const setStreamConfigOpen = useAppStore((s) => s.setStreamConfigOpen);
+  const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
+  const setMicErrorBanner = useAppStore((s) => s.setMicErrorBanner);
+  const setStreamErrorBanner = useAppStore((s) => s.setStreamErrorBanner);
   const setInviteModalOpen = useAppStore((s) => s.setInviteModalOpen);
   const cancelOutgoingTarget = useAppStore((s) => s.cancelOutgoingTarget);
   const openCallChat = useAppStore((s) => s.openCallChat);
@@ -562,6 +574,7 @@ export const CallStage = memo(function CallStage() {
             soloTimerEndsAt={soloTimerEndsAt}
             participantsCount={participants.length}
           />
+          <ConnectionQualityBadge />
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
@@ -624,6 +637,116 @@ export const CallStage = memo(function CallStage() {
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
+        {/* Неблокирующие статус-баннеры (Audit 9.1 & 12.6): UIPI / микрофон / стрим / релеи */}
+        {(uipiBlocked ||
+          micErrorBanner ||
+          streamErrorBanner ||
+          (connectionState !== "connected" && connectedRelays === 0)) && (
+          <div className="mx-auto flex w-full max-w-4xl shrink-0 flex-col gap-2">
+            {uipiBlocked && (
+              <div
+                data-testid="uipi-warning-banner"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                  <span>
+                    Игра запущена от администратора — для работы Push-to-Talk и
+                    глобальных клавиш запустите Andromeda от имени
+                    администратора.
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {micErrorBanner && (
+              <div
+                data-testid="mic-error-banner"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-200"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <MicOff className="h-4 w-4 shrink-0 text-red-400" />
+                  <span>{micErrorBanner}</span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSettingsOpen(true)}
+                    className="rounded-lg border border-red-400/30 bg-red-500/20 px-2.5 py-1 text-[11px] font-medium text-red-100 transition hover:bg-red-500/30"
+                  >
+                    Настройки звука
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Скрыть предупреждение"
+                    onClick={() => setMicErrorBanner(null)}
+                    className="rounded-md p-1 text-red-300/80 transition hover:bg-white/[0.08] hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {streamErrorBanner && (
+              <div
+                data-testid="stream-error-banner"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <Monitor className="h-4 w-4 shrink-0 text-amber-400" />
+                  <span>{streamErrorBanner}</span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStreamErrorBanner(null);
+                      setStreamConfigOpen(true);
+                    }}
+                    className="rounded-lg border border-amber-400/30 bg-amber-500/20 px-2.5 py-1 text-[11px] font-medium text-amber-100 transition hover:bg-amber-500/30"
+                  >
+                    Повторить
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Скрыть предупреждение"
+                    onClick={() => setStreamErrorBanner(null)}
+                    className="rounded-md p-1 text-amber-300/80 transition hover:bg-white/[0.08] hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {connectionState !== "connected" && connectedRelays === 0 && (
+              <div
+                data-testid="relays-offline-banner"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.1] bg-white/[0.04] px-3.5 py-2 text-xs text-zinc-300"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <WifiOff className="h-4 w-4 shrink-0 text-amber-400" />
+                  <span>
+                    Переподключение к релеям Nostr — текущий P2P-звонок
+                    продолжает работать.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    nostrSignaling.reconnectDisconnectedRelaysImmediately()
+                  }
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:bg-white/[0.12]"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Повторить
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {showStreamStage && (
           <Suspense fallback={null}>
             <StreamPlayer />

@@ -7,7 +7,85 @@ on:
   workflow_dispatch:
 
 jobs:
+  quality-gate:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify version synchronization and CHANGELOG entry
+        shell: pwsh
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgVersion = (Get-Content -Raw "client/package.json" | ConvertFrom-Json).version.Trim()
+          $tauriVersion = (Get-Content -Raw "client/src-tauri/tauri.conf.json" | ConvertFrom-Json).version.Trim()
+          $cargoText = Get-Content -Raw "client/src-tauri/Cargo.toml"
+          $cargoMatch = [regex]::Match($cargoText, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $cargoMatch.Success) {
+            throw "Failed to parse version from client/src-tauri/Cargo.toml"
+          }
+          $cargoVersion = $cargoMatch.Groups[1].Value.Trim()
+
+          Write-Host "Versions: package.json=$pkgVersion | tauri.conf.json=$tauriVersion | Cargo.toml=$cargoVersion"
+          if (($pkgVersion -ne $tauriVersion) -or ($pkgVersion -ne $cargoVersion)) {
+            throw "Version mismatch across package.json ($pkgVersion), tauri.conf.json ($tauriVersion), and Cargo.toml ($cargoVersion)"
+          }
+
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$pkgVersion") {
+            throw "Git tag ($env:GITHUB_REF_NAME) does not match config version (v$pkgVersion)"
+          }
+
+          if (-not (Test-Path "CHANGELOG.md")) {
+            throw "CHANGELOG.md is missing at repository root"
+          }
+          $changelog = Get-Content -Raw "CHANGELOG.md"
+          $escapedVer = [regex]::Escape($pkgVersion)
+          if ($changelog -notmatch "(?m)^##\s+\[?$escapedVer\]?") {
+            throw "CHANGELOG.md is missing release notes section for version $pkgVersion"
+          }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+          cache-dependency-path: "client/package-lock.json"
+
+      - name: Setup Rust stable (with clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust build cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "client/src-tauri -> target"
+          key: windows-x64-gate
+
+      - name: Install frontend dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: TypeScript typecheck
+        working-directory: client
+        run: npm run typecheck
+
+      - name: Rust unit tests
+        run: cargo test --manifest-path client/src-tauri/Cargo.toml
+
+      - name: Rust clippy strict check (prod unwrap/expect + all-targets)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo clippy --manifest-path client/src-tauri/Cargo.toml --lib --bins -- -W clippy::unwrap_used -W clippy::expect_used -D warnings
+          cargo clippy --manifest-path client/src-tauri/Cargo.toml --all-targets -- -D warnings
+
   build-windows:
+    needs: [quality-gate]
     runs-on: windows-latest
 
     steps:
@@ -128,21 +206,43 @@ jobs:
           const signature = fs.readFileSync(sigPath, "utf8").trim();
           if (!signature) throw new Error("Windows updater signature is empty");
 
-          const releaseSections = [
-            {
-              heading: "✨ Что нового",
-              items: [
-                "Живой индикатор нагрузки на железо в боковой панели: прямо над вашим профилем теперь в одну строку показывается, сколько процессора, видеокарты и оперативной памяти потребляет сама Andromeda (запущенные игры и другие программы не искажают показания).",
-                "Новый переключатель в разделе настроек «Система и диагностика» позволяет в один клик скрыть или снова включить индикатор нагрузки в панели.",
-              ],
-            },
-            {
-              heading: "⚡ Улучшено",
-              items: [
-                "Счётчик обновляется раз в секунду плавно и без дёргания цифр, а когда окно свёрнуто в трей или индикатор отключён в настройках, фоновый опрос полностью останавливается и не тратит ресурсы компьютера.",
-              ],
-            },
-          ];
+          // Читаем Release Notes для текущей версии напрямую из CHANGELOG.md (Audit 11.3)
+          if (!fs.existsSync("CHANGELOG.md")) {
+            throw new Error("Missing CHANGELOG.md at repository root");
+          }
+          const changelogRaw = fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n");
+          const escapedVer = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const sectionRe = new RegExp(
+            `^##\\s+\\[?${escapedVer}\\]?(?:\\s.*)?\\n([\\s\\S]*?)(?=^##\\s+|$(?!\\n))`,
+            "m"
+          );
+          const sectionMatch = changelogRaw.match(sectionRe);
+          if (!sectionMatch) {
+            throw new Error(`Release notes for version ${version} not found in CHANGELOG.md`);
+          }
+          const sectionBody = sectionMatch[1].trim();
+          const releaseSections = [];
+          let currentSection = null;
+          for (const rawLine of sectionBody.split("\n")) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            if (line.startsWith("### ")) {
+              currentSection = { heading: line.slice(4).trim(), items: [] };
+              releaseSections.push(currentSection);
+            } else if (line.startsWith("- ")) {
+              if (!currentSection) {
+                currentSection = { heading: "✨ Что нового", items: [] };
+                releaseSections.push(currentSection);
+              }
+              currentSection.items.push(line.slice(2).trim());
+            }
+          }
+          if (
+            releaseSections.length === 0 ||
+            releaseSections.every((s) => s.items.length === 0)
+          ) {
+            throw new Error(`Release notes section for ${version} in CHANGELOG.md has no bullet items`);
+          }
 
           const githubReleaseBody = releaseSections
             .map(

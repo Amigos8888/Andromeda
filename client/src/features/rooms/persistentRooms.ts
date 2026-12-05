@@ -210,19 +210,7 @@ export function getActiveRoomForFriend(
   return rooms.find((r) => r.roomId === roomId) ?? null;
 }
 
-/**
- * Форматирует остаток времени 3-минутного таймера одиночества в MM:SS.
- */
-export function formatSoloCountdown(
-  soloTimerEndsAt: number | null,
-  nowMs: number
-): string | null {
-  if (soloTimerEndsAt === null) return null;
-  const remainingSec = Math.max(0, Math.ceil((soloTimerEndsAt - nowMs) / 1000));
-  const m = Math.floor(remainingSec / 60);
-  const s = remainingSec % 60;
-  return `${m}:${String(s).padStart(2, "0")}`;
-}
+export { formatSoloCountdown } from "../../utils/formatTime";
 
 /**
  * Лёгкое логирование ключевых событий постоянной комнаты в «Чёрный ящик v2»

@@ -42,6 +42,7 @@ export const Sidebar = memo(function Sidebar() {
   const friends = useAppStore((s) => s.friends);
   const friendRuntimePresence = useAppStore((s) => s.friendRuntimePresence);
   const incomingFriendRequests = useAppStore((s) => s.incomingFriendRequests);
+  const outgoingFriendRequests = useAppStore((s) => s.outgoingFriendRequests);
   const connectionState = useAppStore((s) => s.connectionState);
   const connectedRelays = useAppStore((s) => {
     let count = 0;
@@ -76,6 +77,10 @@ export const Sidebar = memo(function Sidebar() {
   const [friendsTab, setFriendsTab] = useState<FriendsSectionTab>("friends");
   const [copiedId, setCopiedId] = useState(false);
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
+  const [pendingDeleteFriend, setPendingDeleteFriend] = useState<{
+    userId: string;
+    nickname: string;
+  } | null>(null);
   const statusMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -100,6 +105,17 @@ export const Sidebar = memo(function Sidebar() {
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [statusMenuOpen]);
+
+  useEffect(() => {
+    if (!pendingDeleteFriend) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPendingDeleteFriend(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingDeleteFriend]);
 
   const sortedFriends = useMemo(
     () =>
@@ -269,6 +285,7 @@ export const Sidebar = memo(function Sidebar() {
           onSelectTab={setFriendsTab}
           friendsCount={friends.length}
           incomingCount={incomingFriendRequests.length}
+          outgoingCount={outgoingFriendRequests.length}
         />
       </div>
 
@@ -436,8 +453,13 @@ export const Sidebar = memo(function Sidebar() {
 
                   <button
                     type="button"
-                    onClick={() => removeFriend(friend.userId)}
-                    title="Удалить из списка"
+                    onClick={() =>
+                      setPendingDeleteFriend({
+                        userId: friend.userId,
+                        nickname: friend.nickname,
+                      })
+                    }
+                    title="Удалить из друзей"
                     className="hidden h-7 w-7 items-center justify-center rounded-md text-zinc-500 transition hover:bg-red-500/15 hover:text-red-400 group-hover:flex"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -566,6 +588,52 @@ export const Sidebar = memo(function Sidebar() {
                 </span>
               )}
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Диалог подтверждения удаления друга (Audit 12.4) */}
+      {pendingDeleteFriend && (
+        <div
+          onClick={() => setPendingDeleteFriend(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            data-testid="delete-friend-confirm-modal"
+            className="w-full max-w-xs rounded-2xl border border-white/[0.09] bg-[#14171c] p-5 shadow-2xl"
+          >
+            <h3 className="text-sm font-semibold text-zinc-100">
+              Удалить друга?
+            </h3>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+              Удалить{" "}
+              <span className="font-semibold text-zinc-200">
+                {pendingDeleteFriend.nickname}
+              </span>{" "}
+              из списка друзей? Вы сможете добавить его снова по ID.
+            </p>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteFriend(null)}
+                className="rounded-xl border border-white/[0.08] bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.08]"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                data-testid="delete-friend-confirm-btn"
+                onClick={() => {
+                  const id = pendingDeleteFriend.userId;
+                  setPendingDeleteFriend(null);
+                  removeFriend(id);
+                }}
+                className="rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-red-500"
+              >
+                Удалить
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -95,41 +95,7 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(windows)]
 fn replace_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(
-            lp_existing_file_name: *const u16,
-            lp_new_file_name: *const u16,
-            dw_flags: u32,
-        ) -> i32;
-    }
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
-    let mut src_w: Vec<u16> = src.as_os_str().to_string_lossy().encode_utf16().collect();
-    src_w.push(0);
-    let mut dst_w: Vec<u16> = dst.as_os_str().to_string_lossy().encode_utf16().collect();
-    dst_w.push(0);
-
-    let ok = unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        ) != 0
-    };
-    if ok {
-        Ok(())
-    } else {
-        let err = std::io::Error::last_os_error();
-        let _ = fs::remove_file(src);
-        Err(format!(
-            "Failed to atomically replace {} with {}: {err}",
-            dst.display(),
-            src.display()
-        ))
-    }
+    crate::win_util::fs_win::replace_file_atomically(src, dst)
 }
 
 #[cfg(not(windows))]
@@ -146,56 +112,15 @@ fn replace_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn reopen_lockfree_crash_handle(dir: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateFileW(
-            lp_file_name: *const u16,
-            dw_desired_access: u32,
-            dw_share_mode: u32,
-            lp_security_attributes: *const std::ffi::c_void,
-            dw_creation_disposition: u32,
-            dw_flags_and_attributes: u32,
-            h_template_file: HANDLE,
-        ) -> HANDLE;
-    }
-
-    const FILE_APPEND_DATA: u32 = 0x0004;
-    const FILE_SHARE_ALL: u32 = 0x0001 | 0x0002 | 0x0004;
-    const OPEN_ALWAYS: u32 = 4;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-
     if fs::create_dir_all(dir).is_err() {
         return;
     }
     let path = dir.join("crash.log");
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_APPEND_DATA,
-            FILE_SHARE_ALL,
-            std::ptr::null(),
-            OPEN_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+    let Some(handle) = crate::win_util::fs_win::open_append_handle(&path) else {
         return;
-    }
-    let prev = CRASH_LOG_WIN32_HANDLE.swap(handle as isize, Ordering::AcqRel);
-    if prev != 0 && prev != INVALID_HANDLE_VALUE as isize {
-        unsafe {
-            let _ = CloseHandle(prev as HANDLE);
-        }
-    }
+    };
+    let prev = CRASH_LOG_WIN32_HANDLE.swap(handle, Ordering::AcqRel);
+    crate::win_util::fs_win::close_raw_handle(prev);
 }
 
 #[cfg(not(windows))]
@@ -205,34 +130,8 @@ fn reopen_lockfree_crash_handle(_dir: &Path) {}
 /// Безопасна внутри panic-хука и Windows SEH `SetUnhandledExceptionFilter`.
 #[cfg(windows)]
 pub fn write_crash_log_lockfree(bytes: &[u8]) -> bool {
-    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn WriteFile(
-            h_file: HANDLE,
-            lp_buffer: *const u8,
-            n_number_of_bytes_to_write: u32,
-            lp_number_of_bytes_written: *mut u32,
-            lp_overlapped: *mut std::ffi::c_void,
-        ) -> i32;
-    }
-
     let raw = CRASH_LOG_WIN32_HANDLE.load(Ordering::Acquire);
-    if raw == 0 || raw == INVALID_HANDLE_VALUE as isize || bytes.is_empty() {
-        return false;
-    }
-    let len = bytes.len().min(u32::MAX as usize) as u32;
-    let mut written: u32 = 0;
-    unsafe {
-        WriteFile(
-            raw as HANDLE,
-            bytes.as_ptr(),
-            len,
-            &mut written,
-            std::ptr::null_mut(),
-        ) != 0
-    }
+    crate::win_util::fs_win::write_raw_handle_lockfree(raw, bytes)
 }
 
 #[cfg(not(windows))]
@@ -1400,80 +1299,7 @@ pub fn save_persistent_history(
     atomic_write_bytes(&history_path, &bytes)
 }
 
-// ---------------------------------------------------------------------------
-// Компактный Base64 encode/decode без внешних зависимостей (работает offline)
-// ---------------------------------------------------------------------------
-
-const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(B64_TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(B64_TABLE[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(B64_TABLE[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn b64_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
-    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
-    let mut pad = 0usize;
-    for b in input.bytes() {
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        if b == b'=' {
-            pad += 1;
-            vals.push(0);
-        } else if let Some(v) = b64_val(b) {
-            vals.push(v);
-        } else {
-            return Err("Invalid base64 character".to_string());
-        }
-    }
-    if !vals.len().is_multiple_of(4) {
-        return Err("Invalid base64 length".to_string());
-    }
-    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
-    for chunk in vals.as_chunks::<4>().0 {
-        let n = ((chunk[0] as u32) << 18)
-            | ((chunk[1] as u32) << 12)
-            | ((chunk[2] as u32) << 6)
-            | (chunk[3] as u32);
-        out.push(((n >> 16) & 0xff) as u8);
-        out.push(((n >> 8) & 0xff) as u8);
-        out.push((n & 0xff) as u8);
-    }
-    if pad > 0 && out.len() >= pad {
-        out.truncate(out.len() - pad);
-    }
-    Ok(out)
-}
+use crate::win_util::{base64_decode, base64_encode};
 
 fn parse_data_url(data_url: &str) -> Option<(String, Vec<u8>)> {
     let rest = data_url.strip_prefix("data:")?;

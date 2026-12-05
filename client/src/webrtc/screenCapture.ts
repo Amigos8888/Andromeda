@@ -335,7 +335,6 @@ export function sanitizeStreamConfig(
   }
 
   const fps: StreamFps = raw.fps === 30 ? 30 : 60;
-  const priority = raw.priority === "clarity" ? "clarity" : "smoothness";
   const cbr = getDynamicStreamBitrates(res, fps, screenSize);
   const minAllowedMbps = Math.round((cbr.minBitrate / 1_000_000) * 10) / 10;
   const defaultMbps = getTargetBitrateMbps(res, fps, screenSize);
@@ -351,7 +350,6 @@ export function sanitizeStreamConfig(
     resolution: res,
     fps,
     bitrateMbps,
-    priority,
     encoder,
     includeAudio:
       typeof raw.includeAudio === "boolean"

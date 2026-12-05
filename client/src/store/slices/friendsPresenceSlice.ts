@@ -552,6 +552,78 @@ function dispatchLocalFriendAction(params: {
   return { ok: true, offlineQueued: !sentNow, payload };
 }
 
+/**
+ * Единый DRY-обработчик CRUD-действий по заявкам в друзья (accept / reject / cancel, Audit 8.2).
+ */
+async function runFriendRequestAction(
+  action: "accept" | "reject" | "cancel",
+  rawPeerPubkey: string,
+  get: StoreGet,
+  set: StoreSet
+): Promise<boolean> {
+  const peerPk = rawPeerPubkey.trim().toLowerCase();
+  if (!isValidHexPubkey(peerPk)) return false;
+
+  const st = get();
+  if (st.friendActionInFlight[peerPk]) return false;
+
+  const sourceList =
+    action === "cancel" ? st.outgoingFriendRequests : st.incomingFriendRequests;
+  const req = sourceList.find((r) => r.peerPubkey.toLowerCase() === peerPk);
+  if (!req) return false;
+
+  set((prev) => ({
+    friendActionInFlight: { ...prev.friendActionInFlight, [peerPk]: true },
+  }));
+
+  try {
+    const result = dispatchLocalFriendAction({
+      action,
+      target: {
+        userId: req.userId,
+        nickname: req.nickname,
+        avatarColor: req.avatarColor,
+        avatarUrl: req.avatarUrl,
+        about: req.about,
+        nostrPubkey: peerPk,
+      },
+      get,
+      set,
+    });
+    if (!result.ok) return false;
+
+    if (action === "accept") {
+      get().pushToast(
+        result.offlineQueued
+          ? `Заявка от ${req.nickname} принята офлайн — синхронизируется при подключении`
+          : `${req.nickname} добавлен(а) в друзья`,
+        result.offlineQueued ? "info" : "success"
+      );
+    } else if (action === "reject") {
+      get().pushToast(
+        result.offlineQueued
+          ? `Заявка от ${req.nickname} отклонена (синхронизируется при подключении)`
+          : `Заявка от ${req.nickname} отклонена`,
+        "info"
+      );
+    } else {
+      get().pushToast(
+        result.offlineQueued
+          ? `Заявка для ${req.nickname} отменена (синхронизируется при подключении)`
+          : `Заявка для ${req.nickname} отменена`,
+        "info"
+      );
+    }
+    return true;
+  } finally {
+    set((prev) => {
+      const next = { ...prev.friendActionInFlight };
+      delete next[peerPk];
+      return { friendActionInFlight: next };
+    });
+  }
+}
+
 export function handleIncomingFriendRelationEdge(
   edge: FriendActionEdge,
   meta: { isEphemeral: boolean },
@@ -1583,160 +1655,14 @@ export const createFriendsPresenceSlice: AppSliceCreator<
     }
   },
 
-  acceptFriendRequest: async (rawPeerPubkey: string): Promise<boolean> => {
-    const peerPk = rawPeerPubkey.trim().toLowerCase();
-    const st = get();
-    if (!isValidHexPubkey(peerPk) || st.friendActionInFlight[peerPk]) {
-      return false;
-    }
+  acceptFriendRequest: async (rawPeerPubkey: string): Promise<boolean> =>
+    runFriendRequestAction("accept", rawPeerPubkey, get, set),
 
-    const req = st.incomingFriendRequests.find(
-      (r) => r.peerPubkey.toLowerCase() === peerPk
-    );
-    const snap =
-      req ??
-      extractLatestPeerSnapshot(st.friendEdges[peerPk]);
-    if (!snap) return false;
+  rejectFriendRequest: async (rawPeerPubkey: string): Promise<boolean> =>
+    runFriendRequestAction("reject", rawPeerPubkey, get, set),
 
-    set((prev) => ({
-      friendActionInFlight: { ...prev.friendActionInFlight, [peerPk]: true },
-    }));
-
-    try {
-      const result = dispatchLocalFriendAction({
-        action: "accept",
-        target: {
-          userId: snap.userId,
-          nickname: snap.nickname,
-          avatarColor: snap.avatarColor,
-          avatarUrl: snap.avatarUrl,
-          about: snap.about,
-          nostrPubkey: peerPk,
-        },
-        get,
-        set,
-      });
-      if (result.ok) {
-        get().pushToast(
-          result.offlineQueued
-            ? `${snap.nickname} добавлен(а) в друзья (синхронизируется при подключении)`
-            : `${snap.nickname} теперь у вас в друзьях`,
-          "success"
-        );
-      }
-      return result.ok;
-    } finally {
-      set((prev) => {
-        const next = { ...prev.friendActionInFlight };
-        delete next[peerPk];
-        return { friendActionInFlight: next };
-      });
-    }
-  },
-
-  rejectFriendRequest: async (rawPeerPubkey: string): Promise<boolean> => {
-    const peerPk = rawPeerPubkey.trim().toLowerCase();
-    const st = get();
-    if (!isValidHexPubkey(peerPk) || st.friendActionInFlight[peerPk]) {
-      return false;
-    }
-
-    const req = st.incomingFriendRequests.find(
-      (r) => r.peerPubkey.toLowerCase() === peerPk
-    );
-    const snap =
-      req ??
-      extractLatestPeerSnapshot(st.friendEdges[peerPk]);
-    if (!snap) return false;
-
-    set((prev) => ({
-      friendActionInFlight: { ...prev.friendActionInFlight, [peerPk]: true },
-    }));
-
-    try {
-      const result = dispatchLocalFriendAction({
-        action: "reject",
-        target: {
-          userId: snap.userId,
-          nickname: snap.nickname,
-          avatarColor: snap.avatarColor,
-          avatarUrl: snap.avatarUrl,
-          about: snap.about,
-          nostrPubkey: peerPk,
-        },
-        get,
-        set,
-      });
-      if (result.ok) {
-        get().pushToast(
-          result.offlineQueued
-            ? "Заявка отклонена (синхронизируется при подключении)"
-            : `Заявка от ${snap.nickname} отклонена`,
-          "info"
-        );
-      }
-      return result.ok;
-    } finally {
-      set((prev) => {
-        const next = { ...prev.friendActionInFlight };
-        delete next[peerPk];
-        return { friendActionInFlight: next };
-      });
-    }
-  },
-
-  cancelOutgoingFriendRequest: async (
-    rawPeerPubkey: string
-  ): Promise<boolean> => {
-    const peerPk = rawPeerPubkey.trim().toLowerCase();
-    const st = get();
-    if (!isValidHexPubkey(peerPk) || st.friendActionInFlight[peerPk]) {
-      return false;
-    }
-
-    const req = st.outgoingFriendRequests.find(
-      (r) => r.peerPubkey.toLowerCase() === peerPk
-    );
-    const snap =
-      req ??
-      extractLatestPeerSnapshot(st.friendEdges[peerPk]);
-    if (!snap) return false;
-
-    set((prev) => ({
-      friendActionInFlight: { ...prev.friendActionInFlight, [peerPk]: true },
-    }));
-
-    try {
-      const result = dispatchLocalFriendAction({
-        action: "cancel",
-        target: {
-          userId: snap.userId,
-          nickname: snap.nickname,
-          avatarColor: snap.avatarColor,
-          avatarUrl: snap.avatarUrl,
-          about: snap.about,
-          nostrPubkey: peerPk,
-        },
-        get,
-        set,
-      });
-      if (result.ok) {
-        get().pushToast(
-          result.offlineQueued
-            ? "Заявка отменена (синхронизируется при подключении)"
-            : `Заявка для ${snap.nickname} отменена`,
-          "info"
-        );
-      }
-      return result.ok;
-    } finally {
-      set((prev) => {
-        const next = { ...prev.friendActionInFlight };
-        delete next[peerPk];
-        return { friendActionInFlight: next };
-      });
-    }
-  },
+  cancelOutgoingFriendRequest: async (rawPeerPubkey: string): Promise<boolean> =>
+    runFriendRequestAction("cancel", rawPeerPubkey, get, set),
 
   removeFriend: (targetId) => {
     const st = get();

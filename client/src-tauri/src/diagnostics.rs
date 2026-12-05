@@ -101,51 +101,7 @@ fn current_app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-fn unix_seconds_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
-}
-
-fn unix_millis_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
-        .unwrap_or_default()
-}
-
-/// Преобразует UNIX-время (UTC) в компактную строку YYYYMMDD-HHMMSS без внешних крейтов.
-fn format_utc_stamp(unix_secs: u64) -> String {
-    let days = (unix_secs / 86_400) as i64;
-    let secs_of_day = unix_secs % 86_400;
-    let hh = secs_of_day / 3_600;
-    let mm = (secs_of_day % 3_600) / 60;
-    let ss = secs_of_day % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-
-    format!("{year:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
-}
-
-fn format_utc_hms_ms(ts_ms: u64) -> String {
-    let secs = ts_ms / 1_000;
-    let ms = ts_ms % 1_000;
-    let sod = secs % 86_400;
-    let hh = sod / 3_600;
-    let mm = (sod % 3_600) / 60;
-    let ss = sod % 60;
-    format!("{hh:02}:{mm:02}:{ss:02}.{ms:03}")
-}
+use crate::win_util::{format_utc_hms_ms, format_utc_stamp, unix_millis_now, unix_seconds_now};
 
 fn session_base_stem() -> &'static str {
     SESSION_BASE_STEM.get_or_init(|| {
@@ -540,52 +496,11 @@ pub fn scrub_sensitive_secrets(input: &str) -> String {
 
 #[cfg(windows)]
 fn update_lockfree_panic_jsonl_handle(path: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateFileW(
-            lp_file_name: *const u16,
-            dw_desired_access: u32,
-            dw_share_mode: u32,
-            lp_security_attributes: *const std::ffi::c_void,
-            dw_creation_disposition: u32,
-            dw_flags_and_attributes: u32,
-            h_template_file: HANDLE,
-        ) -> HANDLE;
-    }
-
-    const FILE_APPEND_DATA: u32 = 0x0004;
-    const FILE_SHARE_ALL: u32 = 0x0001 | 0x0002 | 0x0004;
-    const OPEN_ALWAYS: u32 = 4;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_APPEND_DATA,
-            FILE_SHARE_ALL,
-            std::ptr::null(),
-            OPEN_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+    let Some(handle) = crate::win_util::fs_win::open_append_handle(path) else {
         return;
-    }
-    let prev = PANIC_JSONL_HANDLE.swap(handle as isize, Ordering::AcqRel);
-    if prev != 0 && prev != INVALID_HANDLE_VALUE as isize {
-        unsafe {
-            let _ = CloseHandle(prev as HANDLE);
-        }
-    }
+    };
+    let prev = PANIC_JSONL_HANDLE.swap(handle, Ordering::AcqRel);
+    crate::win_util::fs_win::close_raw_handle(prev);
 }
 
 #[cfg(not(windows))]
@@ -593,34 +508,8 @@ fn update_lockfree_panic_jsonl_handle(_path: &Path) {}
 
 #[cfg(windows)]
 fn write_panic_jsonl_lockfree(bytes: &[u8]) -> bool {
-    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn WriteFile(
-            h_file: HANDLE,
-            lp_buffer: *const u8,
-            n_number_of_bytes_to_write: u32,
-            lp_number_of_bytes_written: *mut u32,
-            lp_overlapped: *mut std::ffi::c_void,
-        ) -> i32;
-    }
-
     let raw = PANIC_JSONL_HANDLE.load(Ordering::Acquire);
-    if raw == 0 || raw == INVALID_HANDLE_VALUE as isize || bytes.is_empty() {
-        return false;
-    }
-    let len = bytes.len().min(u32::MAX as usize) as u32;
-    let mut written: u32 = 0;
-    unsafe {
-        WriteFile(
-            raw as HANDLE,
-            bytes.as_ptr(),
-            len,
-            &mut written,
-            std::ptr::null_mut(),
-        ) != 0
-    }
+    crate::win_util::fs_win::write_raw_handle_lockfree(raw, bytes)
 }
 
 #[cfg(not(windows))]
@@ -1517,123 +1406,16 @@ mod win_hw {
         pid: 14,
     };
 
-    #[repr(C)]
-    struct MemoryStatusEx {
-        dw_length: u32,
-        dw_memory_load: u32,
-        ull_total_phys: u64,
-        ull_avail_phys: u64,
-        ull_total_page_file: u64,
-        ull_avail_page_file: u64,
-        ull_total_virtual: u64,
-        ull_avail_virtual: u64,
-        ull_avail_extended_virtual: u64,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalMemoryStatusEx(lpbuffer: *mut MemoryStatusEx) -> i32;
-    }
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegGetValueW(
-            hkey: isize,
-            lp_sub_key: *const u16,
-            lp_value: *const u16,
-            dw_flags: u32,
-            pdw_type: *mut u32,
-            pv_data: *mut c_void,
-            pcb_data: *mut u32,
-        ) -> i32;
-    }
-
-    const HKEY_LOCAL_MACHINE: isize = -2147483646; // 0x80000002
-    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
-    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
     const DISPLAY_CLASS_REG_PREFIX: &str =
         r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
-    #[link(name = "shcore")]
-    extern "system" {
-        fn GetDpiForMonitor(
-            hmonitor: windows_sys::Win32::Graphics::Gdi::HMONITOR,
-            dpi_type: i32,
-            dpi_x: *mut u32,
-            dpi_y: *mut u32,
-        ) -> i32;
-    }
-
-    fn read_hklm_dword(subkey: &str, value_name: &str) -> Option<u32> {
-        let mut sub_w: Vec<u16> = subkey.encode_utf16().collect();
-        sub_w.push(0);
-        let mut val_w: Vec<u16> = value_name.encode_utf16().collect();
-        val_w.push(0);
-
-        let mut data: u32 = 0;
-        let mut cb_data = std::mem::size_of::<u32>() as u32;
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                sub_w.as_ptr(),
-                val_w.as_ptr(),
-                RRF_RT_REG_DWORD,
-                std::ptr::null_mut(),
-                &mut data as *mut u32 as *mut c_void,
-                &mut cb_data,
-            )
-        };
-        if status == 0 {
-            Some(data)
-        } else {
-            None
-        }
-    }
-
-    fn read_hklm_string(subkey: &str, value_name: &str) -> Option<String> {
-        let mut sub_w: Vec<u16> = subkey.encode_utf16().collect();
-        sub_w.push(0);
-        let mut val_w: Vec<u16> = value_name.encode_utf16().collect();
-        val_w.push(0);
-
-        let mut buf = [0u16; 256];
-        let mut cb_data = (buf.len() * std::mem::size_of::<u16>()) as u32;
-
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                sub_w.as_ptr(),
-                val_w.as_ptr(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr() as *mut c_void,
-                &mut cb_data,
-            )
-        };
-        if status != 0 || cb_data < 2 {
-            return None;
-        }
-        let words = (cb_data as usize / 2).min(buf.len());
-        let nul_pos = buf[..words].iter().position(|&c| c == 0).unwrap_or(words);
-        let text = String::from_utf16_lossy(&buf[..nul_pos])
-            .trim()
-            .to_string();
-        if text.is_empty() {
-            None
-        } else {
-            Some(text)
-        }
-    }
+    use crate::win_util::registry::{read_hklm_dword, read_hklm_string};
+    use crate::win_util::wide_slice_to_string;
 
     pub fn query_ram_total_mb() -> u64 {
-        let mut status: MemoryStatusEx = unsafe { std::mem::zeroed() };
-        status.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
-        let ok = unsafe { GlobalMemoryStatusEx(&mut status) != 0 };
-        if ok {
-            status.ull_total_phys / (1024 * 1024)
-        } else {
-            0
-        }
+        crate::win_util::query_system_memory_mb()
+            .map(|m| m.total_mb)
+            .unwrap_or(0)
     }
 
     pub fn query_cpu_model() -> String {
@@ -1677,24 +1459,20 @@ mod win_hw {
     }
 
     pub fn query_gpu_adapters() -> Vec<String> {
-        use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
+        use windows::core::PCWSTR;
+        use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
 
         let mut adapters: Vec<String> = Vec::new();
         for idx in 0..16u32 {
-            let mut dev: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
-            dev.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
-            let ok = unsafe { EnumDisplayDevicesW(std::ptr::null(), idx, &mut dev, 0) != 0 };
+            let mut dev = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dev, 0) }.as_bool();
             if !ok {
                 break;
             }
-            let nul_pos = dev
-                .DeviceString
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(dev.DeviceString.len());
-            let name = String::from_utf16_lossy(&dev.DeviceString[..nul_pos])
-                .trim()
-                .to_string();
+            let name = wide_slice_to_string(&dev.DeviceString).trim().to_string();
             if !name.is_empty() && !adapters.contains(&name) {
                 adapters.push(name);
             }
@@ -1759,16 +1537,15 @@ mod win_hw {
     /// Перечисляет подключённые мониторы с физическим разрешением, частотой обновления (Гц)
     /// и масштабом DPI (`EnumDisplaySettingsW` + `GetDpiForMonitor`).
     pub fn query_monitors() -> Vec<String> {
-        use windows_sys::Win32::{
-            Foundation::{BOOL, LPARAM, RECT, TRUE},
-            Graphics::Gdi::{
-                EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW,
-                ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
-            },
+        use windows::core::{BOOL, PCWSTR};
+        use windows::Win32::Foundation::{LPARAM, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW,
+            ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
         };
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
         const MONITORINFOF_PRIMARY: u32 = 1;
-        const MDT_EFFECTIVE_DPI: i32 = 0;
 
         unsafe extern "system" fn callback(
             hmonitor: HMONITOR,
@@ -1776,25 +1553,29 @@ mod win_hw {
             _rect: *mut RECT,
             lparam: LPARAM,
         ) -> BOOL {
-            let list = &mut *(lparam as *mut Vec<(bool, String)>);
-            let mut info: MONITORINFOEXW = std::mem::zeroed();
+            let list = &mut *(lparam.0 as *mut Vec<(bool, String)>);
+            let mut info = MONITORINFOEXW::default();
             info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-            if GetMonitorInfoW(
+            if !GetMonitorInfoW(
                 hmonitor,
                 &mut info as *mut MONITORINFOEXW as *mut MONITORINFO,
-            ) == 0
+            )
+            .as_bool()
             {
-                return TRUE;
+                return BOOL(1);
             }
 
             let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
-            let mut devmode: DEVMODEW = std::mem::zeroed();
-            devmode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            let mut devmode = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
             let has_mode = EnumDisplaySettingsW(
-                info.szDevice.as_ptr(),
+                PCWSTR(info.szDevice.as_ptr()),
                 ENUM_CURRENT_SETTINGS,
                 &mut devmode,
-            ) != 0;
+            )
+            .as_bool();
 
             let rc = info.monitorInfo.rcMonitor;
             let width = if has_mode && devmode.dmPelsWidth > 0 {
@@ -1815,14 +1596,14 @@ mod win_hw {
 
             let mut dpi_x: u32 = 96;
             let mut dpi_y: u32 = 96;
-            let dpi_hr = GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+            let dpi_ok = GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok();
             let rc_w = (rc.right - rc.left).unsigned_abs();
-            let scale_pct = if dpi_hr == 0 && dpi_x > 96 {
+            let scale_pct = if dpi_ok && dpi_x > 96 {
                 ((dpi_x as f64 / 96.0) * 100.0).round() as u32
             } else if has_mode && devmode.dmPelsWidth > 0 && rc_w > 0 && devmode.dmPelsWidth != rc_w
             {
                 ((devmode.dmPelsWidth as f64 / rc_w as f64) * 100.0).round() as u32
-            } else if dpi_hr == 0 && dpi_x > 0 {
+            } else if dpi_ok && dpi_x > 0 {
                 ((dpi_x as f64 / 96.0) * 100.0).round() as u32
             } else {
                 100
@@ -1834,16 +1615,16 @@ mod win_hw {
                 format!("{width}x{height} ({scale_pct}%)")
             };
             list.push((is_primary, label));
-            TRUE
+            BOOL(1)
         }
 
         let mut raw: Vec<(bool, String)> = Vec::new();
         unsafe {
-            EnumDisplayMonitors(
-                std::ptr::null_mut(),
-                std::ptr::null(),
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
                 Some(callback),
-                &mut raw as *mut Vec<(bool, String)> as LPARAM,
+                LPARAM(&mut raw as *mut Vec<(bool, String)> as isize),
             );
         }
         raw.sort_by_key(|a| std::cmp::Reverse(a.0));

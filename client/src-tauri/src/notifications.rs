@@ -3,33 +3,19 @@ use tauri::AppHandle;
 #[cfg(windows)]
 mod win_toast {
     use serde::Serialize;
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{
+        mpsc::{self, SyncSender},
+        OnceLock,
+    };
     use std::thread;
     use tauri::{AppHandle, Emitter};
-    use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
-        UI::{
-            Shell::{
-                Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
-                NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-                NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
-            },
-            WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-                KillTimer, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
-                TranslateMessage, IDI_APPLICATION, MSG, WM_APP, WM_CLOSE, WM_TIMER, WNDCLASSEXW,
-            },
-        },
-    };
+    use windows::core::{HSTRING, IInspectable};
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-    const WM_SHOW_TOAST: u32 = WM_APP + 101;
-    const WM_TOAST_CALLBACK: u32 = WM_APP + 102;
-    const TIMER_CLEANUP_ID: usize = 1;
-    const CLEANUP_TIMEOUT_MS: u32 = 12_000;
-    const TOAST_ICON_UID: u32 = 0xA4D2;
+    const APP_AUMID: &str = "app.sparta.messenger";
 
     #[derive(Debug, Clone, Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -37,262 +23,155 @@ mod win_toast {
         channel_key: String,
     }
 
-    struct PendingToast {
-        title: String,
-        body: String,
+    enum ToastCommand {
+        Show {
+            title: String,
+            body: String,
+            channel_key: String,
+            silent: bool,
+        },
+        Shutdown,
+    }
+
+    static TOAST_TX: OnceLock<SyncSender<ToastCommand>> = OnceLock::new();
+    static AUMID_REGISTERED: OnceLock<()> = OnceLock::new();
+
+    fn escape_xml(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for ch in input.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                // Отфильтровываем недопустимые XML 1.0 управляющие символы
+                c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    fn truncate_chars(text: &str, max_chars: usize) -> String {
+        let mut chars = text.chars();
+        let taken: String = chars.by_ref().take(max_chars).collect();
+        if chars.next().is_some() {
+            format!("{taken}…")
+        } else {
+            taken
+        }
+    }
+
+    /// Регистрирует AUMID `app.sparta.messenger` в HKCU, чтобы Windows 10/11 корректно отображала
+    /// нативные WinRT Toast-уведомления (с поддержкой Focus Assist и без создания второй иконки в трее, Audit 9.5).
+    fn ensure_aumid_registered() {
+        AUMID_REGISTERED.get_or_init(|| {
+            let subkey = format!(r"Software\Classes\AppUserModelId\{APP_AUMID}");
+            let _ = crate::win_util::registry::write_hkcu_string(&subkey, "DisplayName", "Andromeda");
+            if let Ok(exe_path) = std::env::current_exe() {
+                let exe_str = exe_path.to_string_lossy();
+                let _ = crate::win_util::registry::write_hkcu_string(
+                    &subkey,
+                    "IconUri",
+                    &format!("{exe_str},0"),
+                );
+            }
+        });
+    }
+
+    fn build_toast_xml(title: &str, body: &str, silent: bool) -> String {
+        let safe_title = escape_xml(&truncate_chars(title.trim(), 96));
+        let safe_body = escape_xml(&truncate_chars(body.trim(), 240));
+        let audio_tag = if silent {
+            r#"<audio silent="true"/>"#
+        } else {
+            r#"<audio src="ms-winsoundevent:Notification.IM"/>"#
+        };
+        format!(
+            r#"<toast activationType="foreground"><visual><binding template="ToastGeneric"><text>{safe_title}</text><text>{safe_body}</text></binding></visual>{audio_tag}</toast>"#
+        )
+    }
+
+    fn show_winrt_toast(
+        app: &AppHandle,
+        title: &str,
+        body: &str,
         channel_key: String,
         silent: bool,
-    }
+    ) -> Result<(), String> {
+        ensure_aumid_registered();
 
-    struct ToastRuntime {
-        hwnd_raw: usize,
-    }
+        let xml_str = build_toast_xml(title, body, silent);
+        let doc = XmlDocument::new().map_err(|e| format!("XmlDocument::new failed: {e}"))?;
+        doc.LoadXml(&HSTRING::from(xml_str))
+            .map_err(|e| format!("XmlDocument::LoadXml failed: {e}"))?;
 
-    static RUNTIME: OnceLock<ToastRuntime> = OnceLock::new();
-    static RUNTIME_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
-    static PENDING_TOAST: OnceLock<Mutex<Option<PendingToast>>> = OnceLock::new();
-    static ACTIVE_CHANNEL_KEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-    static ICON_ACTIVE: OnceLock<Mutex<bool>> = OnceLock::new();
+        let toast = ToastNotification::CreateToastNotification(&doc)
+            .map_err(|e| format!("CreateToastNotification failed: {e}"))?;
 
-    fn to_wide_null(text: &str) -> Vec<u16> {
-        OsStr::new(text)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    fn write_utf16_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
-        dst.fill(0);
-        if N == 0 {
-            return;
-        }
-        let max_chars = N - 1;
-        let units: Vec<u16> = text.encode_utf16().collect();
-        if units.len() <= max_chars {
-            dst[..units.len()].copy_from_slice(&units);
-            return;
-        }
-        if max_chars <= 1 {
-            dst[0] = 0x2026; // …
-            return;
-        }
-        let mut cut = max_chars - 1;
-        // Не разрываем суррогатную пару UTF-16 (эмодзи и т.д.)
-        if cut > 0 && (0xD800..=0xDBFF).contains(&units[cut - 1]) {
-            cut -= 1;
-        }
-        dst[..cut].copy_from_slice(&units[..cut]);
-        dst[cut] = 0x2026; // …
-    }
-
-    fn delete_toast_icon(hwnd: HWND) {
-        let mut active = match ICON_ACTIVE.get_or_init(|| Mutex::new(false)).lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if !*active {
-            return;
-        }
-        *active = false;
-
-        unsafe {
-            let _ = KillTimer(hwnd, TIMER_CLEANUP_ID);
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = TOAST_ICON_UID;
-            Shell_NotifyIconW(NIM_DELETE, &nid);
-        }
-    }
-
-    fn present_pending_toast(hwnd: HWND) {
-        let toast = {
-            let mut slot = match PENDING_TOAST.get_or_init(|| Mutex::new(None)).lock() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            slot.take()
-        };
-        let Some(toast) = toast else {
-            return;
-        };
-
-        if let Ok(mut ch) = ACTIVE_CHANNEL_KEY.get_or_init(|| Mutex::new(None)).lock() {
-            *ch = Some(toast.channel_key);
-        }
-
-        let already_added = ICON_ACTIVE
-            .get_or_init(|| Mutex::new(false))
-            .lock()
-            .map(|g| *g)
-            .unwrap_or(false);
-
-        unsafe {
-            let hinst = GetModuleHandleW(std::ptr::null());
-            let mut hicon = LoadIconW(hinst, 32512usize as *const u16);
-            if hicon.is_null() {
-                hicon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        let app_clone = app.clone();
+        let ch_clone = channel_key;
+        let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
+            crate::tray::restore_main_window(&app_clone);
+            if !ch_clone.is_empty() {
+                let _ = app_clone.emit_to(
+                    "main",
+                    "notification-open-chat",
+                    OpenChatPayload {
+                        channel_key: ch_clone.clone(),
+                    },
+                );
             }
+            Ok(())
+        });
+        let _ = toast.Activated(&handler);
 
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = TOAST_ICON_UID;
-            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO;
-            nid.uCallbackMessage = WM_TOAST_CALLBACK;
-            nid.hIcon = hicon;
-            write_utf16_fixed(&mut nid.szTip, "Andromeda");
-            write_utf16_fixed(&mut nid.szInfoTitle, &toast.title);
-            write_utf16_fixed(&mut nid.szInfo, &toast.body);
-            nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
-            if toast.silent {
-                nid.dwInfoFlags |= NIIF_NOSOUND;
-            }
-
-            let ok = if already_added {
-                Shell_NotifyIconW(NIM_MODIFY, &nid) != 0
-            } else {
-                Shell_NotifyIconW(NIM_ADD, &nid) != 0
-            };
-
-            if ok {
-                if let Ok(mut active) = ICON_ACTIVE.get_or_init(|| Mutex::new(false)).lock() {
-                    *active = true;
-                }
-                let _ = SetTimer(hwnd, TIMER_CLEANUP_ID, CLEANUP_TIMEOUT_MS, None);
-            }
-        }
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_AUMID))
+            .map_err(|e| format!("CreateToastNotifierWithId failed: {e}"))?;
+        notifier
+            .Show(&toast)
+            .map_err(|e| format!("ToastNotifier::Show failed: {e}"))?;
+        Ok(())
     }
 
-    unsafe extern "system" fn toast_wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        match msg {
-            WM_SHOW_TOAST => {
-                present_pending_toast(hwnd);
-                0
-            }
-            WM_TOAST_CALLBACK => {
-                let code = (lparam as u32) & 0xFFFF;
-                if code == NIN_BALLOONUSERCLICK {
-                    let channel_key = ACTIVE_CHANNEL_KEY
-                        .get_or_init(|| Mutex::new(None))
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.take());
-                    delete_toast_icon(hwnd);
-                    if let Some(app) = APP_HANDLE.get() {
-                        crate::tray::restore_main_window(app);
-                        if let Some(ch) = channel_key {
-                            let _ = app.emit_to(
-                                "main",
-                                "notification-open-chat",
-                                OpenChatPayload { channel_key: ch },
-                            );
+    fn ensure_worker(app: &AppHandle) -> &'static SyncSender<ToastCommand> {
+        TOAST_TX.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<ToastCommand>(32);
+            let app_handle = app.clone();
+            let _ = thread::Builder::new()
+                .name("andromeda-winrt-toast".into())
+                .spawn(move || {
+                    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+                    while let Ok(cmd) = rx.recv() {
+                        match cmd {
+                            ToastCommand::Show {
+                                title,
+                                body,
+                                channel_key,
+                                silent,
+                            } => {
+                                if let Err(err) =
+                                    show_winrt_toast(&app_handle, &title, &body, channel_key, silent)
+                                {
+                                    crate::diagnostics::record(
+                                        "APP",
+                                        "WARN",
+                                        &format!("WinRT Toast warning: {err}"),
+                                    );
+                                }
+                            }
+                            ToastCommand::Shutdown => break,
                         }
                     }
-                } else if code == NIN_BALLOONTIMEOUT || code == NIN_BALLOONHIDE {
-                    delete_toast_icon(hwnd);
-                }
-                0
-            }
-            WM_TIMER => {
-                if wparam == TIMER_CLEANUP_ID {
-                    delete_toast_icon(hwnd);
-                }
-                0
-            }
-            WM_CLOSE => {
-                delete_toast_icon(hwnd);
-                let _ = DestroyWindow(hwnd);
-                PostQuitMessage(0);
-                0
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
-    }
-
-    fn ensure_runtime(app: &AppHandle) -> Option<&'static ToastRuntime> {
-        let _ = APP_HANDLE.set(app.clone());
-        if let Some(rt) = RUNTIME.get() {
-            return Some(rt);
-        }
-        // Сериализуем ленивую инициализацию, чтобы два параллельных уведомления не создали 2 окна/иконки (Audit 1.9)
-        let _init_guard = RUNTIME_INIT_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .ok()?;
-        if let Some(rt) = RUNTIME.get() {
-            return Some(rt);
-        }
-
-        let (tx, rx) = std::sync::mpsc::sync_channel::<usize>(1);
-        let spawn_res = thread::Builder::new()
-            .name("andromeda-win-toast".into())
-            .spawn(move || unsafe {
-                let hinst = GetModuleHandleW(std::ptr::null());
-                let class_name = to_wide_null("AndromedaWinToastMsgClass");
-
-                let wc = WNDCLASSEXW {
-                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                    style: 0,
-                    lpfnWndProc: Some(toast_wnd_proc),
-                    cbClsExtra: 0,
-                    cbWndExtra: 0,
-                    hInstance: hinst,
-                    hIcon: std::ptr::null_mut(),
-                    hCursor: std::ptr::null_mut(),
-                    hbrBackground: std::ptr::null_mut(),
-                    lpszMenuName: std::ptr::null(),
-                    lpszClassName: class_name.as_ptr(),
-                    hIconSm: std::ptr::null_mut(),
-                };
-                RegisterClassExW(&wc);
-
-                let hwnd = CreateWindowExW(
-                    0,
-                    class_name.as_ptr(),
-                    class_name.as_ptr(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    hinst,
-                    std::ptr::null(),
-                );
-
-                let _ = tx.send(hwnd as usize);
-                if hwnd.is_null() {
-                    return;
-                }
-
-                let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            });
-
-        if spawn_res.is_err() {
-            return None;
-        }
-
-        let hwnd_raw = rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap_or(0);
-        if hwnd_raw == 0 {
-            return None;
-        }
-
-        let _ = RUNTIME.set(ToastRuntime { hwnd_raw });
-        RUNTIME.get()
+                    if com_ok {
+                        unsafe {
+                            CoUninitialize();
+                        }
+                    }
+                });
+            tx
+        })
     }
 
     pub fn show(
@@ -302,32 +181,32 @@ mod win_toast {
         channel_key: String,
         silent: bool,
     ) -> bool {
-        let Some(rt) = ensure_runtime(app) else {
-            return false;
-        };
-        if let Ok(mut slot) = PENDING_TOAST.get_or_init(|| Mutex::new(None)).lock() {
-            *slot = Some(PendingToast {
-                title,
-                body,
-                channel_key,
-                silent,
-            });
-        } else {
-            return false;
-        }
-        unsafe { PostMessageW(rt.hwnd_raw as HWND, WM_SHOW_TOAST, 0, 0) != 0 }
+        let tx = ensure_worker(app);
+        tx.try_send(ToastCommand::Show {
+            title,
+            body,
+            channel_key,
+            silent,
+        })
+        .is_ok()
     }
 
-    /// Удаляет иконку уведомлений (`NIM_DELETE`) и завершает скрытое Win32-окно при выходе (Audit 1.3).
     pub fn shutdown() {
-        if let Some(rt) = RUNTIME.get() {
-            let hwnd = rt.hwnd_raw as HWND;
-            if !hwnd.is_null() {
-                delete_toast_icon(hwnd);
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                }
-            }
+        if let Some(tx) = TOAST_TX.get() {
+            let _ = tx.try_send(ToastCommand::Shutdown);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn toast_xml_escapes_special_chars_and_handles_silent() {
+            let xml = build_toast_xml("A <B> & \"C\"", "Привет 'мир'", true);
+            assert!(xml.contains("A &lt;B&gt; &amp; &quot;C&quot;"));
+            assert!(xml.contains("Привет &apos;мир&apos;"));
+            assert!(xml.contains(r#"<audio silent="true"/>"#));
         }
     }
 }

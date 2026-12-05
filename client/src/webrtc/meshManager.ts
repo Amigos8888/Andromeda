@@ -1,7 +1,6 @@
 import {
   blackBox,
   formatDiagnosticError,
-  type DiagnosticTelemetrySnapshot,
 } from "../features/diagnostics/blackBox";
 import {
   getActiveLocalNativeDecoder,
@@ -21,7 +20,6 @@ import {
 import { nostrSignaling } from "../services/nostrSignaling";
 import {
   DEFAULT_NETWORK_SETTINGS,
-  DEFAULT_STREAM_CONFIG,
   type AudioSettings,
   type ChatMessage,
   type NetworkSettings,
@@ -48,7 +46,6 @@ import {
   collectPeerLinkMetrics,
   computeDeltaCounter,
   computeDeltaPacketLossPct,
-  getDynamicStreamBitrates,
   getSourceDimensionsFromConfig,
   resolveLockedTargetDimensions,
   type CapturedScreenResult,
@@ -226,8 +223,6 @@ export class WebRtcMeshManager {
 
   private localScreenStream: MediaStream | null = null;
   private localScreenConfig: StreamQualityConfig | null = null;
-  private preferredStreamConfig: StreamQualityConfig = { ...DEFAULT_STREAM_CONFIG };
-  private lockedScreenDimensions: { width: number; height: number } | null = null;
   private screenWatchdogTicker: BackgroundTicker | null = null;
   private micRecoveryInFlight = false;
   private statsTicker: BackgroundTicker | null = null;
@@ -252,32 +247,12 @@ export class WebRtcMeshManager {
     this.localAvatarColor = params.avatarColor;
     this.localNostrPubkey = params.nostrPubkey;
     this.audioSettings = params.audioSettings;
-    this.networkSettings = { ...params.networkSettings, forceRelay: false };
-    if (params.streamConfig) {
-      this.preferredStreamConfig = { ...params.streamConfig };
-    }
+    this.networkSettings = { ...params.networkSettings };
     this.callbacks = params.callbacks;
   }
 
-  public setStreamQualityConfig(config: StreamQualityConfig): void {
-    this.preferredStreamConfig = { ...config };
-  }
-
-  private resolveEffectiveScreenTargets(isRelay = false) {
-    const cfg = this.localScreenConfig ?? this.preferredStreamConfig;
-    const base = getDynamicStreamBitrates(
-      cfg.resolution,
-      cfg.fps,
-      this.lockedScreenDimensions
-    );
-    if (isRelay) {
-      return {
-        minBitrate: Math.min(base.minBitrate, 2_000_000),
-        startBitrate: Math.min(base.startBitrate, 3_500_000),
-        maxBitrate: Math.min(base.maxBitrate, 4_500_000),
-      };
-    }
-    return base;
+  public setStreamQualityConfig(_config: StreamQualityConfig): void {
+    // Активная конфигурация нативного стрима обновляется через startScreenShare / updateActiveScreenShareConfig
   }
 
   private isNetworkReadyForSignaling(): boolean {
@@ -384,7 +359,7 @@ export class WebRtcMeshManager {
   ): void {
     const prevNet = this.networkSettings;
     this.audioSettings = audioSettings;
-    this.networkSettings = { ...networkSettings, forceRelay: false };
+    this.networkSettings = { ...networkSettings };
     audioEngine.updateSettings(audioSettings);
 
     const iceConfigChanged =
@@ -621,7 +596,6 @@ export class WebRtcMeshManager {
     });
     this.installNetworkRecoveryListeners();
     this.startConnectionStatsMonitor();
-    blackBox.setTelemetryCollector(() => this.collectDiagnosticSnapshot());
     blackBox.startCallTelemetry();
   }
 
@@ -849,19 +823,6 @@ export class WebRtcMeshManager {
     const { stream } = captureRes;
     this.localScreenStream = stream;
     this.localScreenConfig = { ...config };
-    this.preferredStreamConfig = { ...config };
-    this.lockedScreenDimensions = resolveLockedTargetDimensions(
-      config.resolution,
-      getSourceDimensionsFromConfig(config)
-    );
-
-    const videoTrack = stream.getVideoTracks()[0];
-    if (videoTrack) {
-      videoTrack.onended = () => {
-        this.stopScreenShare();
-        this.callbacks?.onLocalScreenEnded();
-      };
-    }
 
     for (const peer of this.callPeers.values()) {
       peer.awaitingNativeKeyframe = true;
@@ -878,10 +839,8 @@ export class WebRtcMeshManager {
 
   public stopScreenShare(): void {
     this.stopNativeAbrFeedbackLoop();
-    this.lockedScreenDimensions = null;
     stopNativeStreamSession();
     stopNativeSystemAudioTrack();
-    blackBox.clearActiveVideoTelemetry();
     if (!this.localScreenStream) return;
 
     const stream = this.localScreenStream;
@@ -1131,14 +1090,12 @@ export class WebRtcMeshManager {
   ): Promise<void> {
     const prevConfig = this.localScreenConfig;
     this.localScreenConfig = { ...config };
-    this.preferredStreamConfig = { ...config };
     if (!this.localScreenStream) return;
 
     const dims = resolveLockedTargetDimensions(
       config.resolution,
       getSourceDimensionsFromConfig(config)
     );
-    this.lockedScreenDimensions = dims;
     updateActiveNativeStreamLive(
       config.bitrateMbps,
       config.fps,
@@ -1593,76 +1550,6 @@ export class WebRtcMeshManager {
       hardwareMode: "GPU",
       rttMs: link.rttMs,
       transportType: link.transportType,
-    };
-  }
-
-  public async collectDiagnosticSnapshot(): Promise<DiagnosticTelemetrySnapshot> {
-    const audioDiag = audioEngine.getDiagnosticState();
-    const peers: DiagnosticTelemetrySnapshot["peers"] = [];
-    const nativeStats = getActiveNativeStreamStats();
-
-    for (const [key, peer] of this.callPeers.entries()) {
-      let outboundVideo: DiagnosticTelemetrySnapshot["peers"][number]["outboundVideo"];
-      let inboundVideo: DiagnosticTelemetrySnapshot["peers"][number]["inboundVideo"];
-      let rttMs = 0;
-      let transportType = "unknown";
-
-      if (peer.pc.signalingState !== "closed") {
-        try {
-          const link = await collectPeerLinkMetrics(peer.pc, "ui");
-          rttMs = link.rttMs;
-          transportType = link.candidateType;
-          if (link.candidateType !== "unknown") {
-            peer.lastKnownCandidateType = link.candidateType;
-          }
-
-          if (this.localScreenStream && nativeStats.active) {
-            outboundVideo = {
-              width: nativeStats.width,
-              height: nativeStats.height,
-              fps: nativeStats.fps,
-              bitrateMbps: nativeStats.bitrateMbps,
-              codec: `H264 (${nativeStats.encoderName})`,
-              hardwareMode: nativeStats.hardwareMode,
-              qualityLimitationReason: "none",
-            };
-          }
-          if (peer.remoteNativeDecoder) {
-            const dec = peer.remoteNativeDecoder.getTelemetry();
-            if (dec.width > 0 || dec.fps > 0) {
-              inboundVideo = {
-                width: dec.width,
-                height: dec.height,
-                fps: dec.fps,
-                bitrateMbps: dec.bitrateMbps,
-                codec: `H264 (${dec.encoderName})`,
-                hardwareMode: dec.hardwareMode,
-              };
-            }
-          }
-        } catch (err) {
-          blackBox.logWebRtcNet(
-            "WARN",
-            `Stats snapshot warning: ${formatDiagnosticError(err)}`
-          );
-        }
-      }
-
-      peers.push({
-        peerKey: key,
-        iceState: peer.pc.iceConnectionState,
-        transportType,
-        rttMs,
-        ...(outboundVideo ? { outboundVideo } : {}),
-        ...(inboundVideo ? { inboundVideo } : {}),
-      });
-    }
-
-    return {
-      ...audioDiag,
-      inCall: Boolean(this.activeRoomId),
-      screenSharing: Boolean(this.localScreenStream),
-      peers,
     };
   }
 
@@ -2392,7 +2279,6 @@ export class WebRtcMeshManager {
           target.remoteScreenStream = null;
           target.remoteScreenAudioStreamId = null;
           audioEngine.detachRemoteStreamAudio(target.peerId);
-          blackBox.clearActiveVideoTelemetry();
           this.callbacks?.onRemoteScreenRemoved(target.peerId);
         } else if (target.remoteScreenStream) {
           this.callbacks?.onRemoteScreenAdded({
@@ -2528,7 +2414,6 @@ export class WebRtcMeshManager {
           peer.remoteScreenStream = null;
           peer.remoteScreenAudioStreamId = null;
           audioEngine.detachRemoteStreamAudio(peer.peerId);
-          blackBox.clearActiveVideoTelemetry();
           this.callbacks?.onRemoteScreenRemoved(peer.peerId);
         }
         blackBox.logWebRtcNet(
@@ -2682,19 +2567,9 @@ export class WebRtcMeshManager {
         );
         return;
       }
-      const targets = this.resolveEffectiveScreenTargets(
-        peer.lastKnownCandidateType === "relay"
-      );
-      const activeCfg = this.localScreenConfig ?? this.preferredStreamConfig;
       const tunedSdp = offer.sdp
         ? tuneSdpForSparta(offer.sdp, {
             opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
-            videoMinBitrateMbps: targets.minBitrate / 1_000_000,
-            videoStartBitrateMbps: targets.startBitrate / 1_000_000,
-            videoMaxBitrateMbps: targets.maxBitrate / 1_000_000,
-            preferHardwareVideoCodecs: true,
-            videoEncoderPreference: activeCfg.encoder,
-            keepHighReceiveCeiling: !this.localScreenStream,
           })
         : "";
 
@@ -2798,21 +2673,8 @@ export class WebRtcMeshManager {
 
       peer.isSettingRemoteDescription = true;
 
-      const targets = this.resolveEffectiveScreenTargets(
-        peer.lastKnownCandidateType === "relay"
-      );
-      const activeCfg = this.localScreenConfig ?? this.preferredStreamConfig;
-      const isRemoteAnswerForLocalSender =
-        description.type === "answer" && Boolean(this.localScreenStream);
-
       const tunedRemoteSdp = tuneSdpForSparta(description.sdp, {
         opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
-        videoMinBitrateMbps: targets.minBitrate / 1_000_000,
-        videoStartBitrateMbps: targets.startBitrate / 1_000_000,
-        videoMaxBitrateMbps: targets.maxBitrate / 1_000_000,
-        preferHardwareVideoCodecs: true,
-        videoEncoderPreference: activeCfg.encoder,
-        keepHighReceiveCeiling: !isRemoteAnswerForLocalSender,
       });
 
       try {
@@ -2857,12 +2719,6 @@ export class WebRtcMeshManager {
         const tunedAnswer = answer.sdp
           ? tuneSdpForSparta(answer.sdp, {
               opusBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
-              videoMinBitrateMbps: targets.minBitrate / 1_000_000,
-              videoStartBitrateMbps: targets.startBitrate / 1_000_000,
-              videoMaxBitrateMbps: targets.maxBitrate / 1_000_000,
-              preferHardwareVideoCodecs: true,
-              videoEncoderPreference: activeCfg.encoder,
-              keepHighReceiveCeiling: !this.localScreenStream,
             })
           : "";
 
@@ -3828,6 +3684,10 @@ export class WebRtcMeshManager {
         state: "connected",
         rttMs: link.rttMs,
         transportType: link.transportType,
+        jitterMs: link.jitterMs,
+        packetLossPct: link.packetLossPct,
+        audioCodec: "Opus",
+        audioBitrateKbps: this.audioSettings?.opusBitrateKbps ?? 96,
       });
 
       const now = Date.now();

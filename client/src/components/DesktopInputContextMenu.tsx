@@ -4,10 +4,13 @@ import { ClipboardPaste, Copy, Scissors } from "lucide-react";
 import { blackBox } from "../features/diagnostics/blackBox";
 import {
   hasDesktopClipboardContent,
+  readClipboardForChatPaste,
   readClipboardText,
   writeClipboardText,
 } from "../services/clipboardService";
 import { useAppStore } from "../store/useAppStore";
+
+export const ANDROMEDA_IMAGE_PASTE_EVENT = "andromeda:image-paste";
 
 type EditableField = HTMLInputElement | HTMLTextAreaElement;
 
@@ -22,6 +25,7 @@ interface GlobalInputMenuState {
   canCopy: boolean;
   canCut: boolean;
   isTextarea: boolean;
+  allowImagePaste: boolean;
 }
 
 const SUPPORTED_INPUT_TYPES = new Set([
@@ -72,11 +76,11 @@ function setControlledFieldValue(field: EditableField, nextValue: string): void 
 
 /**
  * Единое кастомное контекстное меню для всех текстовых полей ввода на ПК
- * (регистрация, вход по ключу Nostr, добавление друга, профиль, настройки сети):
+ * (чат, регистрация, вход по ключу Nostr, добавление друга, профиль, настройки сети):
  * строго 3 пункта («Вставить», «Копировать», «Вырезать») без стандартного меню
  * WebView2 и без пункта «Выделить всё».
- * Поле чата (`ChatComposerForm`) обрабатывает правый клик самостоятельно с поддержкой
- * вставки изображений и вызывает `e.preventDefault()`, поэтому конфликтов не возникает.
+ * Поля с атрибутом `data-allow-image-paste="true"` (например, поле ввода чата)
+ * дополнительно поддерживают вставку изображений (Win+Shift+S / CF_DIB) через событие `andromeda:image-paste`.
  */
 export function DesktopInputContextMenu() {
   const pushToast = useAppStore((s) => s.pushToast);
@@ -137,6 +141,7 @@ export function DesktopInputContextMenu() {
           canCopy: hasSelection && !isPassword,
           canCut: hasSelection && !isPassword && !isReadOnly,
           isTextarea: field instanceof HTMLTextAreaElement,
+          allowImagePaste: field.dataset.allowImagePaste === "true",
         });
 
         if (canPasteBase) {
@@ -204,7 +209,18 @@ export function DesktopInputContextMenu() {
       // Отдаём 1 кадр закрытию контекстного меню, затем читаем буфер полностью асинхронно без фриза UI
       await yieldUiFrameForClipboard();
       if (!snapshot.target.isConnected) return;
-      const res = await readClipboardText("desktop_input_menu_paste");
+      const res = snapshot.allowImagePaste
+        ? await readClipboardForChatPaste("desktop_input_menu_paste")
+        : await readClipboardText("desktop_input_menu_paste");
+      if (res.kind === "image") {
+        snapshot.target.dispatchEvent(
+          new CustomEvent<{ file: File }>(ANDROMEDA_IMAGE_PASTE_EVENT, {
+            detail: { file: res.file },
+            bubbles: true,
+          })
+        );
+        return;
+      }
       if (res.kind === "text" && res.text.length > 0) {
         if (!snapshot.target.isConnected) return;
         const currentVal = snapshot.target.value ?? "";

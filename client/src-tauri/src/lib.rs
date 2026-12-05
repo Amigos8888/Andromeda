@@ -19,8 +19,9 @@ mod system_audio;
 mod system_events;
 mod tray;
 mod updater_watch;
+mod win_util;
 
-use capture::CaptureSourcesResponse;
+use capture::{CaptureSourcesResponse, CaptureThumbnailsResponse};
 use diagnostics::HardwareProfileInfo;
 use native_stream::{
     NativeStreamConfig, NativeStreamStartInfo, NetworkFeedbackPayload, VideoEncoderInfo,
@@ -89,6 +90,81 @@ struct PttConfigResponse {
     label: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutostartConfig {
+    enabled: bool,
+    start_minimized: bool,
+}
+
+#[cfg(windows)]
+const AUTOSTART_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const AUTOSTART_REG_VALUE: &str = "Andromeda";
+
+#[tauri::command]
+fn get_autostart_config() -> AutostartConfig {
+    #[cfg(windows)]
+    {
+        if let Some(val) =
+            win_util::registry::read_hkcu_string(AUTOSTART_REG_SUBKEY, AUTOSTART_REG_VALUE)
+        {
+            let lower = val.to_ascii_lowercase();
+            let start_minimized = lower.contains("--minimized");
+            return AutostartConfig {
+                enabled: !val.trim().is_empty(),
+                start_minimized,
+            };
+        }
+    }
+    AutostartConfig {
+        enabled: false,
+        start_minimized: true,
+    }
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool, start_minimized: bool) -> Result<AutostartConfig, String> {
+    #[cfg(windows)]
+    {
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Failed to resolve executable path: {e}"))?;
+            let exe_str = exe.to_string_lossy();
+            let cmd = if start_minimized {
+                format!("\"{exe_str}\" --minimized")
+            } else {
+                format!("\"{exe_str}\"")
+            };
+            win_util::registry::write_hkcu_string(AUTOSTART_REG_SUBKEY, AUTOSTART_REG_VALUE, &cmd)?;
+            diagnostics::record(
+                "APP",
+                "INFO",
+                &format!("Windows autostart enabled (minimized={start_minimized})"),
+            );
+            Ok(AutostartConfig {
+                enabled: true,
+                start_minimized,
+            })
+        } else {
+            win_util::registry::delete_hkcu_value(AUTOSTART_REG_SUBKEY, AUTOSTART_REG_VALUE)?;
+            diagnostics::record("APP", "INFO", "Windows autostart disabled");
+            Ok(AutostartConfig {
+                enabled: false,
+                start_minimized,
+            })
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enabled, start_minimized);
+        Ok(AutostartConfig {
+            enabled: false,
+            start_minimized: false,
+        })
+    }
+}
+
 #[tauri::command]
 fn set_ptt_config(
     app: AppHandle,
@@ -108,6 +184,7 @@ fn set_ptt_config(
     } else {
         state.ptt_pressed.store(false, Ordering::Release);
     }
+    ptt::sync_hooks();
 
     PttConfigResponse {
         enabled,
@@ -117,13 +194,61 @@ fn set_ptt_config(
 }
 
 #[tauri::command]
+fn set_global_hotkeys_config(
+    state: State<'_, Arc<AppRuntimeState>>,
+    mute_vk: u32,
+    mute_mods: u8,
+    deafen_vk: u32,
+    deafen_mods: u8,
+) {
+    state.mute_hotkey_vk.store(mute_vk, Ordering::Release);
+    state.mute_hotkey_mods.store(mute_mods, Ordering::Release);
+    state.deafen_hotkey_vk.store(deafen_vk, Ordering::Release);
+    state
+        .deafen_hotkey_mods
+        .store(deafen_mods, Ordering::Release);
+    ptt::sync_hooks();
+}
+
+#[tauri::command]
 fn start_ptt_key_capture(state: State<'_, Arc<AppRuntimeState>>) {
-    state.ptt_capturing.store(true, Ordering::Release);
+    state
+        .capture_target
+        .store(state::CAPTURE_TARGET_PTT, Ordering::Release);
+    ptt::sync_hooks();
 }
 
 #[tauri::command]
 fn cancel_ptt_key_capture(state: State<'_, Arc<AppRuntimeState>>) {
-    state.ptt_capturing.store(false, Ordering::Release);
+    state
+        .capture_target
+        .store(state::CAPTURE_TARGET_NONE, Ordering::Release);
+    ptt::sync_hooks();
+}
+
+#[tauri::command]
+fn start_hotkey_capture(state: State<'_, Arc<AppRuntimeState>>, target: String) {
+    let code = match target.as_str() {
+        "mute" => state::CAPTURE_TARGET_MUTE,
+        "deafen" => state::CAPTURE_TARGET_DEAFEN,
+        "ptt" => state::CAPTURE_TARGET_PTT,
+        _ => state::CAPTURE_TARGET_NONE,
+    };
+    state.capture_target.store(code, Ordering::Release);
+    ptt::sync_hooks();
+}
+
+#[tauri::command]
+fn cancel_hotkey_capture(state: State<'_, Arc<AppRuntimeState>>) {
+    state
+        .capture_target
+        .store(state::CAPTURE_TARGET_NONE, Ordering::Release);
+    ptt::sync_hooks();
+}
+
+#[tauri::command]
+fn get_uipi_status(state: State<'_, Arc<AppRuntimeState>>) -> bool {
+    state.uipi_blocked.load(Ordering::Acquire)
 }
 
 #[tauri::command]
@@ -150,7 +275,6 @@ fn update_call_runtime_state(
         }
         if !in_call {
             performance::update_webview2_frontend_metrics(None);
-            performance::trim_working_set();
         }
     }
 }
@@ -184,13 +308,23 @@ async fn list_capture_sources() -> CaptureSourcesResponse {
 }
 
 #[tauri::command]
-fn get_process_memory_mb() -> ProcessMemoryInfo {
-    performance::query_process_memory()
+async fn capture_source_thumbnails(
+    hmonitors: Vec<isize>,
+    hwnds: Vec<isize>,
+) -> CaptureThumbnailsResponse {
+    tauri::async_runtime::spawn_blocking(move || {
+        capture::capture_source_thumbnails(hmonitors, hwnds)
+    })
+    .await
+    .unwrap_or(CaptureThumbnailsResponse {
+        monitors: Vec::new(),
+        windows: Vec::new(),
+    })
 }
 
 #[tauri::command]
-fn optimize_memory() -> bool {
-    performance::trim_working_set()
+fn get_process_memory_mb() -> ProcessMemoryInfo {
+    performance::query_process_memory()
 }
 
 #[tauri::command]
@@ -536,30 +670,23 @@ fn open_external_url(url: String) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-        let verb: Vec<u16> = OsStr::new("open")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let target: Vec<u16> = OsStr::new(&safe_url)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let verb = win_util::to_wide_null("open");
+        let target = win_util::to_wide_null(&safe_url);
         let rc = unsafe {
             ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
                 SW_SHOWNORMAL,
             )
         };
-        if (rc as isize) <= 32 {
+        if (rc.0 as isize) <= 32 {
             return Err("Failed to launch default browser".to_string());
         }
         Ok(())
@@ -573,16 +700,14 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 pub fn run() {
-    // Гарантируем установку криптопровайдера rustls (ring) ДО любых HTTP/HTTPS запросов
-    // апдейтера и плагинов, исключая панику reqwest `No rustls crypto provider is configured`.
-    updater_watch::ensure_rustls_crypto_provider();
-
+    let start_minimized = std::env::args().any(|arg| arg.eq_ignore_ascii_case("--minimized"));
     let runtime_state = Arc::new(AppRuntimeState::new());
     let hook_state = Arc::clone(&runtime_state);
     let sys_events_state = Arc::clone(&runtime_state);
     let mem_state = Arc::clone(&runtime_state);
     let perf_state = Arc::clone(&runtime_state);
     let badge_state = Arc::clone(&runtime_state);
+    let setup_state = Arc::clone(&runtime_state);
     let close_state = Arc::clone(&runtime_state);
     let was_minimized = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let resize_was_minimized = Arc::clone(&was_minimized);
@@ -596,7 +721,17 @@ pub fn run() {
         .setup(move |app| {
             storage::update_crash_logger_dir(app.handle());
             diagnostics::update_diagnostics_dir_cache(app.handle());
-            performance::request_disable_eco_qos();
+            if start_minimized {
+                setup_state
+                    .main_window_visible
+                    .store(false, Ordering::Release);
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.hide();
+                }
+                performance::request_enable_tray_eco_qos();
+            } else {
+                performance::request_disable_eco_qos();
+            }
             diagnostics::start_memory_telemetry_monitor(Arc::clone(&mem_state));
             performance::start_system_load_monitor(Arc::clone(&perf_state));
             performance::start_app_perf_badge_ticker(
@@ -614,12 +749,6 @@ pub fn run() {
             );
             game_activity::start_game_activity_monitor(app.handle().clone());
             updater_watch::start_update_watcher(app.handle().clone());
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(2500));
-                if !is_app_shutting_down() {
-                    performance::request_disable_eco_qos();
-                }
-            });
             Ok(())
         })
         .on_window_event(move |window, event| {
@@ -732,16 +861,22 @@ pub fn run() {
     let app_res = builder
         .manage(runtime_state)
         .invoke_handler(tauri::generate_handler![
+            get_autostart_config,
+            set_autostart_enabled,
             set_ptt_config,
+            set_global_hotkeys_config,
             start_ptt_key_capture,
             cancel_ptt_key_capture,
+            start_hotkey_capture,
+            cancel_hotkey_capture,
+            get_uipi_status,
             update_call_runtime_state,
             report_webview2_perf_metrics,
             set_perf_badge_enabled,
             set_screen_share_priority,
             list_capture_sources,
+            capture_source_thumbnails,
             get_process_memory_mb,
-            optimize_memory,
             focus_main_window,
             configure_game_overlay,
             set_game_overlay_visible,

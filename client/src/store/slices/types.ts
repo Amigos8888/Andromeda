@@ -116,6 +116,9 @@ export interface VoiceAudioSlice {
   speakingPeers: Record<string, boolean>;
   peerVolumes: Record<string, number>;
   capturingPttKey: boolean;
+  capturingHotkeyTarget: "mute" | "deafen" | null;
+  uipiBlocked: boolean;
+  micErrorBanner: string | null;
 
   setFriendVolume: (userId: string, volume: number) => void;
   updateAudioSettings: (
@@ -126,6 +129,9 @@ export interface VoiceAudioSlice {
   toggleMute: () => void;
   toggleDeafen: () => void;
   setCapturingPttKey: (capturing: boolean) => void;
+  setCapturingHotkeyTarget: (target: "mute" | "deafen" | null) => void;
+  clearGlobalHotkey: (target: "mute" | "deafen") => Promise<void>;
+  setMicErrorBanner: (message: string | null) => void;
 }
 
 export interface CallWebRtcSlice {
@@ -153,6 +159,7 @@ export interface ScreenStreamSlice {
   focusedStreamPeerId: string | null;
   streamViewerVisible: boolean;
   streamConfigOpen: boolean;
+  streamErrorBanner: string | null;
 
   setStreamConfig: (patch: Partial<StreamQualityConfig>) => void;
   updateLiveStreamConfig: (patch: Partial<StreamQualityConfig>) => Promise<void>;
@@ -162,6 +169,7 @@ export interface ScreenStreamSlice {
   openStreamViewer: (peerId: string) => void;
   setStreamViewerVisible: (visible: boolean) => void;
   setStreamConfigOpen: (open: boolean) => void;
+  setStreamErrorBanner: (message: string | null) => void;
 }
 
 export interface ChatHistorySlice {

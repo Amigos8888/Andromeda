@@ -13,6 +13,7 @@ import {
   clearPersistentAvatar,
   focusMainWindow,
   getCurrentGame,
+  getUipiStatus,
   isMainWindowForeground,
   isTauriRuntime,
   loadPersistentAppConfig,
@@ -20,6 +21,9 @@ import {
   onAppUpdateAvailable,
   onGameActivityChanged,
   onGameOverlayReady,
+  onGlobalHotkeyCaptureCancelled,
+  onGlobalHotkeyCaptured,
+  onGlobalHotkeyTriggered,
   onIncomingCallAction,
   onIncomingCallReady,
   onMainWindowVisibility,
@@ -28,10 +32,12 @@ import {
   onPttKeyCaptureCancelled,
   onPttKeyCaptured,
   onPttState,
+  onPttUipiWarning,
   onSystemPowerEvent,
   onTrayAction,
   savePersistentAvatar,
   setGameActivityEnabled,
+  setGlobalHotkeysConfig,
   setPerfBadgeEnabled,
   setPttConfig,
 } from "../../services/tauriBridge";
@@ -357,22 +363,32 @@ async function hydratePersistentAppConfigOnStart(
           ? diskNet.turnCredential
           : "") || DEFAULT_NETWORK_SETTINGS.turnCredential;
     const mergedNetwork: NetworkSettings = {
-      ...DEFAULT_NETWORK_SETTINGS,
-      ...diskNet,
-      ...(hasLocalNetwork ? current.networkSettings : {}),
-      turnCredential: resolvedTurnCredential,
       relays:
         hasLocalNetwork && current.networkSettings.relays.length > 0
           ? current.networkSettings.relays
           : validDiskRelays.length > 0
             ? validDiskRelays
             : [...DEFAULT_NOSTR_RELAYS],
-      // Принудительно сбрасываем ручной Force TURN Relay, чтобы не резать P2P-битрейт
-      forceRelay: false,
+      turnEnabled:
+        hasLocalNetwork
+          ? current.networkSettings.turnEnabled
+          : typeof diskNet.turnEnabled === "boolean"
+            ? diskNet.turnEnabled
+            : DEFAULT_NETWORK_SETTINGS.turnEnabled,
+      turnUrls:
+        hasLocalNetwork && current.networkSettings.turnUrls
+          ? current.networkSettings.turnUrls
+          : typeof diskNet.turnUrls === "string" && diskNet.turnUrls.trim()
+            ? diskNet.turnUrls
+            : DEFAULT_NETWORK_SETTINGS.turnUrls,
+      turnUsername:
+        hasLocalNetwork
+          ? current.networkSettings.turnUsername
+          : typeof diskNet.turnUsername === "string"
+            ? diskNet.turnUsername
+            : DEFAULT_NETWORK_SETTINGS.turnUsername,
+      turnCredential: resolvedTurnCredential,
     };
-    if ("forceTurnRelay" in mergedNetwork) {
-      delete (mergedNetwork as { forceTurnRelay?: boolean }).forceTurnRelay;
-    }
 
     const hasLocalStream = Boolean(localStorage.getItem(STORAGE_KEYS.stream));
     const diskStream = isPlainObject(diskCfg.streamConfig)
@@ -555,6 +571,13 @@ async function hydratePersistentAppConfigOnStart(
 
     void setPerfBadgeEnabled(mergedShowPerfBadge);
     void setGameActivityEnabled(mergedShowGame);
+    void setPttConfig(mergedAudio.pttEnabled, mergedAudio.pttVkCode);
+    void setGlobalHotkeysConfig(
+      mergedAudio.muteHotkeyVk,
+      mergedAudio.muteHotkeyMods,
+      mergedAudio.deafenHotkeyVk,
+      mergedAudio.deafenHotkeyMods
+    );
 
     audioEngine.hydratePeerVolumes(mergedPeerVolumes);
     audioEngine.setStreamVolume(mergedStreamVolume);
@@ -663,7 +686,6 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     audioEngine.setStreamVolume(get().streamVolume);
     audioEngine.updateSettings(get().audioSettings);
     soundFX.setOutputDevice(get().audioSettings.outputDeviceId);
-    soundFX.setInCall(Boolean(get().activeRoomId));
     soundFX.setUiSoundSettings(
       get().audioSettings.uiSoundsVolume,
       get().audioSettings.uiSoundsMuted
@@ -673,6 +695,15 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
       get().audioSettings.pttEnabled,
       get().audioSettings.pttVkCode
     );
+    void setGlobalHotkeysConfig(
+      get().audioSettings.muteHotkeyVk,
+      get().audioSettings.muteHotkeyMods,
+      get().audioSettings.deafenHotkeyVk,
+      get().audioSettings.deafenHotkeyMods
+    );
+    void getUipiStatus().then((blocked) => {
+      if (blocked) set({ uipiBlocked: true });
+    });
     void setPerfBadgeEnabled(get().showPerfBadge);
     void setGameActivityEnabled(get().showGameActivity);
 
@@ -880,7 +911,6 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     subscribeStore((nextState) => {
-      soundFX.setInCall(Boolean(nextState.activeRoomId));
       syncGameOverlayNow(nextState, false);
       syncIncomingCallWindowNow(nextState, false);
       schedulePersistAppConfig(nextState, false);
@@ -916,6 +946,41 @@ export const createAuthProfileSlice: AppSliceCreator<AuthProfileSlice> = (
 
     void onPttKeyCaptureCancelled(() => {
       set({ capturingPttKey: false });
+    });
+
+    void onGlobalHotkeyCaptureCancelled(() => {
+      set({ capturingHotkeyTarget: null });
+    });
+
+    void onGlobalHotkeyCaptured(({ target, vkCode, modifiers, label }) => {
+      set({ capturingHotkeyTarget: null });
+      if (target === "mute") {
+        void get().updateAudioSettings({
+          muteHotkeyVk: vkCode,
+          muteHotkeyMods: modifiers,
+          muteHotkeyLabel: label,
+        });
+        get().pushToast(`Клавиша микрофона (Mute): ${label}`, "success");
+      } else {
+        void get().updateAudioSettings({
+          deafenHotkeyVk: vkCode,
+          deafenHotkeyMods: modifiers,
+          deafenHotkeyLabel: label,
+        });
+        get().pushToast(`Клавиша звука (Deafen): ${label}`, "success");
+      }
+    });
+
+    void onGlobalHotkeyTriggered(({ action }) => {
+      if (action === "toggle_mute") {
+        get().toggleMute();
+      } else if (action === "toggle_deafen") {
+        get().toggleDeafen();
+      }
+    });
+
+    void onPttUipiWarning(({ blocked }) => {
+      set({ uipiBlocked: blocked });
     });
 
     void onNativeStreamEnded(({ reason }) => {

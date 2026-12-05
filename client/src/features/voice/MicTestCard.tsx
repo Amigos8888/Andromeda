@@ -11,16 +11,12 @@ import {
 } from "lucide-react";
 import type { AudioSettings } from "../../types/app";
 import {
-  VOICE_DSP_CONFIG,
   computeRms,
   resolveAudioDeviceMatch,
   rmsToDb,
 } from "../../webrtc/audioEngine";
 import { blackBox } from "../diagnostics/blackBox";
-import {
-  createRnnoiseSuppressor,
-  type RnnoiseSuppressorHandle,
-} from "./noiseSuppressor";
+import { createVoiceDspChain, type VoiceDspChain } from "./voiceDsp";
 
 interface SinkableTestAudioContext extends AudioContext {
   setSinkId?: (sinkId: string) => Promise<void>;
@@ -75,16 +71,11 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
 
   const ctxRef = useRef<SinkableTestAudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
-  const highPassRef = useRef<BiquadFilterNode | null>(null);
-  const rnnoiseRef = useRef<RnnoiseSuppressorHandle | null>(null);
-  const compressorRef = useRef<DynamicsCompressorNode | null>(null);
+  const voiceDspRef = useRef<VoiceDspChain | null>(null);
   const processedDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const monitorGainRef = useRef<GainNode | null>(null);
-  const gateGainRef = useRef<GainNode | null>(null);
-  const analyserRef = useRef<AnalyserNode | null>(null);
-  const dspConnectedRef = useRef<boolean | null>(null);
   const meterTimerRef = useRef<number | null>(null);
+  const graphGenRef = useRef(0);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordChunksRef = useRef<Blob[]>([]);
@@ -128,88 +119,15 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
     }
   }, []);
 
-  const applyMicTestDspRouting = useCallback((dspEnabled: boolean) => {
-    const source = sourceRef.current;
-    const highPass = highPassRef.current;
-    const analyser = analyserRef.current;
-    const gateGain = gateGainRef.current;
-    const compressor = compressorRef.current;
-    const processedDest = processedDestRef.current;
-    const monitorGain = monitorGainRef.current;
-    if (
-      !source ||
-      !highPass ||
-      !analyser ||
-      !gateGain ||
-      !compressor ||
-      !processedDest ||
-      !monitorGain
-    ) {
-      return;
-    }
-    if (dspConnectedRef.current === dspEnabled) {
-      return;
-    }
-    dspConnectedRef.current = dspEnabled;
-
-    const safeDisconnect = (node: AudioNode | null | undefined) => {
-      if (!node) return;
-      try {
-        node.disconnect();
-      } catch {
-        // Уже отключено
-      }
-    };
-
-    const rnnoiseNode = rnnoiseRef.current?.node ?? null;
-    safeDisconnect(source);
-    safeDisconnect(highPass);
-    safeDisconnect(rnnoiseNode);
-    safeDisconnect(gateGain);
-    safeDisconnect(compressor);
-
-    if (dspEnabled) {
-      // Полный тракт Студийного DSP: source -> High-Pass 80 Hz -> [RNNoise] -> Analyser + Gate -> Compressor -> Dest/Monitor
-      source.connect(highPass);
-      if (rnnoiseNode) {
-        highPass.connect(rnnoiseNode);
-        rnnoiseNode.connect(analyser);
-        rnnoiseNode.connect(gateGain);
-      } else {
-        highPass.connect(analyser);
-        highPass.connect(gateGain);
-      }
-      gateGain.connect(compressor);
-      compressor.connect(processedDest);
-      compressor.connect(monitorGain);
-    } else {
-      // Полный байпас Студийного DSP (без High-Pass 80 Hz, Noise Gate и Compressor)
-      const ctx = ctxRef.current;
-      if (ctx) {
-        gateGain.gain.cancelScheduledValues(ctx.currentTime);
-        gateGain.gain.setValueAtTime(1, ctx.currentTime);
-      }
-      if (rnnoiseNode) {
-        source.connect(rnnoiseNode);
-        rnnoiseNode.connect(analyser);
-        rnnoiseNode.connect(processedDest);
-        rnnoiseNode.connect(monitorGain);
-      } else {
-        source.connect(analyser);
-        source.connect(processedDest);
-        source.connect(monitorGain);
-      }
-    }
-  }, []);
-
   const teardownGraph = useCallback(() => {
+    graphGenRef.current += 1;
     if (meterTimerRef.current !== null) {
       window.clearInterval(meterTimerRef.current);
       meterTimerRef.current = null;
     }
 
-    rnnoiseRef.current?.dispose();
-    rnnoiseRef.current = null;
+    voiceDspRef.current?.dispose();
+    voiceDspRef.current = null;
 
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
@@ -218,14 +136,19 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       streamRef.current = null;
     }
 
-    sourceRef.current = null;
-    highPassRef.current = null;
-    compressorRef.current = null;
+    try {
+      processedDestRef.current?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      monitorGainRef.current?.disconnect();
+    } catch {
+      // ignore
+    }
+
     processedDestRef.current = null;
     monitorGainRef.current = null;
-    gateGainRef.current = null;
-    analyserRef.current = null;
-    dspConnectedRef.current = null;
 
     const ctx = ctxRef.current;
     ctxRef.current = null;
@@ -312,18 +235,8 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
 
   // Обновляем RNNoise AI, байпас Студийного DSP и аудиовыход на лету
   useEffect(() => {
-    rnnoiseRef.current?.setEnabled(audioSettings.noiseSuppression);
-    const rawTrack = streamRef.current?.getAudioTracks()[0];
-    if (rawTrack && typeof rawTrack.applyConstraints === "function") {
-      // При активном RNNoise отключаем встроенный браузерный NS (избегаем двойного шумоподавления)
-      const browserNs = rnnoiseRef.current
-        ? false
-        : audioSettings.noiseSuppression;
-      void rawTrack.applyConstraints({ noiseSuppression: browserNs }).catch(() => {
-        // Игнорируем ограничения драйвера
-      });
-    }
-    applyMicTestDspRouting(audioSettings.noiseGateEnabled);
+    voiceDspRef.current?.updateNoiseSuppression(audioSettings.noiseSuppression);
+    voiceDspRef.current?.applyStudioDspRouting(audioSettings.noiseGateEnabled);
     const ctx = ctxRef.current;
     if (ctx && typeof ctx.setSinkId === "function") {
       const target =
@@ -336,7 +249,6 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       });
     }
   }, [
-    applyMicTestDspRouting,
     audioSettings.noiseSuppression,
     audioSettings.noiseGateEnabled,
     audioSettings.outputDeviceId,
@@ -430,82 +342,45 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
       });
     }
 
-    const source = ctx.createMediaStreamSource(stream);
-
-    const highPass = ctx.createBiquadFilter();
-    highPass.type = "highpass";
-    highPass.frequency.value = 80;
-    highPass.Q.value = 0.707;
-
-    const rnnoise = await createRnnoiseSuppressor(
-      ctx,
-      s.noiseSuppression,
-      undefined,
-      0
-    );
-
-    // Если RNNoise AudioWorklet успешно загружен — отключаем встроенный браузерный NS,
-    // чтобы избежать двойного шумоподавления и металлических артефактов (Audit 4.1).
-    const rawTrack = stream.getAudioTracks()[0];
-    if (
-      rnnoise &&
-      effectiveNs &&
-      rawTrack &&
-      typeof rawTrack.applyConstraints === "function"
-    ) {
-      await rawTrack.applyConstraints({ noiseSuppression: false }).catch(() => {
-        // Игнорируем ограничения драйвера
-      });
-    }
-
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 256;
-    analyser.smoothingTimeConstant = 0.4;
-
-    const gateGain = ctx.createGain();
-    const initialFloor = s.noiseSuppression
-      ? VOICE_DSP_CONFIG.noiseGateFloorWithRnnoise
-      : VOICE_DSP_CONFIG.noiseGateFloorDirect;
-    gateGain.gain.value = s.noiseGateEnabled ? initialFloor : 1;
-
-    const compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.value = -24;
-    compressor.knee.value = 24;
-    compressor.ratio.value = 2.5;
-    compressor.attack.value = 0.005;
-    compressor.release.value = 0.16;
-
     const processedDest = ctx.createMediaStreamDestination();
 
     const monitorGain = ctx.createGain();
     monitorGain.gain.value = hearSelfRef.current ? 1 : 0;
     monitorGain.connect(ctx.destination);
 
+    const startGen = ++graphGenRef.current;
+    const voiceDsp = await createVoiceDspChain(ctx, stream, s, {
+      outputNodes: [processedDest, monitorGain],
+      isCancelled: () => startGen !== graphGenRef.current,
+    });
+
+    if (!voiceDsp || startGen !== graphGenRef.current) {
+      voiceDsp?.dispose();
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      if (ctx.state !== "closed") {
+        void ctx.close().catch(() => {});
+      }
+      throw new Error("Mic test cancelled during DSP initialization");
+    }
+
     ctxRef.current = ctx;
     streamRef.current = stream;
-    sourceRef.current = source;
-    highPassRef.current = highPass;
-    rnnoiseRef.current = rnnoise;
-    compressorRef.current = compressor;
+    voiceDspRef.current = voiceDsp;
     processedDestRef.current = processedDest;
     monitorGainRef.current = monitorGain;
-    gateGainRef.current = gateGain;
-    analyserRef.current = analyser;
-    dspConnectedRef.current = null;
 
-    applyMicTestDspRouting(s.noiseGateEnabled);
+    setRnnoiseReady(Boolean(voiceDsp.rnnoise));
 
-    setRnnoiseReady(Boolean(rnnoise));
-
-    const samples = new Float32Array(analyser.fftSize);
-    let gateOpen = !s.noiseGateEnabled;
-    let gateHoldUntil = 0;
+    const samples = new Float32Array(voiceDsp.analyser.fftSize);
     let lastReportedDb = -100;
 
     // Обновляем шкалу и Noise Gate на ~16 FPS (60 мс) вместо 60–165 Гц rAF
     const tick = () => {
-      if (!analyserRef.current || !ctxRef.current) return;
-      analyserRef.current.getFloatTimeDomainData(samples);
+      const dsp = voiceDspRef.current;
+      if (!dsp || !ctxRef.current) return;
+      dsp.analyser.getFloatTimeDomainData(samples);
       const rms = computeRms(samples);
       const db = rmsToDb(rms);
       const roundedDb = Math.round(db);
@@ -513,53 +388,13 @@ export function MicTestCard({ audioSettings, onNotify }: MicTestCardProps) {
         lastReportedDb = roundedDb;
         setLevelDb(roundedDb);
       }
-
-      const curSettings = settingsRef.current;
-      const now = performance.now();
-      if (curSettings.noiseGateEnabled && gateGainRef.current) {
-        const baseThresh = curSettings.noiseGateThresholdDb;
-        const threshold = gateOpen
-          ? baseThresh - VOICE_DSP_CONFIG.noiseGateHysteresisDb
-          : baseThresh;
-        const floorGain = curSettings.noiseSuppression
-          ? VOICE_DSP_CONFIG.noiseGateFloorWithRnnoise
-          : VOICE_DSP_CONFIG.noiseGateFloorDirect;
-        const holdMs = VOICE_DSP_CONFIG.noiseGateHoldMs;
-
-        if (db >= threshold) {
-          gateHoldUntil = now + holdMs;
-          if (!gateOpen) {
-            gateOpen = true;
-            gateGainRef.current.gain.cancelScheduledValues(
-              ctxRef.current.currentTime
-            );
-            gateGainRef.current.gain.setTargetAtTime(
-              1,
-              ctxRef.current.currentTime,
-              0.006
-            );
-          }
-        } else if (gateOpen && now > gateHoldUntil) {
-          gateOpen = false;
-          gateGainRef.current.gain.cancelScheduledValues(
-            ctxRef.current.currentTime
-          );
-          gateGainRef.current.gain.setValueAtTime(
-            gateGainRef.current.gain.value,
-            ctxRef.current.currentTime
-          );
-          gateGainRef.current.gain.linearRampToValueAtTime(
-            floorGain,
-            ctxRef.current.currentTime + VOICE_DSP_CONFIG.noiseGateReleaseSec
-          );
-        }
-      }
+      dsp.stepNoiseGate(db, performance.now(), settingsRef.current);
     };
 
     tick();
     meterTimerRef.current = window.setInterval(tick, 60);
     return processedDest.stream;
-  }, [applyMicTestDspRouting]);
+  }, []);
 
   const startSevenSecRecording = async () => {
     if (recordingRef.current) {

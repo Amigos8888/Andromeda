@@ -53,10 +53,6 @@ class SoundSynthesizer {
     }, delayMs);
   }
 
-  public setInCall(_inCall: boolean): void {
-    // Зарезервировано для состояния звонка на Windows Desktop
-  }
-
   public setDeafened(deafened: boolean): void {
     this.deafened = deafened;
     if (deafened) {

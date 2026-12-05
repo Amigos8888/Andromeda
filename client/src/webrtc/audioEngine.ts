@@ -5,9 +5,10 @@ import {
   syncSystemAudioContextAfterDeviceChange,
 } from "../features/video/systemAudioBridge";
 import {
-  createRnnoiseSuppressor,
-  type RnnoiseSuppressorHandle,
-} from "../features/voice/noiseSuppressor";
+  VOICE_DSP_DEFAULTS,
+  createVoiceDspChain,
+  type VoiceDspChain,
+} from "../features/voice/voiceDsp";
 import type { AudioDeviceDescriptor, AudioSettings } from "../types/app";
 import {
   startBackgroundInterval,
@@ -154,11 +155,11 @@ export function resolveAudioDeviceMatch(
 }
 
 export const VOICE_DSP_CONFIG = {
-  noiseGateHoldMs: 400, // Плавное удержание 400 мс — не обрезает начало/конец фраз
-  noiseGateReleaseSec: 0.26, // Мягкий Release 260 мс без резкого хлопка
-  noiseGateHysteresisDb: 4, // Гистерезис 4 dB для стабильного удержания тихой речи
-  noiseGateFloorWithRnnoise: 0.08, // Мягкое ослабление (-22 dB) вместо глушения в ноль при активном RNNoise AI
-  noiseGateFloorDirect: 0.04, // Ослабление (-28 dB) без RNNoise AI
+  noiseGateHoldMs: VOICE_DSP_DEFAULTS.noiseGateHoldMs, // Плавное удержание 400 мс — не обрезает начало/конец фраз
+  noiseGateReleaseSec: VOICE_DSP_DEFAULTS.noiseGateReleaseSec, // Мягкий Release 260 мс без резкого хлопка
+  noiseGateHysteresisDb: VOICE_DSP_DEFAULTS.noiseGateHysteresisDb, // Гистерезис 4 dB для стабильного удержания тихой речи
+  noiseGateFloorWithRnnoise: VOICE_DSP_DEFAULTS.noiseGateFloorWithRnnoise, // Мягкое ослабление (-22 dB) вместо глушения в ноль при активном RNNoise AI
+  noiseGateFloorDirect: VOICE_DSP_DEFAULTS.noiseGateFloorDirect, // Ослабление (-28 dB) без RNNoise AI
 } as const;
 
 const VAD_INTERVAL_MS = 50; // 20 Гц — плавный VAD/Noise Gate при околонулевой нагрузке CPU
@@ -343,18 +344,12 @@ export class AudioEngine {
   private deviceChangeBound = false;
   private deviceChangeOutputTimer: number | null = null;
 
-  // Локальная цепочка микрофона
+  // Локальная цепочка микрофона (общий граф `voiceDsp.ts`, Audit 8.3)
   private rawMicStream: MediaStream | null = null;
   private processedMicStream: MediaStream | null = null;
-  private micSource: MediaStreamAudioSourceNode | null = null;
-  private highPassFilter: BiquadFilterNode | null = null;
-  private rnnoiseHandle: RnnoiseSuppressorHandle | null = null;
-  private localAnalyser: AnalyserNode | null = null;
-  private noiseGateGain: GainNode | null = null;
-  private compressor: DynamicsCompressorNode | null = null;
+  private voiceDsp: VoiceDspChain | null = null;
   private mutePttGain: GainNode | null = null;
   private micDestination: MediaStreamAudioDestinationNode | null = null;
-  private studioDspConnected: boolean | null = null;
   private localVadBuffer: Float32Array<ArrayBuffer> = new Float32Array(256);
   private micStartGen = 0;
 
@@ -374,8 +369,6 @@ export class AudioEngine {
   private pttReleaseTimer: number | null = null;
   private localSpeaking = false;
   private localLastVoiceAt = 0;
-  private gateOpen = true;
-  private gateHoldUntil = 0;
   private vadTicker: BackgroundTicker | null = null;
 
   private speakingListeners = new Set<SpeakingListener>();
@@ -821,7 +814,8 @@ export class AudioEngine {
       micTrackState: rawTrack ? rawTrack.readyState : "none",
       micTrackMuted: rawTrack ? rawTrack.muted : false,
       rnnoiseActive:
-        Boolean(this.rnnoiseHandle) && Boolean(this.settings?.noiseSuppression),
+        Boolean(this.voiceDsp?.rnnoise) &&
+        Boolean(this.settings?.noiseSuppression),
     };
   }
 
@@ -1177,7 +1171,7 @@ export class AudioEngine {
         outTrack.readyState === "live"
       ) {
         await this.ensureContext(settings.outputDeviceId);
-        this.rnnoiseHandle?.setEnabled(settings.noiseSuppression);
+        this.voiceDsp?.updateNoiseSuppression(settings.noiseSuppression);
         this.applyTransmissionGate();
         return this.processedMicStream;
       }
@@ -1385,33 +1379,32 @@ export class AudioEngine {
     }
 
     await yieldAudioInitFrame();
-    const source = ctx.createMediaStreamSource(rawStream);
 
-    // 1. High-Pass фильтр 80 Hz — срезает низкочастотный гул ПК и вибрацию стола
-    const highPass = ctx.createBiquadFilter();
-    highPass.type = "highpass";
-    highPass.frequency.value = 80;
-    highPass.Q.value = 0.707;
+    // 6. Мягкий mute / PTT гейт без щелчков
+    const muteGain = ctx.createGain();
+    const destination = ctx.createMediaStreamDestination();
+    muteGain.connect(destination);
 
-    // 2. Нейросеть RNNoise AI (AudioWorkletNode, 480 сэмплов @ 48 kHz)
-    const rnnoiseHandle = await createRnnoiseSuppressor(
-      ctx,
-      effectiveNoiseSuppression,
-      (msg) => blackBox.logError("RNNOISE_WORKLET_ERROR", msg),
-      0,
-      (count) => this.recordLocalUnderrun(count)
-    );
+    // Общий студийный DSP-граф микрофона (`voiceDsp.ts`, Audit 8.3):
+    // High-Pass 80 Hz -> RNNoise AI (AudioWorklet WASM) -> Analyser + Noise Gate -> Compressor -> muteGain
+    const voiceDsp = await createVoiceDspChain(ctx, rawStream, settings, {
+      outputNodes: [muteGain],
+      onRnnoiseError: (msg) => blackBox.logError("RNNOISE_WORKLET_ERROR", msg),
+      onRnnoiseUnderrun: (count) => this.recordLocalUnderrun(count),
+      isCancelled: () => startGen !== this.micStartGen,
+    });
     await yieldAudioInitFrame();
 
     // Проверяем, не была ли вызвана остановка микрофона или новый запуск, пока грузился AudioWorklet
     if (
+      !voiceDsp ||
       startGen !== this.micStartGen ||
       (ctx.state as AudioContextState) === "closed"
     ) {
-      rnnoiseHandle?.dispose();
+      voiceDsp?.dispose();
       try {
-        source.disconnect();
-        highPass.disconnect();
+        muteGain.disconnect();
+        destination.disconnect();
       } catch {
         // Уже отключено
       }
@@ -1424,62 +1417,16 @@ export class AudioEngine {
       throw new Error("AudioContext closed or superseded while initializing microphone");
     }
 
-    // INVARIANT: Disable Chromium built-in WebRTC noiseSuppression whenever RNNoise AudioWorklet is active
-    // to prevent double noise suppression (metallic voice distortion & swallowed consonants, Audit 4.1).
-    if (
-      rnnoiseHandle &&
-      effectiveNoiseSuppression &&
-      rawTrack &&
-      typeof rawTrack.applyConstraints === "function"
-    ) {
-      await rawTrack.applyConstraints({ noiseSuppression: false }).catch(() => {
-        // Игнорируем ограничения конкретного аудиодрайвера
-      });
-    }
-
-    // 3. Анализатор уровня для плавного Noise Gate и индикатора речи
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 256;
-    analyser.smoothingTimeConstant = 0.4;
-
-    // 4. Плавный Noise Gate (hold 400 мс, release 260 мс, мягкое ослабление вместо обрыва в ноль)
-    const gateGain = ctx.createGain();
-    const initialFloor = settings.noiseSuppression
-      ? VOICE_DSP_CONFIG.noiseGateFloorWithRnnoise
-      : VOICE_DSP_CONFIG.noiseGateFloorDirect;
-    gateGain.gain.value = settings.noiseGateEnabled ? initialFloor : 1;
-
-    // 5. Мягкий голосовой компрессор (threshold -24 dB, knee 24, ratio 2.5)
-    const compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.value = -24;
-    compressor.knee.value = 24;
-    compressor.ratio.value = 2.5;
-    compressor.attack.value = 0.005;
-    compressor.release.value = 0.16;
-
-    // 6. Мягкий mute / PTT гейт без щелчков
-    const muteGain = ctx.createGain();
-    const destination = ctx.createMediaStreamDestination();
-    muteGain.connect(destination);
-
     this.rawMicStream = rawStream;
     this.processedMicStream = destination.stream;
-    this.micSource = source;
-    this.highPassFilter = highPass;
-    this.rnnoiseHandle = rnnoiseHandle;
-    this.localAnalyser = analyser;
-    this.noiseGateGain = gateGain;
-    this.compressor = compressor;
+    this.voiceDsp = voiceDsp;
     this.mutePttGain = muteGain;
     this.micDestination = destination;
-    this.studioDspConnected = null;
-    this.gateOpen = !settings.noiseGateEnabled;
 
-    this.applyStudioDspRouting(Boolean(settings.noiseGateEnabled));
-
+    const hasRnnoise = Boolean(voiceDsp.rnnoise);
     blackBox.logVoice(
       "INFO",
-      `Microphone started: mic="${rawTrack?.label || settings.inputDeviceId || "default"}" | output="${settings.outputDeviceId || "default"}" | rnnoise=${Boolean(rnnoiseHandle) && settings.noiseSuppression ? "active" : settings.noiseSuppression ? "fallback_browser_ns" : "off"} | browserNs=${rnnoiseHandle ? "off" : String(effectiveNoiseSuppression)} | studioDsp=${settings.noiseGateEnabled ? "on" : "bypass"} | aec=${settings.echoCancellation} | agc=${settings.autoGainControl}`
+      `Microphone started: mic="${rawTrack?.label || settings.inputDeviceId || "default"}" | output="${settings.outputDeviceId || "default"}" | rnnoise=${hasRnnoise && settings.noiseSuppression ? "active" : settings.noiseSuppression ? "fallback_browser_ns" : "off"} | browserNs=${hasRnnoise ? "off" : String(effectiveNoiseSuppression)} | studioDsp=${settings.noiseGateEnabled ? "on" : "bypass"} | aec=${settings.echoCancellation} | agc=${settings.autoGainControl}`
     );
 
     if (this.callWatchdogActive) {
@@ -1490,74 +1437,6 @@ export class AudioEngine {
     this.startVadLoop();
 
     return destination.stream;
-  }
-
-  /**
-   * Полное подключение или честный аппаратный байпас «Студийного DSP»
-   * (High-Pass 80 Hz + Noise Gate + Compressor) без разрыва активного звонка (Audit 4.1).
-   */
-  private applyStudioDspRouting(dspEnabled: boolean): void {
-    if (
-      !this.micSource ||
-      !this.highPassFilter ||
-      !this.localAnalyser ||
-      !this.noiseGateGain ||
-      !this.compressor ||
-      !this.mutePttGain
-    ) {
-      return;
-    }
-    if (this.studioDspConnected === dspEnabled) {
-      return;
-    }
-    this.studioDspConnected = dspEnabled;
-
-    const safeDisconnect = (node: AudioNode | null | undefined) => {
-      if (!node) return;
-      try {
-        node.disconnect();
-      } catch {
-        // Уже отключено
-      }
-    };
-
-    const rnnoiseNode = this.rnnoiseHandle?.node ?? null;
-    safeDisconnect(this.micSource);
-    safeDisconnect(this.highPassFilter);
-    safeDisconnect(rnnoiseNode);
-    safeDisconnect(this.noiseGateGain);
-    safeDisconnect(this.compressor);
-
-    if (dspEnabled) {
-      // Полный тракт Студийного DSP: source -> High-Pass 80 Hz -> [RNNoise AI] -> Analyser + Noise Gate -> Compressor -> Mute/PTT
-      this.micSource.connect(this.highPassFilter);
-      if (rnnoiseNode) {
-        this.highPassFilter.connect(rnnoiseNode);
-        rnnoiseNode.connect(this.localAnalyser);
-        rnnoiseNode.connect(this.noiseGateGain);
-      } else {
-        this.highPassFilter.connect(this.localAnalyser);
-        this.highPassFilter.connect(this.noiseGateGain);
-      }
-      this.noiseGateGain.connect(this.compressor);
-      this.compressor.connect(this.mutePttGain);
-    } else {
-      // Полный байпас Студийного DSP (без High-Pass 80 Hz, Noise Gate и Compressor):
-      // source -> [RNNoise AI] -> Analyser + Mute/PTT
-      this.gateOpen = true;
-      if (this.ctx) {
-        this.noiseGateGain.gain.cancelScheduledValues(this.ctx.currentTime);
-        this.noiseGateGain.gain.setValueAtTime(1, this.ctx.currentTime);
-      }
-      if (rnnoiseNode) {
-        this.micSource.connect(rnnoiseNode);
-        rnnoiseNode.connect(this.localAnalyser);
-        rnnoiseNode.connect(this.mutePttGain);
-      } else {
-        this.micSource.connect(this.localAnalyser);
-        this.micSource.connect(this.mutePttGain);
-      }
-    }
   }
 
   public getProcessedMicStream(): MediaStream | null {
@@ -1586,34 +1465,9 @@ export class AudioEngine {
       this.processedMicStream = null;
     }
 
-    this.rnnoiseHandle?.dispose();
-    this.rnnoiseHandle = null;
+    this.voiceDsp?.dispose();
+    this.voiceDsp = null;
 
-    try {
-      this.micSource?.disconnect();
-    } catch {
-      // ignore
-    }
-    try {
-      this.highPassFilter?.disconnect();
-    } catch {
-      // ignore
-    }
-    try {
-      this.localAnalyser?.disconnect();
-    } catch {
-      // ignore
-    }
-    try {
-      this.noiseGateGain?.disconnect();
-    } catch {
-      // ignore
-    }
-    try {
-      this.compressor?.disconnect();
-    } catch {
-      // ignore
-    }
     try {
       this.mutePttGain?.disconnect();
     } catch {
@@ -1625,14 +1479,8 @@ export class AudioEngine {
       // ignore
     }
 
-    this.micSource = null;
-    this.highPassFilter = null;
-    this.localAnalyser = null;
-    this.noiseGateGain = null;
-    this.compressor = null;
     this.mutePttGain = null;
     this.micDestination = null;
-    this.studioDspConnected = null;
     this.localSpeaking = false;
     this.lastEmittedMicLevelDb = -100;
     this.resetLeakDetector();
@@ -1654,24 +1502,14 @@ export class AudioEngine {
     this.settings = settings;
     this.ensureDeviceChangeListener();
 
-    // Переключение RNNoise AI на лету без разрыва звонка и перезапуска трека
-    this.rnnoiseHandle?.setEnabled(settings.noiseSuppression);
-
-    // При активном RNNoise держим встроенный браузерный NS выключенным;
-    // без RNNoise синхронизируем браузерный NS с настройкой пользователя.
+    // Переключение RNNoise AI и браузерного NS на лету без разрыва звонка (Audit 4.1)
     if (prevNoiseSuppression !== settings.noiseSuppression) {
-      const rawTrack = this.rawMicStream?.getAudioTracks()[0];
-      if (rawTrack && typeof rawTrack.applyConstraints === "function") {
-        const browserNs = this.rnnoiseHandle
-          ? false
-          : settings.noiseSuppression;
-        void rawTrack.applyConstraints({ noiseSuppression: browserNs }).catch(() => {
-          // Игнорируем ограничения аудиодрайвера
-        });
-      }
+      this.voiceDsp?.updateNoiseSuppression(settings.noiseSuppression);
+    } else {
+      this.voiceDsp?.rnnoise?.setEnabled(settings.noiseSuppression);
     }
 
-    this.applyStudioDspRouting(Boolean(settings.noiseGateEnabled));
+    this.voiceDsp?.applyStudioDspRouting(Boolean(settings.noiseGateEnabled));
     this.applyTransmissionGate();
 
     // Audit 4.5: вызываем setOutputDevice только при реальном изменении outputDeviceId
@@ -2022,7 +1860,7 @@ export class AudioEngine {
     this.remoteVoices.delete(key);
     this.emitSpeakingIfChanged();
 
-    if (this.remoteVoices.size === 0 && !this.localAnalyser) {
+    if (this.remoteVoices.size === 0 && !this.voiceDsp) {
       this.stopVadLoop();
     }
   }
@@ -2387,8 +2225,8 @@ export class AudioEngine {
     this.rotateAudioHealthWindowIfNeeded(now);
 
     // 1. Локальный микрофон: Плавный Noise Gate (hold 400 мс, release 260 мс, мягкий floor) + VAD + пик/утечка loopback
-    if (this.localAnalyser && this.ctx) {
-      this.localAnalyser.getFloatTimeDomainData(this.localVadBuffer);
+    if (this.voiceDsp && this.ctx) {
+      this.voiceDsp.analyser.getFloatTimeDomainData(this.localVadBuffer);
       const { rms, peak } = computeRmsAndPeak(this.localVadBuffer);
       const db = rmsToDb(rms);
       const peakDb = rmsToDb(peak);
@@ -2460,40 +2298,11 @@ export class AudioEngine {
       const gateThreshold = this.settings?.noiseGateThresholdDb ?? -58;
       const useGate =
         Boolean(this.settings?.noiseGateEnabled) && !this.settings?.pttEnabled;
-      const floorGain = this.settings?.noiseSuppression
-        ? VOICE_DSP_CONFIG.noiseGateFloorWithRnnoise
-        : VOICE_DSP_CONFIG.noiseGateFloorDirect;
-      const holdMs = VOICE_DSP_CONFIG.noiseGateHoldMs;
-
-      if (useGate && this.noiseGateGain) {
-        const effectiveThreshold = this.gateOpen
-          ? gateThreshold - VOICE_DSP_CONFIG.noiseGateHysteresisDb
-          : gateThreshold;
-
-        if (db >= effectiveThreshold) {
-          this.gateHoldUntil = now + holdMs;
-          if (!this.gateOpen) {
-            this.gateOpen = true;
-            this.noiseGateGain.gain.cancelScheduledValues(this.ctx.currentTime);
-            this.noiseGateGain.gain.setTargetAtTime(
-              1,
-              this.ctx.currentTime,
-              0.006
-            );
-          }
-        } else if (this.gateOpen && now > this.gateHoldUntil) {
-          this.gateOpen = false;
-          this.noiseGateGain.gain.cancelScheduledValues(this.ctx.currentTime);
-          this.noiseGateGain.gain.setValueAtTime(
-            this.noiseGateGain.gain.value,
-            this.ctx.currentTime
-          );
-          this.noiseGateGain.gain.linearRampToValueAtTime(
-            floorGain,
-            this.ctx.currentTime + VOICE_DSP_CONFIG.noiseGateReleaseSec
-          );
-        }
-      }
+      this.voiceDsp.stepNoiseGate(db, now, {
+        noiseGateEnabled: useGate,
+        noiseGateThresholdDb: gateThreshold,
+        noiseSuppression: Boolean(this.settings?.noiseSuppression),
+      });
 
       if (this.isTransmitting()) {
         const localSpeechActive =

@@ -5,27 +5,23 @@ use tauri::AppHandle;
 #[cfg(windows)]
 mod win_sys_events {
     use crate::state::AppRuntimeState;
+    use crate::win_util::{to_wide_null, unix_millis_now};
     use serde::Serialize;
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use std::sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, OnceLock,
     };
-    use std::time::{SystemTime, UNIX_EPOCH};
     use tauri::{AppHandle, Emitter};
-    use windows::Win32::Foundation::HWND as WinHwnd;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::RemoteDesktop::{
         WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
     };
-    use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
-        UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-            PostMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage, MSG, WM_CLOSE,
-            WNDCLASSEXW,
-        },
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        PostMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage, MSG, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_CLOSE, WNDCLASSEXW,
     };
 
     const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
@@ -52,20 +48,6 @@ mod win_sys_events {
     static SYS_EVENTS_HWND: AtomicUsize = AtomicUsize::new(0);
     static LAST_RESUME_EVENT_MS: AtomicU64 = AtomicU64::new(0);
 
-    fn now_ms() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
-            .unwrap_or(0)
-    }
-
-    fn to_wide_null(text: &str) -> Vec<u16> {
-        OsStr::new(text)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
     fn handle_lock_or_suspend(kind: &'static str) {
         let Some(ctx) = CTX.get() else {
             return;
@@ -89,7 +71,7 @@ mod win_sys_events {
         };
         // Дедупликация двойного пробуждения PBT_APMRESUMEAUTOMATIC + PBT_APMRESUMESUSPEND в пределах 2 сек
         if kind == "resume" {
-            let now = now_ms();
+            let now = unix_millis_now();
             let prev = LAST_RESUME_EVENT_MS.swap(now, Ordering::AcqRel);
             if now.saturating_sub(prev) < 2_000 {
                 return;
@@ -116,28 +98,28 @@ mod win_sys_events {
     ) -> LRESULT {
         match msg {
             WM_WTSSESSION_CHANGE => {
-                match wparam {
+                match wparam.0 {
                     WTS_SESSION_LOCK => handle_lock_or_suspend("lock"),
                     WTS_SESSION_UNLOCK => handle_unlock_or_resume("unlock"),
                     _ => {}
                 }
-                0
+                LRESULT(0)
             }
             WM_POWERBROADCAST => {
-                match wparam {
+                match wparam.0 {
                     PBT_APMSUSPEND => handle_lock_or_suspend("suspend"),
                     PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
                         handle_unlock_or_resume("resume");
                     }
                     _ => {}
                 }
-                1
+                LRESULT(1)
             }
             WM_CLOSE => {
-                let _ = WTSUnRegisterSessionNotification(WinHwnd(hwnd));
+                let _ = WTSUnRegisterSessionNotification(hwnd);
                 let _ = DestroyWindow(hwnd);
                 PostQuitMessage(0);
-                0
+                LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -150,49 +132,43 @@ mod win_sys_events {
         let _ = std::thread::Builder::new()
             .name("andromeda-sys-events".to_string())
             .spawn(move || unsafe {
-                let hinst = GetModuleHandleW(std::ptr::null());
+                let hmod = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+                let hinst = HINSTANCE(hmod.0);
                 let class_name = to_wide_null("AndromedaSysEventsWindowClass");
 
                 let wc = WNDCLASSEXW {
                     cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                    style: 0,
                     lpfnWndProc: Some(sys_events_wnd_proc),
-                    cbClsExtra: 0,
-                    cbWndExtra: 0,
                     hInstance: hinst,
-                    hIcon: std::ptr::null_mut(),
-                    hCursor: std::ptr::null_mut(),
-                    hbrBackground: std::ptr::null_mut(),
-                    lpszMenuName: std::ptr::null(),
-                    lpszClassName: class_name.as_ptr(),
-                    hIconSm: std::ptr::null_mut(),
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
                 };
-                RegisterClassExW(&wc);
+                let _ = RegisterClassExW(&wc);
 
-                // Скрытое top-level окно (hWndParent = NULL), чтобы принимать оба системных события:
+                // Скрытое top-level окно (hWndParent = None), чтобы принимать оба системных события:
                 // WM_WTSSESSION_CHANGE (через WTSRegisterSessionNotification) и broadcast WM_POWERBROADCAST.
-                let hwnd = CreateWindowExW(
-                    0,
-                    class_name.as_ptr(),
-                    class_name.as_ptr(),
-                    0,
-                    0,
-                    0,
+                let Ok(hwnd) = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(class_name.as_ptr()),
+                    WINDOW_STYLE(0),
                     0,
                     0,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    hinst,
-                    std::ptr::null(),
-                );
-                if hwnd.is_null() {
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                ) else {
+                    return;
+                };
+                if hwnd.0.is_null() {
                     return;
                 }
 
-                SYS_EVENTS_HWND.store(hwnd as usize, Ordering::Release);
-                if let Err(err) =
-                    WTSRegisterSessionNotification(WinHwnd(hwnd), NOTIFY_FOR_THIS_SESSION)
-                {
+                SYS_EVENTS_HWND.store(hwnd.0 as usize, Ordering::Release);
+                if let Err(err) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
                     crate::diagnostics::log_rust_event(
                         "APP",
                         "WARN",
@@ -200,13 +176,13 @@ mod win_sys_events {
                     );
                 }
 
-                let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    TranslateMessage(&msg);
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
 
-                let _ = WTSUnRegisterSessionNotification(WinHwnd(hwnd));
+                let _ = WTSUnRegisterSessionNotification(hwnd);
                 SYS_EVENTS_HWND.store(0, Ordering::Release);
             });
     }
@@ -214,9 +190,9 @@ mod win_sys_events {
     pub fn shutdown() {
         let raw = SYS_EVENTS_HWND.swap(0, Ordering::AcqRel);
         if raw != 0 {
-            let hwnd = raw as HWND;
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
             unsafe {
-                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
     }

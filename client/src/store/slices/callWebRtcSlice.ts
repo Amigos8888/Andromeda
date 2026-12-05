@@ -369,6 +369,9 @@ function teardownLocalRoomSession(get: StoreGet, set: StoreSet): void {
     focusedStreamPeerId: null,
     streamViewerVisible: true,
     pttHeld: false,
+    uipiBlocked: false,
+    micErrorBanner: null,
+    streamErrorBanner: null,
   });
 }
 

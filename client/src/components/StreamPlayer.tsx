@@ -1,5 +1,6 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
+  Activity,
   EyeOff,
   Maximize2,
   Minimize2,
@@ -13,6 +14,8 @@ import { useAppStore } from "../store/useAppStore";
 import type { StreamTelemetry } from "../types/app";
 import { audioEngine } from "../webrtc/audioEngine";
 import { meshManager } from "../webrtc/meshManager";
+
+const FULLSCREEN_CONTROLS_HIDE_MS = 2_500;
 
 export const StreamPlayer = memo(function StreamPlayer() {
   const localScreenStream = useAppStore((s) => s.localScreenStream);
@@ -33,13 +36,21 @@ export const StreamPlayer = memo(function StreamPlayer() {
   const fallbackVideoRef = useRef<HTMLVideoElement | null>(null);
   const pipVideoRef = useRef<HTMLVideoElement | null>(null);
   const pipStreamRef = useRef<MediaStream | null>(null);
+  const hideControlsTimerRef = useRef<number | null>(null);
+  const lastNonZeroVolumeRef = useRef<number>(100);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [showStatsOverlay, setShowStatsOverlay] = useState(false);
   const [isPip, setIsPip] = useState(false);
   const [telemetry, setTelemetry] = useState<StreamTelemetry | null>(null);
   const [docHidden, setDocHidden] = useState(() =>
     typeof document !== "undefined" ? document.hidden : false
   );
+
+  if (streamVolume > 0) {
+    lastNonZeroVolumeRef.current = streamVolume;
+  }
 
   const remoteList = Object.values(remoteScreens);
   const activeKey =
@@ -60,6 +71,24 @@ export const StreamPlayer = memo(function StreamPlayer() {
     ? meshManager.getNativeDecoder(activeKey)
     : null;
   const isNativeCanvasMode = Boolean(nativeDecoder);
+
+  const clearHideControlsTimer = useCallback(() => {
+    if (hideControlsTimerRef.current !== null) {
+      window.clearTimeout(hideControlsTimerRef.current);
+      hideControlsTimerRef.current = null;
+    }
+  }, []);
+
+  const bumpFullscreenControls = useCallback(() => {
+    setControlsVisible(true);
+    clearHideControlsTimer();
+    if (document.fullscreenElement) {
+      hideControlsTimerRef.current = window.setTimeout(() => {
+        hideControlsTimerRef.current = null;
+        setControlsVisible(false);
+      }, FULLSCREEN_CONTROLS_HIDE_MS);
+    }
+  }, [clearHideControlsTimer]);
 
   const cleanupTempPip = () => {
     if (pipStreamRef.current) {
@@ -157,16 +186,26 @@ export const StreamPlayer = memo(function StreamPlayer() {
       videoEl.pause();
       videoEl.srcObject = null;
     };
-  }, [isNativeCanvasMode, activeStream, streamViewerVisible, isObscuredOrHidden, isPip]);
+  }, [
+    isNativeCanvasMode,
+    activeStream,
+    streamViewerVisible,
+    isObscuredOrHidden,
+    isPip,
+  ]);
 
   useEffect(() => {
     return () => {
-      if (document.pictureInPictureElement && pipVideoRef.current === document.pictureInPictureElement) {
+      clearHideControlsTimer();
+      if (
+        document.pictureInPictureElement &&
+        pipVideoRef.current === document.pictureInPictureElement
+      ) {
         void document.exitPictureInPicture().catch(() => {});
       }
       cleanupTempPip();
     };
-  }, [activeKey]);
+  }, [activeKey, clearHideControlsTimer]);
 
   useEffect(() => {
     if (!activeKey || !streamViewerVisible || (isObscuredOrHidden && !isPip)) {
@@ -192,7 +231,14 @@ export const StreamPlayer = memo(function StreamPlayer() {
 
   useEffect(() => {
     const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const fs = Boolean(document.fullscreenElement);
+      setIsFullscreen(fs);
+      if (fs) {
+        bumpFullscreenControls();
+      } else {
+        clearHideControlsTimer();
+        setControlsVisible(true);
+      }
       const videoEl = fallbackVideoRef.current;
       if (videoEl && videoEl.srcObject) {
         videoEl.play().catch((err) => {
@@ -204,13 +250,9 @@ export const StreamPlayer = memo(function StreamPlayer() {
     };
     document.addEventListener("fullscreenchange", onFsChange);
     return () => document.removeEventListener("fullscreenchange", onFsChange);
-  }, []);
+  }, [bumpFullscreenControls, clearHideControlsTimer]);
 
-  if (!activeStream || !activeKey) {
-    return null;
-  }
-
-  const toggleFullscreen = async () => {
+  const toggleFullscreen = useCallback(async () => {
     const el = containerRef.current;
     if (!el) return;
     try {
@@ -222,7 +264,54 @@ export const StreamPlayer = memo(function StreamPlayer() {
     } catch (err) {
       blackBox.logUiActionError("stream_player_toggle_fullscreen", err);
     }
-  };
+  }, []);
+
+  // Горячие клавиши плеера (Audit 12.3): F — полный экран, M — звук стрима, Space — показать контролы / mute
+  useEffect(() => {
+    if (!activeStream || !activeKey || !streamViewerVisible) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+      if (isFullscreen) {
+        bumpFullscreenControls();
+      }
+
+      if (e.code === "KeyF") {
+        e.preventDefault();
+        void toggleFullscreen();
+      } else if (e.code === "KeyM" && !isLocal) {
+        e.preventDefault();
+        void audioEngine.resumeContextIfNeeded();
+        setStreamVolume(streamVolume > 0 ? 0 : lastNonZeroVolumeRef.current);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    activeStream,
+    activeKey,
+    streamViewerVisible,
+    isFullscreen,
+    isLocal,
+    streamVolume,
+    setStreamVolume,
+    bumpFullscreenControls,
+    toggleFullscreen,
+  ]);
+
+  if (!activeStream || !activeKey) {
+    return null;
+  }
 
   const togglePip = async () => {
     if (!("pictureInPictureEnabled" in document)) return;
@@ -237,8 +326,15 @@ export const StreamPlayer = memo(function StreamPlayer() {
         const canvasEl = canvasRef.current;
         if (!canvasEl || typeof canvasEl.captureStream !== "function") return;
         cleanupTempPip();
-        // Создаём временный captureStream + <video> строго на время активного PiP
-        const tempStream = canvasEl.captureStream(30);
+        // 60 FPS PiP вместо захардкоженных 30 FPS (Audit 12.3)
+        const pipFps = Math.max(
+          30,
+          Math.min(
+            60,
+            telemetry && telemetry.fps >= 45 ? 60 : streamConfig.fps || 60
+          )
+        );
+        const tempStream = canvasEl.captureStream(pipFps);
         const tempVideo = document.createElement("video");
         tempVideo.muted = true;
         tempVideo.playsInline = true;
@@ -282,14 +378,21 @@ export const StreamPlayer = memo(function StreamPlayer() {
     ...(localScreenStream ? [{ id: "__self__", label: "Ваш экран" }] : []),
   ];
 
+  const hideBars = isFullscreen && !controlsVisible;
+  const droppedFrames = telemetry?.droppedFrames ?? 0;
+
   return (
     <div
       ref={containerRef}
+      onMouseMove={isFullscreen ? bumpFullscreenControls : undefined}
+      onPointerDown={isFullscreen ? bumpFullscreenControls : undefined}
       style={{
         backgroundColor: "#000",
         contain: "layout paint",
       }}
-      className="group relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.06] bg-black"
+      className={`group relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.06] bg-black ${
+        hideBars ? "cursor-none" : ""
+      }`}
     >
       {isNativeCanvasMode ? (
         <canvas
@@ -310,9 +413,17 @@ export const StreamPlayer = memo(function StreamPlayer() {
         />
       )}
 
-      {/* Верхняя панель: переключатель стримов, телеметрия и кнопка «Скрыть» (без backdrop-blur поверх видео) */}
-      <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 p-3">
-        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+      {/* Верхняя панель: переключатель стримов, телеметрия, дропы и кнопки (автоскрытие 2.5с в fullscreen) */}
+      <div
+        className={`pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 p-3 transition-opacity duration-200 ${
+          hideBars ? "opacity-0" : "opacity-100"
+        }`}
+      >
+        <div
+          className={`flex flex-wrap items-center gap-1.5 ${
+            hideBars ? "pointer-events-none" : "pointer-events-auto"
+          }`}
+        >
           {allStreamSources.map((src) => (
             <button
               key={src.id}
@@ -330,7 +441,11 @@ export const StreamPlayer = memo(function StreamPlayer() {
           ))}
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-2">
+        <div
+          className={`flex items-center gap-2 ${
+            hideBars ? "pointer-events-none" : "pointer-events-auto"
+          }`}
+        >
           {telemetry &&
             (telemetry.width > 0 ||
               telemetry.fps > 0 ||
@@ -360,6 +475,22 @@ export const StreamPlayer = memo(function StreamPlayer() {
                     {telemetry.implementation || telemetry.hardwareMode}
                   </span>
                 </span>
+                {droppedFrames > 0 && (
+                  <>
+                    <span className="text-zinc-500">•</span>
+                    <span
+                      data-testid="stream-dropped-frames"
+                      title="Пропущено кадров за текущую сессию"
+                      className={
+                        droppedFrames >= 30
+                          ? "text-red-400"
+                          : "text-amber-300"
+                      }
+                    >
+                      Дропы: {droppedFrames}
+                    </span>
+                  </>
+                )}
                 {telemetry.rttMs > 0 && (
                   <>
                     <span className="text-zinc-500">•</span>
@@ -374,6 +505,20 @@ export const StreamPlayer = memo(function StreamPlayer() {
 
           <button
             type="button"
+            onClick={() => setShowStatsOverlay((v) => !v)}
+            title="Статистика стрима (FPS, битрейт, дропы, кодек)"
+            data-testid="stream-stats-toggle-btn"
+            className={`flex h-9 w-9 items-center justify-center rounded-lg border transition-colors ${
+              showStatsOverlay
+                ? "border-[#3b82f6]/50 bg-[#3b82f6]/25 text-white"
+                : "border-white/10 bg-[#0d0f12]/90 text-zinc-200 hover:bg-[#14171c]"
+            }`}
+          >
+            <Activity className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
             onClick={() => setStreamViewerVisible(false)}
             title="Скрыть окно просмотра стрима"
             className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/10 bg-[#0d0f12]/90 px-2.5 py-1 text-xs font-medium text-zinc-200 transition-colors hover:bg-[#14171c]"
@@ -384,14 +529,98 @@ export const StreamPlayer = memo(function StreamPlayer() {
         </div>
       </div>
 
-      {/* Нижняя панель управления стримом: отдельный ползунок громкости, PiP и Fullscreen */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 p-3">
+      {/* Панель «Статистика стрима» (Audit 12.1) */}
+      {showStatsOverlay && telemetry && (
+        <div
+          data-testid="stream-stats-overlay"
+          className="pointer-events-none absolute right-3 top-14 z-20 w-60 rounded-xl border border-white/10 bg-[#0d0f12]/92 p-3 font-mono text-[11px] text-zinc-200 shadow-xl"
+        >
+          <div className="mb-2 font-sans text-xs font-semibold text-zinc-100">
+            Статистика стрима
+          </div>
+          <div className="space-y-1">
+            <div className="flex justify-between">
+              <span className="font-sans text-zinc-400">Разрешение</span>
+              <span>
+                {telemetry.width > 0
+                  ? `${telemetry.width}×${telemetry.height}`
+                  : "—"}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-zinc-400">Частота кадров</span>
+              <span className="text-[#10b981]">
+                {telemetry.fps}
+                {isLocal ? ` / ${streamConfig.fps}` : ""} FPS
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-zinc-400">Битрейт</span>
+              <span>{telemetry.bitrateMbps.toFixed(1)} Mbps</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-zinc-400">Дропы кадров</span>
+              <span
+                className={
+                  droppedFrames >= 30
+                    ? "text-red-400"
+                    : droppedFrames > 0
+                      ? "text-amber-300"
+                      : "text-zinc-200"
+                }
+              >
+                {droppedFrames}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-zinc-400">
+                {isLocal ? "Энкодер" : "Декодер"}
+              </span>
+              <span>
+                {telemetry.codec} ({telemetry.hardwareMode})
+              </span>
+            </div>
+            {telemetry.implementation && (
+              <div className="flex justify-between gap-2">
+                <span className="font-sans text-zinc-400">Реализация</span>
+                <span className="truncate text-right text-zinc-300">
+                  {telemetry.implementation}
+                </span>
+              </div>
+            )}
+            {telemetry.captureMethod && (
+              <div className="flex justify-between gap-2">
+                <span className="font-sans text-zinc-400">Захват</span>
+                <span className="truncate text-right text-zinc-300">
+                  {telemetry.captureMethod}
+                </span>
+              </div>
+            )}
+            <div className="flex justify-between border-t border-white/[0.06] pt-1">
+              <span className="font-sans text-zinc-400">Маршрут / RTT</span>
+              <span>
+                {telemetry.transportType === "turn" ? "TURN" : "P2P"}
+                {telemetry.rttMs > 0 ? ` · ${telemetry.rttMs} ms` : ""}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Нижняя панель управления стримом (автоскрытие 2.5с в fullscreen) */}
+      <div
+        className={`pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 p-3 transition-opacity duration-200 ${
+          hideBars ? "opacity-0" : "opacity-100"
+        }`}
+      >
         <div
           onPointerDown={(e) => {
             e.stopPropagation();
             void audioEngine.resumeContextIfNeeded();
           }}
-          className="pointer-events-auto relative z-30 flex items-center gap-2.5 rounded-xl border border-white/10 bg-[#0d0f12]/90 px-3 py-1.5"
+          className={`relative z-30 flex items-center gap-2.5 rounded-xl border border-white/10 bg-[#0d0f12]/90 px-3 py-1.5 ${
+            hideBars ? "pointer-events-none" : "pointer-events-auto"
+          }`}
         >
           {!isLocal ? (
             <>
@@ -399,9 +628,11 @@ export const StreamPlayer = memo(function StreamPlayer() {
                 type="button"
                 onClick={() => {
                   void audioEngine.resumeContextIfNeeded();
-                  setStreamVolume(streamVolume > 0 ? 0 : 100);
+                  setStreamVolume(
+                    streamVolume > 0 ? 0 : lastNonZeroVolumeRef.current
+                  );
                 }}
-                title="Громкость звука стрима"
+                title="Громкость звука стрима (M)"
                 className="flex h-8 w-8 items-center justify-center text-zinc-300 transition-colors hover:text-white"
               >
                 {streamVolume === 0 ? (
@@ -446,38 +677,19 @@ export const StreamPlayer = memo(function StreamPlayer() {
                   </button>
                 ))}
               </div>
-              <div className="flex items-center gap-1 rounded-lg bg-white/[0.06] p-0.5">
-                {(
-                  [
-                    { id: "smoothness", label: "Плавность" },
-                    { id: "clarity", label: "Качество" },
-                  ] as const
-                ).map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() =>
-                      void updateLiveStreamConfig({ priority: preset.id })
-                    }
-                    className={`rounded-md px-2 py-0.5 text-[10px] font-medium transition-colors ${
-                      streamConfig.priority === preset.id
-                        ? "bg-[#10b981] text-[#06150f] font-semibold"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
             </div>
           )}
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-1.5">
+        <div
+          className={`flex items-center gap-1.5 ${
+            hideBars ? "pointer-events-none" : "pointer-events-auto"
+          }`}
+        >
           <button
             type="button"
             onClick={() => void togglePip()}
-            title="Картинка в картинке (PiP)"
+            title="Картинка в картинке (PiP 60 FPS)"
             className={`flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 transition-colors ${
               isPip
                 ? "bg-[#3b82f6] text-white"
@@ -490,7 +702,11 @@ export const StreamPlayer = memo(function StreamPlayer() {
           <button
             type="button"
             onClick={() => void toggleFullscreen()}
-            title={isFullscreen ? "Выйти из полного экрана" : "На весь экран"}
+            title={
+              isFullscreen
+                ? "Выйти из полного экрана (F)"
+                : "На весь экран (F)"
+            }
             className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/10 bg-[#0d0f12]/90 px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-[#14171c]"
           >
             {isFullscreen ? (

@@ -101,7 +101,7 @@ export function OnboardingModal() {
               setMode("create");
               setLoginError(null);
             }}
-            className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium transition ${
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium transition ${
               mode === "create"
                 ? "bg-[#3b82f6] text-white shadow"
                 : "text-zinc-400 hover:text-zinc-200"
@@ -116,7 +116,7 @@ export function OnboardingModal() {
               setMode("login");
               setLoginError(null);
             }}
-            className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium transition ${
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium transition ${
               mode === "login"
                 ? "bg-[#3b82f6] text-white shadow"
                 : "text-zinc-400 hover:text-zinc-200"
@@ -228,7 +228,7 @@ export function OnboardingModal() {
               <button
                 type="button"
                 onClick={() => void handlePasteKey()}
-                className="mt-2 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] md:min-h-0"
+                className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
               >
                 <ClipboardPaste className="h-3.5 w-3.5 text-[#3b82f6]" />
                 <span>Вставить ключ из буфера обмена</span>

@@ -318,7 +318,6 @@ export const createSettingsUiSlice: AppSliceCreator<SettingsUiSlice> = (
       ...prev,
       ...patch,
       relays: nextRelays,
-      forceRelay: false,
     };
     writeNetworkStorage(next);
     set({ networkSettings: next });

@@ -399,7 +399,6 @@ async function createClient(browser, appUrl, relayUrls, label, roomTimings) {
               "turn:standard.relay.metered.ca:80, turn:standard.relay.metered.ca:80?transport=tcp, turn:standard.relay.metered.ca:443, turns:standard.relay.metered.ca:443?transport=tcp",
             turnUsername: "162a94bdeef2d2fea750a067",
             turnCredential: "eIlaKVtLBOCkjaW9",
-            forceRelay: false,
           })
         );
       }

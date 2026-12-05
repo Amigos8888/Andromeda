@@ -29,6 +29,7 @@ export const createScreenStreamSlice: AppSliceCreator<ScreenStreamSlice> = (
   focusedStreamPeerId: null,
   streamViewerVisible: true,
   streamConfigOpen: false,
+  streamErrorBanner: null,
 
   setStreamConfig: (patch) => {
     const prev = get().streamConfig;
@@ -103,6 +104,7 @@ export const createScreenStreamSlice: AppSliceCreator<ScreenStreamSlice> = (
         focusedStreamPeerId: "__self__",
         streamViewerVisible: true,
         streamConfigOpen: false,
+        streamErrorBanner: null,
       });
 
       broadcastMediaStateToRoom(get());
@@ -122,6 +124,10 @@ export const createScreenStreamSlice: AppSliceCreator<ScreenStreamSlice> = (
       void setScreenSharePriority(false);
       const errText = err instanceof Error ? err.message : String(err);
       blackBox.logRustCapture("ERROR", `Failed to start stream: ${errText}`);
+      set({
+        streamErrorBanner:
+          errText || "Не удалось запустить захват экрана — проверьте выбранный источник",
+      });
       get().pushToast(
         errText || "Не удалось запустить нативный захват экрана",
         "error"
@@ -165,4 +171,6 @@ export const createScreenStreamSlice: AppSliceCreator<ScreenStreamSlice> = (
   },
 
   setStreamConfigOpen: (open) => set({ streamConfigOpen: open }),
+
+  setStreamErrorBanner: (message) => set({ streamErrorBanner: message }),
 });

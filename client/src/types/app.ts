@@ -60,6 +60,12 @@ export interface AudioSettings {
   pttVkCode: number;
   pttKeyLabel: string;
   pttReleaseDelayMs: number;
+  muteHotkeyVk: number; // 0 = не назначено (Audit 12.2)
+  muteHotkeyMods: number; // 1=Ctrl, 2=Alt, 4=Shift
+  muteHotkeyLabel: string;
+  deafenHotkeyVk: number; // 0 = не назначено (Audit 12.2)
+  deafenHotkeyMods: number; // 1=Ctrl, 2=Alt, 4=Shift
+  deafenHotkeyLabel: string;
   uiSoundsVolume: number; // 0..100 (%), по умолчанию 80
   uiSoundsMuted: boolean; // Отключить все звуки интерфейса
 }
@@ -70,12 +76,10 @@ export interface NetworkSettings {
   turnUrls: string;
   turnUsername: string;
   turnCredential: string;
-  forceRelay: boolean;
 }
 
 export type StreamResolution = "native" | "1080p" | "2k" | "4k" | "720p";
 export type StreamFps = 30 | 60;
-export type StreamPriority = "smoothness" | "clarity";
 export type StreamEncoderPreference =
   | "auto"
   | "nvenc"
@@ -87,7 +91,6 @@ export interface StreamQualityConfig {
   resolution: StreamResolution;
   fps: StreamFps;
   bitrateMbps: number; // 2..20
-  priority: StreamPriority;
   encoder: StreamEncoderPreference;
   includeAudio: boolean;
   sourceKind?: "monitor" | "window";
@@ -177,6 +180,10 @@ export interface PeerConnectionMeta {
   state: PeerLinkState;
   rttMs: number;
   transportType: "p2p" | "turn" | "unknown";
+  jitterMs?: number;
+  packetLossPct?: number;
+  audioCodec?: string;
+  audioBitrateKbps?: number;
 }
 
 export interface RelayHealth {
@@ -294,6 +301,12 @@ export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
   pttVkCode: 0x56, // V
   pttKeyLabel: "V",
   pttReleaseDelayMs: 160,
+  muteHotkeyVk: 0,
+  muteHotkeyMods: 0,
+  muteHotkeyLabel: "",
+  deafenHotkeyVk: 0,
+  deafenHotkeyMods: 0,
+  deafenHotkeyLabel: "",
   uiSoundsVolume: 100,
   uiSoundsMuted: false,
 };
@@ -312,14 +325,12 @@ export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
   turnUrls: DEFAULT_TURN_URLS,
   turnUsername: DEFAULT_TURN_USERNAME,
   turnCredential: DEFAULT_TURN_CREDENTIAL,
-  forceRelay: false,
 };
 
 export const DEFAULT_STREAM_CONFIG: StreamQualityConfig = {
   resolution: "native",
   fps: 60,
   bitrateMbps: 20,
-  priority: "smoothness",
   encoder: "auto",
   includeAudio: true,
 };

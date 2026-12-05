@@ -94,16 +94,9 @@ export function resolveCanonicalChannelKey(
   return matched ? matched.userId : trimmed;
 }
 
-export function formatCallDurationShort(durationSec: number): string {
-  const safe = Math.max(0, Math.round(durationSec));
-  const hrs = Math.floor(safe / 3600);
-  const mins = Math.floor((safe % 3600) / 60);
-  const secs = safe % 60;
-  if (hrs > 0) {
-    return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-  }
-  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-}
+import { formatCallDurationShort } from "../../utils/formatTime";
+
+export { formatCallDurationShort };
 
 export function formatCallLogSummary(entry: {
   direction: CallLogDirection;

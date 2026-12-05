@@ -65,81 +65,39 @@ struct TargetMonitorRect {
 
 #[cfg(windows)]
 fn resolve_foreground_monitor_win32(app: &AppHandle) -> Option<TargetMonitorRect> {
-    use windows::Win32::Graphics::Gdi::HMONITOR as WinHmonitor;
-    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-    use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
-    };
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
     let self_pid = std::process::id();
     let fg_hwnd = unsafe { GetForegroundWindow() };
-    let mut target_hwnd = std::ptr::null_mut();
+    let mut target_hwnd = HWND::default();
 
     // Приоритет: монитор активной игры / стороннего окна (Audit 9.2)
-    if !fg_hwnd.is_null() {
+    if !fg_hwnd.0.is_null() {
         let mut fg_pid: u32 = 0;
         unsafe {
-            GetWindowThreadProcessId(fg_hwnd, &mut fg_pid);
+            GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
         }
         if fg_pid != 0 && fg_pid != self_pid {
             target_hwnd = fg_hwnd;
         }
     }
 
-    if target_hwnd.is_null() {
+    if target_hwnd.0.is_null() {
         if let Some(main_win) = app.get_webview_window("main") {
-            if let Ok(raw) = main_win.hwnd() {
-                target_hwnd = raw.0 as windows_sys::Win32::Foundation::HWND;
+            if let Some(h) = crate::win_util::hwnd::from_webview(&main_win) {
+                target_hwnd = h;
             }
         }
     }
 
-    if target_hwnd.is_null() {
-        return None;
-    }
-
-    let hmon = unsafe { MonitorFromWindow(target_hwnd, MONITOR_DEFAULTTONEAREST) };
-    if hmon.is_null() {
-        return None;
-    }
-
-    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    let ok = unsafe { GetMonitorInfoW(hmon, &mut info) };
-    if ok == 0 {
-        return None;
-    }
-
-    let width = (info.rcMonitor.right - info.rcMonitor.left).max(1) as u32;
-    let height = (info.rcMonitor.bottom - info.rcMonitor.top).max(1) as u32;
-
-    let mut dpi_x: u32 = 96;
-    let mut dpi_y: u32 = 96;
-    let scale_factor = unsafe {
-        if GetDpiForMonitor(
-            WinHmonitor(hmon),
-            MDT_EFFECTIVE_DPI,
-            &mut dpi_x,
-            &mut dpi_y,
-        )
-        .is_ok()
-            && dpi_x >= 96
-        {
-            (dpi_x as f64 / 96.0).clamp(1.0, 4.0)
-        } else {
-            1.0
-        }
-    };
-
+    let area = crate::win_util::hwnd::resolve_monitor_for_hwnd(target_hwnd)?;
     Some(TargetMonitorRect {
-        pos_x: info.rcMonitor.left,
-        pos_y: info.rcMonitor.top,
-        width,
-        height,
-        scale_factor,
+        pos_x: area.monitor_left,
+        pos_y: area.monitor_top,
+        width: area.monitor_width as u32,
+        height: area.monitor_height as u32,
+        scale_factor: area.scale_factor,
     })
 }
 
@@ -223,70 +181,27 @@ fn compute_logical_dimensions(
 
 #[cfg(windows)]
 fn apply_win32_overlay_styles(overlay: &WebviewWindow, force_frame_changed: bool) {
-    use windows_sys::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{
-            GetWindow, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
-            GW_HWNDPREV, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        },
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
-    if let Ok(raw_hwnd) = overlay.hwnd() {
-        let hwnd = raw_hwnd.0 as HWND;
-        if !hwnd.is_null() {
-            unsafe {
-                let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let required_ex =
-                    (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
-                        as isize;
-                let next_ex = current_ex | required_ex;
-                let style_changed = next_ex != current_ex;
-                if style_changed {
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
-                }
-
-                // В keepalive-цикле не дёргаем DWM через SetWindowPos/SWP_FRAMECHANGED,
-                // если стили не менялись и оверлей уже находится на вершине Z-порядка (Audit 2.9).
-                let need_z_reassert = if style_changed || force_frame_changed {
-                    true
-                } else {
-                    let is_topmost = (current_ex & (WS_EX_TOPMOST as isize)) != 0;
-                    if !is_topmost {
-                        true
-                    } else {
-                        let prev = GetWindow(hwnd, GW_HWNDPREV);
-                        !prev.is_null()
-                    }
-                };
-
-                if need_z_reassert {
-                    let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-                    if style_changed || force_frame_changed {
-                        flags |= SWP_FRAMECHANGED;
-                    }
-                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-                }
-            }
-        }
+    if let Some(hwnd) = crate::win_util::hwnd::from_webview(overlay) {
+        let required_ex =
+            (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0;
+        crate::win_util::hwnd::apply_floating_ex_style(
+            hwnd,
+            required_ex,
+            force_frame_changed,
+            true,
+        );
     }
 }
 
 #[cfg(windows)]
 fn show_overlay_no_activate(overlay: &WebviewWindow) {
-    use windows_sys::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE},
-    };
-
-    if let Ok(raw_hwnd) = overlay.hwnd() {
-        let hwnd = raw_hwnd.0 as HWND;
-        if !hwnd.is_null() {
-            unsafe {
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
-            return;
-        }
+    if let Some(hwnd) = crate::win_util::hwnd::from_webview(overlay) {
+        crate::win_util::hwnd::show_no_activate(hwnd, false);
+        return;
     }
     if let Err(err) = overlay.show() {
         log_overlay_warning(format!("Overlay show fallback warning: {err}"));
